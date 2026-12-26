@@ -107,6 +107,34 @@ fn a_close_forces_its_tool_cancel_and_a_reply_asks() {
     assert_eq!(forced, [false, true]);
 }
 
+/// A call that was asked to stop and runs on reports no more progress; its end is still taken.
+#[test]
+fn a_cancelled_call_that_runs_on_cannot_speak() {
+    use super::super::tools::tests::running;
+    use super::*;
+    use crate::agent_session::ToolUpdate;
+    use lk_agents_abi::Ts;
+
+    let mut driver = crate::agent_session::tests::driver();
+    let mut tool = running("reply", 11);
+    let speech = tool.speech;
+    tool.run_call = Some(CallId(1));
+    tool.updates = 1;
+    driver.activity.tools.running.push(tool);
+    driver.reply_effects(speech, vec![AgentRunEffect::ToolCancel { call: CallId(1) }]);
+
+    let known = driver.session.chat_ctx.items().count();
+    let (message, raw) = ("almost done".into(), "almost done".into());
+    let progress = ToolUpdate::Progress { message, raw, reply_required: true };
+    driver.on_tool_update(Ts::ZERO, "reply".into(), 11, "reused".into(), progress);
+    assert_eq!(driver.activity.tools.running[0].updates, 1);
+    assert_eq!(driver.session.chat_ctx.items().count(), known, "the progress reached the history");
+
+    let end = ToolUpdate::Final { report: ToolOutcome::Cancelled.into() };
+    driver.on_tool_update(Ts::ZERO, "reply".into(), 11, "reused".into(), end);
+    assert!(driver.activity.tools.running.is_empty());
+}
+
 #[test]
 fn ending_an_admitted_call_does_not_remove_a_sibling_with_the_same_model_id() {
     use super::super::tools::tests::running;

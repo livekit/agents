@@ -500,12 +500,14 @@ impl VoiceDriver {
     /// The run cancels a running tool: an attached call's reply hears it was asked to stop,
     /// then the host cancels the execution.
     fn cancel_tool_execution(&mut self, execution: u64) {
-        let tools = &self.activity.tools;
+        let tools = &mut self.activity.tools;
         let Some(running) =
-            tools.running.iter().find(|r| r.hosted.invocation.operation == execution).cloned()
+            tools.running.iter_mut().find(|r| r.hosted.invocation.operation == execution)
         else {
             return;
         };
+        running.cancelled = true;
+        let running = running.clone();
         if !running.detached()
             && let Some(call) = running.run_call
             && let Some(reply) = self.activity.tools.replies.get_mut(&running.speech)
@@ -1012,8 +1014,12 @@ impl super::AgentActivity {
     /// Cancel the admitted call's preparation, read-back or body. Cleanup has already replaced
     /// AgentRun's acting phase, so resolve the owner from the live execution's captured link.
     fn reply_cancels(&mut self, speech: SpeechId, call: CallId) -> Option<VoiceEffect> {
-        let running =
-            self.tools.running.iter().find(|r| r.speech == speech && r.run_call == Some(call))?;
+        let running = self
+            .tools
+            .running
+            .iter_mut()
+            .find(|r| r.speech == speech && r.run_call == Some(call))?;
+        running.cancelled = true;
         Some(VoiceEffect::CancelTool {
             call_id: running.call.call_id.clone(),
             hosted: running.hosted.clone(),

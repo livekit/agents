@@ -239,6 +239,7 @@ impl VoiceDriver {
             step,
             updates: 0,
             early: Vec::new(),
+            cancelled: false,
             hosted: running,
         });
         if self.clear_deadline_if_set(Timer::InterruptionTimeout(speech)) {
@@ -483,8 +484,9 @@ impl VoiceDriver {
     ) {
         // Runtime delivery may be queued while this call settles and its ID is reused.
         // Resolve the authoritative owner once; no call-ID-only fallback is allowed.
-        let Some(running) = self.activity.tools.update_owner(&invocation_id, operation, &call_id)
-        else {
+        let is_final = matches!(update, ToolUpdate::Final { .. });
+        let owner = self.activity.tools.update_owner(&invocation_id, operation, &call_id);
+        let Some(running) = owner.filter(|running| is_final || !running.cancelled) else {
             self.record_trace(TraceToolStep::UpdateRefused { call_id });
             if let ToolUpdate::Exact { call, .. } = update {
                 self.fail_waiter(

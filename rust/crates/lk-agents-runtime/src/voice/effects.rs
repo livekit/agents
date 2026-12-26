@@ -354,7 +354,7 @@ impl VoiceRuntime {
                     session.send(command);
                 }
             }
-            E::CancelTool { hosted, forced, .. } => self.cancel_tool(hosted, forced),
+            E::CancelTool { call_id, hosted, forced } => self.cancel_tool(&call_id, hosted, forced),
             E::AnswerExpert { hosted, answer } => {
                 hosted.host.answer_expert(&self.shared.speeches.invocation(&hosted), answer)
             }
@@ -705,10 +705,19 @@ impl VoiceRuntime {
         }
     }
 
-    fn cancel_tool(&self, hosted: HostedTool, forced: bool) {
+    /// Cancels the body at its host and answers its step now: the body may run on.
+    fn cancel_tool(&self, call_id: &str, hosted: HostedTool, forced: bool) {
         let invocation = self.shared.speeches.invocation(&hosted);
-        if self.shared.tool_bodies.claim_cancellation(&invocation, forced) {
+        let bodies = &self.shared.tool_bodies;
+        if bodies.claim_cancellation(&invocation, forced) {
             hosted.host.cancel(&invocation, forced);
+            // a step released before, by an update or an earlier cancel, has its answer
+            let _ = bodies.first_tool_progress(
+                &invocation.invocation_id,
+                invocation.operation,
+                call_id,
+                lk_agents_abi::llm::tool_executor::ToolOutcome::Cancelled.into(),
+            );
         }
     }
 

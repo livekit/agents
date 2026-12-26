@@ -159,6 +159,7 @@ pub(in crate::agent_session::machine::activity) fn running(
         step: 1,
         updates: 0,
         early: Vec::new(),
+        cancelled: false,
         hosted: HostedTool { host: Arc::new(UnusedHost), speech, invocation },
     }
 }

@@ -235,6 +235,8 @@ pub(crate) struct Running {
     /// Updates sent before the step's join heard the call detach (`ctx.update()` reaches the
     /// driver directly, the detach in the model's order): applied, in order, once it has.
     pub(crate) early: Vec<crate::agent_session::ToolUpdate>,
+    /// Asked to stop: the body may run on, and only its end is still taken.
+    pub(crate) cancelled: bool,
     /// What runs the body: its cancel goes there.
     pub(crate) hosted: HostedTool,
 }
