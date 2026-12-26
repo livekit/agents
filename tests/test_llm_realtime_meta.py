@@ -12,12 +12,13 @@ import json
 import logging
 from collections import deque
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Annotated, Any, Literal, cast
 from urllib.parse import parse_qs, urlparse
 
 import aiohttp
 import pytest
 from multidict import CIMultiDict, CIMultiDictProxy
+from pydantic import BaseModel, Field
 from yarl import URL
 
 from livekit import rtc
@@ -745,6 +746,44 @@ def test_schema_inlines_refs_and_keeps_enum_types() -> None:
             "vip": {"type": "boolean", "enum": [True]},
         },
         "required": ["address", "party"],
+    }
+
+
+class _Cat(BaseModel):
+    kind: Literal["cat"]
+    lives: int
+
+
+class _Dog(BaseModel):
+    kind: Literal["dog"]
+    barks: int
+
+
+def test_schema_flattens_one_of_discriminated_unions() -> None:
+    @function_tool
+    async def describe_pet(
+        pet: Annotated[_Cat | _Dog, Field(discriminator="kind")],
+    ) -> str:
+        """Describe a pet."""
+        return pet.kind
+
+    tools = llm.ToolContext([describe_pet]).parse_function_tools("openai.responses", strict=False)
+    params = tools[0]["parameters"]
+    assert "oneOf" in params["properties"]["pet"]
+
+    assert proto.sanitize_schema(params) == {
+        "type": "object",
+        "properties": {
+            "pet": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["cat"]},
+                    "lives": {"type": "integer"},
+                },
+                "required": ["kind", "lives"],
+            },
+        },
+        "required": ["pet"],
     }
 
 

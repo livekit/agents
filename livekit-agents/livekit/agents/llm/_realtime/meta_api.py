@@ -119,8 +119,9 @@ def sanitize_schema(
     """Reduce a JSON Schema to the subset the server accepts.
 
     Framework schemas carry keys such as ``title``, ``default``, ``additionalProperties`` and
-    ``anyOf`` (for ``Optional[...]``) that would fail the handshake. Local ``$ref``s, which
-    pydantic uses for nested models and enums, are inlined from the root's ``$defs``.
+    ``anyOf``/``oneOf`` (for ``Optional[...]`` and unions) that would fail the handshake. Local
+    ``$ref``s, which pydantic uses for nested models and enums, are inlined from the root's
+    ``$defs``.
     """
     schema = dict(schema or {"type": "object"})
     if defs is None:
@@ -130,8 +131,9 @@ def sanitize_schema(
                 defs.update(schema[key])
     if (resolved := _resolve_ref(schema, defs, depth)) is not None:
         schema = resolved
-    if "anyOf" in schema and "type" not in schema:
-        options = [o for o in schema["anyOf"] if isinstance(o, dict) and o.get("type") != "null"]
+    union = schema.get("anyOf", schema.get("oneOf"))
+    if isinstance(union, list) and "type" not in schema:
+        options = [o for o in union if isinstance(o, dict) and o.get("type") != "null"]
         merged = dict(options[0]) if options else {"type": "string"}
         if (resolved := _resolve_ref(merged, defs, depth)) is not None:
             merged = resolved
