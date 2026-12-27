@@ -33,12 +33,70 @@ from ._input import _ParticipantAudioInputStream, _ParticipantVideoInputStream
 from ._output import _ParticipantAudioOutput, _ParticipantTranscriptionOutput
 from .types import (
     DEFAULT_CLOSE_ON_DISCONNECT_REASONS,
+    AudioOutputOptions,
     RoomInputOptions,
     RoomOptions,
     RoomOutputOptions,
     TextInputCallback,
     TextInputEvent,
 )
+
+
+class _FallbackParticipantAudioOutput(_ParticipantAudioOutput):
+    """Lazily published participant audio output that settles cleanly if publishing fails."""
+
+    def __init__(
+        self,
+        room: rtc.Room,
+        *,
+        sample_rate: int,
+        num_channels: int,
+        track_publish_options: rtc.TrackPublishOptions,
+        track_name: str = "roomio_audio",
+    ) -> None:
+        super().__init__(
+            room,
+            sample_rate=sample_rate,
+            num_channels=num_channels,
+            track_publish_options=track_publish_options,
+            track_name=track_name,
+        )
+        self._publish_failed = False
+
+    def _finish_failed_segments(self) -> None:
+        while self._pending_playback_count > 0:
+            self.on_playback_finished(playback_position=0.0, interrupted=True)
+
+    async def _mark_publish_failed(self) -> None:
+        self._publish_failed = True
+        await self.aclose()
+        if not self._subscribed_fut.done():
+            self._subscribed_fut.set_result(None)
+        if self._pending_playback_count > 0:
+            self._finish_failed_segments()
+
+    async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+        if not self._publish_failed:
+            await asyncio.shield(self._subscribed_fut)
+        if self._publish_failed:
+            await super(_ParticipantAudioOutput, self).capture_frame(frame)
+            return
+        await super().capture_frame(frame)
+
+    def flush(self) -> None:
+        if self._publish_failed:
+            super(_ParticipantAudioOutput, self).flush()
+            if self._pending_playback_count > 0:
+                asyncio.get_running_loop().call_soon(self._finish_failed_segments)
+            return
+        super().flush()
+
+    def clear_buffer(self) -> None:
+        if self._publish_failed:
+            if self._pending_playback_count > 0:
+                self._finish_failed_segments()
+            return
+        super().clear_buffer()
 
 
 class RoomIO:
@@ -52,10 +110,12 @@ class RoomIO:
         # deprecated
         input_options: NotGivenOr[RoomInputOptions] = NOT_GIVEN,
         output_options: NotGivenOr[RoomOutputOptions] = NOT_GIVEN,
+        _fallback_audio_output_options: AudioOutputOptions | None = None,
     ) -> None:
         self._options = RoomOptions._ensure_options(
             options, room_input_options=input_options, room_output_options=output_options
         )
+        self._fallback_audio_output_options = _fallback_audio_output_options
 
         self._agent_session, self._room = agent_session, room
         # self._input_options = input_options
@@ -80,6 +140,9 @@ class RoomIO:
 
         self._ready_fut: asyncio.Future[None] = asyncio.Future()
         self._init_atask: asyncio.Task[None] | None = None
+        self._audio_output_started = False
+        self._fallback_audio_output_start_atask: asyncio.Task[None] | None = None
+        self._closing = False
         self._user_transcript_ch: utils.aio.Chan[UserInputTranscribedEvent] | None = None
         self._user_transcript_atask: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[Any] | asyncio.Future[Any]] = set()
@@ -216,6 +279,7 @@ class RoomIO:
         return self._room
 
     async def aclose(self) -> None:
+        self._closing = True
         self._room.off("participant_connected", self._on_participant_connected)
         self._room.off("connection_state_changed", self._on_connection_state_changed)
         self._room.off("participant_disconnected", self._on_participant_disconnected)
@@ -230,6 +294,10 @@ class RoomIO:
                 self._room.unregister_text_stream_handler(TOPIC_CHAT)
             except ValueError:
                 pass
+
+        if self._fallback_audio_output_start_atask:
+            await utils.aio.cancel_and_wait(self._fallback_audio_output_start_atask)
+            self._fallback_audio_output_start_atask = None
 
         if self._init_atask:
             await utils.aio.cancel_and_wait(self._init_atask)
@@ -307,6 +375,62 @@ class RoomIO:
     async def _wait_for_linked_participant(self) -> rtc.RemoteParticipant:
         # shielded: a cancelled waiter must not cancel the link itself
         return await asyncio.shield(self._participant_available_fut)
+
+    def _can_ensure_participant_audio_output(self) -> bool:
+        if self._closing or getattr(self._agent_session, "_is_closing", lambda: False)():
+            return False
+        if getattr(self._agent_session, "_text_only", False):
+            return False
+        if self._audio_output is not None:
+            return True
+        return (
+            self._options.get_audio_output_options() is not None
+            or self._fallback_audio_output_options is not None
+        )
+
+    def _ensure_participant_audio_output(self) -> _ParticipantAudioOutput | None:
+        if self._closing or getattr(self._agent_session, "_is_closing", lambda: False)():
+            return None
+        if getattr(self._agent_session, "_text_only", False):
+            return None
+        if self._audio_output is not None:
+            return self._audio_output
+
+        output_audio_options = (
+            self._options.get_audio_output_options() or self._fallback_audio_output_options
+        )
+        if output_audio_options is None:
+            return None
+
+        fallback_output = _FallbackParticipantAudioOutput(
+            self._room,
+            sample_rate=output_audio_options.sample_rate,
+            num_channels=output_audio_options.num_channels,
+            track_publish_options=output_audio_options.track_publish_options,
+            track_name=(
+                output_audio_options.track_name
+                if utils.is_given(output_audio_options.track_name)
+                else "roomio_audio"
+            ),
+        )
+        self._audio_output = fallback_output
+        self._audio_output_started = True
+        self._fallback_audio_output_start_atask = asyncio.create_task(
+            self._start_fallback_audio_output(fallback_output)
+        )
+        return fallback_output
+
+    async def _start_fallback_audio_output(self, output: _FallbackParticipantAudioOutput) -> None:
+        try:
+            await asyncio.shield(self._room_connected_fut)
+            if self._closing:
+                return
+            await output.start()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("failed to publish fallback participant audio output")
+            await output._mark_publish_failed()
 
     @property
     def subscribed_fut(self) -> asyncio.Future[None] | None:
@@ -396,7 +520,8 @@ class RoomIO:
         if self._agent_tr_output:
             self._agent_tr_output.set_participant(self._room.local_participant.identity)
 
-        if self._audio_output:
+        if self._audio_output and not self._audio_output_started:
+            self._audio_output_started = True
             await self._audio_output.start(trace_context=self._start_trace_context)
         self._start_trace_context = None
 

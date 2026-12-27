@@ -4,7 +4,7 @@ import asyncio
 from collections import defaultdict
 from collections.abc import Callable
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 
@@ -25,6 +25,7 @@ from livekit.agents.voice.room_io._output import (
 from livekit.agents.voice.room_io.room_io import RoomIO
 from livekit.agents.voice.room_io.types import (
     AudioInputOptions,
+    AudioOutputOptions,
     NoiseCancellationParams,
     RoomOptions,
     TextInputEvent,
@@ -1840,3 +1841,320 @@ async def test_pre_connect_audio_takes_the_stream_channel_count(
 
     assert {f.num_channels for f in out} == {stream_channels}
     assert sum(f.samples_per_channel for f in out) == 2400
+
+
+@pytest.mark.asyncio
+async def test_ensure_participant_audio_output_publishes_lazily_with_saved_options() -> None:
+    """When preset output.audio suppresses upfront room audio, RoomIO can publish it on demand."""
+    subscribed = asyncio.Event()
+    subscribed.set()
+    publication = SimpleNamespace(sid="TR_fallback_1", wait_for_subscription=subscribed.wait)
+    room = _FakeRoom()
+    room.local_participant.publish_track = AsyncMock(return_value=publication)
+    room.local_participant.unpublish_track = AsyncMock()
+    room.local_participant.set_attributes = AsyncMock()
+    room.local_participant.publish_transcription = AsyncMock()
+    room.local_participant.stream_text = AsyncMock(return_value=_FakeWriter())
+    room.local_participant.track_publications = {}
+    user_remote = _fake_remote("user-1", client_protocol=3)
+    user_remote.sid = "PA_user"
+    user_remote.track_publications = {}
+    room.remote_participants = {"user-1": user_remote}
+
+    from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities
+
+    class _PresetAudioOutput(AudioOutput):
+        def __init__(self) -> None:
+            super().__init__(
+                label="preset_audio",
+                capabilities=AudioOutputCapabilities(pause=False),
+                sample_rate=24000,
+            )
+
+        async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+            pass
+
+        def flush(self) -> None:
+            pass
+
+        def clear_buffer(self) -> None:
+            pass
+
+    session = AgentSession()
+    session.output.audio = _PresetAudioOutput()  # type: ignore[assignment]
+    publish_opts = rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
+
+    with (
+        patch("livekit.rtc.AudioSource", _FakeAudioSource),
+        patch("livekit.rtc.LocalAudioTrack.create_audio_track") as create_track,
+    ):
+        await session.start(
+            Agent(instructions="test"),
+            room=room,  # type: ignore[arg-type]
+            session_host=False,
+            room_options=RoomOptions(
+                audio_input=False,
+                audio_output=AudioOutputOptions(
+                    sample_rate=48000,
+                    num_channels=2,
+                    track_name="custom_fallback",
+                    track_publish_options=publish_opts,
+                ),
+            ),
+        )
+        try:
+            # Upfront room audio publication is skipped while preset audio is attached
+            assert room.local_participant.publish_track.await_count == 0
+
+            ensure = session.room_io._ensure_participant_audio_output
+            fallback1 = ensure()
+            fallback2 = ensure()
+            assert fallback1 is not None
+            assert fallback2 is fallback1
+            assert fallback1.sample_rate == 48000
+            assert fallback1._track_name == "custom_fallback"
+            assert fallback1._publish_options is publish_opts
+
+            await asyncio.wait_for(fallback1.subscribed, timeout=1.0)
+            assert room.local_participant.publish_track.await_count == 1
+            assert create_track.call_args.args[0] == "custom_fallback"
+        finally:
+            await session.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("room_options_mode", ["omitted", "empty_room_options", "explicit_true"])
+async def test_ensure_participant_audio_output_works_with_default_room_options(
+    room_options_mode: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    room = _FakeRoom()
+    room.register_byte_stream_handler = lambda *_a, **_kw: None  # type: ignore[attr-defined]
+    room.unregister_byte_stream_handler = lambda *_a, **_kw: None  # type: ignore[attr-defined]
+    subscribed = asyncio.Event()
+    subscribed.set()
+    publication = SimpleNamespace(sid="TR_default", wait_for_subscription=subscribed.wait)
+    room.local_participant.publish_track = AsyncMock(return_value=publication)
+    room.local_participant.set_attributes = AsyncMock()
+
+    from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities
+
+    class _PresetAudioOutput(AudioOutput):
+        def __init__(self) -> None:
+            super().__init__(
+                label="preset_avatar",
+                capabilities=AudioOutputCapabilities(pause=False),
+            )
+
+        async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+            pass
+
+        def flush(self) -> None:
+            pass
+
+        def clear_buffer(self) -> None:
+            pass
+
+    session = AgentSession()
+    session.output.audio = _PresetAudioOutput()  # type: ignore[assignment]
+
+    with (
+        patch("livekit.rtc.AudioSource", _FakeAudioSource),
+        patch("livekit.rtc.LocalAudioTrack.create_audio_track") as create_track,
+        caplog.at_level("WARNING", logger="livekit.agents"),
+    ):
+        if room_options_mode == "omitted":
+            await session.start(
+                Agent(instructions="test"),
+                room=room,  # type: ignore[arg-type]
+                session_host=False,
+            )
+        elif room_options_mode == "empty_room_options":
+            await session.start(
+                Agent(instructions="test"),
+                room=room,  # type: ignore[arg-type]
+                session_host=False,
+                room_options=RoomOptions(),
+            )
+        else:
+            await session.start(
+                Agent(instructions="test"),
+                room=room,  # type: ignore[arg-type]
+                session_host=False,
+                room_options=RoomOptions(audio_output=True),
+            )
+
+        try:
+            assert room.local_participant.publish_track.await_count == 0
+            warned = any(
+                "kept the configured output.audio instead of using room audio output"
+                in r.getMessage()
+                for r in caplog.records
+            )
+            assert warned is (room_options_mode == "explicit_true")
+
+            fallback = session.room_io._ensure_participant_audio_output()
+            assert fallback is not None
+            await asyncio.wait_for(fallback.subscribed, timeout=5.0)
+            assert room.local_participant.publish_track.await_count == 1
+            assert create_track.call_args.args[0] == "roomio_audio"
+        finally:
+            await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ensure_participant_audio_output_returns_none_when_disabled_text_only_or_closing() -> (
+    None
+):
+    room = _FakeRoom()
+    room.local_participant.publish_track = AsyncMock()
+    room.local_participant.set_attributes = AsyncMock()
+
+    from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities
+
+    class _PresetAudioOutput(AudioOutput):
+        def __init__(self) -> None:
+            super().__init__(
+                label="preset_avatar",
+                capabilities=AudioOutputCapabilities(pause=False),
+            )
+
+        async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+            pass
+
+        def flush(self) -> None:
+            pass
+
+        def clear_buffer(self) -> None:
+            pass
+
+    # 1. User explicitly disabled audio_output (even with preset output.audio)
+    session1 = AgentSession()
+    session1.output.audio = _PresetAudioOutput()  # type: ignore[assignment]
+    await session1.start(
+        Agent(instructions="test"),
+        room=room,  # type: ignore[arg-type]
+        session_host=False,
+        room_options=RoomOptions(audio_input=False, audio_output=False, text_output=False),
+    )
+    try:
+        assert session1.room_io._ensure_participant_audio_output() is None
+    finally:
+        await session1.aclose()
+
+    # 2. text_only mode (even with preset output.audio and default/True audio_output)
+    session2 = AgentSession()
+    session2.output.audio = _PresetAudioOutput()  # type: ignore[assignment]
+    with patch.object(AgentSession, "_text_only", new_callable=PropertyMock, return_value=True):
+        await session2.start(
+            Agent(instructions="test"),
+            room=room,  # type: ignore[arg-type]
+            session_host=False,
+            room_options=RoomOptions(),
+        )
+        try:
+            assert session2.room_io._ensure_participant_audio_output() is None
+        finally:
+            await session2.aclose()
+
+    # 3. RoomIO closing
+    room3 = _FakeRoom()
+    room3.local_participant.publish_track = AsyncMock()
+    room3.local_participant.set_attributes = AsyncMock()
+    session3 = AgentSession()
+    await session3.start(
+        Agent(instructions="test"),
+        room=room3,  # type: ignore[arg-type]
+        session_host=False,
+        room_options=RoomOptions(audio_input=False, audio_output=False, text_output=False),
+    )
+    room_io3 = session3.room_io
+    await session3.aclose()
+    assert room_io3._ensure_participant_audio_output() is None
+    assert room.local_participant.publish_track.await_count == 0
+    assert room3.local_participant.publish_track.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_ensure_participant_audio_output_cancels_inflight_publish_on_aclose() -> None:
+    publish_started = asyncio.Event()
+    never = asyncio.Event()
+    publication = SimpleNamespace(sid="TR_inflight", wait_for_subscription=never.wait)
+
+    async def _publish_track(*_args: object, **_kwargs: object) -> object:
+        publish_started.set()
+        return publication
+
+    room = _FakeRoom()
+    room.local_participant.publish_track = AsyncMock(side_effect=_publish_track)
+    room.local_participant.unpublish_track = AsyncMock()
+    room.local_participant.set_attributes = AsyncMock()
+    session = AgentSession()
+
+    with (
+        patch("livekit.rtc.AudioSource", _FakeAudioSource),
+        patch("livekit.rtc.LocalAudioTrack.create_audio_track"),
+    ):
+        room_io = RoomIO(
+            session,
+            room,  # type: ignore[arg-type]
+            options=RoomOptions(audio_input=False, audio_output=False, text_output=False),
+            _fallback_audio_output_options=AudioOutputOptions(),
+        )
+        await room_io.start()
+        fallback = room_io._ensure_participant_audio_output()
+        assert fallback is not None
+        await asyncio.wait_for(publish_started.wait(), timeout=1.0)
+
+        await asyncio.wait_for(room_io.aclose(), timeout=1.0)
+        assert room_io._fallback_audio_output_start_atask is None
+        assert not fallback.subscribed.done()
+        room.local_participant.unpublish_track.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ensure_participant_audio_output_publish_failure_logs_and_unblocks_capture(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    room = _FakeRoom()
+    room.local_participant.publish_track = AsyncMock(side_effect=RuntimeError("publish failed"))
+    room.local_participant.set_attributes = AsyncMock()
+    session = AgentSession()
+
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, object]] = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _l, ctx: loop_errors.append(ctx))
+
+    with (
+        patch("livekit.rtc.AudioSource", _FakeAudioSource),
+        patch("livekit.rtc.LocalAudioTrack.create_audio_track"),
+    ):
+        room_io = RoomIO(
+            session,
+            room,  # type: ignore[arg-type]
+            options=RoomOptions(audio_input=False, audio_output=False, text_output=False),
+            _fallback_audio_output_options=AudioOutputOptions(),
+        )
+        try:
+            with caplog.at_level("ERROR", logger="livekit.agents"):
+                await room_io.start()
+                fallback = room_io._ensure_participant_audio_output()
+                assert fallback is not None
+
+                # capture_frame must not hang on _subscribed_fut after publish_track fails
+                frame = rtc.AudioFrame(bytes(480 * 2), 24000, 1, 480)
+                await asyncio.wait_for(fallback.capture_frame(frame), timeout=1.0)
+                fallback.flush()
+                ev = await asyncio.wait_for(fallback.wait_for_playout(), timeout=1.0)
+                assert ev.interrupted is True
+
+            assert any(
+                "failed to publish fallback participant audio output" in r.getMessage()
+                for r in caplog.records
+                if r.levelname == "ERROR"
+            )
+            assert loop_errors == []
+        finally:
+            loop.set_exception_handler(prev_handler)
+            await room_io.aclose()
