@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 from opentelemetry import context as otel_context
 
 from livekit import api, rtc
@@ -42,8 +43,32 @@ from .types import (
 )
 
 
+def _convert_frame_channels(frame: rtc.AudioFrame, target_channels: int) -> rtc.AudioFrame:
+    """Convert PCM16 audio frame to ``target_channels``, preserving sample count and duration."""
+    in_channels = frame.num_channels
+    if in_channels == target_channels:
+        return frame
+
+    samples = np.frombuffer(frame.data, dtype=np.int16).reshape(-1, in_channels)
+    if in_channels == 1:
+        converted = np.repeat(samples, target_channels, axis=1)
+    else:
+        mono = np.clip(samples.astype(np.int32).mean(axis=1), -32768, 32767).astype(np.int16)
+        converted = (
+            mono
+            if target_channels == 1
+            else np.repeat(mono[:, np.newaxis], target_channels, axis=1)
+        )
+    return rtc.AudioFrame(
+        data=converted.tobytes(),
+        sample_rate=frame.sample_rate,
+        num_channels=target_channels,
+        samples_per_channel=frame.samples_per_channel,
+    )
+
+
 class _FallbackParticipantAudioOutput(_ParticipantAudioOutput):
-    """Lazily published participant audio output that settles cleanly if publishing fails."""
+    """Lazily published participant audio output that settles cleanly if publishing fails or detaches."""
 
     def __init__(
         self,
@@ -61,7 +86,31 @@ class _FallbackParticipantAudioOutput(_ParticipantAudioOutput):
             track_publish_options=track_publish_options,
             track_name=track_name,
         )
+        self._target_sample_rate = sample_rate
+        self._target_num_channels = num_channels
+        self._resampler: rtc.AudioResampler | None = None
+        self._resampler_key: tuple[int, int] | None = None
         self._publish_failed = False
+        self._detached_event = asyncio.Event()
+        self._waiting_for_sub = False
+        self._flushed_while_waiting = False
+        self._unplayed_segment = False
+
+    def on_attached(self) -> None:
+        self._detached_event.clear()
+        self._unplayed_segment = False
+        self._flushed_while_waiting = False
+        super().on_attached()
+
+    def on_detached(self) -> None:
+        self._detached_event.set()
+        super().on_detached()
+
+    async def aclose(self) -> None:
+        self._detached_event.set()
+        self._resampler = None
+        self._resampler_key = None
+        await super().aclose()
 
     def _finish_failed_segments(self) -> None:
         while self._pending_playback_count > 0:
@@ -75,24 +124,87 @@ class _FallbackParticipantAudioOutput(_ParticipantAudioOutput):
         if self._pending_playback_count > 0:
             self._finish_failed_segments()
 
-    async def capture_frame(self, frame: rtc.AudioFrame) -> None:
-        if not self._publish_failed:
-            await asyncio.shield(self._subscribed_fut)
+    async def _wait_subscribed_or_detached(self) -> bool:
         if self._publish_failed:
+            return False
+        if self._subscribed_fut.done():
+            return True
+        if self._detached_event.is_set():
+            return False
+        sub_task: asyncio.Future[Any] = asyncio.ensure_future(asyncio.shield(self._subscribed_fut))
+        det_task = asyncio.create_task(self._detached_event.wait())
+        try:
+            await asyncio.wait([sub_task, det_task], return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for t in (sub_task, det_task):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(sub_task, det_task, return_exceptions=True)
+        return self._subscribed_fut.done() and not self._publish_failed
+
+    async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+        if not self._publish_failed and not self._unplayed_segment:
+            self._waiting_for_sub = True
+            self._flushed_while_waiting = False
+            try:
+                subscribed = await self._wait_subscribed_or_detached()
+            except asyncio.CancelledError:
+                self._waiting_for_sub = False
+                if not self._flushed_while_waiting:
+                    self._unplayed_segment = True
+                    await super(_ParticipantAudioOutput, self).capture_frame(frame)
+                raise
+            self._waiting_for_sub = False
+            if not subscribed and not self._publish_failed:
+                if self._flushed_while_waiting:
+                    return
+                self._unplayed_segment = True
+        if self._publish_failed or self._unplayed_segment:
             await super(_ParticipantAudioOutput, self).capture_frame(frame)
             return
-        await super().capture_frame(frame)
+        if frame.sample_rate != self._target_sample_rate:
+            key = (frame.sample_rate, frame.num_channels)
+            if self._resampler is None or self._resampler_key != key:
+                self._resampler = rtc.AudioResampler(
+                    input_rate=frame.sample_rate,
+                    output_rate=self._target_sample_rate,
+                    num_channels=frame.num_channels,
+                )
+                self._resampler_key = key
+            for resampled in self._resampler.push(frame):
+                await super().capture_frame(
+                    _convert_frame_channels(resampled, self._target_num_channels)
+                )
+            return
+        await super().capture_frame(_convert_frame_channels(frame, self._target_num_channels))
 
     def flush(self) -> None:
-        if self._publish_failed:
+        if self._waiting_for_sub:
+            self._flushed_while_waiting = True
+            return
+        if self._publish_failed or self._unplayed_segment:
+            self._unplayed_segment = False
+            self._resampler = None
+            self._resampler_key = None
             super(_ParticipantAudioOutput, self).flush()
             if self._pending_playback_count > 0:
                 asyncio.get_running_loop().call_soon(self._finish_failed_segments)
             return
+        if self._resampler is not None:
+            for resampled in self._resampler.flush():
+                converted = _convert_frame_channels(resampled, self._target_num_channels)
+                for f in self._audio_bstream.push(converted.data):
+                    self._audio_buf.send_nowait(f)
+                    self._pushed_duration += f.duration
+            self._resampler = None
+            self._resampler_key = None
         super().flush()
 
     def clear_buffer(self) -> None:
-        if self._publish_failed:
+        self._resampler = None
+        self._resampler_key = None
+        if self._publish_failed or self._unplayed_segment:
+            self._unplayed_segment = False
             if self._pending_playback_count > 0:
                 self._finish_failed_segments()
             return
