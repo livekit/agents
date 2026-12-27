@@ -3775,8 +3775,165 @@ async def test_closing_a_webrtc_session_before_it_starts_tears_the_peer_down_at_
     assert len(webrtc.http.requests) == 1
 
 
-async def test_a_tool_result_that_lands_during_a_webrtc_reconnect_is_context_for_the_new_session(
+def _input_texts(request: dict[str, Any]) -> list[str]:
+    """The startup history a session-creating request carries."""
+    return [
+        part["text"]
+        for item in request["json"]["session"].get("input") or []
+        for part in item["content"]
+    ]
+
+
+@pytest.mark.parametrize("failure", ["refused", "never_opened"])
+@pytest.mark.parametrize("change", ["tools", "tool_choice", "developer_message", "user_message"])
+async def test_a_change_made_during_a_failed_webrtc_attempt_reaches_the_next_session_once(
+    webrtc: _WebRTC, failure: str, change: str
+) -> None:
+    """The next request is composed from the state the change left, so nothing is sent after it."""
+    if failure == "refused":
+        webrtc.http.delay, webrtc.http.failures, failing_after = 0.05, [503], 0.05
+    else:
+        webrtc.outcomes, failing_after = ["stalled"], 1.0
+    model = GPTLiveModel(
+        api_key="sk-test",
+        transport="webrtc",
+        conn_options=APIConnectOptions(max_retry=3, retry_interval=0, timeout=1),
+    )
+    session = model.session()
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    try:
+        await session._update_session()
+        await asyncio.sleep(0.01)
+        assert len(webrtc.http.requests) == 1 and not errors
+
+        if change == "tools":
+            await session._update_tools([_get_weather])
+        elif change == "tool_choice":
+            session._update_options(tool_choice="none")
+        else:
+            role = "developer" if change == "developer_message" else "user"
+            await session._append_items(
+                [llm.ChatMessage(role=role, content=["Speak French."], id="late")]  # type: ignore[arg-type]
+            )
+        await asyncio.sleep(failing_after + 0.02)
+        assert len(errors) == 1 and len(webrtc.http.requests) == 1
+        if change == "tool_choice":
+            # put back once the attempt has failed: the setting of a session that never was
+            # must not come back to override it
+            session._update_options(tool_choice="auto")
+        await asyncio.sleep(0.5)
+
+        assert len(webrtc.http.requests) == 2 and session.session_id == "live_test"
+        started = webrtc.http.requests[1]["json"]["session"]
+        if change == "tools":
+            tools = started["delegation"]["responses"]["tools"]
+            assert [tool["name"] for tool in tools] == ["_get_weather"]
+        elif change == "tool_choice":
+            assert started["delegation"]["responses"]["tool_choice"] == "auto"
+        else:
+            assert _input_texts(webrtc.http.requests[1]) == ["Speak French."]
+        assert webrtc.channel.sent == []
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+async def test_a_command_given_during_a_failed_webrtc_attempt_still_reaches_the_next_session(
     webrtc: _WebRTC,
+) -> None:
+    """Only what the next request carries ends with a failed attempt; a command is still owed."""
+    webrtc.http.delay, webrtc.http.failures = 0.05, [503]
+    model = GPTLiveModel(
+        api_key="sk-test",
+        transport="webrtc",
+        conn_options=APIConnectOptions(max_retry=3, retry_interval=0),
+    )
+    session = model.session()
+    try:
+        await session._update_session()
+        await asyncio.sleep(0.01)
+        session.mute_input()
+        session.append_commentary("Greet the caller.")
+        await asyncio.sleep(0.5)
+
+        assert len(webrtc.http.requests) == 2
+        sent = [(event["type"], event.get("content")) for event in webrtc.channel.sent]
+        assert sent.count(("session.commentary.append", "Greet the caller.")) == 1
+        assert ("session.input_audio.mute", None) in sent
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+async def test_a_webrtc_session_being_created_cannot_delegate(webrtc: _WebRTC) -> None:
+    """A delegation is asked of a session, and until one has started there is none to ask."""
+    webrtc.http.delay = 0.05
+    model = GPTLiveModel(api_key="sk-test", transport="webrtc")
+    session = model.session()
+    try:
+        await session._update_session()
+        await asyncio.sleep(0.01)
+        with pytest.raises(llm.RealtimeError, match="before the session starts"):
+            session.delegate()
+        await asyncio.sleep(0.1)
+        assert session.session_id == "live_test"
+        session.delegate()
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.parametrize("change", ["tool_choice", "user_message"])
+async def test_a_change_made_before_a_session_that_never_starts_reaches_the_next_one_once(
+    monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """On a websocket too: an update to a session that never acknowledged its start goes with it."""
+    sockets = [_LifecycleWS(start=False), _LifecycleWS()]
+    connections = iter(sockets)
+
+    async def connect(self: GPTLiveSession) -> _LifecycleWS:
+        return next(connections)
+
+    monkeypatch.setattr(GPTLiveSession, "_create_ws_conn", connect)
+    model = GPTLiveModel(
+        api_key="sk-test", conn_options=APIConnectOptions(max_retry=3, retry_interval=0)
+    )
+    session = model.session()
+    try:
+        await session._update_session()
+        await asyncio.sleep(0.01)
+        assert [event["type"] for event in sockets[0].sent] == ["session.start"]
+        with pytest.raises(llm.RealtimeError, match="before the session starts"):
+            session.delegate()
+
+        if change == "tool_choice":
+            session._update_options(tool_choice="none")
+        else:
+            await session._append_items(
+                [llm.ChatMessage(role="user", content=["Speak French."], id="late")]
+            )
+        await sockets[0].close()
+        await asyncio.sleep(0.02)
+        if change == "tool_choice":
+            session._update_options(tool_choice="auto")
+        await asyncio.sleep(0.5)
+
+        start, *rest = sockets[1].sent
+        assert start["type"] == "session.start"
+        if change == "tool_choice":
+            assert start["session"]["delegation"]["responses"]["tool_choice"] == "auto"
+        else:
+            assert _input_texts({"json": start}) == ["Speak French."]
+        assert rest == []
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.parametrize("failed_requests", [0, 1])
+async def test_a_tool_result_that_lands_during_a_webrtc_reconnect_is_context_for_the_new_session(
+    webrtc: _WebRTC, failed_requests: int
 ) -> None:
     """The new session never issued the call, so it cannot take the result as an answer to it."""
     model = GPTLiveModel(
@@ -3794,6 +3951,7 @@ async def test_a_tool_result_that_lands_during_a_webrtc_reconnect_is_context_for
         session._handle_event(_response_event("item_d1", _function_call_done("call_1")))
 
         webrtc.http.delay = 0.2
+        webrtc.http.failures = [503] * failed_requests
         webrtc.peer.connectionState = "failed"
         webrtc.peer.handlers["connectionstatechange"]()
         await asyncio.sleep(0.2)  # the first retry waits 0.1 s, so its request is now in flight
@@ -3805,11 +3963,18 @@ async def test_a_tool_result_that_lands_during_a_webrtc_reconnect_is_context_for
                 )
             ]
         )
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.7)
 
-        (event,) = webrtc.channel.sent
-        assert event["type"] == "session.thinking.append"
-        assert "rainy" in event["content"]
+        assert session.session_id == "live_test"
+        if failed_requests:
+            # the request made after the result landed carries it, so it is not sent again
+            carried = _input_texts(webrtc.http.requests[-1])
+            assert carried.count("Tool _get_weather returned rainy") == 1
+            assert webrtc.channel.sent == []
+        else:
+            (event,) = webrtc.channel.sent
+            assert event["type"] == "session.thinking.append"
+            assert "rainy" in event["content"]
     finally:
         await session.aclose()
         await model.aclose()

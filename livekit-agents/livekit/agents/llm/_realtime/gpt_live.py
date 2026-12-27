@@ -563,6 +563,10 @@ class GPTLiveSession(
         self._session_start_sent = False
         # the WebRTC connection being opened, so that closing the session can give up on it
         self._connecting: asyncio.Future[None] | None = None
+        # updates for a session that has yet to acknowledge its start. They are sent once it does
+        # and dropped if it never does: the next session.start is composed from the state they
+        # came from, so sending them to that session as well would repeat or even undo it
+        self._unacknowledged_updates: list[types.ClientEvent] = []
         # the mute state the app asked for, re-applied to each session a reconnect opens
         self._input_muted = False
         self._session_started_fut: asyncio.Future[None] = asyncio.Future()
@@ -617,6 +621,13 @@ class GPTLiveSession(
     def send_event(self, event: types.ClientEvent | dict[str, Any]) -> None:
         with contextlib.suppress(utils.aio.channel.ChanClosed):
             self._msg_ch.send_nowait(event)
+
+    def _send_update(self, event: types.ClientEvent) -> None:
+        """Send a change that the next ``session.start`` would carry anyway."""
+        if self._session_started_fut.done():
+            self.send_event(event)
+        else:
+            self._unacknowledged_updates.append(event)
 
     def _trim_queued_audio(self) -> None:
         if self._msg_ch.closed:
@@ -734,7 +745,7 @@ class GPTLiveSession(
         """A sparse session.update: only the backend settings can change once started."""
         if self._opts.delegation != "responses" or not self._session_start_sent:
             return
-        self.send_event(
+        self._send_update(
             types.SessionUpdateEvent(
                 event_id=utils.shortuuid("delegation_update_"),
                 session=types.SessionUpdateConfig(
@@ -767,6 +778,7 @@ class GPTLiveSession(
                     finally:
                         # what arrives now is history for the next connection, not an append
                         self._session_start_sent = False
+                        self._unacknowledged_updates.clear()
                 except APIError as e:
                     if max_retries == 0 or not e.retryable:
                         self._emit_error(e, recoverable=False)
@@ -891,6 +903,7 @@ class GPTLiveSession(
             await connecting
         except BaseException:
             self._session_start_sent = False
+            self._unacknowledged_updates.clear()
             if not (self._closing and connecting.cancelled()):
                 await conn.close()
                 raise
@@ -949,6 +962,10 @@ class GPTLiveSession(
                 await self._ws_send(
                     ws_conn, types.InputAudioMuteEvent(event_id=utils.shortuuid("mute_"))
                 )
+            # what changed while the session was starting is context for what was asked since
+            for update in self._unacknowledged_updates:
+                await self._ws_send(ws_conn, update)
+            self._unacknowledged_updates.clear()
             self._trim_queued_audio()
             async for msg in self._msg_ch:
                 await self._ws_send(ws_conn, msg)
@@ -1637,7 +1654,7 @@ class GPTLiveSession(
         """
         if self._opts.delegation == "decisions":
             raise llm.RealtimeError("gpt-live decisions delegation has nothing to delegate to")
-        if not self._session_start_sent:
+        if not self._session_start_sent or not self._session_started_fut.done():
             raise llm.RealtimeError("gpt-live cannot delegate before the session starts")
 
         if self._opts.delegation == "client":
@@ -1740,7 +1757,11 @@ class GPTLiveSession(
         for item in items:
             if isinstance(item, llm.ChatMessage) and item.role in ("system", "developer"):
                 if text := item.text_content:
-                    self.append_instructions(text)
+                    self._send_update(
+                        types.InstructionsAppendEvent(
+                            event_id=utils.shortuuid("append_"), delegation_id=None, content=text
+                        )
+                    )
             elif isinstance(item, llm.FunctionCallOutput) and (
                 item.call_id in self._backend_open_calls
                 or any(item.call_id in c for c in self._backend_running_responses.values())
@@ -1750,7 +1771,13 @@ class GPTLiveSession(
                 lines.append("{}: {}".format(*rendered))
 
         if lines:
-            self.append_thinking("\n".join(lines))
+            self._send_update(
+                types.ThinkingAppendEvent(
+                    event_id=utils.shortuuid("append_"),
+                    delegation_id=None,
+                    content="\n".join(lines),
+                )
+            )
 
         for output in backend_outputs:
             self.send_event(
