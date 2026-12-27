@@ -65,7 +65,7 @@ fn an_answered_queued_question_is_withdrawn_without_losing_another_question() {
             std::time::UNIX_EPOCH,
         ),
     );
-    assert!(experts.response_queued(&reference));
+    assert_eq!(experts.response_queued(&reference), [pending("r1")]);
     // The answered expert acknowledges with a silent working update.
     experts.progress("call_1", 1, String::new());
     assert_eq!(experts.next(floor(&tools)), Some(asked("call_2", "r2", "Which seat?")));
@@ -270,9 +270,9 @@ fn a_checkpointed_response_retires_only_its_exact_question_even_after_agent_swit
     let mut stale = reference.clone();
     let InputRequestRef::RemoteTask { request_id, .. } = &mut stale else { unreachable!() };
     *request_id = "refund/input_0".into();
-    assert!(!experts.response_queued(&stale));
+    assert!(experts.response_queued(&stale).is_empty());
     assert_eq!(experts.collect(floor(&tools)), [pending("r1")]);
-    assert!(experts.response_queued(&reference));
+    assert_eq!(experts.response_queued(&reference), [pending("r1")]);
     experts.observe(floor(&[]));
     assert_eq!(
         experts.next(floor(&tools)),
@@ -281,7 +281,7 @@ fn a_checkpointed_response_retires_only_its_exact_question_even_after_agent_swit
     );
     assert!(experts.ask("call_1", "r2", "What budget?".into(), false, Some(stale)));
     assert!(
-        !experts.response_queued(&reference),
+        experts.response_queued(&reference).is_empty(),
         "a late admission cannot retire a replacement question"
     );
     assert_eq!(experts.next(floor(&tools)), Some(asked("call_1", "r2", "What budget?")));
@@ -309,7 +309,13 @@ fn an_outcome_resolves_the_originating_call_only_once_its_pending_output_is_reco
     let mut experts = opened();
     experts.outcome("call_1", ToolOutcome::Failed("Refund declined".into()));
     assert_eq!(experts.next(floor(&tools)), None);
-    experts.recorded("call_1");
+    assert_eq!(experts.pending_output("call_1", "working"), None);
+    assert!(experts.recorded("call_1"));
+    assert_eq!(
+        experts.pending_output("call_1", "working"),
+        Some(ToolOutcome::Failed("Refund declined".into()))
+    );
+    assert!(!experts.recorded("call_1"));
     assert_eq!(
         experts.next(floor(&tools)),
         Some(result("call_1", ToolOutcome::Failed("Refund declined".into())))

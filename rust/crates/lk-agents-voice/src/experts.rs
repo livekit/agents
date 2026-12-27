@@ -118,6 +118,9 @@ struct Delegation {
     waiting: Option<String>,
     /// The originating call's pending output is on the record: its outcome can replace it.
     recorded: bool,
+    /// Preserve the original running fact while a question occupies the output.
+    #[serde(default)]
+    running: Option<String>,
     settled: bool,
 }
 
@@ -217,6 +220,7 @@ impl Experts {
             requests: BTreeMap::new(),
             waiting: None,
             recorded: false,
+            running: None,
             settled: false,
         };
         self.delegations.insert(output_id.to_owned(), delegation);
@@ -224,10 +228,42 @@ impl Experts {
     }
 
     /// The originating call's pending output was committed to the record.
-    pub fn recorded(&mut self, output_id: &str) {
-        if let Some(d) = self.delegations.get_mut(output_id) {
-            d.recorded = true;
+    pub fn recorded(&mut self, output_id: &str) -> bool {
+        let Some(d) = self.delegations.get_mut(output_id) else { return false };
+        !std::mem::replace(&mut d.recorded, true)
+    }
+
+    /// Either the event or the original call can arrive first. Project the latest
+    /// observation once both exist, independently of when it can be spoken.
+    pub(crate) fn pending_output(&mut self, output_id: &str, output: &str) -> Option<ToolOutcome> {
+        let d = self.delegations.get_mut(output_id).filter(|d| d.recorded)?;
+        if d.settled {
+            return self.queue.iter().find_map(|q| match &q.event {
+                ExpertInboxEvent::Outcome(outcome) if q.output_id == output_id => {
+                    Some(outcome.clone())
+                }
+                _ => None,
+            });
         }
+        let id = d.waiting.as_ref()?;
+        let question = self.asked.get(output_id).map(|a| &a.question).or_else(|| {
+            self.queue.iter().find_map(|q| match &q.event {
+                ExpertInboxEvent::Question { question, .. } if q.output_id == output_id => {
+                    Some(question)
+                }
+                _ => None,
+            })
+        })?;
+        d.running.get_or_insert_with(|| output.to_owned());
+        let mut text = question.clone();
+        if let Some((_, task, _)) = d.requests.get(id)?.as_ref().and_then(InputRequestRef::remote) {
+            text.push_str(&lk_agents_core::delegation::remote::facts::asked_by(&task.task_id));
+        }
+        Some(ToolOutcome::InputRequired { question: text, verbatim: false })
+    }
+
+    pub(crate) fn take_running(&mut self, output_id: &str) -> Option<String> {
+        self.delegations.get_mut(output_id)?.running.take()
     }
 
     /// The call's delegation is open and unresolved.
@@ -326,13 +362,13 @@ impl Experts {
         true
     }
 
-    /// The delegation ended with `outcome`, which resolves its originating call once presented;
-    /// never twice.
+    /// The delegation ended with `outcome`, which resolves its originating call once recorded.
     pub fn outcome(&mut self, output_id: &str, outcome: ToolOutcome) -> bool {
         let Some(d) = self.delegations.get_mut(output_id).filter(|d| !d.settled) else {
             return false;
         };
         d.settled = true;
+        d.running = None;
         d.waiting = None;
         self.answered.remove(output_id);
         self.withdraw(output_id);
@@ -350,6 +386,7 @@ impl Experts {
             return false;
         };
         d.settled = true;
+        d.running = None;
         d.waiting = None;
         self.answered.remove(output_id);
         self.withdraw(output_id);
@@ -812,7 +849,8 @@ impl Experts {
 
     /// A checkpointed outgoing operation owns this exact response. It is no longer a
     /// promptable question; this says nothing about peer acceptance or output delivery.
-    pub fn response_queued(&mut self, reference: &InputRequestRef) -> bool {
+    /// Returns the calls whose pending output no longer needs the question.
+    pub fn response_queued(&mut self, reference: &InputRequestRef) -> Vec<PendingRequest> {
         let waiting: Vec<_> = self
             .delegations
             .iter()
@@ -827,14 +865,13 @@ impl Experts {
                 })
             })
             .collect();
-        let consumed = !waiting.is_empty();
-        for request in waiting {
-            self.answer(&request)
+        for request in &waiting {
+            self.answer(request)
                 .expect("the exact waiting occurrence was checked in this transition");
         }
         self.responses.remove(reference);
         self.prompted_responses.remove(reference);
-        consumed
+        waiting
     }
 
     /// An eligible agent gets one normal planning turn for responses retained while it was away.
