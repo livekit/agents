@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -771,12 +772,14 @@ async def test_late_caller_audio_does_not_delay_the_caller_for_good(make_harness
     # three frames arrive late, so three ticks send silence and the audio waits behind them
     for _ in range(3):
         assert session._take_caller_audio() == [silence]
+        await asyncio.sleep(0.02)
     session.push_audio(_caller_audio(60, 1))
 
     sent = 0
     for _ in range(100):
         session.push_audio(_caller_audio(20, 1))
         sent += len(session._take_caller_audio())
+        await asyncio.sleep(0.02)
 
     # extra frames were sent until only the cushion was left waiting
     assert sent == 102
@@ -796,9 +799,111 @@ async def test_caller_audio_in_large_frames_is_sent_without_gaps(make_harness):
         for frame in session._take_caller_audio():
             if frame == silence and tick >= 5:
                 gaps += 1
+        await asyncio.sleep(0.02)
 
     assert gaps == 0
     assert len(session._input_buf) <= 3 * _FRAME_BYTES
+
+
+async def test_caller_audio_on_time_is_sent_one_frame_every_tick(make_harness, monkeypatch):
+    session = make_harness().session
+
+    with monkeypatch.context() as patch:
+        sent = _Sent(session, patch)
+        for word in range(500):
+            sent.say(20, word)
+            assert sent.tick() == [_caller_audio(20, word + 1).data.tobytes()]
+
+
+async def test_silence_sent_for_late_audio_is_taken_back(make_harness, monkeypatch):
+    session = make_harness().session
+    silence = bytes(_FRAME_BYTES)
+
+    with monkeypatch.context() as patch:
+        sent = _Sent(session, patch)
+        # three frames come late: silence goes out in their place, then they do as well
+        assert [sent.tick() for _ in range(3)] == [[silence]] * 3
+        sent.say(60, 0)
+        frames = 0
+        for _ in range(100):
+            sent.say(20, 0)
+            frames += len(sent.tick())
+        assert frames == 102
+
+        # the next late frames need no silence: the two extra frames cover them
+        last = _caller_audio(20, 1).data.tobytes()
+        assert [sent.tick() for _ in range(4)] == [[last], [], [], [silence]]
+
+
+def _room_arrivals(recording: str, room: int) -> list[int]:
+    """When a LiveKit room delivered its 50 ms frames over a 10 minute call, in 20 ms ticks.
+
+    Recorded where the plugin gets them: a digit (base 36) for the ticks between two frames.
+    """
+    arrivals = [0]
+    for ticks in recording.splitlines()[room]:
+        arrivals.append(arrivals[-1] + int(ticks, 36))
+    return arrivals
+
+
+class _Sent:
+    """What a session sends when its ticks come on time, against what the caller said."""
+
+    def __init__(self, session: ConverseSession, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.said = bytearray()
+        self.heard = bytearray()
+        self.most_ahead_ms = 0
+        self._session = session
+        self._ticks = 0
+        self._sent_frames = 0
+        # the clock is set by hand: half an hour of a room takes too long on the event loop
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        monkeypatch.setattr(loop, "time", lambda: started_at + self._ticks * 0.02)
+
+    def say(self, duration_ms: int, word: int) -> None:
+        frame = _caller_audio(duration_ms, word % 32767 + 1)
+        self.said += frame.data
+        self._session.push_audio(frame)
+
+    def tick(self) -> list[bytes]:
+        frames = self._session._take_caller_audio()
+        for data in frames:
+            self._sent_frames += 1
+            if data != bytes(_FRAME_BYTES):
+                self.heard += data
+        # at the moment of sending, before the time of this tick passes
+        self.most_ahead_ms = max(self.most_ahead_ms, (self._sent_frames - self._ticks) * 20)
+        self._ticks += 1
+        return frames
+
+
+@pytest.mark.parametrize("room", [0, 1])
+@pytest.mark.parametrize("calls", [1, 3], ids=["10min", "30min"])
+async def test_caller_audio_of_a_real_room_is_sent_whole_and_in_time(
+    make_harness, request, monkeypatch, room, calls
+):
+    session = make_harness().session
+    recording = request.path.with_name("fishaudio_room_arrivals.txt").read_text()
+    arrivals = _room_arrivals(recording, room)
+
+    with monkeypatch.context() as patch:
+        sent = _Sent(session, patch)
+        word = 0
+        for _ in range(calls):
+            pending = iter(arrivals)
+            arrival = next(pending)
+            for tick in range(arrivals[-1]):
+                while arrival <= tick:
+                    sent.say(50, word)
+                    word += 1
+                    arrival = next(pending)
+                sent.tick()
+
+    # Fish Audio reads at the pace of speech: what is ahead of it for good is delay for good
+    assert sent.most_ahead_ms <= 300
+    # every word once and in order
+    assert sent.heard + session._input_buf == sent.said
 
 
 async def test_commit_audio_warns_that_it_does_nothing(make_harness, caplog):
@@ -1074,6 +1179,193 @@ class _StalledWebSocket:
 
     async def close(self) -> None:
         return None
+
+
+class _SlowWebSocket(_StalledWebSocket):
+    """A connection that takes some writes late, and keeps the audio sent, and when."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.audio: list[tuple[float, bytes]] = []
+        self.slow_writes: list[float] = []
+        self.started_at = 0.0
+
+    async def receive(self) -> Any:
+        message = await super().receive()
+        self.started_at = asyncio.get_running_loop().time()
+        return message
+
+    async def send_bytes(self, data: bytes) -> None:
+        now = asyncio.get_running_loop().time()
+        if self.slow_writes and now >= self.slow_writes[0]:
+            del self.slow_writes[0]
+            await asyncio.sleep(0.501)
+        frame = msgpack.unpackb(data)
+        if frame["type"] == "audio":
+            self.audio.append((asyncio.get_running_loop().time(), frame["data"]))
+
+
+@pytest.fixture
+async def slow_call(monkeypatch: pytest.MonkeyPatch):
+    """A connected session, its connection, and a function that keeps the event loop busy."""
+    clock = getattr(asyncio.get_running_loop(), "_virtual_clock", None)
+    if clock is None:
+        pytest.skip("minutes of audio at exact times need the virtual clock")
+    ws = _SlowWebSocket()
+
+    async def _connect_ws(self: ConverseSession) -> Any:
+        return ws
+
+    monkeypatch.setattr(ConverseSession, "_connect_ws", _connect_ws)
+    model = ConverseModel(llm=FakeLLM(), api_key="test-key", http_session=MagicMock())
+    session = model.session()
+    try:
+        while not session._connected:
+            await asyncio.sleep(0.02)
+        yield session, ws, clock.advance
+    finally:
+        await session.aclose()
+
+
+def _longest_wait(audio: list[tuple[float, bytes]], since: float, until: float) -> float:
+    times = [since]
+    for sent_at, _ in audio:
+        if since < sent_at < until:
+            times.append(sent_at)
+    times.append(until)
+    return max(after - before for before, after in zip(times, times[1:], strict=False))
+
+
+async def test_caller_who_goes_quiet_after_slow_writes_gets_silence_at_once(slow_call):
+    session, ws, _ = slow_call
+    loop = asyncio.get_running_loop()
+    ws.slow_writes = [loop.time() + 1 + 5 * n for n in range(12)]
+
+    for word in range(1, 3001):
+        session.push_audio(_caller_audio(20, word))
+        await asyncio.sleep(0.02)
+    quiet_at = loop.time()
+    await asyncio.sleep(2)
+
+    # the words came late but whole: catching up put nothing ahead of the clock
+    heard = [data for _, data in ws.audio if data != bytes(_FRAME_BYTES)]
+    assert heard == [_caller_audio(20, word).data.tobytes() for word in range(1, 3001)]
+    # Fish Audio closes a session that gets no audio, so the silence has to go on
+    assert _longest_wait(ws.audio, quiet_at - 1, quiet_at + 2) <= 0.05
+
+
+async def test_caller_who_goes_quiet_after_a_busy_event_loop_gets_silence_at_once(slow_call):
+    session, ws, keep_busy = slow_call
+    loop = asyncio.get_running_loop()
+
+    said_at = loop.time()
+    for word in range(1, 3101):
+        session.push_audio(_caller_audio(20, word))
+        said_at += 0.02
+        if word % 250 == 0:
+            # nothing runs for 240 ms, so what the caller says meanwhile arrives all at once
+            keep_busy(0.24)
+        if said_at > loop.time():
+            await asyncio.sleep(said_at - loop.time())
+    quiet_at = loop.time()
+    await asyncio.sleep(2)
+
+    heard = [data for _, data in ws.audio if data != bytes(_FRAME_BYTES)]
+    assert heard == [_caller_audio(20, word).data.tobytes() for word in range(1, 3101)]
+    assert _longest_wait(ws.audio, quiet_at - 1, quiet_at + 2) <= 0.05
+
+
+async def _talk_with_a_fast_clock(
+    slow_call: Any,
+    *,
+    ppm: int,
+    frames: int,
+    first: float = 0.0,
+    busy: Sequence[tuple[float, float]] = (),
+) -> tuple[float, list[tuple[float, float]]]:
+    """50 ms frames from a fast clock, the first one `first` seconds into the session.
+
+    Returns the most audio ahead of the clock at the moment a frame is sent, and when speech
+    was dropped and how much. Times are in seconds from the start of the session.
+    """
+    session, ws, keep_busy = slow_call
+    loop = asyncio.get_running_loop()
+    pending = list(busy)
+    drops: list[tuple[float, float]] = []
+
+    async def _wait_until(moment: float) -> None:
+        if ws.started_at + moment > loop.time():
+            await asyncio.sleep(ws.started_at + moment - loop.time())
+
+    for n in range(frames):
+        due = first + n * 0.05 / (1 + ppm / 1e6)
+        if pending and pending[0][0] <= due:
+            at, duration = pending.pop(0)
+            await _wait_until(at)
+            keep_busy(duration)
+        await _wait_until(due)
+        frame = _caller_audio(50, 1)
+        kept = len(session._input_buf) + frame.data.nbytes
+        session.push_audio(frame)
+        if dropped := kept - len(session._input_buf):
+            drops.append((loop.time() - ws.started_at, dropped / (SAMPLE_RATE * 2)))
+    assert not pending, "the call ended before the event loop was kept busy"
+    await asyncio.sleep(1)
+
+    most_ahead = 0.0
+    heard = 0
+    for n, (sent_at, data) in enumerate(ws.audio, start=1):
+        most_ahead = max(most_ahead, n * 0.02 - (sent_at - ws.started_at))
+        if data != bytes(_FRAME_BYTES):
+            heard += len(data)
+    # nothing is lost anywhere else on the way: a part of a frame may still wait at the end
+    said = frames * 0.05
+    lost = sum(amount for _, amount in drops)
+    waiting = len(session._input_buf) / (SAMPLE_RATE * 2)
+    assert heard / (SAMPLE_RATE * 2) + waiting + lost == pytest.approx(said, abs=1e-6)
+    return most_ahead, drops
+
+
+@pytest.mark.parametrize(
+    "ppm,first_drop,lost",
+    [(200, None, 0.0), (500, 1080.06, 0.36), (1000, 540.06, 1.26)],
+)
+async def test_caller_with_a_fast_clock_loses_only_what_does_not_fit(
+    slow_call, ppm, first_drop, lost
+):
+    half_an_hour = int(30 * 60 / 0.05 * (1 + ppm / 1e6))
+    most_ahead, drops = await _talk_with_a_fast_clock(slow_call, ppm=ppm, frames=half_an_hour)
+
+    assert most_ahead <= 0.301
+    # the room ahead and the input buffer take the surplus first, then it goes 10 ms at a time
+    assert sum(amount for _, amount in drops) == pytest.approx(lost, abs=1e-6)
+    assert [at for at, _ in drops[:1]] == pytest.approx(
+        [first_drop] if first_drop else [], abs=0.01
+    )
+    assert all(amount == pytest.approx(0.01) for _, amount in drops)
+
+
+async def test_known_limit_short_stalls_with_a_fast_clock_reach_380_ms_ahead(slow_call):
+    # each overdue tick sends its frame, on top of the extra one the first of them saw room for
+    busy = [(400.055 + 2 * n, 0.1) for n in range(6)]
+    most_ahead, drops = await _talk_with_a_fast_clock(
+        slow_call, ppm=1000, frames=8400, first=0.02, busy=busy
+    )
+
+    assert most_ahead == pytest.approx(0.38, abs=0.001)
+    assert drops == []
+
+
+async def test_known_limit_busy_event_loop_costs_a_caller_with_a_fast_clock_30_ms(slow_call):
+    # the input buffer is nearly full when nothing runs for 240 ms, and what the caller says
+    # meanwhile arrives all at once
+    most_ahead, drops = await _talk_with_a_fast_clock(
+        slow_call, ppm=200, frames=35900, first=0.02, busy=[(1790.005, 0.24)]
+    )
+
+    assert sum(amount for _, amount in drops) == pytest.approx(0.03, abs=1e-6)
+    assert all(1790 < at < 1791 for at, _ in drops)
+    assert most_ahead <= 0.301
 
 
 async def test_caller_audio_does_not_pile_up_behind_a_stalled_connection(monkeypatch):
