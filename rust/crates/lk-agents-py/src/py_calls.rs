@@ -885,8 +885,8 @@ where
     boxed_future_into_py(py, Box::pin(fut))
 }
 
-/// The synchronous half of an awaited `_core` entry, [`detached`] in the running loop's context:
-/// the tasks it spawns are driven by the entry, as its future's are.
+/// Run a synchronous call or the synchronous part of an awaited call in the caller's
+/// context so that proxies built before the loop started can deliver callbacks.
 pub fn detach_in_entry<R: Send>(py: Python<'_>, call: impl FnOnce() -> R + Send) -> R {
     let context = capture_context(py).ok();
     detached(py, || match context {

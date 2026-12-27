@@ -174,7 +174,7 @@ pub trait FallbackTts: Send + Sync + Sized + 'static {
         #[host(default = None)] sample_rate: Option<u32>,
     ) -> Result<Self, crate::errors::Invalid>;
     /// Warm the first member with the options used for an attempt.
-    #[host(call)]
+    #[host(call, in_entry)]
     fn prewarm(&self, cx: crate::telemetry::Cx);
     /// Which entry most recently served, as a position in the host's list.
     #[host(getter, name = "_core_active_index")]

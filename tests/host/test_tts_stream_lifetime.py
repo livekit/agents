@@ -1,10 +1,12 @@
 """A voice session releases its inference sockets even if the application keeps the client."""
 
+import asyncio
+
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from livekit.agents import Agent, VoiceSession, inference, tts
-from tests.fakes import until
+from tests.fakes import FakeTTS, until
 
 
 async def test_shared_tts_releases_the_warm_socket_after_the_last_session() -> None:
@@ -70,3 +72,25 @@ async def test_fallback_prewarm_uses_the_attempt_budget() -> None:
         finally:
             await adapter.aclose()
             await model.aclose()
+
+
+def test_fallback_built_before_the_loop_prewarms_its_python_provider() -> None:
+    loops: list[asyncio.AbstractEventLoop] = []
+
+    class Voice(FakeTTS):
+        def prewarm(self) -> None:
+            loops.append(asyncio.get_running_loop())
+
+    voice = Voice()
+    adapter = tts.FallbackAdapter([voice])
+
+    async def warm() -> None:
+        try:
+            adapter.prewarm()
+            await until(lambda: loops, "first Python provider was never prewarmed")
+            assert loops == [asyncio.get_running_loop()]
+        finally:
+            await adapter.aclose()
+            await voice.aclose()
+
+    asyncio.run(warm())

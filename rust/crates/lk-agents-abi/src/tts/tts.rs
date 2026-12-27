@@ -317,6 +317,12 @@ pub trait Tts: Send + Sync {
     #[host(notify, name = "_core_prewarm")]
     fn prewarm(&self, _cx: &crate::telemetry::Cx) {}
 
+    /// Explicit fallback prewarm follows the first provider at each level. Session startup
+    /// uses `prewarm` to prepare backups as well.
+    fn prewarm_primary(&self, cx: &crate::telemetry::Cx) {
+        self.prewarm(cx);
+    }
+
     /// Held by each voice registration, including during handoff. A shared native provider
     /// releases idle connections when its last registration retires.
     fn session_lease(&self, _cx: &crate::telemetry::Cx) -> Option<TtsSessionLease> {

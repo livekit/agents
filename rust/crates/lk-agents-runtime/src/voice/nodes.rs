@@ -790,6 +790,10 @@ impl Llm for Node<dyn Llm> {
 }
 
 impl Tts for Node<dyn Tts> {
+    fn prewarm_primary(&self, cx: &telemetry::Cx) {
+        self.below.prewarm_primary(cx);
+    }
+
     fn session_lease(
         &self,
         cx: &telemetry::Cx,

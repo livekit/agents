@@ -888,7 +888,7 @@ impl FallbackTts {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
         let cx = crate::py_calls::entry_cx()?;
-        crate::py_calls::detached(py, || {
+        crate::py_calls::detach_in_entry(py, || {
             <FallbackTtsImpl as ::lk_agents_abi::llm::fallback::FallbackTts>::prewarm(engine, cx)
         });
         Ok(())

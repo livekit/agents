@@ -36,6 +36,44 @@ async fn fallback_prewarm_uses_the_members_attempt_options() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn explicit_prewarm_follows_only_the_primary_through_nested_fallbacks() {
+    use crate::fallback::{ChainPolicy, FallbackTts, IgnoreEvents};
+    use crate::tts::sentence_adapter::StreamAdapter;
+    use lk_agents_abi::llm::fallback::FallbackTts as FallbackPort;
+
+    let sockets = [(); 3].map(|_| Arc::new(FakeWs::new(vec![]).keep_open()));
+    let voices = sockets.each_ref().map(|ws| Arc::new(tts(ws.clone())));
+    let [primary, backup, last] = &voices;
+    let chain = |members: Vec<Arc<dyn Tts>>, timeout| {
+        FallbackTts::new(
+            members,
+            None,
+            ChainPolicy { attempt_timeout: Some(timeout), ..ChainPolicy::tts_defaults() },
+            primary.clock.clone(),
+            primary.spawner.clone(),
+            Arc::new(IgnoreEvents),
+        )
+        .unwrap()
+    };
+    let inner = chain(vec![primary.clone(), backup.clone()], 1.5);
+    let wrapped = StreamAdapter::new(Arc::new(inner), primary.clock.clone());
+    let outer = chain(vec![Arc::new(wrapped), last.clone()], 2.0);
+
+    FallbackPort::prewarm(&outer, lk_agents_abi::telemetry::Cx::NONE);
+    for voice in &voices {
+        assert!(voice.tasks.wait_empty(&*voice.clock, None).await);
+    }
+    assert_eq!(sockets.each_ref().map(|ws| ws.connect_count()), [1, 0, 0]);
+    assert_eq!(sockets[0].sent_json()[0]["connection"], json!({"retries": 0, "timeout": 1.5}));
+
+    Tts::prewarm(&outer, &lk_agents_abi::telemetry::Cx::NONE);
+    for voice in &voices {
+        assert!(voice.tasks.wait_empty(&*voice.clock, None).await);
+    }
+    assert_eq!(sockets.each_ref().map(|ws| ws.connect_count()), [1, 1, 1]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_session_replaces_an_incompatible_app_prewarm() {
     let (voice, shared) = delayed_gateway();
     let cx = &lk_agents_abi::telemetry::Cx::NONE;

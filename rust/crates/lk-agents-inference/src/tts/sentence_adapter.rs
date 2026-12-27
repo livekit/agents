@@ -68,6 +68,10 @@ impl StreamAdapter {
 }
 
 impl Tts for StreamAdapter {
+    fn prewarm_primary(&self, cx: &telemetry::Cx) {
+        self.tts.prewarm_primary(cx);
+    }
+
     fn session_lease(
         &self,
         cx: &telemetry::Cx,

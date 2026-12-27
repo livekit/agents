@@ -616,6 +616,11 @@ impl Tts for FallbackTts {
         self.active().id()
     }
 
+    fn prewarm_primary(&self, cx: &telemetry::Cx) {
+        let conn = self.chain.attempt_options(&self.caller_conn);
+        self.chain.entries()[0].provider(&conn).prewarm_primary(cx);
+    }
+
     fn prewarm(&self, cx: &telemetry::Cx) {
         let conn = self.chain.attempt_options(&self.caller_conn);
         for entry in self.chain.entries() {
@@ -699,8 +704,7 @@ impl port::FallbackTts for FallbackTts {
         Ok(FallbackTts { label, ..chain })
     }
     fn prewarm(&self, cx: telemetry::Cx) {
-        let conn = self.chain.attempt_options(&self.caller_conn);
-        self.chain.entries()[0].provider(&conn).prewarm(&cx);
+        self.prewarm_primary(&cx);
     }
     fn active_index(&self) -> usize {
         self.chain.active_index()
