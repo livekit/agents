@@ -253,7 +253,9 @@ async def test_distinct_room_names_across_retries_and_merge_from_custom_room(
         first_task._human_agent_sess = await first_task._dial_human_agent()
 
     assert first_mocks.room.name == "caller-123-attempt-1"
-    assert first_mocks.human_sess.start.call_args.kwargs["room_options"].delete_room_on_close is True
+    assert (
+        first_mocks.human_sess.start.call_args.kwargs["room_options"].delete_room_on_close is True
+    )
     first_task._on_human_agent_room_close(rtc.DisconnectReason.ROOM_DELETED)
     first_mocks.human_sess.shutdown.assert_called_once()
 
@@ -264,8 +266,9 @@ async def test_distinct_room_names_across_retries_and_merge_from_custom_room(
         second_task._human_agent_sess = await second_task._dial_human_agent()
 
     assert second_mocks.room.name == "caller-123-attempt-2"
-    assert second_mocks.human_sess.start.call_args.kwargs["room_options"].delete_room_on_close is True
-
+    assert (
+        second_mocks.human_sess.start.call_args.kwargs["room_options"].delete_room_on_close is True
+    )
     await second_task._merge_calls()
     second_mocks.room.off.assert_called_once_with(
         "disconnected", second_task._on_human_agent_room_close
