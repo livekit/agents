@@ -6934,3 +6934,132 @@ async def test_stereo_room_fallback_preserves_mono_reply_duration(
             await avatar.aclose()
             await session.aclose()
             await server.stop()
+
+
+@pytest.mark.unit
+async def test_mid_speech_interrupt_while_waiting_for_fallback_subscriber_recovers_to_avatar_on_reconnect() -> (
+    None
+):
+    """Interrupting during mid-speech fallback's first subscriber wait must not leak pending playback or block avatar recovery."""
+    _FakeRoomAudioSource.instances.clear()
+    first_chunk_ev = asyncio.Event()
+    reconnect_gate = asyncio.Event()
+    reconnected_ev = asyncio.Event()
+    release_frame2 = asyncio.Event()
+    never_subscribed = asyncio.Event()
+    publish_started = asyncio.Event()
+
+    def _on_ready(_ws: Any) -> None:
+        if len(server._ws_connections) >= 2:
+            reconnected_ev.set()
+
+    server = _MockIcosiaServer(
+        on_audio_chunk_received=first_chunk_ev.set,
+        reconnect_gate=reconnect_gate,
+        on_session_ready_sent=_on_ready,
+    )
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    room, _, _ = _make_publishable_room()
+
+    unsub_pub = SimpleNamespace(
+        sid="TR_room_audio_unsub_mid",
+        kind=rtc.TrackKind.KIND_AUDIO,
+        source=rtc.TrackSource.SOURCE_MICROPHONE,
+        wait_for_subscription=never_subscribed.wait,
+    )
+
+    async def _publish_unsubscribed(_track: Any, _opts: Any = None) -> Any:
+        publish_started.set()
+        return unsub_pub
+
+    room.local_participant.publish_track = AsyncMock(side_effect=_publish_unsubscribed)  # type: ignore[attr-defined]
+
+    session = AgentSession[Any]()
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+
+    async def _reply1_audio() -> Any:
+        yield _pcm_frame(sample_rate=24_000, num_channels=1, ms=20)
+        await release_frame2.wait()
+        yield _pcm_frame(sample_rate=24_000, num_channels=1, ms=20)
+
+    async def _one_frame() -> Any:
+        yield _pcm_frame(sample_rate=24_000, num_channels=1, ms=20)
+
+    with (
+        patch("livekit.rtc.AudioSource", _FakeRoomAudioSource),
+        patch(
+            "livekit.rtc.LocalAudioTrack.create_audio_track", side_effect=_fake_create_audio_track
+        ),
+    ):
+        try:
+            await avatar.start(
+                session,
+                cast(rtc.Room, room),
+                livekit_url="wss://example.livekit.cloud",
+                livekit_api_key=lk_key,
+                livekit_api_secret=lk_secret,
+            )
+            assert avatar._controller is not None
+            avatar._controller._reconnect_base_delay_s = 0.005
+            assert avatar.audio_output is not None
+            clock = _FakeClock(1000.0)
+            clock.install(avatar.audio_output)
+
+            await session.start(
+                Agent(instructions="test"),
+                room=cast(rtc.Room, room),
+                room_options=RoomOptions(audio_input=False),
+            )
+
+            # Reply 1 starts on avatar, WS drops mid-speech, grace expires -> frame 2 delegates to fallback
+            reply1 = session.say("reply 1", audio=_reply1_audio())
+            await asyncio.wait_for(first_chunk_ev.wait(), timeout=5.0)
+
+            await server._ws_connections[0].close(code=1011, message=b"mid-speech drop")
+            await _wait_until(
+                lambda: avatar._controller is not None and not avatar._controller.is_ready
+            )
+            release_frame2.set()
+            await clock.wait_for_waiter()
+            clock.advance(10.0)
+
+            # Fallback track starts publishing and frame 2 blocks waiting for subscriber
+            await asyncio.wait_for(publish_started.wait(), timeout=5.0)
+            await _yield_loop(turns=10)
+            assert not reply1.done()
+
+            # User interrupts while frame 2 is blocked on the unsubscribed fallback track
+            reply1.interrupt()
+            await asyncio.wait_for(reply1.wait_for_playout(), timeout=5.0)
+            assert reply1.interrupted is True
+
+            # Fallback room audio is attached while offline, and MUST have 0 leaked pending segments
+            fallback_tail = _audio_tail(session.output.audio)
+            assert isinstance(fallback_tail, _ParticipantAudioOutput)
+            await _yield_loop()
+            assert fallback_tail._pending_playback_count == 0
+
+            # Avatar reconnects -> must immediately switch back to avatar (not wait forever on room audio)
+            reconnect_gate.set()
+            await asyncio.wait_for(reconnected_ev.wait(), timeout=5.0)
+            await _wait_until(lambda: _audio_tail(session.output.audio) is avatar.audio_output)
+
+            # Next reply must play on the reconnected avatar (not hang on unsubscribed room track!)
+            clips_before = len(server.ws_audio_by_clip)
+            reply2 = session.say("reply 2 on avatar", audio=_one_frame())
+            await asyncio.wait_for(reply2.wait_for_playout(), timeout=5.0)
+            assert reply2.interrupted is False
+            assert len(server.ws_audio_by_clip) == clips_before + 1
+        finally:
+            release_frame2.set()
+            reconnect_gate.set()
+            never_subscribed.set()
+            await avatar.aclose()
+            await session.aclose()
+            await server.stop()

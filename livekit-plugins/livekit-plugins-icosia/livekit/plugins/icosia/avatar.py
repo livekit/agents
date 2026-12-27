@@ -865,6 +865,8 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
             elif clip.fallback_has_frames:
                 clip.fallback_sink.flush()
             else:
+                self._detach_clip_fallback(clip)
+                clip.fallback_sink.clear_buffer()
                 self._complete_clip(
                     clip,
                     playback_position=clip.avatar_played_s,
@@ -886,6 +888,8 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
             if clip.fallback_has_frames:
                 fallback.flush()
             else:
+                self._detach_clip_fallback(clip)
+                fallback.clear_buffer()
                 self._complete_clip(
                     clip,
                     playback_position=clip.avatar_played_s,
@@ -1020,6 +1024,8 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
                     if not clip.finished and not was_flushed:
                         fallback.flush()
                 else:
+                    self._detach_clip_fallback(clip)
+                    fallback.clear_buffer()
                     self._complete_clip(
                         clip,
                         playback_position=clip.avatar_played_s,
