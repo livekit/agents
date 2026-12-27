@@ -51,6 +51,7 @@ from livekit.agents import (
 from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
+from livekit.agents.utils.aio.websocket import WebSocketCloseError
 from livekit.agents.voice.io import TimedString
 
 from .log import logger
@@ -372,7 +373,9 @@ class TTS(tts.TTS):
         try:
             ws = await asyncio.wait_for(
                 # the key goes in raw: the service rejects "Bearer <key>" as an invalid key
-                self._ensure_session().ws_connect(url, headers={"Authorization": opts.api_key}),
+                self._ensure_session().ws_connect(
+                    url, headers={"Authorization": opts.api_key}, autoping=False
+                ),
                 timeout,
             )
         except asyncio.TimeoutError:
@@ -390,6 +393,9 @@ class TTS(tts.TTS):
         try:
             try:
                 msg = await ws.receive(timeout=timeout)
+                while msg.type == aiohttp.WSMsgType.PING:  # autoping is off
+                    await ws.pong(msg.data)
+                    msg = await ws.receive(timeout=timeout)
             except asyncio.TimeoutError:
                 raise APITimeoutError("timed out waiting for AssemblyAI TTS Begin") from None
 
@@ -1032,9 +1038,11 @@ class _Connection:
             )
 
     async def _recv_loop(self) -> None:
+        # fails the session when its peer is gone without a close, also while it is idle
+        monitor = utils.aio.WebSocketMonitor(self._ws)
         try:
             while True:
-                msg = await self._ws.receive()
+                msg = await monitor.receive()
                 data = _parse_frame(msg)
                 if data is None:
                     if msg.type in (
@@ -1046,11 +1054,13 @@ class _Connection:
                         break
                     continue
                 self._on_frame(data)
+        except WebSocketCloseError:
+            pass  # reported below, with the close code
         except Exception as e:
             self._fail(
                 APIConnectionError(
                     f"failed to read from AssemblyAI TTS session {self.session_id}: "
-                    f"{type(e).__name__}"
+                    f"{type(e.__cause__ or e).__name__}"
                 )
             )
             return
