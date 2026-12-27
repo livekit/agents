@@ -99,6 +99,8 @@ pub enum InputObservation {
     #[default]
     None,
     Note(String),
+    /// The note asks to clarify: the message must not be sent on as it is.
+    Unclear(String),
     Unrouted,
 }
 

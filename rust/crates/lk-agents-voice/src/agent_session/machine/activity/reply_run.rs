@@ -12,8 +12,8 @@ use crate::trace::{GenerationStep, ToolStep as TraceToolStep};
 use lk_agents_abi::agent::run::{Output, RunError, RunOutcome, RunResult, ValidationId};
 use lk_agents_abi::agent::{AgentDefinition, FunctionToolInfo, OutputSpec, Retries};
 use lk_agents_abi::{
-    ChatItem, ChoiceDelta, FunctionCall, HostRef, LlmChunk, MetricsReport, Modality, Role,
-    ToolChoice, ToolSpec,
+    ChatItem, ChoiceDelta, FunctionCall, HostRef, LlmChunk, MetricsReport, Role, ToolChoice,
+    ToolSpec,
 };
 use lk_agents_core::agent_run::{
     AgentRun, AgentRunContinuation, AgentRunEffect, AgentRunEvent, Opening, OutputVerdict,
@@ -34,7 +34,7 @@ pub struct ReplyRun {
     /// The agent hosting the reply's callbacks.
     pub(super) agent: Option<Arc<dyn AgentFrame>>,
     /// What the reply's next steps are planned with.
-    plan: PlanSpec,
+    pub(super) plan: PlanSpec,
     /// A realtime reply: its server plans each step.
     pub(super) realtime: bool,
     /// The model request of the step in flight, until its words are in.
@@ -530,6 +530,15 @@ impl VoiceDriver {
         let request = reply.request?;
         let call_id = call.call_id.clone();
         reply.acting = true;
+        if let Some(agent) = &reply.agent
+            && agent
+                .definition()
+                .tools
+                .iter()
+                .any(|t| t.spec.name == call.name && t.remote.is_some())
+        {
+            reply.plan.unsent = false;
+        }
         let fx = reply.run.handle_with_running_tools(
             AgentRunEvent::CallMade { request, call },
             self.step.now,
@@ -772,7 +781,6 @@ impl VoiceDriver {
         let cut = (self.activity.speech_scheduler.speech(speech))
             .is_none_or(|s| s.interrupted() || s.done());
         let record = self.session.chat_ctx.agent_chat_ctx();
-        let instructions = self.activity.instructions.render(Some(Modality::Audio));
         let Some(reply) = self.activity.tools.replies.get_mut(&speech) else { return };
         reply.request = Some(request);
         reply.acting = false;
@@ -789,27 +797,18 @@ impl VoiceDriver {
             .filter(|i| !matches!(i, ChatItem::Message(m) if m.role == Role::Assistant))
             .cloned()
             .collect();
-        let mut plan = reply.plan.clone();
+        let (mut plan, realtime) = (reply.plan.clone(), reply.realtime);
         // The questions still need asking after a tool call.
         if let Some(questions) = self.session.experts.unanswered(speech) {
-            let session = &self.session;
-            plan.turn_instructions = Self::ask_instructions(
-                &session.chat_ctx,
-                &session.experts,
-                &questions,
-                reply.realtime,
-            );
+            plan.turn_instructions = self.ask_instructions(&questions, realtime);
         }
         let added: Vec<ToolSpec> =
             tools.into_iter().filter(|t| plan.tools.iter().all(|o| o.name != t.name)).collect();
         plan.tools.extend(added);
-        let wall = self.step.wall();
+        let request = self.plan_request(speech, &plan, Some(&tool_choice), &pending);
+        let Some(reply) = self.activity.tools.replies.get_mut(&speech) else { return };
         let next = NextReply {
-            planned: PlannedReply {
-                input_check: None,
-                request: plan.plan_pending(&record, &instructions, &pending, wall),
-                tool_choice: Some(tool_choice),
-            },
+            planned: PlannedReply { input_check: None, request, tool_choice: Some(tool_choice) },
             message_id,
             previous_user_metrics: reply.previous_user_metrics.take(),
         };

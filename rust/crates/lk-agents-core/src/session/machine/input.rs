@@ -89,7 +89,7 @@ impl Session {
         // The current agent receives the same human message exactly once and a private
         // framework observation. It does not lose the conversational floor to the detector.
         let note = match admission.observation {
-            InputObservation::Note(note) => note,
+            InputObservation::Note(note) | InputObservation::Unclear(note) => note,
             InputObservation::None => String::new(),
             InputObservation::Unrouted => {
                 let frame = &self.state.frames[&self.state.active_frame_id];

@@ -278,7 +278,7 @@ pub struct Request {
 /// running placeholders, then the core's plan (prompt first, per-turn instructions last).
 impl PlanSpec {
     pub fn plan(&self, record: &ChatContext, instructions: &str, now: SystemTime) -> Request {
-        self.plan_pending(record, instructions, &[], now)
+        self.plan_pending(record, instructions, &[], None, now)
     }
 
     pub(crate) fn plan_pending(
@@ -286,6 +286,7 @@ impl PlanSpec {
         record: &ChatContext,
         instructions: &str,
         pending: &[ChatItem],
+        task_status: Option<&str>,
         now: SystemTime,
     ) -> Request {
         let instructions = self.instructions.as_deref().unwrap_or(instructions);
@@ -332,12 +333,15 @@ impl PlanSpec {
 
         inject_running_tool_calls(&mut ctx, &self.running_tool_calls);
 
+        let last: Vec<_> =
+            task_status.into_iter().chain(self.turn_instructions.as_deref()).collect();
+        let last = last.join("\n");
         let planned = planning::plan_request(planning::RequestSnapshot {
             history: &ctx.items,
             instructions,
             tools: &self.tools,
             on_enter: self.on_enter,
-            turn_instructions: self.turn_instructions.as_deref(),
+            turn_instructions: (!last.is_empty()).then_some(last.as_str()),
             created_at: now,
         });
         Request {
@@ -711,6 +715,9 @@ pub struct PlanSpec {
     /// `None` plans against the frame's record.
     pub record: Option<lk_agents_abi::ChatContext>,
     pub new_message: Option<lk_agents_abi::ChatMessage>,
+    /// The person's message can still need sending to an open remote task: routing has not
+    /// decided where it goes, and no call of this reply has sent it.
+    pub unsent: bool,
     /// `None` renders the frame's instructions.
     pub instructions: Option<String>,
     pub turn_instructions: Option<String>,
@@ -894,6 +901,7 @@ mod expressive_tests {
             input_check: None,
             record: None,
             new_message: None,
+            unsent: false,
             instructions: None,
             turn_instructions: None,
             tools: vec![],

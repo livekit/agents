@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 # The framework's turn instructions the frontend answers.
 ASK = "Ask the person this, in your own words"
 ASK_QUESTIONS = "The work waits for the person's answer to these questions"
+STATUS = "Status of the work you delegated, as of now."
+STATUS_END = "This work is not done: never say or imply that it is."
 PROGRESS = "Tell the person how their request is going"
 PROGRESS_TOGETHER = "Tell the person how their requests are going"
 RESULTS = "New results arrived from background tool calls"
@@ -70,7 +72,8 @@ def default(
 
 
 def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> list[Any]:
-    last = chat_ctx.items[-1]
+    items = chat_ctx.items
+    last = items[-1]
     instruction = (
         last.text_content or ""
         if isinstance(last, ChatMessage) and last.role in ("system", "developer")
@@ -79,6 +82,12 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
     # Text sessions still ask through this instruction.
     if instruction.startswith(ASK):
         return [instruction.split(": ", 1)[1]]
+    # The tasks still open come first; what this reply answers, if anything, follows them.
+    if instruction.startswith(STATUS):
+        instruction = instruction.partition(STATUS_END)[2].lstrip("\n")
+        if not instruction:
+            items = items[:-1]
+            last = items[-1]
     questions = ""
     if ASK_QUESTIONS in instruction:
         questions = " ".join(asked["question"] for asked in _data(instruction))
@@ -107,7 +116,7 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
         # new work under way is acknowledged, a continued task is not; finished calls are reported
         if not last.output.startswith(RUNNING):
             finished: list[str] = []
-            for item in reversed(chat_ctx.items):
+            for item in reversed(items):
                 if item.type != "function_call_output":
                     break
                 if not item.output.startswith(RUNNING):
@@ -211,6 +220,13 @@ def _by_id(
         for item in chat_ctx.items
         if item.type == "function_call_output" and item.call_id in calls
     )
+    # Or the status of the open tasks, at the end of the request, names it.
+    last = chat_ctx.items[-1]
+    status = last.text_content or "" if isinstance(last, ChatMessage) else ""
+    if status.startswith(STATUS) and any(
+        open_.get("task_id") == task.id for open_ in _data(status)
+    ):
+        shown += f'\ntask_id "{task.id}"'
     if task.id not in shown and text is not None:
         return {"call": tool, "arguments": {"request": text}}
     if f'task_id "{task.id}"' not in shown:

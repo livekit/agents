@@ -5,7 +5,7 @@ use crate::agent::{Source, Visibility};
 use crate::agent_session::{Answer, VoiceDriver};
 use lk_agents_abi::session::{InputAdmission, InputObservation};
 use lk_agents_abi::storage::StorageError;
-use lk_agents_abi::{ChatMessage, Modality, Role};
+use lk_agents_abi::{ChatMessage, Role};
 use lk_agents_core::agent_run::RequestId as ModelRequestId;
 
 #[cfg(test)]
@@ -203,7 +203,8 @@ impl VoiceDriver {
     pub(crate) fn input_reserved(&mut self, message: ChatMessage, admission: InputAdmission) {
         // Live forwarding gets a turn instruction below.
         // Its manual forwarding instruction must never enter the conversation history.
-        if let InputObservation::Note(note) = admission.observation
+        if let InputObservation::Note(note) | InputObservation::Unclear(note) =
+            admission.observation
             && !admission
                 .requests
                 .iter()
@@ -329,10 +330,11 @@ impl VoiceDriver {
         }
         // A retry can be part of the plan before the router accepts the preceding prompt.
         if let Some(questions) = self.session.experts.unanswered(speech) {
-            let session = &self.session;
-            plan.spec.turn_instructions =
-                Self::ask_instructions(&session.chat_ctx, &session.experts, &questions, false);
+            plan.spec.turn_instructions = self.ask_instructions(&questions, false);
         }
+        // A destination, or a question about it, settles what this message still needs.
+        let settled = matches!(&result, Some(Ok(admission)) if !admission.requests.is_empty()
+            || matches!(admission.observation, InputObservation::Unclear(_)));
         let observation = match result {
             Some(Ok(_)) if !forwarding.is_empty() => format!(
                 "The session is already forwarding the caller's entire message, including any additional request, \
@@ -377,6 +379,11 @@ impl VoiceDriver {
                 this message automatically as an answer."
                 .into(),
         };
+        // So does an instruction added here for it.
+        plan.spec.unsent &= !settled && observation.is_empty();
+        if let Some(reply) = self.activity.tools.replies.get_mut(&speech) {
+            reply.plan.unsent = plan.spec.unsent;
+        }
         if !observation.is_empty() {
             let instructions = plan.spec.turn_instructions.get_or_insert_default();
             if !instructions.is_empty() {
@@ -391,9 +398,8 @@ impl VoiceDriver {
         &self,
         plan: crate::generation::ReplyPlan,
     ) -> Box<crate::generation::PlannedReply> {
-        let instructions = self.activity.instructions.render(Some(Modality::Audio));
-        let record = self.session.chat_ctx.agent_chat_ctx();
-        let request = plan.spec.plan(&record, &instructions, self.step.wall());
+        let choice = plan.tool_choice.as_ref();
+        let request = self.plan_request(plan.speech, &plan.spec, choice, &[]);
         let input_check =
             plan.spec.new_message.zip(plan.spec.input_check).map(|(message, mut check)| {
                 if let Some(id) = check.previous
