@@ -36,6 +36,14 @@ if TYPE_CHECKING:
     from ...voice.turn import TurnDetectionMode, TurnHandlingOptions
 
 
+def _resolve_human_agent_room_name(caller_room_name: str, override: str | None) -> str:
+    if override is None:
+        return f"{caller_room_name}-human-agent"
+    if override == caller_room_name:
+        raise ValueError("`room_name` must differ from the caller room name")
+    return override
+
+
 @dataclass
 class WarmTransferResult:
     human_agent_identity: str
@@ -52,6 +60,7 @@ class WarmTransferTask(AgentTask[WarmTransferResult]):
         sip_headers: NotGivenOr[dict[str, str]] = NOT_GIVEN,
         dtmf: NotGivenOr[str | None] = NOT_GIVEN,
         ringing_timeout: NotGivenOr[float | None] = NOT_GIVEN,
+        room_name: NotGivenOr[str | None] = NOT_GIVEN,
         hold_audio: NotGivenOr[AudioSource | AudioConfig | list[AudioConfig] | None] = NOT_GIVEN,
         instructions: NotGivenOr[WorkflowInstructions | Instructions | str] = NOT_GIVEN,
         chat_ctx: NotGivenOr[llm.ChatContext] = NOT_GIVEN,
@@ -87,6 +96,11 @@ class WarmTransferTask(AgentTask[WarmTransferResult]):
             ringing_timeout: How long to wait, in seconds, for the human agent to answer
                 before giving up on the call. When the timeout elapses the task completes
                 with a ``ToolError`` and the caller conversation resumes.
+            room_name: Custom name for the consultation room used to dial and brief
+                the human agent. Defaults to ``<caller-room>-human-agent`` when omitted
+                or ``None``. Must not be empty and must differ from the caller room name.
+                The consultation room is deleted when the transfer completes, fails, or
+                is cancelled.
             hold_audio: Audio played to the caller while they are on hold during the
                     transfer.
             turn_handling: Turn handling options for the conversation with the human agent.
@@ -136,6 +150,9 @@ class WarmTransferTask(AgentTask[WarmTransferResult]):
             target_phone_number=target_phone_number,
         )
         self._ringing_timeout = ringing_timeout if is_given(ringing_timeout) else None
+        if is_given(room_name) and room_name == "":
+            raise ValueError("`room_name` must not be empty")
+        self._room_name = room_name if is_given(room_name) else None
 
         # background audio and io
         self._background_audio = BackgroundAudioPlayer()
@@ -205,6 +222,13 @@ class WarmTransferTask(AgentTask[WarmTransferResult]):
     async def on_enter(self) -> None:
         job_ctx = get_job_context()
         self._caller_room = job_ctx.room
+
+        try:
+            _resolve_human_agent_room_name(self._caller_room.name, self._room_name)
+        except ValueError:
+            logger.exception("could not dial human agent")
+            self._set_result(ToolError("could not dial human agent"))
+            return
 
         # start the background audio
         if self._hold_audio is not None:
@@ -325,7 +349,9 @@ class WarmTransferTask(AgentTask[WarmTransferResult]):
         ws_url = job_ctx._info.url
 
         # create a new room for the human agent
-        human_agent_room_name = self._caller_room.name + "-human-agent"
+        human_agent_room_name = _resolve_human_agent_room_name(
+            self._caller_room.name, self._room_name
+        )
         room = rtc.Room()
         token = await job_ctx.create_participant_token(
             identity=self._caller_room.local_participant.identity,
@@ -499,6 +525,7 @@ class TwilioConnectorWarmTransferTask(WarmTransferTask):
         twilio_call_token: NotGivenOr[str] = NOT_GIVEN,
         original_caller_number: NotGivenOr[str] = NOT_GIVEN,
         ringing_timeout: NotGivenOr[float | None] = NOT_GIVEN,
+        room_name: NotGivenOr[str | None] = NOT_GIVEN,
         hold_audio: NotGivenOr[AudioSource | AudioConfig | list[AudioConfig] | None] = NOT_GIVEN,
         instructions: NotGivenOr[WorkflowInstructions | Instructions | str] = NOT_GIVEN,
         chat_ctx: NotGivenOr[llm.ChatContext] = NOT_GIVEN,
@@ -563,6 +590,7 @@ class TwilioConnectorWarmTransferTask(WarmTransferTask):
             ringing_timeout=(
                 ringing_timeout if is_given(ringing_timeout) else _TWILIO_RINGING_TIMEOUT
             ),
+            room_name=room_name,
             hold_audio=hold_audio,
             instructions=instructions,
             chat_ctx=chat_ctx,
