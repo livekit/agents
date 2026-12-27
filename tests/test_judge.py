@@ -10,7 +10,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from livekit.agents import llm
 from livekit.agents.evals import JudgeGroup
-from livekit.agents.evals.judge import _evaluate_with_llm, safety_judge
+from livekit.agents.evals.judge import _evaluate_with_llm, _format_chat_ctx, safety_judge
 from livekit.agents.inference import LLM as InferenceLLM
 from livekit.agents.inference.llm import min_reasoning_effort
 from livekit.agents.llm import (
@@ -121,6 +121,45 @@ async def test_evals_judge_uses_required_tool_choice() -> None:
     assert result.verdict == "pass"
     assert fake_llm.tool_choice == "required"
     assert fake_llm.extra_kwargs == {"temperature": 0.0}
+
+
+def test_judge_links_parallel_calls_to_out_of_order_results() -> None:
+    def render(north: str, south: str, *, swap: bool = False) -> str:
+        first, second = (north, south) if swap else (south, north)
+        ctx = ChatContext(
+            items=[
+                llm.FunctionCall(name="lookup", arguments='{"site":"North"}', call_id=north),
+                llm.FunctionCall(name="lookup", arguments='{"site":"South"}', call_id=south),
+                llm.FunctionCallOutput(call_id=first, output="open", is_error=False),
+                llm.FunctionCallOutput(call_id=second, output="unavailable", is_error=True),
+            ]
+        )
+        return _format_chat_ctx(ctx)
+
+    text = render("a", "b")
+    assert text != render("a", "b", swap=True)
+    assert text == render("renamed-1", "renamed-2")
+    assert text.splitlines() == [
+        '[function call #1: lookup({"site":"North"})]',
+        '[function call #2: lookup({"site":"South"})]',
+        "[function output #2: open]",
+        "[function error #1: unavailable]",
+    ]
+
+
+def test_judge_does_not_guess_missing_or_ambiguous_call_links() -> None:
+    ctx = ChatContext(
+        items=[
+            llm.FunctionCall(name="first", arguments="{}", call_id="reused"),
+            llm.FunctionCall(name="second", arguments="{}", call_id="reused"),
+            llm.FunctionCallOutput(call_id="reused", output="ok", is_error=False),
+            llm.FunctionCallOutput(call_id="unknown", output="timeout", is_error=True),
+        ]
+    )
+    assert _format_chat_ctx(ctx).splitlines()[-2:] == [
+        "[function output: ok]",
+        "[function error: timeout]",
+    ]
 
 
 @pytest.fixture
