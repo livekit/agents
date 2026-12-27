@@ -1433,6 +1433,38 @@ async def test_typed_user_input_is_answered_as_a_turn(hub: FakeVoiceHub) -> None
 
 
 @pytest.mark.asyncio
+async def test_an_agent_speaks_first_by_adding_a_user_message(hub: FakeVoiceHub) -> None:
+    """The README's way to open a conversation: a user message added on enter
+    reaches the server as a turn it answers, with no caller audio and no
+    response.create."""
+    hub.turns = [{"transcript": "Hello, how can I help?", "reply_seconds": 0.5}]
+
+    class Greeter(Agent):
+        async def on_enter(self) -> None:
+            chat_ctx = self.chat_ctx.copy()
+            chat_ctx.add_message(role="user", content="Greet the user.")
+            await self.update_chat_ctx(chat_ctx)
+
+    model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url)
+    sink = CapturingSink()
+    session = AgentSession(llm=model)
+    session.output.audio = sink
+    rec = Recorder(session)
+
+    await session.start(agent=Greeter(instructions=INSTRUCTIONS))
+    await rec.wait("assistant_items", 1, timeout=30.0)
+    await rec.wait("playouts", 1, timeout=30.0)
+
+    await session.aclose()
+    await model.aclose()
+
+    assert hub.typed == ["Greet the user."], hub.typed
+    assert [e["type"] for e in hub.wire] == ["session.update", "conversation.item.create"], hub.wire
+    assert rec.assistant_items == ["Hello, how can I help?"], rec.assistant_items
+    assert rec.errors == [], rec.errors
+
+
+@pytest.mark.asyncio
 async def test_reply_instructions_are_refused_and_nothing_is_sent(hub: FakeVoiceHub) -> None:
     """The server starts its replies on its own and takes no per-reply
     configuration, so generate_reply(instructions=...) fails at once."""
@@ -1469,6 +1501,7 @@ async def test_a_refused_generate_reply_fails_at_once_with_the_servers_message(
             # well inside the 10 s generate_reply gives a silent server
             await asyncio.wait_for(session.generate_reply(), timeout=5.0)
         assert refused.value.code == "duplex_engine_owns_turns"
+        assert "add a user message with agent.update_chat_ctx()" in str(refused.value)
         assert [error.recoverable for error in errors] == [True], errors
     finally:
         await session.aclose()

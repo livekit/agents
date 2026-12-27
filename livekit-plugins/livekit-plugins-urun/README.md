@@ -59,6 +59,20 @@ if __name__ == "__main__":
 
 The agent's instructions and function tools are sent to the session. When the model calls a tool, LiveKit runs the function and the model speaks the result. When the user speaks over a reply, the server cancels the reply and LiveKit stops its playout. Typed user input, such as room text chat or `generate_reply(user_input=...)`, reaches the model as a turn it answers like speech.
 
+#### Speaking first
+
+The model starts no conversation on its own, and a `generate_reply()` call without `user_input` is refused. To have the agent speak first, add a user message to the chat context when it enters; the model answers it as a turn:
+
+```python
+class Greeter(Agent):
+    async def on_enter(self) -> None:
+        chat_ctx = self.chat_ctx.copy()
+        chat_ctx.add_message(role="user", content="Greet the user.")
+        await self.update_chat_ctx(chat_ctx)
+```
+
+The message stays in the chat history as a user message. Passing it in the `chat_ctx` an agent is created with does not send it.
+
 ### Speech-to-text
 
 ```python
@@ -100,7 +114,7 @@ The transcription session has no turn detection of its own. When the `AgentSessi
 ## Limitations
 
 - Both sessions take 24 kHz mono PCM16; input audio is resampled to that rate and multichannel input is mixed down to mono.
-- `RealtimeModel` doesn't speak first: it replies only after the user's first turn. The model ends a user turn after 500 ms of silence, and server-side turn detection can't be turned off.
+- `RealtimeModel` doesn't speak first by itself (see [Speaking first](#speaking-first)). The model ends a user turn after 500 ms of silence, and server-side turn detection can't be turned off.
 - `RealtimeModel.interrupt()` and `truncate()` send nothing to the server, which cancels and truncates replies itself, and `commit_audio()` is ignored because the server commits turns. When the user cuts a reply short, the chat history can end at the last text streamed before the cut, while the model's transcript of the reply may hold words that were never played.
 - `RealtimeModel` sends `tool_choice` only as `auto` or `none`, and does not support manual function calls.
 - `RealtimeModel` takes no per-reply instructions: `generate_reply(instructions=...)` fails with `RealtimeError`.

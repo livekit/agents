@@ -1107,6 +1107,11 @@ class RealtimeSession(llm.RealtimeSession):
                 (f for f in reversed(self._generate_reply_futures.values()) if not f.done()), None
             )
         if fut is not None and not fut.done():
+            if code == "duplex_engine_owns_turns":
+                message = (
+                    f"{message.rstrip('.')}. To have the agent speak first, add a user message "
+                    "with agent.update_chat_ctx() instead."
+                )
             fut.set_exception(llm.RealtimeError(message, code=code))
 
     def _emit_error(self, error: Exception, recoverable: bool) -> None:
