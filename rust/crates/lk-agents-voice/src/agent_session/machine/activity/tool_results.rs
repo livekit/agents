@@ -93,6 +93,14 @@ impl VoiceDriver {
         self.finish_tool_results(handling, true);
     }
 
+    /// Lists a result the person must hear. A realtime server is sent no note on it, so a
+    /// realtime session lists none.
+    pub(super) fn must_hear(&mut self, output: &lk_agents_abi::FunctionCallOutput) {
+        if self.activity.realtime().is_none() {
+            self.activity.tools.unheard.add(output);
+        }
+    }
+
     fn finish_tool_results(&mut self, handling: Handling, hosted: bool) {
         let Handling { speech, step, end, mut items, terminal_call, mut event } = handling;
         // Host tool-executed handlers may have awaited while the user cut this speech.
@@ -133,6 +141,22 @@ impl VoiceDriver {
                 // Recorded now: after every item the session stamped before it, so the
                 // history holds two replies' questions in the order they were put.
                 output.created_at = output.created_at.max(self.step.wall());
+            }
+        }
+        for item in &items {
+            // a verbatim result is said as written, so no reply tells it
+            let said = |output: &lk_agents_abi::FunctionCallOutput| {
+                end.executions.iter().any(|execution| {
+                    execution.call.call_id == output.call_id
+                        && matches!(execution.delivery, Some(Delivery::Say(_)))
+                })
+            };
+            // a backend's running output is not its result, which is written over it later
+            if let ChatItem::FunctionCallOutput(output) = item
+                && !said(output)
+                && !self.session.experts.delegates(&output.id)
+            {
+                self.must_hear(output);
             }
         }
         if let Some(rt) = self.activity.realtime_activity()

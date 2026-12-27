@@ -793,11 +793,10 @@ impl VoiceDriver {
             tools.into_iter().filter(|t| plan.tools.iter().all(|o| o.name != t.name)).collect();
         plan.tools.extend(added);
         let wall = self.step.wall();
+        let unheard = &mut self.activity.tools.unheard;
+        let request = unheard.plan(speech, &plan, &record, &instructions, &pending, wall);
         let next = NextReply {
-            planned: PlannedReply {
-                request: plan.plan_pending(&record, &instructions, &pending, wall),
-                tool_choice: Some(tool_choice),
-            },
+            planned: PlannedReply { request, tool_choice: Some(tool_choice) },
             message_id,
             previous_user_metrics: reply.previous_user_metrics.take(),
         };

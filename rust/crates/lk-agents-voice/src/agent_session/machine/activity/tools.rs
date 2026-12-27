@@ -596,6 +596,10 @@ impl VoiceDriver {
     fn commit_pair(&mut self, running: &Running, id: String, pair: ToolExecution) {
         let ToolExecution { call, output, delivery, .. } = pair;
         let reply_required = output.reply_required;
+        // a verbatim result is said as written, so no reply tells it
+        if !matches!(delivery, Some(Delivery::Say(_))) {
+            self.must_hear(&output);
+        }
         let source = Source::ToolUpdate { speech: running.speech, step: running.step };
         let items = vec![ChatItem::FunctionCall(call), ChatItem::FunctionCallOutput(output)];
         for item in &items {

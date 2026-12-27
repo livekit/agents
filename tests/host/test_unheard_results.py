@@ -1,0 +1,152 @@
+"""A tool result in a reply the person cut off is told at the next reply."""
+
+import asyncio
+from typing import Any
+
+from livekit.agents import Agent, APIError, VoiceSession
+from livekit.agents.a2a import RemoteAgent
+from livekit.agents.llm import ChatContext
+from tests.fakes import FakeAudioOutput, FakeLLM, FakeTTS, tool_call, until
+
+from .a2a_peer import Peer
+
+NOTE = "Your last reply may not have told the user these results:"
+
+
+def note_of(request: ChatContext) -> str:
+    last = request.items[-1]
+    text = last.text_content if last.type == "message" else None
+    return text if text and text.startswith(NOTE) else ""
+
+
+def booking_agent(booked: asyncio.Event | None = None) -> Agent:
+    agent = Agent(instructions="Book a table.")
+
+    @agent.tool
+    async def book() -> str:
+        """Book the table."""
+        if booked is not None:
+            await booked.wait()
+        return "Table at seven."
+
+    return agent
+
+
+async def cut_first_words(session: VoiceSession, output: FakeAudioOutput) -> None:
+    session.generate_reply(user_input="Book a table")
+    await until(output.captured.is_set, "the reply never reached the speaker")
+    await session.interrupt()
+    await session.wait_for_idle()
+
+
+async def ask_again(session: VoiceSession, tts: FakeTTS) -> None:
+    """The person's next words, answered to the end."""
+    tts.seconds = 0.1
+    await session.generate_reply(user_input="Sorry?")
+
+
+async def test_a_reply_cut_after_a_tool_leaves_its_result_for_the_next_request() -> None:
+    model = FakeLLM([tool_call("book"), "Your table is booked for seven.", "Sorry."])
+    tts, output = FakeTTS(seconds=30), FakeAudioOutput()
+    async with VoiceSession(llm=model, tts=tts, vad=None) as session:
+        session.output.audio = output
+        await session.start(booking_agent())
+        await cut_first_words(session, output)
+        await ask_again(session, tts)
+        history = [message.text_content or "" for message in session.history.messages()]
+
+    assert '1. "Table at seven."' in note_of(model.requests[-1])
+    assert all(NOTE not in text for text in history), "the note is never saved"
+
+
+async def test_a_voice_that_fails_before_a_word_leaves_the_result_unheard() -> None:
+    model = FakeLLM([tool_call("book"), "Your table is booked for seven.", "Sorry."])
+    tts = FakeTTS(error=APIError("voice lost", kind="invalid_request"))
+    async with VoiceSession(llm=model, tts=tts, vad=None) as session:
+        session.output.audio = FakeAudioOutput()
+        await session.start(booking_agent())
+        await session.generate_reply(user_input="Book a table")
+        await ask_again(session, tts)
+
+    assert "They heard none of that reply." in note_of(model.requests[-1])
+
+
+async def test_words_heard_before_the_model_failed_tell_the_result() -> None:
+    lost = ["Your table is booked. ", APIError("model lost", kind="invalid_request")]
+    model = FakeLLM([tool_call("book"), lost, "Your table is at seven.", "Sorry."])
+    tts = FakeTTS()
+    async with VoiceSession(llm=model, tts=tts, vad=None) as session:
+        output = session.output.audio = FakeAudioOutput()
+        await session.start(booking_agent())
+        await session.generate_reply(user_input="Book a table")
+        assert output.captured.is_set(), "words were heard before the failure"
+        output.captured.clear()
+        tts.seconds = 30
+        await cut_first_words(session, output)
+        await ask_again(session, tts)
+
+    assert len(model.requests) == 4, "the person's next words were never answered"
+    assert note_of(model.requests[-1]) == ""
+
+
+async def test_a_result_saved_after_its_reply_was_cut_is_not_told_again() -> None:
+    booked = asyncio.Event()
+    model = FakeLLM([["Let me book it.", tool_call("book")], "Sorry."])
+    tts, output = FakeTTS(seconds=30), FakeAudioOutput()
+    async with VoiceSession(llm=model, tts=tts, vad=None) as session:
+        session.output.audio = output
+        await session.start(booking_agent(booked))
+        await cut_first_words(session, output)
+        booked.set()
+        await until(
+            lambda: any(item.type == "function_call_output" for item in session.history.items),
+            "the result was never saved",
+        )
+        await ask_again(session, tts)
+
+    assert len(model.requests) == 2, "the person's next words were never answered"
+    assert note_of(model.requests[-1]) == ""
+
+
+async def test_a_tool_continuation_gets_no_note_once_the_reply_told_the_results() -> None:
+    told = ["It is booked for seven. Let me check the menu.", tool_call("menu")]
+    model = FakeLLM([tool_call("book"), "Your table is booked for seven.", told, "Fish tonight."])
+    tts = FakeTTS(failures=[APIError("voice lost", kind="invalid_request")])
+    agent = booking_agent()
+
+    @agent.tool
+    async def menu() -> str:
+        """Read tonight's menu."""
+        return "Fish."
+
+    async with VoiceSession(llm=model, tts=tts, vad=None) as session:
+        session.output.audio = FakeAudioOutput()
+        await session.start(agent)
+        await session.generate_reply(user_input="Book a table")
+        await ask_again(session, tts)
+
+    _, _, answer, continuation = model.requests
+    assert note_of(answer) and not note_of(continuation)
+
+
+async def test_a_backends_running_output_is_not_a_result(peer: Peer) -> None:
+    held = asyncio.Event()
+
+    def working(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        task = {"id": "booking", "contextId": message.get("contextId", "dinner")}
+        return [{"task": {**task, "status": {"state": "TASK_STATE_WORKING"}}}, held]
+
+    peer.events = working
+    model = FakeLLM([tool_call("restaurant", request="Book a table"), "One moment.", "Sorry."])
+    tts, output = FakeTTS(seconds=30), FakeAudioOutput()
+    agent = Agent(
+        instructions="Book a table.", tools=[RemoteAgent(peer.url, name="restaurant").as_tool()]
+    )
+    async with VoiceSession(llm=model, tts=tts, vad=None) as session:
+        session.output.audio = output
+        await session.start(agent)
+        await cut_first_words(session, output)
+        await ask_again(session, tts)
+
+    assert len(model.requests) == 3, "the person's next words were never answered"
+    assert note_of(model.requests[-1]) == ""

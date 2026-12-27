@@ -157,6 +157,11 @@ impl TurnAccumulator {
         self.cut_short = true;
     }
 
+    /// The words played, and whether a segment was cut short.
+    pub fn heard(&self) -> (String, bool) {
+        (self.forwarded_text.clone(), self.cut_short)
+    }
+
     /// The last segment that played its own audio stopped at `position`.
     pub fn played_to(&mut self, position: std::time::Duration) {
         self.cut_at = Some(position);

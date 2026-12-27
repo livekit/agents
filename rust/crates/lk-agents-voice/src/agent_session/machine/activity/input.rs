@@ -321,7 +321,9 @@ impl VoiceDriver {
         }
         let instructions = self.activity.instructions.render(Some(Modality::Audio));
         let record = self.session.chat_ctx.agent_chat_ctx();
-        let request = plan.spec.plan(&record, &instructions, self.step.wall());
+        let wall = self.step.wall();
+        let unheard = &mut self.activity.tools.unheard;
+        let request = unheard.plan(speech, &plan.spec, &record, &instructions, &[], wall);
         self.answer(
             Some(call),
             Answer::ReplyPlan(Some(Box::new(crate::generation::PlannedReply {

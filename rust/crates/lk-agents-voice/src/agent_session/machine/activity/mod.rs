@@ -641,6 +641,11 @@ impl VoiceDriver {
             }
             _ => None,
         };
+        if let ChatItem::Message(message) = &item
+            && message.role == lk_agents_abi::Role::User
+        {
+            self.activity.tools.unheard.user_message(message);
+        }
         let commit = self.session.chat_ctx.commit(item, source, visibility, &agent);
         self.perform_commit(commit, presents);
         if let Some(id) = expert {

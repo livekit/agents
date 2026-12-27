@@ -90,3 +90,27 @@ fn what_the_turn_hook_adds_follows_the_users_words() {
     let effects = driver.settle_step();
     assert_eq!(requested(effects), ["What is my favorite fruit?", "Favorite fruit: mango."]);
 }
+
+/// A preemptive reply discarded before it played was never told to the person: it leaves no
+/// note on the results its request held.
+#[test]
+fn a_discarded_preemptive_reply_leaves_no_note() {
+    let mut driver = crate::agent_session::tests::driver();
+    let output = lk_agents_abi::FunctionCallOutput::new("out", "call", "FAILED", false, UNIX_EPOCH);
+    driver.commit_item(output.clone().into(), Source::HostCtx, Visibility::Both);
+    driver.activity.tools.unheard.add(&output);
+    let user = ChatMessage::text("user", Role::User, "Reschedule.", UNIX_EPOCH);
+    let spec = SpeechSpec {
+        new_message: Some(user),
+        ..SpeechSpec::new(SpeechKind::Preemptive, ReplySource::Llm, true)
+    };
+    let speech = driver.start_speech(Ts::ZERO, spec);
+    driver.cancel_preemptive_generation(Ts::ZERO, PreemptiveDiscard::WordDelta);
+    let outcome = Box::new(crate::generation::TurnOutcome {
+        forwarded_text: String::new(),
+        assistant_message: None,
+        cut_at: None,
+    });
+    driver.on_generation(Ts::ZERO, GenEvent::Done { speech, outcome, interrupted: true });
+    assert_eq!(driver.activity.tools.unheard.note(), None);
+}

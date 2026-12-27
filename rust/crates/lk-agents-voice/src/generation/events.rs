@@ -85,6 +85,10 @@ pub enum GenEvent {
         item: Option<Box<lk_agents_abi::ChatMessage>>,
         /// Where an interrupted step's playout stopped; `None` when nothing was cut while heard.
         cut_at: Option<std::time::Duration>,
+        /// The words played, also of a step whose model failed, which has no `item`.
+        heard: String,
+        /// A failed TTS or output ended a segment early, even before a word.
+        cut_short: bool,
     },
 
     /// The error is **moved**, never formatted: a [`ProviderError::Host`] owns a side-table entry

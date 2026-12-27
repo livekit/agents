@@ -31,6 +31,7 @@ pub fn finish_step(
         accumulator.set_user_metrics(metrics);
     }
     let interrupted = inputs.interrupted;
+    let (heard, cut_short) = accumulator.heard();
     let mut outcome = accumulator.finish(inputs);
     if let Some(message) = outcome.assistant_message.as_mut() {
         message.metrics.provider_request_ids = observed.provider_request_ids;
@@ -43,6 +44,8 @@ pub fn finish_step(
         tools_running: observed.tools_running,
         item: outcome.assistant_message.clone().map(Box::new),
         cut_at: outcome.cut_at.filter(|_| interrupted),
+        heard,
+        cut_short,
     };
     (Finished { outcome, interrupted }, spoken)
 }

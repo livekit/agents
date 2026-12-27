@@ -7,7 +7,6 @@ use crate::voice::SpeechTasks;
 use crate::voice::generation::realtime_generation::realtime_generation_task;
 use crate::voice::session::SessionShared;
 use crate::voice::speech_handle::SpeechHandle;
-use lk_agents_abi::ChatMessage;
 use lk_agents_voice::agent_session::DriverError;
 use lk_agents_voice::generation::SpeechSegmentEvent;
 use lk_agents_voice::generation::effects::ReplyStartupEffect;
@@ -59,7 +58,7 @@ fn step_spoken(
     (interrupted, cut_at): (bool, Option<std::time::Duration>),
     has_tool_output: bool,
     tools_running: bool,
-    item: Option<ChatMessage>,
+    (heard, cut_short): (String, bool),
 ) {
     shared.report(GenEvent::StepSpoken {
         speech: handle.id(),
@@ -67,8 +66,10 @@ fn step_spoken(
         interrupted,
         has_tool_output,
         tools_running,
-        item: item.map(Box::new),
+        item: None,
         cut_at: cut_at.filter(|_| interrupted),
+        heard,
+        cut_short,
     });
 }
 
@@ -226,19 +227,21 @@ async fn pipeline_reply_task_impl(
             // wait on its own speech.
             let has_tools = !tools.is_empty();
             let played = match &spoken {
-                Ok(Some(spoken)) => Some(spoken.acc.played_at()),
+                Ok(Some(spoken)) => Some((spoken.acc.played_at(), spoken.acc.heard())),
                 _ => None,
             };
             if played.is_some() || has_tools && handle.step_authorized(ctx.plan.step) {
                 let interrupted = handle.interrupted();
+                // the model's failure is no cut: what played counts as the whole reply
+                let (played_at, heard) = played.unwrap_or_default();
                 step_spoken(
                     shared,
                     handle,
                     ctx.plan.step,
-                    (interrupted, played.flatten()),
+                    (interrupted, played_at),
                     has_tools,
                     has_tools && !interrupted,
-                    None,
+                    heard,
                 );
             }
             answer_tools(shared, handle, ctx, tools).await;
@@ -256,7 +259,7 @@ async fn pipeline_reply_task_impl(
                 (true, None),
                 !tools.is_empty(),
                 false,
-                None,
+                Default::default(),
             );
         }
         answer_tools(shared, handle, ctx, tools).await;

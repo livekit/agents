@@ -26,6 +26,8 @@ pub(crate) struct Tools {
     pub(crate) ended: BTreeMap<String, Running>,
     /// Update pairs batched for the next deferred reply.
     pub(crate) pending: Vec<Pending>,
+    /// Results the person has not heard yet, kept across a hand-off.
+    pub(crate) unheard: crate::unheard_results::UnheardResults,
     pub(crate) reply: Option<ToolReply>,
     pub(crate) fillers: BTreeMap<FillerId, FillerRun>,
     /// The steps whose `function_tools_executed` handlers the host runs, until they answer.

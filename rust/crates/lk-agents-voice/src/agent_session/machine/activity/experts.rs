@@ -347,6 +347,7 @@ impl VoiceDriver {
         if verbatim || !execution.output.reply_required {
             return;
         }
+        self.must_hear(&execution.output);
         let update_id = format!("{}_final", running.call.id);
         let items = vec![call.into(), execution.output.into()];
         let mut hosted = running.hosted;

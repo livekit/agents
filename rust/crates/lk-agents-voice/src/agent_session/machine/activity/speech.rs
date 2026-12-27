@@ -473,10 +473,13 @@ impl VoiceDriver {
             None => self.session.ids.mint("item"),
         };
         let request = match &spec.source {
-            ReplySource::Llm
-            | ReplySource::Text(_)
-            | ReplySource::TextStream
-            | ReplySource::Audio { .. } => plan.plan(&record, &instructions, wall),
+            ReplySource::Llm => {
+                let unheard = &mut self.activity.tools.unheard;
+                unheard.plan(id, &plan, &record, &instructions, &[], wall)
+            }
+            ReplySource::Text(_) | ReplySource::TextStream | ReplySource::Audio { .. } => {
+                plan.plan(&record, &instructions, wall)
+            }
             // No plan: the server decides what to say. The step needs the record and tools; there
             // is no TTS leg, but the words still go on the text stream.
             ReplySource::Realtime => crate::generation::Request {
@@ -634,6 +637,8 @@ impl VoiceDriver {
                 tools_running,
                 item,
                 cut_at,
+                heard,
+                cut_short,
             } => {
                 self.storage_step_spoken(speech);
                 if let Some(position) = cut_at
@@ -646,6 +651,7 @@ impl VoiceDriver {
                 } else {
                     self.activity.tools_in_flight.remove(&speech);
                 }
+                self.step_heard(speech, &heard, interrupted || cut_short);
                 let text = item.as_ref().and_then(|m| m.raw_text_content());
                 self.step_spoken(
                     now,
@@ -807,7 +813,10 @@ impl VoiceDriver {
             } else {
                 let instructions = self.activity.instructions.render(Some(Modality::Audio));
                 let record = self.session.chat_ctx.agent_chat_ctx();
-                let request = plan.spec.plan(&record, &instructions, self.step.wall());
+                let wall = self.step.wall();
+                let unheard = &mut self.activity.tools.unheard;
+                let request =
+                    unheard.plan(plan.speech, &plan.spec, &record, &instructions, &[], wall);
                 Some(Box::new(crate::generation::PlannedReply {
                     request,
                     tool_choice: plan.tool_choice,
@@ -1059,6 +1068,10 @@ impl VoiceDriver {
     }
 
     pub(crate) fn release_speech(&mut self, now: Ts, speech: SpeechId) {
+        // a planned step that never reported spoken ended before a word
+        let state = self.activity.speech_scheduler.speech(speech);
+        let interrupted = state.is_some_and(|s| s.interrupted());
+        self.step_heard(speech, "", interrupted);
         self.session.experts.presentation_ended(speech);
         let s = &mut self.session;
         let (requests, usage, mut run) = (&mut s.requests, &mut s.usage, s.runs.usage());
@@ -1117,6 +1130,18 @@ impl VoiceDriver {
         self.voice_task_speech_released(now, speech);
         // A realtime session swapped meanwhile gets its frame once what it cut is released.
         self.realtime_replay(now, Some(speech));
+    }
+
+    /// The planned step of `speech` ended with `text` heard; a discarded preemptive reply never
+    /// was one.
+    fn step_heard(&mut self, speech: SpeechId, text: &str, cut: bool) {
+        let state = self.activity.speech_scheduler.speech(speech);
+        let unheard = &mut self.activity.tools.unheard;
+        if state.is_some_and(|s| s.scheduled()) {
+            unheard.reply_ended(speech, text, cut);
+        } else {
+            unheard.forget(speech);
+        }
     }
 
     fn release_reply_run(&mut self, speech: SpeechId) {
