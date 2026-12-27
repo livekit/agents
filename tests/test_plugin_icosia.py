@@ -6431,3 +6431,506 @@ async def test_avatar_first_default_room_options_falls_back_to_room_audio(
             await avatar.aclose()
             await session.aclose()
             await server.stop()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "text_output,has_remaining_frames",
+    [(True, False), (True, True), (False, False)],
+)
+async def test_reconnect_unblocks_reply_waiting_for_unsubscribed_fallback_track(
+    text_output: bool,
+    has_remaining_frames: bool,
+) -> None:
+    """When WS reconnects while a reply is waiting on an unsubscribed fallback track, speech is not blocked."""
+    _FakeRoomAudioSource.instances.clear()
+    reconnect_gate = asyncio.Event()
+    reconnected_ev = asyncio.Event()
+    never_subscribed = asyncio.Event()
+    publish_started = asyncio.Event()
+
+    def _on_ready(_ws: Any) -> None:
+        if len(server._ws_connections) >= 2:
+            reconnected_ev.set()
+
+    server = _MockIcosiaServer(
+        reconnect_gate=reconnect_gate,
+        on_session_ready_sent=_on_ready,
+    )
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    room, published_names, _ = _make_publishable_room()
+
+    unsub_pub = SimpleNamespace(
+        sid="TR_room_audio_unsub",
+        kind=rtc.TrackKind.KIND_AUDIO,
+        source=rtc.TrackSource.SOURCE_MICROPHONE,
+        wait_for_subscription=never_subscribed.wait,
+    )
+
+    async def _publish_unsubscribed(track: Any, _opts: Any = None) -> Any:
+        published_names.append(getattr(track, "name", "roomio_audio"))
+        publish_started.set()
+        return unsub_pub
+
+    room.local_participant.publish_track = AsyncMock(side_effect=_publish_unsubscribed)  # type: ignore[attr-defined]
+
+    session = AgentSession[Any]()
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+
+    async def _one_frame() -> Any:
+        yield _pcm_frame(ms=20)
+
+    async def _reply2_audio() -> Any:
+        yield _pcm_frame(ms=20)
+        if has_remaining_frames:
+            yield _pcm_frame(ms=20)
+
+    with (
+        patch("livekit.rtc.AudioSource", _FakeRoomAudioSource),
+        patch(
+            "livekit.rtc.LocalAudioTrack.create_audio_track", side_effect=_fake_create_audio_track
+        ),
+    ):
+        try:
+            await avatar.start(
+                session,
+                cast(rtc.Room, room),
+                livekit_url="wss://example.livekit.cloud",
+                livekit_api_key=lk_key,
+                livekit_api_secret=lk_secret,
+            )
+            assert avatar._controller is not None
+            avatar._controller._reconnect_base_delay_s = 0.005
+
+            await session.start(
+                Agent(instructions="test"),
+                room=cast(rtc.Room, room),
+                room_options=RoomOptions(audio_input=False, text_output=text_output),
+            )
+
+            # Reply 1 on healthy avatar
+            await session.say("reply 1", audio=_one_frame())
+            assert len(server.ws_audio_by_clip) == 1
+
+            # Drop WS while idle -> switches tail to lazy fallback room audio (no subscriber!)
+            await server._ws_connections[0].close(code=1011, message=b"idle drop")
+            await _wait_until(
+                lambda: isinstance(_audio_tail(session.output.audio), _ParticipantAudioOutput)
+            )
+            fallback_tail = _audio_tail(session.output.audio)
+            assert isinstance(fallback_tail, _ParticipantAudioOutput)
+            await asyncio.wait_for(publish_started.wait(), timeout=5.0)
+
+            # Start Reply 2 while fallback track has NO subscriber -> capture waits on _subscribed_fut
+            finished_events: list[Any] = []
+            assert session.output.audio is not None
+            session.output.audio.on("playback_finished", finished_events.append)
+            reply2 = session.say("reply 2", audio=_reply2_audio())
+            await _yield_loop(turns=10)
+            assert not reply2.done()
+
+            # Avatar reconnects -> must wake Reply 2 and NOT block Reply 3
+            reconnect_gate.set()
+            await asyncio.wait_for(reconnected_ev.wait(), timeout=5.0)
+            await asyncio.wait_for(reply2.wait_for_playout(), timeout=5.0)
+            assert _audio_tail(session.output.audio) is avatar.audio_output
+            assert fallback_tail._pending_playback_count == 0
+
+            clips_before_reply3 = len(server.ws_audio_by_clip)
+            if text_output and has_remaining_frames:
+                # Through _AudioSinkProxy, remaining frame went to the reconnected avatar
+                assert clips_before_reply3 == 2
+                assert len(finished_events) == 1
+                assert finished_events[0].interrupted is False
+            else:
+                # No remaining frames after swap -> finished as interrupted without hanging
+                assert clips_before_reply3 == 1
+                assert len(finished_events) == 1
+                assert finished_events[0].interrupted is True
+
+            # Reply 3 must play cleanly on the reconnected avatar
+            reply3 = session.say("reply 3", audio=_one_frame())
+            await asyncio.wait_for(reply3.wait_for_playout(), timeout=5.0)
+            assert reply3.interrupted is False
+            assert len(server.ws_audio_by_clip) == clips_before_reply3 + 1
+        finally:
+            reconnect_gate.set()
+            never_subscribed.set()
+            await avatar.aclose()
+            await session.aclose()
+            await server.stop()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stop_mode", ["interrupt", "avatar_aclose", "session_aclose"])
+async def test_unsubscribed_fallback_reply_unblocks_on_interrupt_or_close(
+    stop_mode: str,
+) -> None:
+    """A reply waiting on an unsubscribed fallback track unblocks immediately on interrupt or close."""
+    _FakeRoomAudioSource.instances.clear()
+    reconnect_gate = asyncio.Event()
+    never_subscribed = asyncio.Event()
+    publish_started = asyncio.Event()
+    server = _MockIcosiaServer(reconnect_gate=reconnect_gate)
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    room, _, _ = _make_publishable_room()
+
+    unsub_pub = SimpleNamespace(
+        sid="TR_room_audio_unsub_2",
+        kind=rtc.TrackKind.KIND_AUDIO,
+        source=rtc.TrackSource.SOURCE_MICROPHONE,
+        wait_for_subscription=never_subscribed.wait,
+    )
+
+    async def _publish_unsubscribed(_track: Any, _opts: Any = None) -> Any:
+        publish_started.set()
+        return unsub_pub
+
+    room.local_participant.publish_track = AsyncMock(side_effect=_publish_unsubscribed)  # type: ignore[attr-defined]
+
+    session = AgentSession[Any]()
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+
+    async def _one_frame() -> Any:
+        yield _pcm_frame(ms=20)
+
+    with (
+        patch("livekit.rtc.AudioSource", _FakeRoomAudioSource),
+        patch(
+            "livekit.rtc.LocalAudioTrack.create_audio_track", side_effect=_fake_create_audio_track
+        ),
+    ):
+        try:
+            await avatar.start(
+                session,
+                cast(rtc.Room, room),
+                livekit_url="wss://example.livekit.cloud",
+                livekit_api_key=lk_key,
+                livekit_api_secret=lk_secret,
+            )
+            assert avatar._controller is not None
+            avatar._controller._reconnect_base_delay_s = 0.005
+
+            await session.start(
+                Agent(instructions="test"),
+                room=cast(rtc.Room, room),
+                room_options=RoomOptions(audio_input=False),
+            )
+
+            await server._ws_connections[0].close(code=1011, message=b"idle drop")
+            await _wait_until(
+                lambda: isinstance(_audio_tail(session.output.audio), _ParticipantAudioOutput)
+            )
+            await asyncio.wait_for(publish_started.wait(), timeout=5.0)
+
+            reply = session.say("blocked reply", audio=_one_frame())
+            await _yield_loop(turns=10)
+            assert not reply.done()
+
+            if stop_mode == "interrupt":
+                reply.interrupt()
+                await asyncio.wait_for(reply.wait_for_playout(), timeout=5.0)
+                assert reply.interrupted is True
+            elif stop_mode == "avatar_aclose":
+                await asyncio.wait_for(avatar.aclose(), timeout=5.0)
+                reply.interrupt()
+                await asyncio.wait_for(reply.wait_for_playout(), timeout=5.0)
+                assert reply.interrupted is True
+            else:
+                await asyncio.wait_for(session.aclose(), timeout=5.0)
+                await asyncio.wait_for(reply.wait_for_playout(), timeout=5.0)
+                assert reply.interrupted is True
+        finally:
+            reconnect_gate.set()
+            never_subscribed.set()
+            await avatar.aclose()
+            await session.aclose()
+            await server.stop()
+
+
+@pytest.mark.unit
+async def test_startup_timeout_does_not_evict_preexisting_avatar_while_cleaning_base_state() -> (
+    None
+):
+    """Failed startup when a pre-existing avatar holds the identity must not evict it, while still cleaning base listeners/tasks."""
+    _FakeRoomAudioSource.instances.clear()
+    server = _MockIcosiaServer(auto_join_avatar=False)
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    room, _, _ = _make_publishable_room()
+
+    # Pre-existing avatar already holds the configured identity in the room
+    existing_avatar = _make_avatar_participant(sid="PA_existing_owner", with_video_track=True)
+    room.remote_participants[existing_avatar.identity] = existing_avatar
+
+    remove_participant = AsyncMock()
+    fake_job_ctx = SimpleNamespace(
+        token_claims=lambda: SimpleNamespace(identity="voice-agent-1"),
+        create_participant_token=AsyncMock(
+            return_value=(
+                lk_api.AccessToken(lk_key, lk_secret)
+                .with_kind("agent")
+                .with_identity("icosia-avatar-agent")
+                .with_grants(lk_api.VideoGrants(room_join=True, room=room.name))
+                .to_jwt()
+            )
+        ),
+        add_shutdown_callback=lambda _cb: None,
+        api=SimpleNamespace(room=SimpleNamespace(remove_participant=remove_participant)),
+    )
+
+    session = AgentSession[Any]()
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+        join_timeout_s=0.05,
+    )
+
+    with (
+        patch("livekit.rtc.AudioSource", _FakeRoomAudioSource),
+        patch(
+            "livekit.rtc.LocalAudioTrack.create_audio_track", side_effect=_fake_create_audio_track
+        ),
+        patch("livekit.plugins.icosia.avatar.get_job_context", return_value=fake_job_ctx),
+        patch("livekit.agents.voice.avatar._types.get_job_context", return_value=fake_job_ctx),
+    ):
+        try:
+            await session.start(
+                Agent(instructions="test"),
+                room=cast(rtc.Room, room),
+                room_options=RoomOptions(audio_input=False),
+            )
+            with pytest.raises(IcosiaError, match="did not join"):
+                await asyncio.wait_for(
+                    avatar.start(
+                        session,
+                        cast(rtc.Room, room),
+                        livekit_url="wss://example.livekit.cloud",
+                        livekit_api_key=lk_key,
+                        livekit_api_secret=lk_secret,
+                    ),
+                    timeout=5.0,
+                )
+
+            # Pre-existing avatar participant must NOT have been evicted!
+            remove_participant.assert_not_awaited()
+            # Base listener & task cleanup MUST still have run
+            assert avatar._agent_session is None
+            assert avatar._room is None
+            assert avatar._wait_avatar_join_task is None
+            assert avatar._on_connection_state_changed not in room.handlers.get(
+                "connection_state_changed", []
+            )
+            # Remote ICOSIA session was still cleaned up
+            assert server.active_sessions == {}
+            assert any(m == "DELETE" and p == "/v1/sessions/sess_1" for m, p, _ in server.requests)
+        finally:
+            await avatar.aclose()
+            await session.aclose()
+            await server.stop()
+
+
+@pytest.mark.unit
+async def test_aclose_evicts_owned_avatar_but_not_replacement_avatar() -> None:
+    """aclose() evicts a participant confirmed to belong to this session, but not a newer replacement."""
+    _FakeRoomAudioSource.instances.clear()
+    server = _MockIcosiaServer(auto_join_avatar=True)
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    room, _, _ = _make_publishable_room()
+
+    remove_participant = AsyncMock()
+    fake_job_ctx = SimpleNamespace(
+        token_claims=lambda: SimpleNamespace(identity="voice-agent-1"),
+        create_participant_token=AsyncMock(
+            return_value=(
+                lk_api.AccessToken(lk_key, lk_secret)
+                .with_kind("agent")
+                .with_identity("icosia-avatar-agent")
+                .with_grants(lk_api.VideoGrants(room_join=True, room=room.name))
+                .to_jwt()
+            )
+        ),
+        add_shutdown_callback=lambda _cb: None,
+        api=SimpleNamespace(room=SimpleNamespace(remove_participant=remove_participant)),
+    )
+
+    session = AgentSession[Any]()
+    avatar1 = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+    avatar2 = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+
+    with (
+        patch("livekit.rtc.AudioSource", _FakeRoomAudioSource),
+        patch(
+            "livekit.rtc.LocalAudioTrack.create_audio_track", side_effect=_fake_create_audio_track
+        ),
+        patch("livekit.plugins.icosia.avatar.get_job_context", return_value=fake_job_ctx),
+        patch("livekit.agents.voice.avatar._types.get_job_context", return_value=fake_job_ctx),
+    ):
+        try:
+            await session.start(
+                Agent(instructions="test"),
+                room=cast(rtc.Room, room),
+                room_options=RoomOptions(audio_input=False),
+            )
+            # Case 1: avatar1 joins and still owns the identity -> aclose() DOES evict it
+            await avatar1.start(
+                session,
+                cast(rtc.Room, room),
+                livekit_url="wss://example.livekit.cloud",
+                livekit_api_key=lk_key,
+                livekit_api_secret=lk_secret,
+            )
+            await avatar1.aclose()
+            assert remove_participant.await_count == 1
+
+            # Case 2: avatar2 joins, then a newer participant takes the identity -> aclose() does NOT evict newer
+            room.remote_participants.pop("icosia-avatar-agent", None)
+            await avatar2.start(
+                session,
+                cast(rtc.Room, room),
+                livekit_url="wss://example.livekit.cloud",
+                livekit_api_key=lk_key,
+                livekit_api_secret=lk_secret,
+            )
+            replacement = _make_avatar_participant(
+                sid="PA_replacement_newer", with_video_track=True
+            )
+            room.remote_participants[replacement.identity] = replacement
+
+            await avatar2.aclose()
+            assert remove_participant.await_count == 1
+        finally:
+            await avatar1.aclose()
+            await avatar2.aclose()
+            await session.aclose()
+            await server.stop()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("disconnect_phase", ["idle", "mid_speech"])
+@pytest.mark.parametrize("output_sample_rate", [24000, 48000])
+async def test_stereo_room_fallback_preserves_mono_reply_duration(
+    disconnect_phase: str,
+    output_sample_rate: int,
+) -> None:
+    """Mono speech forwarded through a stereo room fallback keeps its full duration instead of playing 2x fast."""
+    _FakeRoomAudioSource.instances.clear()
+    first_chunk_ev = asyncio.Event()
+    reconnect_gate = asyncio.Event()
+    release_frame2 = asyncio.Event()
+    server = _MockIcosiaServer(
+        on_audio_chunk_received=first_chunk_ev.set,
+        reconnect_gate=reconnect_gate,
+    )
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    room, _, _ = _make_publishable_room()
+
+    session = AgentSession[Any]()
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+
+    async def _mono_400ms() -> Any:
+        for _ in range(20):
+            yield _pcm_frame(sample_rate=24_000, num_channels=1, ms=20)
+
+    async def _mid_speech_mono() -> Any:
+        yield _pcm_frame(sample_rate=24_000, num_channels=1, ms=40)
+        await release_frame2.wait()
+        for _ in range(20):
+            yield _pcm_frame(sample_rate=24_000, num_channels=1, ms=20)
+
+    with (
+        patch("livekit.rtc.AudioSource", _FakeRoomAudioSource),
+        patch(
+            "livekit.rtc.LocalAudioTrack.create_audio_track", side_effect=_fake_create_audio_track
+        ),
+    ):
+        try:
+            await avatar.start(
+                session,
+                cast(rtc.Room, room),
+                livekit_url="wss://example.livekit.cloud",
+                livekit_api_key=lk_key,
+                livekit_api_secret=lk_secret,
+            )
+            assert avatar._controller is not None
+            avatar._controller._reconnect_base_delay_s = 0.005
+            assert avatar.audio_output is not None
+            clock = _FakeClock(1000.0)
+            clock.install(avatar.audio_output)
+
+            await session.start(
+                Agent(instructions="test"),
+                room=cast(rtc.Room, room),
+                room_options=RoomOptions(
+                    audio_input=False,
+                    audio_output=AudioOutputOptions(
+                        sample_rate=output_sample_rate,
+                        num_channels=2,
+                    ),
+                ),
+            )
+
+            if disconnect_phase == "idle":
+                await server._ws_connections[0].close(code=1011, message=b"idle drop")
+                await _wait_until(
+                    lambda: isinstance(_audio_tail(session.output.audio), _ParticipantAudioOutput)
+                )
+                reply = session.say("stereo fallback reply", audio=_mono_400ms())
+                await asyncio.wait_for(reply.wait_for_playout(), timeout=5.0)
+                assert reply.interrupted is False
+            else:
+                reply = session.say("mid speech stereo fallback", audio=_mid_speech_mono())
+                await asyncio.wait_for(first_chunk_ev.wait(), timeout=5.0)
+                await server._ws_connections[0].close(code=1011, message=b"mid-speech drop")
+                await _wait_until(
+                    lambda: avatar._controller is not None and not avatar._controller.is_ready
+                )
+                release_frame2.set()
+                await clock.wait_for_waiter()
+                clock.advance(10.0)
+                await asyncio.wait_for(reply.wait_for_playout(), timeout=5.0)
+                assert reply.interrupted is False
+
+            assert len(_FakeRoomAudioSource.instances) == 1
+            source = _FakeRoomAudioSource.instances[0]
+            assert len(source.captured_frames) > 0
+            assert all(f.num_channels == 2 for f in source.captured_frames)
+            assert all(f.sample_rate == output_sample_rate for f in source.captured_frames)
+            rendered_duration = sum(f.duration for f in source.captured_frames)
+            assert rendered_duration == pytest.approx(0.40, abs=0.04)
+        finally:
+            release_frame2.set()
+            reconnect_gate.set()
+            await avatar.aclose()
+            await session.aclose()
+            await server.stop()

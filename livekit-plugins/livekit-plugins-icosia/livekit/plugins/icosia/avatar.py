@@ -1181,6 +1181,7 @@ class AvatarSession(BaseAvatarSession[Literal["error"]]):
         self._startup_participant_failure: IcosiaError | None = None
         self._startup_disconnected_participant: Any = None
         self._preexisting_avatar_participant: Any = None
+        self._owned_avatar_participant: Any = None
         self._startup_abort_event = asyncio.Event()
         self._waiting_for_avatar_join = False
         self._needs_deferred_join_check = False
@@ -1589,6 +1590,7 @@ class AvatarSession(BaseAvatarSession[Literal["error"]]):
 
         # Step 2: align with BaseAvatarSession._wait_avatar_join — wait for KIND_VIDEO track
         if _participant_has_video_track(fresh):
+            self._owned_avatar_participant = fresh
             return
 
         if stale is None:
@@ -1600,6 +1602,7 @@ class AvatarSession(BaseAvatarSession[Literal["error"]]):
                 )
             except RuntimeError as exc:
                 raise IcosiaError(str(exc)) from None
+            self._owned_avatar_participant = self._find_fresh_avatar_participant(room) or fresh
             return
 
         loop = asyncio.get_running_loop()
@@ -1614,7 +1617,7 @@ class AvatarSession(BaseAvatarSession[Literal["error"]]):
                 return
             if getattr(publication, "kind", None) == rtc.TrackKind.KIND_VIDEO:
                 if not track_fut.done():
-                    track_fut.set_result(publication)
+                    track_fut.set_result(participant)
 
         def _on_participant_left(participant: rtc.RemoteParticipant) -> None:
             if getattr(participant, "identity", None) != identity:
@@ -1640,8 +1643,10 @@ class AvatarSession(BaseAvatarSession[Literal["error"]]):
         try:
             current = self._find_fresh_avatar_participant(room)
             if current is not None and _participant_has_video_track(current):
+                self._owned_avatar_participant = current
                 return
-            await track_fut
+            owner = await track_fut
+            self._owned_avatar_participant = self._find_fresh_avatar_participant(room) or owner
         finally:
             with contextlib.suppress(Exception):
                 room.off("track_published", _on_track_published)
@@ -2283,6 +2288,19 @@ class AvatarSession(BaseAvatarSession[Literal["error"]]):
             wait_for="accepted",
         )
 
+    def _should_evict_avatar_participant(self) -> bool:
+        if self._owned_avatar_participant is None:
+            return False
+        room = self._room
+        if room is None or not room.isconnected():
+            return False
+        remote_participants = getattr(room, "remote_participants", None)
+        if isinstance(remote_participants, dict):
+            current = remote_participants.get(self._avatar_participant_identity)
+            if current is None or not _same_participant(current, self._owned_avatar_participant):
+                return False
+        return True
+
     async def aclose(self) -> None:
         """Close the control WebSocket, restore previous audio output, and end the session."""
         self._close_requested = True
@@ -2368,4 +2386,10 @@ class AvatarSession(BaseAvatarSession[Literal["error"]]):
             await self._client.aclose()
             if self._base_started:
                 self._base_started = False
+                if not self._should_evict_avatar_participant() and self._room is not None:
+                    with contextlib.suppress(Exception):
+                        self._room.off(
+                            "connection_state_changed", self._on_connection_state_changed
+                        )
+                    self._room = None
                 await super().aclose()
