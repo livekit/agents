@@ -30,6 +30,14 @@ use serde_json::json;
 const FILLER_STOPPED: &str =
     "filler stopped on an error, no further filler will play for this tool call";
 
+/// What a reply asked from inside the driver tells the person.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tells {
+    Results,
+    /// It only presents: a question, a read-back or progress.
+    NoResult,
+}
+
 impl VoiceDriver {
     /// The model made a call. One `tool_choice="none"` forbade is recorded as made and never runs.
     /// Any other waits for its step's authorization, then joins its reply's run and starts with
@@ -647,7 +655,13 @@ impl VoiceDriver {
                         lk_agents_abi::llm::tool_executor::ASK_IN_OWN_WORDS,
                         ask.question
                     );
-                    self.reply_with_instructions(now, instructions, None, voice_run)
+                    self.reply_with_instructions(
+                        now,
+                        instructions,
+                        None,
+                        voice_run,
+                        Tells::NoResult,
+                    )
                 };
                 if let Some(asking) = asking {
                     self.presenting_local_input(asking, call_id);
@@ -692,6 +706,7 @@ impl VoiceDriver {
         text: String,
         chat_ctx: Option<lk_agents_abi::ChatContext>,
         voice_run: VoiceRunParticipation,
+        tells: Tells,
     ) -> Option<SpeechId> {
         if self.activity.realtime().is_some() {
             let tool_choice = Some(lk_agents_abi::ToolChoice::Forbidden);
@@ -708,6 +723,7 @@ impl VoiceDriver {
                 turn_instructions: Some(text),
                 tool_choice: Some(lk_agents_abi::ToolChoice::Forbidden),
                 chat_ctx,
+                presents: tells == Tells::NoResult,
                 ..SpeechSpec::new(
                     SpeechKind::GenerateReply,
                     ReplySource::Llm,
@@ -822,7 +838,9 @@ impl VoiceDriver {
         // The summary must not start another round of tool calls.
         let instructions = text.clone();
         let outside = VoiceRunParticipation::Outside;
-        let Some(speech) = self.reply_with_instructions(now, text, chat_ctx, outside) else {
+        let Some(speech) =
+            self.reply_with_instructions(now, text, chat_ctx, outside, Tells::Results)
+        else {
             return;
         };
         self.tool_reply_scheduled(speech, update_ids, at_tail, instructions);

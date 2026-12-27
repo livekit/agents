@@ -59,6 +59,8 @@ pub(crate) struct SpeechSpec {
     pub(crate) end_of_turn: Option<EndOfTurnInfo>,
     /// The id a host's `say()` / `generate_reply()` answered with: the speech is created under it.
     pub(crate) host_speech: Option<SpeechId>,
+    /// A reply that only presents (a question, progress) tells no result.
+    pub(crate) presents: bool,
 }
 
 impl SpeechSpec {
@@ -81,6 +83,7 @@ impl SpeechSpec {
             host_asked: false,
             end_of_turn: None,
             host_speech: None,
+            presents: false,
         }
     }
 }
@@ -442,6 +445,7 @@ impl VoiceDriver {
             on_enter: spec.on_enter,
             running_tool_calls: self.activity.tools.running_tool_calls(),
             expressive,
+            presents: spec.presents,
         };
 
         // A reply created while a speech is being cut waits for that speech's item. One created

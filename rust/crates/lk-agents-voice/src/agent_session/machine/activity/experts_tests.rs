@@ -605,3 +605,21 @@ fn a_realtime_session_lists_no_result() {
     driver.on_tool_update(Ts::ZERO, "local".into(), 1, "reused".into(), update);
     assert!(driver.activity.tools.unheard.is_empty(), "{:?}", driver.activity.tools.unheard);
 }
+
+/// A backend's question asked after a cut-off reply gets no note, and when it plays to its end
+/// the results stay for the next request.
+#[test]
+fn a_question_neither_hears_of_nor_tells_unheard_results() {
+    let mut driver = cut_deferred_reply(Cut::Person);
+    delegate(&mut driver, "b");
+    record_running(&mut driver, "b");
+    let asks = ToolOutcome::InputRequired { question: "Which day?".into(), verbatim: false };
+    finish(&mut driver, "b", asks);
+    let requests = replies(&mut driver);
+    let [request] = requests.as_slice() else { panic!("one question: {requests:?}") };
+    assert!(!request.contains("may not have told"), "{request}");
+    let speech = driver.activity.speech_scheduler.current_speech().expect("the question plays");
+    driver.on_generation(Ts::ZERO, spoken(speech, "Which day?", false, false));
+    end_reply(&mut driver, speech);
+    assert!(next_request_ends_with(&mut driver).contains("\"Table at seven.\""));
+}

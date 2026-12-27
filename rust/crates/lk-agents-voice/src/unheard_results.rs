@@ -85,6 +85,9 @@ impl UnheardResults {
         if let Some(message) = spec.new_message.as_ref().filter(|m| m.role == Role::User) {
             self.user_message(message);
         }
+        if spec.presents {
+            return request;
+        }
         let note = self.note();
         let items = &request.chat_ctx.items;
         let held =

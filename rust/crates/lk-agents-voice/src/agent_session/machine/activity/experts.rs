@@ -3,6 +3,7 @@ use crate::agent_session::machine::activity::scheduling::{
     PreemptiveDiscard, SpeechId, SpeechKind, VoiceRunParticipation,
 };
 use crate::agent_session::machine::activity::speech::SpeechSpec;
+use crate::agent_session::machine::activity::tools::Tells;
 use crate::agent_session::{ToolUpdate, VoiceDriver};
 use crate::events::{SessionEvent, ToolEndStatus, ToolLifecycle};
 use crate::experts::{ExpertTool, Floor, PendingRequest, Presentation};
@@ -212,9 +213,13 @@ impl VoiceDriver {
                             format!("{PRESENT_PROGRESS_TOGETHER}{}", json!(updates))
                         }
                     };
-                    if let Some(speech) =
-                        self.reply_with_instructions(now, instructions, None, outside)
-                    {
+                    if let Some(speech) = self.reply_with_instructions(
+                        now,
+                        instructions,
+                        None,
+                        outside,
+                        Tells::NoResult,
+                    ) {
                         self.session.experts.announcing(speech, updates);
                     }
                 }
@@ -227,7 +232,13 @@ impl VoiceDriver {
                         [q] if q.verbatim => self.say_tool_text(now, q.question.clone(), outside),
                         [q] => {
                             let instructions = format!("{ASK_IN_OWN_WORDS}{}", q.question);
-                            self.reply_with_instructions(now, instructions, None, outside)
+                            self.reply_with_instructions(
+                                now,
+                                instructions,
+                                None,
+                                outside,
+                                Tells::NoResult,
+                            )
                         }
                         _ => {
                             let asked: Vec<_> = questions
@@ -251,7 +262,13 @@ impl VoiceDriver {
                                 "{ASK_TOGETHER}{IDS_ARE_NOT_SPOKEN}{JSON_IS_DATA}{}",
                                 json!(asked)
                             );
-                            self.reply_with_instructions(now, instructions, None, outside)
+                            self.reply_with_instructions(
+                                now,
+                                instructions,
+                                None,
+                                outside,
+                                Tells::NoResult,
+                            )
                         }
                     };
                     let requests: Vec<_> = questions

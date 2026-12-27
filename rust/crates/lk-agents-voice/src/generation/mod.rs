@@ -661,6 +661,8 @@ pub struct PlanSpec {
     pub running_tool_calls: Vec<crate::generation::RunningToolCall>,
     /// This turn's expressive layers, its guide rendered per request; `None` is off.
     pub expressive: Option<Box<ExpressiveLayers>>,
+    /// A reply that only presents (a question, progress) tells no result.
+    pub presents: bool,
 }
 
 /// A reply's first request, planned against the reconciled record and current instructions.
@@ -804,6 +806,7 @@ mod expressive_tests {
             on_enter: false,
             running_tool_calls: vec![],
             expressive: dialect.map(|_| Box::new(layers.clone())),
+            presents: false,
         }
         .plan(record, "be nice", now);
         render_expressive(
