@@ -380,7 +380,7 @@ fn cancelled() -> RemoteEvent {
 fn forwarded() -> RemoteEvent {
     RemoteEvent::Outcome {
         outcome: ToolOutcome::Value {
-            text: "This request is already tracked by the existing remote task; progress, questions and result arrive through its original call.".into(),
+            text: "Follow-up forwarded to the existing task.".into(),
             reply_required: true,
             verbatim: false,
             more: None,

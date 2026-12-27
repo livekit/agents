@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 # The framework's turn instructions the frontend answers.
 ASK = "Ask the person this, in your own words"
-ASK_TOGETHER = "Ask the person these questions together"
+ASK_QUESTIONS = "The work waits for the person's answer to these questions"
 PROGRESS = "Tell the person how their request is going"
 PROGRESS_TOGETHER = "Tell the person how their requests are going"
 RESULTS = "New results arrived from background tool calls"
@@ -41,7 +41,7 @@ UPDATED = re.compile(
 RUNNING = (
     "Remote task ",
     "The remote request (",
-    "This request is already tracked by the existing remote task",
+    "Follow-up forwarded to the existing task.",
 )
 # What a backend's tool returns to have its model hand a request to a nested backend.
 HAND_OVER = "Hand this request to the {} backend: "
@@ -73,10 +73,14 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
         if isinstance(last, ChatMessage) and last.role in ("system", "developer")
         else ""
     )
+    # Text sessions still ask through this instruction.
     if instruction.startswith(ASK):
         return [instruction.split(": ", 1)[1]]
-    if instruction.startswith(ASK_TOGETHER):
-        return [" ".join(asked["question"] for asked in _data(instruction))]
+    questions = ""
+    if ASK_QUESTIONS in instruction:
+        questions = " ".join(asked["question"] for asked in _data(instruction))
+        if _answered(chat_ctx):
+            return [questions]
     if instruction.startswith(PROGRESS):
         return [instruction.split(": ", 1)[1]]
     if instruction.startswith(PROGRESS_TOGETHER):
@@ -94,7 +98,7 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
         ]
         unsaid = [result for result in results if not any(result in text for text in said)]
         return [" ".join(unsaid)] if unsaid else []
-    if instruction and not instruction.startswith(NOTES):
+    if instruction and not questions and not instruction.startswith(NOTES):
         raise PolicyFailure(f"no reply to the instruction {instruction[:200]!r}")
     if last.type == "function_call_output" and _answered(chat_ctx):
         # new work under way is acknowledged, a continued task is not; finished calls are reported
@@ -127,8 +131,8 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
         return calls
     if utterance.asks_about is not None:
         return [_record(utterance.asks_about, chat_ctx)]
-    if utterance.reply is not None:
-        return [utterance.reply]
+    if utterance.reply is not None or questions:
+        return [" ".join(filter(None, [utterance.reply, questions]))]
     raise PolicyFailure(f"the test gave no intent for {utterance}")
 
 

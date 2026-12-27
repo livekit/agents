@@ -118,7 +118,7 @@ async def test_a_correction_before_dispatch_replaces_the_held_answer(peer: Peer)
     thinking = Hang()
 
     def frontend(history: ChatContext) -> str | FunctionToolCall | list[Any]:
-        if (last_input(history) or "").startswith("Ask the person this"):
+        if "The work waits for the person's answer" in (last_input(history) or ""):
             return QUESTION
         human = latest_human(history)
         forwarded = len(calls(history)) > 1
@@ -215,7 +215,7 @@ async def test_a_correction_after_dispatch_is_sent_to_the_same_task(
     peer.events = tickets
 
     def frontend(history: ChatContext) -> str | FunctionToolCall:
-        if (last_input(history) or "").startswith("Ask the person this"):
+        if "The work waits for the person's answer" in (last_input(history) or ""):
             return QUESTION
         if (last_input(history) or "").startswith("New results arrived from background"):
             assert tool_output(history, "changed from high to normal")

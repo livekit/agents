@@ -165,3 +165,27 @@ fn handoff_rechecks_a_tool_steer_without_repeating_the_turn_hook() {
         assert_eq!(user.raw_text_content().as_deref(), Some("Edited booking request."));
     }
 }
+
+#[test]
+fn words_before_a_tool_call_do_not_count_as_asking() {
+    use crate::experts::{ExpertTool, Floor, Presentation};
+    let mut driver = crate::agent_session::tests::driver();
+    let tools = [ExpertTool::remote("travel", "travel")];
+    let floor = Floor { tools: &tools, free: true, task: false };
+    let speech = driver
+        .start_speech(Ts::ZERO, SpeechSpec::new(SpeechKind::TurnReply, ReplySource::Llm, true));
+    let experts = &mut driver.session.experts;
+    experts.open("booking", tools[0].clone());
+    experts.recorded("booking");
+    experts.ask("booking", "date", "Which date?".into(), false, None);
+    let questions = experts.for_turn(floor, |_| true);
+    experts.presenting(speech, questions);
+    experts.person_turn();
+    driver.activity.speech_scheduler.speech_mut(speech).unwrap().authorize_generation();
+    let preamble = ChatMessage::text("preamble", Role::Assistant, "Let me check.", UNIX_EPOCH);
+    driver.step_spoken(Ts::ZERO, speech, 1, false, true, true, Some(Box::new(preamble)));
+    assert_eq!(driver.session.experts.next(floor), None);
+    driver.step_spoken(Ts::ZERO, speech, 2, true, false, false, None);
+    assert!(matches!(driver.session.experts.next(floor), Some(Presentation::Questions(_))));
+    assert_eq!(driver.session.experts.next(floor), None);
+}

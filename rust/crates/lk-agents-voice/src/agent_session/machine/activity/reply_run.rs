@@ -790,6 +790,11 @@ impl VoiceDriver {
             .cloned()
             .collect();
         let mut plan = reply.plan.clone();
+        // The questions still need asking after a tool call.
+        if let Some(questions) = self.session.experts.unanswered(speech) {
+            plan.turn_instructions =
+                Self::ask_instructions(&self.session.chat_ctx, questions, reply.realtime);
+        }
         let added: Vec<ToolSpec> =
             tools.into_iter().filter(|t| plan.tools.iter().all(|o| o.name != t.name)).collect();
         plan.tools.extend(added);
