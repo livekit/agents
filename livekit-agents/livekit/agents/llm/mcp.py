@@ -138,6 +138,18 @@ class MCPServer(ABC):
         self._cache_dirty = True
 
     async def initialize(self) -> None:
+        # The last waiter cancelled a pending handshake. Let its transport
+        # unwind before joining or starting a connection, since _run_client
+        # clears shared state on exit. A retry may itself be cancelled.
+        while (
+            self._client_task
+            and not self._client_task.done()
+            and self._ready_fut
+            and not self._ready_fut.done()
+            and self._ready_waiters == 0
+        ):
+            await asyncio.wait({self._client_task})
+
         if self._client_task and self._ready_fut and not self._client_task.done():
             logger.warning("MCPServer is already initializing")
         else:

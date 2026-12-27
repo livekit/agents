@@ -308,6 +308,66 @@ async def test_a_caller_giving_up_leaves_the_connect_to_the_one_still_waiting(
 
 
 @pytest.mark.asyncio
+async def test_initialize_retries_while_an_abandoned_connection_is_closing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """New callers must not inherit a previous caller's cancellation."""
+    import asyncio
+    import contextlib
+    from collections.abc import AsyncIterator
+
+    from livekit.agents.llm import mcp as mcp_module
+
+    connecting, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    attempts = 0
+
+    class _Session:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _Session:
+            return self
+
+        async def __aexit__(self, *exc: Any) -> None:
+            if attempts == 1:
+                closing.set()
+                await release.wait()
+
+        async def initialize(self) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                connecting.set()
+                await asyncio.Event().wait()
+
+    class _Server(MCPServer):
+        @contextlib.asynccontextmanager
+        async def client_streams(self) -> AsyncIterator[Any]:
+            yield (None, None)
+
+    monkeypatch.setattr(mcp_module, "ClientSession", _Session)
+    server = _Server(client_session_timeout_seconds=5)
+    first = asyncio.create_task(server.initialize())
+    await asyncio.wait_for(connecting.wait(), timeout=5)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    await asyncio.wait_for(closing.wait(), timeout=5)
+
+    retries = [asyncio.create_task(server.initialize()) for _ in range(2)]
+    await asyncio.sleep(0)  # both retries arrive before the first session has exited
+    attempts_before_release = attempts
+    release.set()
+    try:
+        await asyncio.wait_for(asyncio.gather(*retries), timeout=5)
+        assert attempts_before_release == 1
+        assert attempts == 2
+        assert server.initialized
+    finally:
+        await server.aclose()
+
+
+@pytest.mark.asyncio
 async def test_a_cancelled_call_propagates() -> None:
     """Cancelling a tool call raises CancelledError.
 
