@@ -434,7 +434,6 @@ class DataStreamAudioReceiver(AudioReceiver):
         self._data_ch = utils.aio.Chan[rtc.AudioFrame | AudioSegmentEnd]()
 
         self._current_reader: rtc.ByteStreamReader | None = None
-        self._current_reader_cleared: bool = False
         # Set when the current reader's trailer no longer matters: a new stream header
         # arrived with a reader still open (the sender never overlaps streams, so the
         # trailer was lost — the "avatar stops receiving audio" wedge), or clear_buffer
@@ -469,25 +468,30 @@ class DataStreamAudioReceiver(AudioReceiver):
                 )
                 return "reject"
 
-            if self._current_reader:
-                self._current_reader_cleared = True
-                # post-clear data is discarded, so don't wait for a trailer that may be lost
-                self._current_reader_superseded.set()
+            if self._data_ch.closed:
+                return "reject"
 
-            # clear the audio internal buffer
+            # A header can arrive before the receive loop runs. Discard those readers
+            # too, but keep one segment boundary per header, even on repeated clears.
+            pending = self._close_readers()
             while not self._data_ch.empty():
-                self._data_ch.recv_nowait()
+                if isinstance(self._data_ch.recv_nowait(), AudioSegmentEnd):
+                    pending += 1
 
             self.emit("clear_buffer")
+            for _ in range(pending):
+                self._data_ch.send_nowait(AudioSegmentEnd(interrupted=True))
             return "ok"
 
         def _handle_stream_received(
             reader: rtc.ByteStreamReader, remote_participant_id: str
         ) -> None:
             if (
-                not self._remote_participant
+                self._data_ch.closed
+                or not self._remote_participant
                 or remote_participant_id != self._remote_participant.identity
             ):
+                reader.close()
                 return
 
             self._stream_readers.append(reader)
@@ -514,6 +518,19 @@ class DataStreamAudioReceiver(AudioReceiver):
     def notify_playback_started(self) -> None:
         self._rpc_send_ch.send_nowait(_PlaybackStartedEvent())
 
+    def _close_readers(self) -> int:
+        """Release RTC subscriptions for all unread streams and return their count."""
+        count = len(self._stream_readers)
+        for reader in self._stream_readers:
+            reader.close()
+        self._stream_readers.clear()
+        if self._current_reader is not None:
+            self._current_reader.close()
+            self._current_reader = None
+            self._current_reader_superseded.set()
+            count += 1
+        return count
+
     async def _main_task(self) -> None:
         tasks = [
             asyncio.create_task(self._recv_task()),
@@ -527,6 +544,7 @@ class DataStreamAudioReceiver(AudioReceiver):
             self._rpc_send_ch.close()
             self._data_ch.close()
             await utils.aio.cancel_and_wait(*tasks)
+            self._close_readers()
 
     @utils.log_exceptions(logger=logger)
     async def _send_task(self) -> None:
@@ -580,7 +598,11 @@ class DataStreamAudioReceiver(AudioReceiver):
 
             while self._stream_readers:
                 self._current_reader = self._stream_readers.pop(0)
-                self._current_reader_superseded.clear()
+                # A later header may already be queued when we select this reader.
+                if self._stream_readers:
+                    self._current_reader_superseded.set()
+                else:
+                    self._current_reader_superseded.clear()
 
                 if (
                     not (attrs := self._current_reader.info.attributes)
@@ -599,24 +621,18 @@ class DataStreamAudioReceiver(AudioReceiver):
 
                 try:
                     async for data in self._iter_reader(self._current_reader):
-                        if self._current_reader_cleared:
-                            # ignore the rest data of the current reader if clear_buffer was called
-                            while not self._data_ch.empty():
-                                self._data_ch.recv_nowait()
-                            bstream.clear()
-                            break
-
                         for frame in bstream.push(data):
                             self._data_ch.send_nowait(frame)
 
-                    if not self._current_reader_cleared:
-                        for frame in bstream.flush():
-                            self._data_ch.send_nowait(frame)
+                    if self._current_reader is None:
+                        # clear_buffer already sent the interrupted boundary.
+                        continue
 
-                    interrupted = self._current_reader_cleared
+                    self._current_reader.close()
                     self._current_reader = None
-                    self._current_reader_cleared = False
-                    self._data_ch.send_nowait(AudioSegmentEnd(interrupted=interrupted))
+                    for frame in bstream.flush():
+                        self._data_ch.send_nowait(frame)
+                    self._data_ch.send_nowait(AudioSegmentEnd())
 
                 except utils.aio.ChanClosed:
                     if self._closing:
@@ -629,8 +645,8 @@ class DataStreamAudioReceiver(AudioReceiver):
         """Yield the reader's chunks, but end the segment if its trailer is lost.
 
         A queued chunk or trailer always wins the race, so a healthy segment is
-        unchanged. The segment ends early only when the reader is superseded by a newer
-        stream or a clear_buffer, or stays idle for ``STREAM_IDLE_TIMEOUT``
+        unchanged. The segment ends early when the reader fails, is superseded by a
+        newer stream or a clear_buffer, or stays idle for ``STREAM_IDLE_TIMEOUT``
         (the last-segment case).
         """
         superseded = asyncio.ensure_future(self._current_reader_superseded.wait())
@@ -649,13 +665,24 @@ class DataStreamAudioReceiver(AudioReceiver):
 
                 if next_chunk in done:
                     try:
-                        yield next_chunk.result()
+                        chunk = next_chunk.result()
                     except StopAsyncIteration:
                         return
+                    except rtc.StreamError as exc:
+                        logger.warning(
+                            "avatar audio stream failed, ending this segment early",
+                            extra={"stream_id": reader.info.stream_id},
+                            exc_info=exc,
+                        )
+                        return
+                    if self._current_reader is None:
+                        # The chunk was already in flight when clear_buffer closed the reader.
+                        return
+                    yield chunk
                     continue
 
                 next_chunk.cancel()
-                if self._current_reader_cleared:
+                if self._current_reader is None:
                     # expected after clear_buffer: the rest of the stream is discarded anyway
                     logger.debug(
                         "audio stream ended early after clear_buffer",
@@ -698,3 +725,5 @@ class DataStreamAudioReceiver(AudioReceiver):
         self._stream_reader_changed.set()
         if self._main_atask:
             await utils.aio.cancel_and_wait(self._main_atask)
+        # The task may have been cancelled before entering its finally block.
+        self._close_readers()
