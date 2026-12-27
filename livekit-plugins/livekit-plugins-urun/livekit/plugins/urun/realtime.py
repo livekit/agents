@@ -117,6 +117,7 @@ from livekit.agents.utils.aio import Chan, ChanClosed
 
 from .log import logger
 from .models import DEFAULT_BASE_URL, RealtimeModels
+from .stt import _error_body
 
 __all__ = ["RealtimeModel", "RealtimeSession"]
 
@@ -1092,9 +1093,21 @@ class RealtimeSession(llm.RealtimeSession):
         )
 
     def _handle_error(self, event: dict) -> None:
-        code = event.get("code")
-        message = event.get("message") or "unknown uRun realtime voice error"
+        body = _error_body(event)
+        code = body.get("code")
+        message = body.get("message") or "unknown uRun realtime voice error"
         self._emit_error(llm.RealtimeError(message, code=code), recoverable=True)
+
+        # fail the generate_reply() this refuses now, not at its timeout
+        fut = self._generate_reply_futures.get(body.get("event_id") or "")
+        if fut is None and code == "duplex_engine_owns_turns":
+            # the refusal names no client event; the newest pending request is
+            # the one refused, as an earlier one may be awaiting its reply
+            fut = next(
+                (f for f in reversed(self._generate_reply_futures.values()) if not f.done()), None
+            )
+        if fut is not None and not fut.done():
+            fut.set_exception(llm.RealtimeError(message, code=code))
 
     def _emit_error(self, error: Exception, recoverable: bool) -> None:
         self.emit(

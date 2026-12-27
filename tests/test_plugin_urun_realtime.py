@@ -96,6 +96,20 @@ def _rms(chunk: bytes) -> float:
     return math.sqrt(sum(x * x for x in samples) / max(len(samples), 1))
 
 
+#: The server's refusal of a response.create nothing asked it to answer. Like
+#: the real one it nests under ``error`` and names no client event.
+_OWNS_TURNS_ERROR = {
+    "type": "error",
+    "event_id": "event_1",
+    "error": {
+        "type": "invalid_request_error",
+        "code": "duplex_engine_owns_turns",
+        "message": "this model decides its own turns; response.create is not accepted",
+        "param": "response.create",
+    },
+}
+
+
 class FakeVoiceHub:
     """A local WebSocket server speaking uRun's realtime voice wire.
 
@@ -146,6 +160,8 @@ class FakeVoiceHub:
         """Malformed non-JSON text frames sent right after the handshake."""
         self.drop_mid_reply = False
         """Abort the transport two deltas into the first reply."""
+        self.refuse_replies = False
+        """Answer response.create the way a self-turning engine does: an error."""
         self.extra_response = False
         """Fire a complete second response before the first one finishes."""
         self._runner: web.AppRunner | None = None
@@ -223,6 +239,9 @@ class FakeVoiceHub:
             self.wire_by_conn.setdefault(conn_index, []).append(event)
             if event.get("type") == "session.update":
                 await ws.send_str(json.dumps({"type": "session.updated", "session": {}}))
+                continue
+            if event.get("type") == "response.create" and self.refuse_replies:
+                await ws.send_str(json.dumps(_OWNS_TURNS_ERROR))
                 continue
             item = event.get("item") or {}
             if (
@@ -1432,6 +1451,73 @@ async def test_reply_instructions_are_refused_and_nothing_is_sent(hub: FakeVoice
     finally:
         await session.aclose()
         await model.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_generate_reply_fails_at_once_with_the_servers_message(
+    hub: FakeVoiceHub,
+) -> None:
+    """A server that decides its own turns refuses response.create: the waiting
+    generate_reply() fails with that refusal instead of timing out."""
+    hub.refuse_replies = True
+    model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url)
+    session = model.session()
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    try:
+        with pytest.raises(llm.RealtimeError, match="decides its own turns") as refused:
+            # well inside the 10 s generate_reply gives a silent server
+            await asyncio.wait_for(session.generate_reply(), timeout=5.0)
+        assert refused.value.code == "duplex_engine_owns_turns"
+        assert [error.recoverable for error in errors] == [True], errors
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+def _error_session(**futures: asyncio.Future) -> tuple[_SessionDouble, list]:
+    errors: list[llm.RealtimeModelError] = []
+    session = _SessionDouble(
+        _generate_reply_futures=dict(futures),
+        _realtime_model=SimpleNamespace(label="urun"),
+        emit=lambda _, ev: errors.append(ev),
+    )
+    return session, errors
+
+
+@pytest.mark.parametrize("nested", [True, False], ids=["nested", "top-level"])
+def test_a_server_error_keeps_its_code_and_message(nested: bool) -> None:
+    """The server nests an error under ``error``; a flat one reads the same."""
+    body = {"code": "turn_lane_fault", "message": "the turn lane failed"}
+    session, errors = _error_session()
+    event = {"type": "error", "error": body} if nested else {"type": "error", **body}
+
+    RealtimeSession._handle_event(session, event)
+
+    (error,) = errors
+    assert (error.error.code, str(error.error)) == ("turn_lane_fault", "the turn lane failed")
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_fails_only_the_reply_request_it_answers() -> None:
+    """A refusal naming its client event fails that request. The self-turning
+    refusal names none and fails the newest pending one: an earlier request may
+    still be waiting for the server's own reply. Other errors fail none."""
+    loop = asyncio.get_running_loop()
+    first, second, third = (loop.create_future() for _ in range(3))
+    session, _ = _error_session(first=first, second=second, third=third)
+
+    def _refuse(**body: str) -> None:
+        RealtimeSession._handle_event(session, {"type": "error", "error": body})
+
+    _refuse(code="turn_lane_fault", message="the turn lane failed")
+    assert not any(f.done() for f in (first, second, third))
+    _refuse(code="invalid_value", message="bad", event_id="second")
+    assert second.done() and not first.done() and not third.done()
+    _refuse(code="duplex_engine_owns_turns", message="not accepted")
+    assert third.done() and not first.done()
+    for future in (second, third):
+        assert isinstance(future.exception(), llm.RealtimeError)
 
 
 @pytest.mark.asyncio
