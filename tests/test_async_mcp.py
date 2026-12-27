@@ -308,10 +308,12 @@ async def test_a_caller_giving_up_leaves_the_connect_to_the_one_still_waiting(
 
 
 @pytest.mark.asyncio
-async def test_initialize_retries_while_an_abandoned_connection_is_closing(
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_initialize_during_abandoned_connection_cleanup(
     monkeypatch: pytest.MonkeyPatch,
+    shutdown: bool,
 ) -> None:
-    """New callers must not inherit a previous caller's cancellation."""
+    """Retry an abandoned handshake unless shutdown supersedes the retries."""
     import asyncio
     import contextlib
     from collections.abc import AsyncIterator
@@ -356,10 +358,24 @@ async def test_initialize_retries_while_an_abandoned_connection_is_closing(
 
     retries = [asyncio.create_task(server.initialize()) for _ in range(2)]
     await asyncio.sleep(0)  # both retries arrive before the first session has exited
+    close_task = None
+    if shutdown:
+        close_task = asyncio.create_task(server.aclose())
+        await asyncio.sleep(0)  # start shutdown while the retries are queued
     attempts_before_release = attempts
     release.set()
     try:
-        await asyncio.wait_for(asyncio.gather(*retries), timeout=5)
+        if close_task:
+            await asyncio.wait_for(close_task, timeout=5)
+            results = await asyncio.wait_for(
+                asyncio.gather(*retries, return_exceptions=True), timeout=5
+            )
+            assert all(isinstance(result, asyncio.CancelledError) for result in results)
+            assert attempts == 1
+            assert not server.initialized
+            await asyncio.wait_for(server.initialize(), timeout=5)
+        else:
+            await asyncio.wait_for(asyncio.gather(*retries), timeout=5)
         assert attempts_before_release == 1
         assert attempts == 2
         assert server.initialized
