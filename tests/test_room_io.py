@@ -2430,3 +2430,209 @@ async def test_fallback_audio_output_converts_channels_and_sample_rate_preservin
             assert rendered_duration == pytest.approx(1.0, abs=0.05)
         finally:
             await room_io.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "input_rate,output_rate,samples_per_channel",
+    [
+        (24000, 48000, 480),  # 20ms at 24k -> buffered until flush by AudioResampler
+        (48000, 24000, 480),  # 10ms at 48k -> buffered until flush by AudioResampler
+    ],
+)
+async def test_fallback_audio_output_short_resampled_segment_buffered_until_flush_completes(
+    input_rate: int,
+    output_rate: int,
+    samples_per_channel: int,
+) -> None:
+    """A short resampled segment buffered entirely until flush() still registers and completes playout."""
+    from livekit.agents.voice.io import _AudioSinkProxy
+
+    subscribed = asyncio.Event()
+    subscribed.set()
+    publication = SimpleNamespace(sid="TR_short_resamp", wait_for_subscription=subscribed.wait)
+    room = _FakeRoom()
+    room.local_participant.publish_track = AsyncMock(return_value=publication)
+    room.local_participant.set_attributes = AsyncMock()
+    session = AgentSession()
+    sources: list[_FakeAudioSource] = []
+
+    class _RecordingSource(_FakeAudioSource):
+        def __init__(self, sample_rate: int, num_channels: int, **_kwargs: object) -> None:
+            super().__init__(sample_rate, num_channels)
+            sources.append(self)
+
+    with (
+        patch("livekit.rtc.AudioSource", _RecordingSource),
+        patch("livekit.rtc.LocalAudioTrack.create_audio_track"),
+    ):
+        room_io = RoomIO(
+            session,
+            room,  # type: ignore[arg-type]
+            options=RoomOptions(audio_input=False, audio_output=False, text_output=False),
+            _fallback_audio_output_options=AudioOutputOptions(
+                sample_rate=output_rate,
+                num_channels=2,
+            ),
+        )
+        try:
+            await room_io.start()
+            fallback = room_io._ensure_participant_audio_output()
+            assert fallback is not None
+            await asyncio.wait_for(fallback.subscribed, timeout=5.0)
+
+            proxy = _AudioSinkProxy(fallback)
+            proxy.on_attached()
+
+            frame = rtc.AudioFrame(
+                data=b"\x01\x02" * samples_per_channel,
+                sample_rate=input_rate,
+                num_channels=1,
+                samples_per_channel=samples_per_channel,
+            )
+            await proxy.capture_frame(frame)
+            # Segment must already be registered on fallback even though resampler buffered all audio
+            assert fallback.captured_playout_segments == 1
+            proxy.flush()
+
+            ev = await asyncio.wait_for(proxy.wait_for_playout(), timeout=5.0)
+            assert ev.interrupted is False
+            assert ev.playback_position > 0.0
+            assert fallback._pending_playback_count == 0
+            assert proxy._pending_playback_count == 0
+            assert len(sources) == 1
+            assert sum(f.duration for f in sources[0].captured) == pytest.approx(
+                samples_per_channel / input_rate, abs=0.005
+            )
+        finally:
+            await room_io.aclose()
+
+
+@pytest.mark.asyncio
+async def test_fallback_audio_output_resampled_zero_output_settles_with_zero_duration() -> None:
+    """If the resampler emits no frames on either push() or flush(), playout settles at 0s instead of hanging."""
+    from livekit.agents.voice.io import _AudioSinkProxy
+
+    class _EmptyResampler:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def push(self, _frame: rtc.AudioFrame) -> list[rtc.AudioFrame]:
+            return []
+
+        def flush(self) -> list[rtc.AudioFrame]:
+            return []
+
+    subscribed = asyncio.Event()
+    subscribed.set()
+    publication = SimpleNamespace(sid="TR_zero_resamp", wait_for_subscription=subscribed.wait)
+    room = _FakeRoom()
+    room.local_participant.publish_track = AsyncMock(return_value=publication)
+    room.local_participant.set_attributes = AsyncMock()
+    session = AgentSession()
+
+    with (
+        patch("livekit.rtc.AudioSource", _FakeAudioSource),
+        patch("livekit.rtc.LocalAudioTrack.create_audio_track"),
+        patch("livekit.rtc.AudioResampler", _EmptyResampler),
+    ):
+        room_io = RoomIO(
+            session,
+            room,  # type: ignore[arg-type]
+            options=RoomOptions(audio_input=False, audio_output=False, text_output=False),
+            _fallback_audio_output_options=AudioOutputOptions(sample_rate=48000, num_channels=1),
+        )
+        try:
+            await room_io.start()
+            fallback = room_io._ensure_participant_audio_output()
+            assert fallback is not None
+            await asyncio.wait_for(fallback.subscribed, timeout=5.0)
+
+            proxy = _AudioSinkProxy(fallback)
+            proxy.on_attached()
+
+            frame = rtc.AudioFrame(
+                data=b"\x01\x02" * 16,
+                sample_rate=24000,
+                num_channels=1,
+                samples_per_channel=16,
+            )
+            await proxy.capture_frame(frame)
+            assert fallback.captured_playout_segments == 1
+            proxy.flush()
+
+            ev = await asyncio.wait_for(proxy.wait_for_playout(), timeout=5.0)
+            assert ev.interrupted is False
+            assert ev.playback_position == pytest.approx(0.0)
+            assert fallback._pending_playback_count == 0
+            assert proxy._pending_playback_count == 0
+        finally:
+            await room_io.aclose()
+
+
+@pytest.mark.asyncio
+async def test_fallback_audio_output_cancelled_without_flush_settles_and_allows_next_segment() -> (
+    None
+):
+    """Cancelling a direct capture without a follow-up flush still settles pending count and allows later speech."""
+    subscribed = asyncio.Event()
+    publish_started = asyncio.Event()
+    publication = SimpleNamespace(sid="TR_cancel_no_flush", wait_for_subscription=subscribed.wait)
+
+    async def _publish_track(*_args: object, **_kwargs: object) -> object:
+        publish_started.set()
+        return publication
+
+    room = _FakeRoom()
+    room.local_participant.publish_track = AsyncMock(side_effect=_publish_track)
+    room.local_participant.set_attributes = AsyncMock()
+    session = AgentSession()
+    sources: list[_FakeAudioSource] = []
+
+    class _RecordingSource(_FakeAudioSource):
+        def __init__(self, sample_rate: int, num_channels: int, **_kwargs: object) -> None:
+            super().__init__(sample_rate, num_channels)
+            sources.append(self)
+
+    with (
+        patch("livekit.rtc.AudioSource", _RecordingSource),
+        patch("livekit.rtc.LocalAudioTrack.create_audio_track"),
+    ):
+        room_io = RoomIO(
+            session,
+            room,  # type: ignore[arg-type]
+            options=RoomOptions(audio_input=False, audio_output=False, text_output=False),
+            _fallback_audio_output_options=AudioOutputOptions(sample_rate=24000, num_channels=1),
+        )
+        try:
+            await room_io.start()
+            fallback = room_io._ensure_participant_audio_output()
+            assert fallback is not None
+            await asyncio.wait_for(publish_started.wait(), timeout=5.0)
+
+            frame = rtc.AudioFrame(bytes(480 * 2), 24000, 1, 480)
+            capture_task = asyncio.create_task(fallback.capture_frame(frame))
+            await asyncio.sleep(0)
+            assert not capture_task.done()
+
+            capture_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await capture_task
+
+            # No flush() or clear_buffer() called — next tick must still settle pending count
+            ev1 = await asyncio.wait_for(fallback.wait_for_playout(), timeout=5.0)
+            assert ev1.interrupted is True
+            assert ev1.playback_position == pytest.approx(0.0)
+            assert fallback._pending_playback_count == 0
+
+            # Once subscribed, a subsequent segment must play normally
+            subscribed.set()
+            await asyncio.wait_for(fallback.subscribed, timeout=5.0)
+            await fallback.capture_frame(frame)
+            fallback.flush()
+            ev2 = await asyncio.wait_for(fallback.wait_for_playout(), timeout=5.0)
+            assert ev2.interrupted is False
+            assert ev2.playback_position > 0.0
+            assert len(sources) == 1 and len(sources[0].captured) > 0
+        finally:
+            await room_io.aclose()
