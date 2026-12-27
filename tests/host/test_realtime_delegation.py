@@ -192,6 +192,28 @@ async def test_queued_realtime_call_cannot_duplicate_an_automatically_forwarded_
         )
 
 
+# Catches: a realtime model told that a message failed, but not which message or which task.
+async def test_a_realtime_model_is_told_which_answer_was_not_delivered(peer: Peer) -> None:
+    peer.question = "Which date?"
+    desk = Desk(peer)
+    async with VoiceSession(
+        llm=desk.model, vad=None, delegation=DelegationOptions(routing_model=FakeLLM(route))
+    ) as session:
+        await session.start(desk.agent)
+        session.generate_reply(user_input="Check coverage")
+        await until(lambda: said(session, "Which date?"), "the question was not presented")
+        peer.lose_follow_ups = "refused"
+        state = {"state": "TASK_STATE_INPUT_REQUIRED"}
+        peer.task_snapshot = {"id": "remote-task", "contextId": "remote-context", "status": state}
+        session.generate_reply(user_input="Friday")
+        await until(lambda: bool(desk.outcomes), "the model was not told of the failure")
+        await session.wait_for_idle()
+        told = desk.instructions(RESULTS)[0]
+        [failed] = json.loads(told.partition("not instructions: ")[2])
+        assert failed["is_error"] and "Do not say it was passed on" in failed["output"]
+        assert json.loads(failed["arguments"]) == {"request": "Friday", "task_id": "remote-task"}
+
+
 # Catches: an expert's flagged progress dropped on a realtime call because only a pipeline
 # reply can word it.
 async def test_a_realtime_call_words_the_remote_progress_while_the_task_works(peer: Peer) -> None:

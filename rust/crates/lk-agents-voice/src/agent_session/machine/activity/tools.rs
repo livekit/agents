@@ -792,10 +792,14 @@ impl VoiceDriver {
             let results: Vec<_> = batch
                 .0
                 .iter()
-                .filter_map(|pending| match pending.items.last() {
-                    Some(ChatItem::FunctionCallOutput(o)) => Some(json!({
-                        "tool": o.name, "call_id": o.call_id, "is_error": o.is_error, "output": o.output,
-                    })),
+                .filter_map(|pending| match pending.items.as_slice() {
+                    // The server never saw the call of an answer the session sent itself.
+                    [ChatItem::FunctionCall(call), ChatItem::FunctionCallOutput(o)] => {
+                        Some(json!({
+                            "tool": o.name, "arguments": call.arguments, "call_id": o.call_id,
+                            "is_error": o.is_error, "output": o.output,
+                        }))
+                    }
                     _ => None,
                 })
                 .collect();

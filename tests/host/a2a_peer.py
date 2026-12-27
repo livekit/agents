@@ -49,6 +49,8 @@ class Peer:
         leaves the task working. A later ``GetTask`` reads the task's state."""
         self.lose_follow_ups: Literal["refused", "dropped"] | None = None
         """How a message for a known task fails: an error reply, or a closed connection."""
+        self.read_gate: asyncio.Event | None = None
+        """An optional boundary holding each reply to a ``GetTask`` of ``task_snapshot``."""
         self._task_states: dict[str, Json] = {}
         self.received = asyncio.Event()
         self._release = asyncio.Event()
@@ -118,6 +120,8 @@ class Peer:
             await self._respond(writer, "application/json", _envelope(rpc, result))
             return
         if rpc["method"] == "GetTask" and self.task_snapshot is not None:
+            if self.read_gate is not None:
+                await self._until(self.read_gate)
             await self._respond(writer, "application/json", _envelope(rpc, self.task_snapshot))
             return
         if rpc["method"] not in ("SendStreamingMessage", "SendMessage"):

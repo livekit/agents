@@ -1433,6 +1433,38 @@ async def test_a_call_routed_as_an_answer_without_a_held_answer_still_reaches_it
         )
 
 
+@pytest.mark.parametrize("failure", ["refused", "dropped"])
+async def test_an_answer_to_an_ended_task_is_told_only_as_that_tasks_outcome(
+    peer: Peer, failure: Literal["refused", "dropped"]
+) -> None:
+    """The expert closed the task before the answer, and only a later read shows it."""
+    questions = {"Book a flight": ("flight", "Which day?")}
+
+    def route(_: dict[str, Any]) -> FunctionToolCall:
+        return tool_call("route_input_response", candidates=[0], unclear=False)
+
+    def errors(session: VoiceSession) -> list[str]:
+        items = session.history.items
+        return [i.output for i in items if i.type == "function_call_output" and i.is_error]
+
+    async with two_waiting_tasks(peer, questions, route, lambda _: "Noted.") as (session, _, _):
+        peer.lose_follow_ups = failure
+        [ended] = travel_task({}, "flight", "The flight sold out.", completed=True)
+        peer.task_snapshot = ended["task"]
+        peer.read_gate = asyncio.Event()
+        await session.generate_reply(user_input="Friday")
+        await until(lambda: "GetTask" in peer.methods, "the task was not read after the failure")
+        await asyncio.sleep(0.2)
+        assert errors(session) == [], "a retry was offered before the task's state was known"
+        peer.read_gate.set()
+        await until(
+            lambda: any("sold out" in output for output in outputs(session.history.items)),
+            "the ended task did not report its outcome",
+        )
+        await session.wait_for_idle()
+        assert errors(session) == [], "a retry was offered for a task that ended"
+
+
 async def test_a_reworded_question_in_a_group_can_receive_an_answer(peer: Peer) -> None:
     questions = {
         "Find flights": ("route", "Where are you leaving from and is this a round trip?"),

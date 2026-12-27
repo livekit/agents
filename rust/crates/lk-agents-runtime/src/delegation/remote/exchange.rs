@@ -105,6 +105,8 @@ impl Delegation {
         if let Some(previous) = reply.take() {
             close_observation(previous).await?;
         }
+        let answers = matches!(&command.message,
+            driver::Message::Input(input) if input.input_request.is_some());
         let sent = match command.message {
             driver::Message::Input(input) => {
                 self.send(
@@ -149,14 +151,20 @@ impl Delegation {
                 Ok(Some(forwarded()))
             }
             Err(error) => {
-                command.done.resolve(Err(error));
                 if !self.commands.is_empty() {
                     // A failed input does not discard a different, already-admitted message.
+                    command.done.resolve(Err(error));
                     return Ok(None);
                 }
-                // A send may have committed before losing its acknowledgement, or the task
-                // may have ended while the old stream closed. Reconcile; never resend it.
-                self.reconcile_task().await.map(Some)
+                // A send may have committed before losing its acknowledgement, or the task may
+                // have ended while the old stream closed. Read it before the sender hears of
+                // the failure, and never send to it again.
+                let event = self.reconcile_task().await;
+                // An answer belongs to the task that asked. A follow-up keeps its own error.
+                let ended = answers && matches!(event, Ok(RemoteEvent::Outcome { .. }));
+                let error = if ended { AgentClientError::Ended(Box::new(error)) } else { error };
+                command.done.resolve(Err(error));
+                event.map(Some)
             }
         }
     }

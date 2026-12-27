@@ -60,7 +60,6 @@ impl toolsets::ToolsetScopes for Scopes {
     fn new(env: &ProcessEnv) -> Self {
         Self { env: env.clone(), state: Arc::default() }
     }
-
     async fn acquire(
         &self,
         scope: u64,

@@ -21,7 +21,8 @@ impl VoiceRuntime {
             let error = match submitted {
                 Ok(None) => return,
                 Ok(Some(sending)) => match sending.await {
-                    Ok(()) => return,
+                    // The task's own call reports how it ended.
+                    Ok(()) | Err(AgentClientError::Ended(_)) => return,
                     Err(error) => error.to_string(),
                 },
                 Err(error) => error.to_string(),
