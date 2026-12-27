@@ -26,6 +26,7 @@ from livekit.agents.ipc.job_executor import JobExecutor
 from livekit.agents.ipc.mock_room import create_mock_room
 from livekit.agents.ipc.proc_pool import JobLaunchHandle, ProcPool
 from livekit.agents.job import JobAcceptArguments, RunningJobInfo
+from livekit.agents.worker import _DefaultLoadCalc
 from livekit.protocol import agent, models
 
 pytestmark = pytest.mark.unit
@@ -780,6 +781,83 @@ async def test_worker_reports_terminal_status_if_assigned_job_fails_to_launch(
         assert updates == [agent.UpdateJobStatus(job_id=job.id, status=agent.JobStatus.JS_FAILED)]
     else:
         assert not updates
+
+
+@pytest.mark.parametrize("failure", [OSError("metrics timed out"), None], ids=["raises", "none"])
+async def test_worker_load_recovers_after_load_fnc_fails(
+    failure: Exception | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("livekit.agents.worker.UPDATE_LOAD_INTERVAL", 0.005)
+    results = iter([0.9, failure])
+    recovered = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def load_fnc() -> Any:
+        result = next(results, 0.1)
+        if isinstance(result, Exception):
+            raise result
+        if result == 0.1:
+            loop.call_soon_threadsafe(recovered.set)
+        return result
+
+    server = AgentServer(
+        load_fnc=load_fnc, load_threshold=0.7, num_idle_processes=0, host="127.0.0.1", port=0
+    )
+    server.rtc_session()(_noop_entrypoint)
+
+    async def wait_until_available() -> None:
+        await recovered.wait()
+        while not server._is_available():
+            await asyncio.sleep(0.001)
+
+    run_task = asyncio.create_task(server.run(unregistered=True))
+    try:
+        await asyncio.wait_for(wait_until_available(), timeout=5)
+    finally:
+        await server.aclose()
+        await run_task
+
+
+async def test_job_request_is_declined_when_load_fnc_raises() -> None:
+    server = AgentServer(load_fnc=MagicMock(side_effect=OSError), load_threshold=0.7)
+    server._closed = False
+    server._devmode = False
+    server._reserved_slots = 0
+    server._proc_pool = MagicMock(processes=[])
+    server._worker_load = 0.1
+    assert server._is_available()  # the last known load alone would accept the job
+
+    with patch.object(server, "_queue_msg") as queue_msg:
+        await server._answer_availability(agent.AvailabilityRequest(job=agent.Job(id="AJ_load")))
+
+    queue_msg.assert_awaited_once()
+    availability = queue_msg.await_args.args[0].availability
+    assert availability.job_id == "AJ_load"
+    assert not availability.available
+
+
+def test_default_load_recovers_after_a_failed_cpu_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    reads = iter([0.9, OSError("too many open files"), 0.1])
+    recovered = threading.Event()
+
+    class _CPUMonitor:
+        def cpu_percent(self, interval: float = 0.5) -> float:
+            read = next(reads, None)
+            if read is None:
+                recovered.set()
+                threading.Event().wait()  # park the daemon thread
+            if isinstance(read, Exception):
+                raise read
+            assert read is not None
+            return read
+
+    monkeypatch.setattr("livekit.agents.worker.get_cpu_monitor", _CPUMonitor)
+    monkeypatch.setattr("livekit.agents.worker.time", MagicMock())
+
+    calc = _DefaultLoadCalc()
+
+    assert recovered.wait(timeout=1)
+    assert calc._get_avg() == pytest.approx(0.5)
 
 
 # -- token mode: LIVEKIT_TOKEN without an API key and secret

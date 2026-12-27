@@ -106,8 +106,19 @@ class _DefaultLoadCalc:
         self._thread.start()
 
     def _calc_load(self) -> None:
+        failing = False
         while True:
-            cpu_p = self._cpu_monitor.cpu_percent(interval=0.5)
+            try:
+                cpu_p = self._cpu_monitor.cpu_percent(interval=0.5)
+            except Exception:
+                # nothing restarts this thread, so it has to outlive a failed read
+                if not failing:
+                    logger.exception("failed to sample CPU usage; keeping the last worker load")
+                failing = True
+                time.sleep(0.5)
+                continue
+
+            failing = False
             with self._lock:
                 self._m_avg.add_sample(cpu_p)
 
@@ -414,6 +425,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         # worker cb
         self._setup_fnc: Callable[[JobProcess], Any] | None = setup_fnc
         self._load_fnc: Callable[[AgentServer], float] | Callable[[], float] | None = load_fnc
+        self._load_fnc_failing = False
 
         self._closed, self._draining, self._connecting, self._connection_failed = (
             True,
@@ -900,9 +912,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 while True:
                     await interval.tick()
 
-                    self._worker_load = await self._invoke_load_fnc()
-
-                    telemetry.metrics._update_worker_load(self._worker_load)
+                    await self._refresh_worker_load()
                     if self._prometheus_multiproc_dir:
                         await asyncio.get_event_loop().run_in_executor(
                             None, telemetry.metrics._update_child_proc_count
@@ -1606,11 +1616,22 @@ class AgentServer(utils.EventEmitter[EventTypes]):
     async def _refresh_worker_load(self) -> None:
         """Refresh _worker_load by running load_fnc. Used before availability checks
         so concurrent job requests see up-to-date load (fixes race with periodic interval).
+
+        If load_fnc fails, the last load is kept and job requests are declined until it succeeds.
         """
         if self._load_fnc is None:
             return
 
-        self._worker_load = await self._invoke_load_fnc()
+        try:
+            # float() rejects an invalid return value before it is stored
+            self._worker_load = float(await self._invoke_load_fnc())
+        except Exception:
+            if not self._load_fnc_failing:
+                logger.exception("failed to run load_fnc; declining jobs until it succeeds")
+            self._load_fnc_failing = True
+            return
+
+        self._load_fnc_failing = False
         telemetry.metrics._update_worker_load(self._worker_load)
 
     def _get_effective_load(self) -> float:
@@ -1656,7 +1677,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         if received_mono is None:
             received_mono = time.monotonic()
         await self._refresh_worker_load()
-        if not self._is_available():
+        if self._load_fnc_failing or not self._is_available():
             availability_resp = agent.WorkerMessage()
             availability_resp.availability.job_id = msg.job.id
             availability_resp.availability.available = False
