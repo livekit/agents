@@ -51,7 +51,7 @@ from livekit.agents import (
     function_tool,
     llm,
 )
-from livekit.agents.utils.aio import Chan
+from livekit.agents.utils.aio import Chan, cancel_and_wait
 from livekit.agents.voice import io
 from livekit.plugins.urun import RealtimeModel
 from livekit.plugins.urun.realtime import (
@@ -964,11 +964,11 @@ async def _drain_audio(generation) -> int:
 @pytest.mark.asyncio
 async def test_drops_after_established_connections_are_retried(hub: FakeVoiceHub) -> None:
     """A connection reset on the send side is classified like the receive-side
-    drop — retryable — and each established connection gets its own retry
-    budget: two consecutive drops recover on the third connection, where the
-    scripted turn then completes."""
+    drop — retryable: two consecutive drops recover within max_retry=2 on the
+    third connection, where the scripted turn then completes."""
     hub.drop_connections = {0, 1}
-    model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url, conn_options=_FAST_RETRY)
+    conn_options = APIConnectOptions(max_retry=2, retry_interval=0.2, timeout=5.0)
+    model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url, conn_options=conn_options)
     mic = QueuedAudioInput()
     sink = CapturingSink()
     session = AgentSession(llm=model)
@@ -986,7 +986,7 @@ async def test_drops_after_established_connections_are_retried(hub: FakeVoiceHub
     await session.aclose()
     await model.aclose()
 
-    # two drops, each retried with a fresh budget; the third connection serves
+    # two drops, both retried; the third connection serves
     assert len(hub.upgrades) == 3, [u["model"] for u in hub.upgrades]
     # every connection is a fresh server session: each starts configured
     for conn_index in range(3):
@@ -1131,10 +1131,9 @@ async def test_a_new_response_closes_the_generation_it_replaces(hub: FakeVoiceHu
 async def test_the_retry_budget_spends_when_connections_carry_no_traffic(
     hub: FakeVoiceHub,
 ) -> None:
-    """A connection that dies before any send carries no traffic, so it does
-    not earn a fresh retry budget: repeated connect-and-die cycles exhaust
-    max_retry and surface as an unrecoverable error instead of retrying
-    forever. The budget renews only on a connection that made progress."""
+    """A connection that dies before any event does not earn a fresh retry
+    budget: repeated connect-and-die cycles exhaust max_retry and surface as an
+    unrecoverable error instead of retrying forever."""
     hub.drop_before_traffic = {0, 1}
     model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url, conn_options=_FAST_RETRY)
     session = model.session()
@@ -1153,6 +1152,69 @@ async def test_the_retry_budget_spends_when_connections_carry_no_traffic(
         with pytest.raises(APIConnectionError):
             await session.aclose()
         await model.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_accepts_then_closes_exhausts_the_retry_budget(
+    hub: FakeVoiceHub,
+) -> None:
+    """A server that takes each connection and its first audio, then closes it,
+    serves nothing: the caller audio still streaming does not renew the retry
+    budget, so max_retry ends the session."""
+    hub.drop_connections = set(range(10))
+    model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url, conn_options=_FAST_RETRY)
+    session = model.session()
+    errors: list[llm.RealtimeModelError] = []
+    unrecoverable = asyncio.Event()
+    session.on(
+        "error",
+        lambda ev: (errors.append(ev), None if ev.recoverable else unrecoverable.set()),
+    )
+
+    async def _stream_caller_audio() -> None:
+        while True:
+            session.push_audio(rtc.AudioFrame(b"\x00\x00" * 480, REPLY_SAMPLE_RATE, 1, 480))
+            await asyncio.sleep(0.02)
+
+    caller = asyncio.create_task(_stream_caller_audio())
+    try:
+        await asyncio.wait_for(unrecoverable.wait(), timeout=10.0)
+    finally:
+        await cancel_and_wait(caller)
+        assert len(hub.upgrades) == 2, len(hub.upgrades)
+        assert [error.recoverable for error in errors] == [True, False], errors
+        with pytest.raises(APIConnectionError):
+            await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_connection_that_stayed_up_renews_the_retry_budget(
+    hub: FakeVoiceHub,
+) -> None:
+    """Losing a connection that had been listening for a while starts the retry
+    budget over: two such losses recover even with max_retry=1."""
+    hub.drop_connections = {0, 1}
+    model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url, conn_options=_FAST_RETRY)
+    session = model.session()
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    await session.update_instructions(INSTRUCTIONS)
+
+    async def _configured(conn_index: int) -> None:
+        while conn_index not in hub.wire_by_conn:
+            await asyncio.sleep(0.01)
+
+    for conn_index in range(2):
+        await asyncio.wait_for(_configured(conn_index), timeout=10.0)
+        await asyncio.sleep(10.0)
+        # the server aborts the connection on this append
+        session.push_audio(rtc.AudioFrame(b"\x00\x00" * 480, REPLY_SAMPLE_RATE, 1, 480))
+    await asyncio.wait_for(_configured(2), timeout=10.0)
+
+    assert [error.recoverable for error in errors] == [True, True], errors
+    await session.aclose()
+    await model.aclose()
 
 
 @pytest.mark.asyncio

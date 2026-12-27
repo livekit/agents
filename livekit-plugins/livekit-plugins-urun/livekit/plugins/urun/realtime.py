@@ -85,7 +85,6 @@ import contextlib
 import json
 import os
 import time
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Literal
 from urllib.parse import quote_plus, urlparse, urlunparse
@@ -131,6 +130,9 @@ DEFAULT_REALTIME_MODEL: RealtimeModels = "voice-agent"
 
 _GENERATE_REPLY_TIMEOUT = 10.0
 """Seconds a generate_reply future waits for the server's response.created."""
+
+_STABLE_CONNECTION_S = 5.0
+"""A connection lost after listening this long starts the retry budget over."""
 
 
 def _realtime_url(base_url: str, model: str) -> str:
@@ -315,6 +317,7 @@ class RealtimeSession(llm.RealtimeSession):
         self._connections = 0
         # set once the server listens on the current connection
         self._ready = asyncio.Event()
+        self._ready_at = 0.0  # loop time it started listening; valid while _ready is set
 
         self._msg_ch: Chan[dict] = Chan()
         # the event the send task pulled off the channel but has not sent yet —
@@ -596,14 +599,7 @@ class RealtimeSession(llm.RealtimeSession):
     async def _main_task(self) -> None:
         num_retries = 0
         max_retries = self._opts.conn_options.max_retry
-
-        def on_send_progress() -> None:
-            # the connection carried a send, so it served the session — renew
-            # the retry budget. Resetting on connect instead would spend the
-            # budget again on every reconnect even when a connection dies
-            # before its first send, retrying forever despite max_retry.
-            nonlocal num_retries
-            num_retries = 0
+        loop = asyncio.get_running_loop()
 
         def work_pending() -> bool:
             # aclose() closes the channel while buffered events may still be
@@ -619,8 +615,13 @@ class RealtimeSession(llm.RealtimeSession):
             try:
                 self._ready.clear()  # each connection is a new server session
                 ws_conn = await self._create_ws_conn()
-                await self._run_ws(ws_conn, on_send_progress)
+                await self._run_ws(ws_conn)
             except APIError as e:
+                # renew the budget only for a connection that served for a while.
+                # Sends prove nothing: a server that accepts and closes still
+                # takes the caller's live audio, and would be retried forever
+                if self._ready.is_set() and loop.time() - self._ready_at >= _STABLE_CONNECTION_S:
+                    num_retries = 0
                 if max_retries == 0 or not e.retryable:
                     self._emit_error(e, recoverable=False)
                     raise
@@ -690,9 +691,7 @@ class RealtimeSession(llm.RealtimeSession):
         except (aiohttp.ClientConnectionError, ConnectionError) as e:
             raise APIConnectionError("uRun realtime voice connection closed while sending") from e
 
-    async def _run_ws(
-        self, ws_conn: aiohttp.ClientWebSocketResponse, on_send_progress: Callable[[], None]
-    ) -> None:
+    async def _run_ws(self, ws_conn: aiohttp.ClientWebSocketResponse) -> None:
         closing = False
 
         @utils.log_exceptions(logger=logger)
@@ -706,7 +705,6 @@ class RealtimeSession(llm.RealtimeSession):
                 self._pending_send = event
                 await self._send_ws_event(ws_conn, event)
                 self._pending_send = None
-                on_send_progress()
 
             if self._connections > 0:
                 # a reconnect opens a fresh server session: configure it
@@ -805,15 +803,20 @@ class RealtimeSession(llm.RealtimeSession):
 
     # -- server events -------------------------------------------------------
 
+    def _mark_ready(self) -> None:
+        if not self._ready.is_set():
+            self._ready_at = asyncio.get_running_loop().time()
+            self._ready.set()
+
     def _handle_event(self, event: dict) -> None:
         kind = event.get("type")
         if kind == "session.queued" or kind == "conversation.created":
             logger.debug("uRun realtime voice session event", extra={"event_type": kind})
         elif kind == "session.created":
             if self._session_update_event() is None:
-                self._ready.set()
+                self._mark_ready()
         elif kind == "session.updated":
-            self._ready.set()
+            self._mark_ready()
         elif kind == "input_audio_buffer.speech_started":
             # the server's onset of caller speech; it cancels the reply in flight
             self.emit("input_speech_started", InputSpeechStartedEvent())
