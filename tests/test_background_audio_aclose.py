@@ -49,6 +49,8 @@ async def test_thinking_state_change_during_aclose_does_not_play(
 
     player._audio_mixer.aclose = _aclose_while_thinking  # type: ignore[method-assign]
 
+    # discard setup logs (e.g. libwebrtc codec init on macOS) so only aclose() errors are checked
+    caplog.clear()
     with caplog.at_level(logging.ERROR):
         await player.aclose()
 
