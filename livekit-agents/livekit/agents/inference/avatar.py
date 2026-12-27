@@ -212,6 +212,9 @@ class AvatarSession(BaseAvatarSession):
             else self._avatar_participant_identity
         )
 
+        self._starting = False
+        self._provider_lock = asyncio.Lock()
+        self._close_task: asyncio.Task[None] | None = None
         self._session_id: str | None = None
         self._provider_session_id: str | None = None
         # HMAC issued by the gateway alongside provider_session_id; required by
@@ -243,12 +246,24 @@ class AvatarSession(BaseAvatarSession):
         *,
         livekit_url: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
-        if self._session_id is not None or self._provider_session_id is not None:
+        if self._starting or self._session_id is not None or self._provider_session_id is not None:
             raise RuntimeError(
                 "AvatarSession.start() may only be called once per instance; "
                 "create a new AvatarSession to start another avatar"
             )
 
+        # Each create gets its own idempotency key. Reserve this instance before
+        # yielding, rather than waiting for the gateway to return a session id.
+        self._starting = True
+        try:
+            await self._start(agent_session, room, livekit_url)
+        finally:
+            self._starting = False
+
+    async def _start(
+        self, agent_session: AgentSession, room: rtc.Room, livekit_url: NotGivenOr[str]
+    ) -> None:
+        """Resolve the room, then provision and attach the avatar."""
         await super().start(agent_session, room)
 
         # Only the URL is needed: the provider dials it with the token the
@@ -275,16 +290,21 @@ class AvatarSession(BaseAvatarSession):
                 "connect the room before calling start()"
             )
 
-        create_resp = await self._create_session(
-            room_name=room.name,
-            room_sid=room_sid,
-            livekit_url=lk_url,
-            agent_identity=local_participant_identity,
-        )
+        # Closing must see the terminate handle of an in-flight create. Don't hold
+        # the lock while waiting for a room SID, which may never arrive on shutdown.
+        async with self._provider_lock:
+            if self._room is not room:
+                raise RuntimeError("AvatarSession closed before the room was ready")
+            create_resp = await self._create_session(
+                room_name=room.name,
+                room_sid=room_sid,
+                livekit_url=lk_url,
+                agent_identity=local_participant_identity,
+            )
 
-        self._session_id = create_resp.get("session_id")
-        self._provider_session_id = create_resp.get("provider_session_id")
-        self._terminate_token = create_resp.get("terminate_token")
+            self._session_id = create_resp.get("session_id")
+            self._provider_session_id = create_resp.get("provider_session_id")
+            self._terminate_token = create_resp.get("terminate_token")
         sample_rate = create_resp.get("sample_rate") or _DEFAULT_SAMPLE_RATE
 
         if not self._provider_session_id:
@@ -338,6 +358,19 @@ class AvatarSession(BaseAvatarSession):
         )
 
     async def aclose(self) -> None:
+        # A shutdown deadline can cancel the waiter while create is still in flight.
+        # Keep the actual cleanup alive, and allow a later retry if terminate failed.
+        if self._close_task is None or self._close_task.done():
+            self._close_task = asyncio.create_task(self._close_after_create())
+        await asyncio.shield(self._close_task)
+
+    async def _close_after_create(self) -> None:
+        """Wait for a pending create to publish its terminate handle."""
+        async with self._provider_lock:
+            await self._close_session()
+
+    async def _close_session(self) -> None:
+        """Release the provider and room before another lifecycle operation can proceed."""
         # Terminate the provider session through the gateway so it stops billing
         # immediately instead of lingering until its idle timeout. Best-effort:
         # a failure must not block participant cleanup in the base class, so
