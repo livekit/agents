@@ -7063,3 +7063,393 @@ async def test_mid_speech_interrupt_while_waiting_for_fallback_subscriber_recove
             await avatar.aclose()
             await session.aclose()
             await server.stop()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reconnect_before_cleanup", [False, True])
+async def test_mid_speech_interrupt_with_async_source_cleanup_completes_next_avatar_reply_after_reconnect(
+    reconnect_before_cleanup: bool,
+) -> None:
+    """Interrupting while fallback waits for subscriber and audio source awaits cleanup must not hang the next avatar reply."""
+    _FakeRoomAudioSource.instances.clear()
+    first_chunk_ev = asyncio.Event()
+    reconnect_gate = asyncio.Event()
+    reconnected_ev = asyncio.Event()
+    release_frame2 = asyncio.Event()
+    never_subscribed = asyncio.Event()
+    publish_started = asyncio.Event()
+    source_cleanup_started = asyncio.Event()
+    source_cleanup_gate = asyncio.Event()
+
+    def _on_ready(_ws: Any) -> None:
+        if len(server._ws_connections) >= 2:
+            reconnected_ev.set()
+
+    server = _MockIcosiaServer(
+        on_audio_chunk_received=first_chunk_ev.set,
+        reconnect_gate=reconnect_gate,
+        on_session_ready_sent=_on_ready,
+    )
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    room, _, _ = _make_publishable_room()
+
+    unsub_pub = SimpleNamespace(
+        sid="TR_room_audio_unsub_async_cleanup",
+        kind=rtc.TrackKind.KIND_AUDIO,
+        source=rtc.TrackSource.SOURCE_MICROPHONE,
+        wait_for_subscription=never_subscribed.wait,
+    )
+
+    async def _publish_unsubscribed(_track: Any, _opts: Any = None) -> Any:
+        publish_started.set()
+        return unsub_pub
+
+    room.local_participant.publish_track = AsyncMock(side_effect=_publish_unsubscribed)  # type: ignore[attr-defined]
+
+    session = AgentSession[Any]()
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+
+    async def _reply1_audio() -> Any:
+        try:
+            yield _pcm_frame(sample_rate=24_000, num_channels=1, ms=20)
+            await release_frame2.wait()
+            yield _pcm_frame(sample_rate=24_000, num_channels=1, ms=20)
+        finally:
+            source_cleanup_started.set()
+            await source_cleanup_gate.wait()
+
+    async def _one_frame() -> Any:
+        yield _pcm_frame(sample_rate=24_000, num_channels=1, ms=20)
+
+    with (
+        patch("livekit.rtc.AudioSource", _FakeRoomAudioSource),
+        patch(
+            "livekit.rtc.LocalAudioTrack.create_audio_track", side_effect=_fake_create_audio_track
+        ),
+    ):
+        try:
+            await avatar.start(
+                session,
+                cast(rtc.Room, room),
+                livekit_url="wss://example.livekit.cloud",
+                livekit_api_key=lk_key,
+                livekit_api_secret=lk_secret,
+            )
+            assert avatar._controller is not None
+            avatar._controller._reconnect_base_delay_s = 0.005
+            assert avatar.audio_output is not None
+            clock = _FakeClock(1000.0)
+            clock.install(avatar.audio_output)
+
+            await session.start(
+                Agent(instructions="test"),
+                room=cast(rtc.Room, room),
+                room_options=RoomOptions(audio_input=False),
+            )
+
+            reply1 = session.say("reply 1", audio=_reply1_audio())
+            await asyncio.wait_for(first_chunk_ev.wait(), timeout=5.0)
+
+            await server._ws_connections[0].close(code=1011, message=b"mid-speech drop")
+            await _wait_until(
+                lambda: avatar._controller is not None and not avatar._controller.is_ready
+            )
+            release_frame2.set()
+            await clock.wait_for_waiter()
+            clock.advance(10.0)
+
+            await asyncio.wait_for(publish_started.wait(), timeout=5.0)
+            await _yield_loop(turns=10)
+            assert not reply1.done()
+
+            # Interrupt reply 1; audio forwarding suspends inside _reply1_audio's async finally
+            reply1.interrupt()
+            await asyncio.wait_for(source_cleanup_started.wait(), timeout=5.0)
+
+            if reconnect_before_cleanup:
+                # Reconnect while source cleanup is still suspended so avatar output stays attached
+                reconnect_gate.set()
+                await asyncio.wait_for(reconnected_ev.wait(), timeout=5.0)
+
+            # Let fallback's scheduled _settle_unplayed_segments finish the clip BEFORE flush() runs
+            await _yield_loop(turns=5)
+            assert avatar.audio_output._active_clip is None
+
+            # Finish source cleanup so forwarding calls flush() and clear_buffer()
+            source_cleanup_gate.set()
+            await asyncio.wait_for(reply1.wait_for_playout(), timeout=5.0)
+            assert reply1.interrupted is True
+
+            if not reconnect_before_cleanup:
+                reconnect_gate.set()
+                await asyncio.wait_for(reconnected_ev.wait(), timeout=5.0)
+
+            await _wait_until(lambda: _audio_tail(session.output.audio) is avatar.audio_output)
+
+            # Next avatar reply must register a new capture segment and complete cleanly
+            clips_before = len(server.ws_audio_by_clip)
+            reply2 = session.say("reply 2 after async cleanup", audio=_one_frame())
+            await asyncio.wait_for(reply2.wait_for_playout(), timeout=5.0)
+            assert reply2.interrupted is False
+            assert len(server.ws_audio_by_clip) == clips_before + 1
+            assert avatar.audio_output.captured_playout_segments == 2
+        finally:
+            source_cleanup_gate.set()
+            release_frame2.set()
+            reconnect_gate.set()
+            never_subscribed.set()
+            await avatar.aclose()
+            await session.aclose()
+            await server.stop()
+
+
+@pytest.mark.unit
+async def test_remaining_frames_after_early_clip_completion_before_flush_are_discarded() -> None:
+    """Frames arriving after a clip completes before flush() must be dropped instead of starting a new utterance."""
+    from livekit.plugins.icosia import IcosiaAudioOutput
+
+    first_chunk_ev = asyncio.Event()
+    reconnect_gate = asyncio.Event()
+    reconnected_ev = asyncio.Event()
+
+    def _on_ready(_ws: Any) -> None:
+        if len(server._ws_connections) >= 2:
+            reconnected_ev.set()
+
+    server = _MockIcosiaServer(
+        on_audio_chunk_received=first_chunk_ev.set,
+        reconnect_gate=reconnect_gate,
+        on_session_ready_sent=_on_ready,
+    )
+    base_url = await server.start()
+
+    class _AbortingFallbackSink(AudioOutput):
+        def __init__(self) -> None:
+            super().__init__(
+                label="aborting_fallback",
+                capabilities=AudioOutputCapabilities(pause=False),
+                sample_rate=24_000,
+            )
+
+        async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+            await super().capture_frame(frame)
+            super().flush()
+            self.on_playback_finished(playback_position=0.0, interrupted=True)
+
+        def flush(self) -> None:
+            super().flush()
+
+        def clear_buffer(self) -> None:
+            pass
+
+    fallback_sink = _AbortingFallbackSink()
+    client = IcosiaAPIClient(api_key=server.expected_api_key, base_url=base_url)
+    controller = IcosiaRealtimeController(client, "sess_1", reconnect_base_delay_s=0.005)
+    audio_out = IcosiaAudioOutput(
+        controller,
+        has_fallback_audio=lambda: True,
+        on_request_fallback=lambda: fallback_sink,
+    )
+    clock = _FakeClock(1000.0)
+    clock.install(audio_out)
+    finished_events: list[Any] = []
+    audio_out.on("playback_finished", finished_events.append)
+
+    try:
+        await controller.connect()
+        await controller.start_avatar(avatar_id="av_ico_01")
+
+        # Frame 1 opens clip 1 on avatar
+        await audio_out.capture_frame(_pcm_frame(ms=20))
+        await asyncio.wait_for(first_chunk_ev.wait(), timeout=5.0)
+        assert len(server.ws_audio_by_clip) == 1
+        assert audio_out.captured_playout_segments == 1
+
+        # Drop control WS mid-speech; frame 2 hands off to fallback which finishes BEFORE flush()
+        await server._ws_connections[0].close(code=1011, message=b"drop")
+        await _wait_until(lambda: not controller.is_ready)
+
+        frame2_task = asyncio.create_task(audio_out.capture_frame(_pcm_frame(ms=20)))
+        await clock.wait_for_waiter()
+        clock.advance(10.0)
+        await asyncio.wait_for(frame2_task, timeout=5.0)
+        assert len(finished_events) == 1
+        assert finished_events[0].interrupted is True
+        assert audio_out._active_clip is None
+
+        # Even if control WS is back online before flush(), remaining frames of segment 1 MUST be dropped
+        reconnect_gate.set()
+        await asyncio.wait_for(reconnected_ev.wait(), timeout=5.0)
+        await _wait_until(lambda: controller.is_ready)
+        await audio_out.capture_frame(_pcm_frame(ms=20))
+        await audio_out.capture_frame(_pcm_frame(ms=20))
+        await _yield_loop(turns=5)
+        assert len(server.ws_audio_by_clip) == 1
+        assert audio_out.captured_playout_segments == 1
+        assert len(finished_events) == 1
+
+        # Matching flush ends the discarded segment harmlessly
+        audio_out.flush()
+        await _yield_loop()
+        assert len(finished_events) == 1
+        assert audio_out._pending_playback_count == 0
+
+        # Next utterance opens clip 2 and completes cleanly
+        await audio_out.capture_frame(_pcm_frame(ms=20))
+        audio_out.flush()
+        ev2 = await asyncio.wait_for(audio_out.wait_for_playout(), timeout=5.0)
+        assert ev2.interrupted is False
+        assert len(server.ws_audio_by_clip) == 2
+        assert audio_out.captured_playout_segments == 2
+        assert len(finished_events) == 2
+    finally:
+        reconnect_gate.set()
+        await audio_out.aclose()
+        await controller.aclose()
+        await client.aclose()
+        await server.stop()
+
+
+@pytest.mark.unit
+async def test_clear_buffer_with_or_without_flush_allows_subsequent_replies_to_complete() -> None:
+    """Direct clear_buffer() both without and with a follow-up flush() lets subsequent replies register and finish."""
+    from livekit.plugins.icosia import IcosiaAudioOutput
+
+    server = _MockIcosiaServer()
+    base_url = await server.start()
+    client = IcosiaAPIClient(api_key=server.expected_api_key, base_url=base_url)
+    controller = IcosiaRealtimeController(client, "sess_1")
+    audio_out = IcosiaAudioOutput(controller)
+    finished_events: list[Any] = []
+    audio_out.on("playback_finished", finished_events.append)
+
+    try:
+        await controller.connect()
+        await controller.start_avatar(avatar_id="av_ico_01")
+
+        # 1. capture_frame -> clear_buffer() WITHOUT flush() -> next reply must work
+        await audio_out.capture_frame(_pcm_frame(ms=20))
+        audio_out.clear_buffer()
+        ev1 = await asyncio.wait_for(audio_out.wait_for_playout(), timeout=5.0)
+        assert ev1.interrupted is True
+
+        await audio_out.capture_frame(_pcm_frame(ms=20))
+        audio_out.flush()
+        ev2 = await asyncio.wait_for(audio_out.wait_for_playout(), timeout=5.0)
+        assert ev2.interrupted is False
+
+        # 2. capture_frame -> clear_buffer() -> late flush() -> next reply must work
+        await audio_out.capture_frame(_pcm_frame(ms=20))
+        audio_out.clear_buffer()
+        ev3 = await asyncio.wait_for(audio_out.wait_for_playout(), timeout=5.0)
+        assert ev3.interrupted is True
+        audio_out.flush()
+
+        await audio_out.capture_frame(_pcm_frame(ms=20))
+        audio_out.flush()
+        ev4 = await asyncio.wait_for(audio_out.wait_for_playout(), timeout=5.0)
+        assert ev4.interrupted is False
+
+        assert audio_out.captured_playout_segments == 4
+        assert len(finished_events) == 4
+        assert len(server.ws_audio_by_clip) == 4
+    finally:
+        await audio_out.aclose()
+        await controller.aclose()
+        await client.aclose()
+        await server.stop()
+
+
+@pytest.mark.unit
+async def test_aclose_before_flush_with_unplayed_fallback_clears_fallback_and_ignores_late_flush() -> (
+    None
+):
+    """Closing before flush while fallback has a cancelled unplayed segment settles fallback and keeps late flush harmless."""
+    from livekit.plugins.icosia import IcosiaAudioOutput
+
+    reconnect_gate = asyncio.Event()
+    server = _MockIcosiaServer(reconnect_gate=reconnect_gate)
+    base_url = await server.start()
+
+    class _PendingFallbackSink(AudioOutput):
+        def __init__(self) -> None:
+            super().__init__(
+                label="pending_fallback",
+                capabilities=AudioOutputCapabilities(pause=False),
+                sample_rate=24_000,
+            )
+            self.wait_started = asyncio.Event()
+            self.clear_calls = 0
+
+        async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+            self.wait_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                await super().capture_frame(frame)
+                super().flush()
+                raise
+
+        def flush(self) -> None:
+            super().flush()
+
+        def clear_buffer(self) -> None:
+            self.clear_calls += 1
+            while self._pending_playback_count > 0:
+                self.on_playback_finished(playback_position=0.0, interrupted=True)
+
+    fallback_sink = _PendingFallbackSink()
+    client = IcosiaAPIClient(api_key=server.expected_api_key, base_url=base_url)
+    controller = IcosiaRealtimeController(client, "sess_1", reconnect_base_delay_s=0.005)
+    audio_out = IcosiaAudioOutput(
+        controller,
+        has_fallback_audio=lambda: True,
+        on_request_fallback=lambda: fallback_sink,
+    )
+    clock = _FakeClock(1000.0)
+    clock.install(audio_out)
+    finished_events: list[Any] = []
+    audio_out.on("playback_finished", finished_events.append)
+
+    try:
+        await controller.connect()
+        await controller.start_avatar(avatar_id="av_ico_01")
+        await audio_out.capture_frame(_pcm_frame(ms=20))
+
+        await server._ws_connections[0].close(code=1011, message=b"drop")
+        await _wait_until(lambda: not controller.is_ready)
+
+        frame2_task = asyncio.create_task(audio_out.capture_frame(_pcm_frame(ms=20)))
+        await clock.wait_for_waiter()
+        clock.advance(10.0)
+        await asyncio.wait_for(fallback_sink.wait_started.wait(), timeout=5.0)
+
+        frame2_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await frame2_task
+        assert fallback_sink._pending_playback_count == 1
+
+        # aclose() before flush() must clear fallback's pending segment and finish the clip once
+        await audio_out.aclose()
+        assert fallback_sink.clear_calls == 1
+        assert fallback_sink._pending_playback_count == 0
+        assert len(finished_events) == 1
+        assert finished_events[0].interrupted is True
+
+        # Late flush() after aclose() must be a harmless no-op
+        audio_out.flush()
+        await _yield_loop()
+        assert len(finished_events) == 1
+        assert audio_out._pending_playback_count == 0
+    finally:
+        reconnect_gate.set()
+        await audio_out.aclose()
+        await controller.aclose()
+        await client.aclose()
+        await server.stop()

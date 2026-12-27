@@ -222,6 +222,7 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
         self._resampler = Pcm24kMonoResampler(target_rate=ICOSIA_SAMPLE_RATE)
 
         self._active_clip: _ActiveClip | None = None
+        self._discard_until_flush = False
         self._closed = False
         self._close_after_fallback_clip = False
         self._close_event = asyncio.Event()
@@ -628,17 +629,41 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
             if await self._wait_events(events, timeout_s):
                 break
 
+    def on_attached(self) -> None:
+        self._discard_until_flush = False
+        super().on_attached()
+
+    def on_detached(self) -> None:
+        self._discard_until_flush = False
+        super().on_detached()
+
     def _complete_clip(
-        self, clip: _ActiveClip, *, playback_position: float, interrupted: bool
+        self,
+        clip: _ActiveClip,
+        *,
+        playback_position: float,
+        interrupted: bool,
+        discard_remaining_frames: bool | None = None,
     ) -> None:
         if clip.finished:
             return
         was_avatar_clip = clip.fallback_sink is None
+        completed_before_flush = not clip.flushed
         clip.finished = True
         clip.finished_event.set()
+        if completed_before_flush:
+            super().flush()
+            clip.flushed = True
         self._detach_clip_fallback(clip)
         if self._active_clip is clip:
             self._active_clip = None
+            should_discard = (
+                completed_before_flush
+                if discard_remaining_frames is None
+                else discard_remaining_frames
+            )
+            if should_discard and not self._closed:
+                self._discard_until_flush = True
         if self._close_after_fallback_clip:
             self._closed = True
             self._close_event.set()
@@ -660,6 +685,8 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
         if self._closed:
             await super().capture_frame(frame)
             self._closed_segment_active = True
+            return
+        if self._discard_until_flush:
             return
         if (
             self._active_clip is not None
@@ -840,6 +867,8 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
 
     async def _send_chunked(self, clip: _ActiveClip, pcm: bytes) -> None:
         for offset in range(0, len(pcm), self._chunk_bytes):
+            if self._closed or clip.finished:
+                return
             if clip.connection_generation != self._controller.connection_generation:
                 self._commit_avatar_playout_end(clip)
                 raise IcosiaError(f"Control WebSocket reconnected during audio clip {clip.clip_id}")
@@ -852,10 +881,16 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
         if self._closed_segment_active or (self._closed and self._pending_playback_count > 0):
             super().flush()
             self._closed_segment_active = False
+            self._discard_until_flush = False
             asyncio.get_running_loop().call_soon(self._finish_closed_segments)
+            return
+        if self._discard_until_flush:
+            self._discard_until_flush = False
+            super().flush()
             return
         clip = self._active_clip
         if clip is None or clip.flushed:
+            super().flush()
             return
         super().flush()
         clip.flushed = True
@@ -1002,6 +1037,7 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
 
     def clear_buffer(self) -> None:
         """Interrupt active speech immediately and discard buffered audio."""
+        self._discard_until_flush = False
         if self._closed_segment_active or (
             self._active_clip is None and self._pending_playback_count > 0
         ):
@@ -1015,14 +1051,14 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
             clip.abort_wait_event.set()
             if clip.fallback_sink is not None:
                 was_flushed = clip.flushed
-                if not clip.flushed:
-                    super().flush()
-                    clip.flushed = True
                 fallback = clip.fallback_sink
                 if clip.fallback_has_frames:
                     fallback.clear_buffer()
                     if not clip.finished and not was_flushed:
                         fallback.flush()
+                    if not clip.finished and not clip.flushed:
+                        super().flush()
+                        clip.flushed = True
                 else:
                     self._detach_clip_fallback(clip)
                     fallback.clear_buffer()
@@ -1030,12 +1066,10 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
                         clip,
                         playback_position=clip.avatar_played_s,
                         interrupted=True,
+                        discard_remaining_frames=False,
                     )
+                self._discard_until_flush = False
                 return
-
-        if clip is not None and not clip.flushed:
-            super().flush()
-            clip.flushed = True
 
         self._resampler.reset()
 
@@ -1049,7 +1083,12 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
                 clip.done_future.cancel()
             if clip.finish_task is not None and not clip.finish_task.done():
                 clip.finish_task.cancel()
-            self._complete_clip(clip, playback_position=played, interrupted=True)
+            self._complete_clip(
+                clip,
+                playback_position=played,
+                interrupted=True,
+                discard_remaining_frames=False,
+            )
 
         if not self._closed:
             if self._controller.is_ready:
@@ -1083,21 +1122,24 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
             return
 
         self._closed = True
+        self._discard_until_flush = False
         self._pending_interrupt_until = 0.0
         self._close_event.set()
         clip = self._active_clip
         if clip is not None and not clip.finished:
             clip.abort_wait_event.set()
-            if not clip.flushed:
-                super().flush()
-                clip.flushed = True
             if clip.fallback_sink is not None:
+                fallback = clip.fallback_sink
                 if clip.fallback_has_frames:
-                    clip.fallback_sink.clear_buffer()
+                    fallback.clear_buffer()
+                else:
+                    self._detach_clip_fallback(clip)
+                    fallback.clear_buffer()
                 self._complete_clip(
                     clip,
                     playback_position=clip.avatar_played_s,
                     interrupted=True,
+                    discard_remaining_frames=False,
                 )
             else:
                 played = self._estimated_played_s(clip)
@@ -1105,7 +1147,12 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
                     clip.done_future.cancel()
                 if clip.finish_task is not None and not clip.finish_task.done():
                     clip.finish_task.cancel()
-                self._complete_clip(clip, playback_position=played, interrupted=True)
+                self._complete_clip(
+                    clip,
+                    playback_position=played,
+                    interrupted=True,
+                    discard_remaining_frames=False,
+                )
 
         for task in list(self._bg_tasks):
             task.cancel()
