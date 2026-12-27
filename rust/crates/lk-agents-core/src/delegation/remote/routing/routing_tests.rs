@@ -333,6 +333,26 @@ fn model_verdicts_can_select_only_offered_task_and_response_indices() {
 }
 
 #[test]
+fn an_answer_verdict_continues_a_task_that_holds_no_answer() {
+    let (state, reference) = reserved();
+    let mut request = routing(&state, "Friday");
+    let task = reference.remote().unwrap().1.clone();
+    let verdicts = [
+        r#"{"action":"respond","candidate":0,"response":0}"#,
+        r#"{"action":"respond","candidate":0,"response":null}"#,
+    ];
+    request.candidates[0].responses.clear();
+    for selected in [None, Some(task.clone())] {
+        request.selected_task = selected;
+        for verdict in verdicts {
+            assert_eq!(parse(verdict, &request).unwrap(), CallRoute::Continue(task.clone()));
+        }
+    }
+    request.selected_task = Some(RemoteTaskRef { task_id: "another".into(), ..task });
+    assert!(parse(verdicts[0], &request).is_err(), "an explicit task is the only destination");
+}
+
+#[test]
 fn owner_authored_captures_overwrite_model_metadata_and_survive_function_call_roundtrips() {
     let (state, _) = reserved();
     let offered = offered(&state);

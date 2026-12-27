@@ -1238,6 +1238,7 @@ async def two_waiting_tasks(
     frontend: Callable[[ChatContext], str | list[FunctionToolCall]],
     *,
     reworded: str | None = None,
+    route_call: Callable[[ChatContext], FunctionToolCall] | None = None,
 ) -> AsyncIterator[tuple[VoiceSession, ContextStore, list[dict[str, Any]]]]:
     """One turn starts a task per request; each task waits on its own question.
 
@@ -1259,6 +1260,8 @@ async def two_waiting_tasks(
         if "proposed_call" not in proposal:
             routed.append(proposal)
             return route_answer(proposal)
+        if route_call is not None:
+            return route_call(history)
         if proposal["proposed_call"]["request"] in questions:
             return call_route(proposal, "new")
         selected = proposal["candidates"][proposal["selected_task"]]
@@ -1390,6 +1393,44 @@ async def test_an_answer_that_cannot_be_delivered_is_a_failed_tool_call(
         await session.generate_reply(user_input="Please try again.")
         await until(lambda: len(peer.messages) == 3, "the model could not send it again")
         assert peer.messages[-1]["taskId"] == "flight"
+
+
+async def test_a_call_routed_as_an_answer_without_a_held_answer_still_reaches_its_task(
+    peer: Peer,
+) -> None:
+    """The response router matched nothing, so the call carries the frontend's own words."""
+    answer = "Yeah. Friday. Look it."
+    questions = {"Book a flight": ("flight", "Which day?")}
+
+    def route(_: dict[str, Any]) -> FunctionToolCall:
+        return tool_call("route_input_response", candidates=[], unclear=False)
+
+    def desk(history: ChatContext) -> str | list[FunctionToolCall]:
+        sent = any("Friday" in call.arguments for call in calls(history))
+        if sent or latest_human(history) != answer:
+            return "Noted."
+        return [tool_call("jobs", request="Friday", task_id="flight")]
+
+    def always_respond(history: ChatContext) -> FunctionToolCall:
+        proposal = routing_input(history)
+        if proposal["selected_task"] is None:
+            return call_route(proposal, "new")
+        assert proposal["candidates"][proposal["selected_task"]]["responses"] == []
+        return call_route(proposal, "respond", "flight")
+
+    async with two_waiting_tasks(peer, questions, route, desk, route_call=always_respond) as (
+        session,
+        _,
+        _,
+    ):
+        await session.generate_reply(user_input=answer)
+        await until(lambda: len(peer.messages) == 2, "the call was refused")
+        assert peer.messages[1]["taskId"] == "flight"
+        assert peer.messages[1]["parts"][0]["text"] == "Friday"
+        await session.wait_for_idle()
+        assert not any(
+            item.is_error for item in session.history.items if item.type == "function_call_output"
+        )
 
 
 async def test_a_reworded_question_in_a_group_can_receive_an_answer(peer: Peer) -> None:
