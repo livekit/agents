@@ -30,7 +30,6 @@ use lk_agents_net::task::Cancellation;
 use lk_agents_telemetry as telemetry;
 mod cancel;
 mod configuration;
-pub(crate) use configuration::Configuration;
 pub mod control;
 mod driver;
 mod exchange;

@@ -356,6 +356,45 @@ fn a_pipeline_request_holds_a_result_once() {
     assert_eq!(request.matches("Table at seven.").count(), 1, "{request}");
 }
 
+/// An answer the session could not deliver is a failed call of the task's tool, with the
+/// caller's words. A task that ended meanwhile reports only its own outcome.
+#[test]
+fn an_undelivered_answer_is_a_failed_tool_call() {
+    let question = lk_agents_abi::session::InputRequestRef::RemoteTask {
+        remote_id: "https://expert.test".into(),
+        task: lk_agents_abi::delegation::remote::RemoteTaskRef {
+            context_id: "trip".into(),
+            task_id: "flight".into(),
+        },
+        request_id: "input_1".into(),
+    };
+    let friday = ChatMessage::text("human", lk_agents_abi::Role::User, "Friday", UNIX_EPOCH);
+    for ended in [false, true] {
+        let mut driver = delegating(&["flight"]);
+        let asked = Some(question.clone());
+        driver.session.experts.ask("flight_out", "ask", "Which day?".into(), false, asked);
+        driver.session.experts.response_queued(&question);
+        if ended {
+            finish(&mut driver, "flight", value("Booked", false));
+            replies(&mut driver);
+        }
+        driver.remote_response_failed(&question, &friday);
+        let failed: Vec<_> = driver
+            .session
+            .chat_ctx
+            .items()
+            .filter_map(|item| match item {
+                ChatItem::FunctionCallOutput(output) if output.is_error => Some(&output.output),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed, if ended { vec![] } else { vec![NOT_DELIVERED] });
+        let told = replies(&mut driver);
+        assert_eq!(told.len(), usize::from(!ended));
+        assert!(ended || told[0].contains(r#"\"request\":\"Friday\",\"task_id\":\"flight\""#));
+    }
+}
+
 /// What the one command that tells pending results asks of a realtime server.
 fn asked_of_server(driver: &mut VoiceDriver) -> String {
     let render = driver.handle(None, NOW).into_iter().find_map(|effect| match effect {

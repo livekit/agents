@@ -203,11 +203,12 @@ throughout routing and generation.
 
 ## Responding to questions
 
-Text, pipeline voice and realtime voice share the same delegation admission rules. The
-frontend can generate a grounded conversational reply or propose a tool call while response
-recognition runs. Relevant tool execution waits for the required routing decision, validation
-and reservation. Speech claiming delivery or completion waits for the corresponding observed
-outcome; a tool proposal alone establishes neither.
+Text, pipeline voice and realtime voice recognize and reserve responses by the same rules.
+Delivery differs: a voice session forwards a matched answer itself, while a text session
+sends it with the frontend's tool call. [Select work](#select-work-through-the-same-tool) gives the details.
+A tool call waits for the required routing decision, validation and reservation. Speech
+claiming delivery or completion waits for the corresponding observed outcome; a tool proposal
+alone establishes neither.
 
 Response recognition considers canonical human input, presented unresolved requests and the
 person's delivered conversation. It does not inspect another agent's private model history
@@ -294,6 +295,10 @@ forwarding is underway. Realtime providers use session-wide tools and can propos
 a call before routing finishes. The session acknowledges a call to the same remote
 without sending it again. Other remotes remain available. The restriction expires
 on the next turn. Text sessions still route each proposed call.
+
+If the session cannot deliver the answer, the model gets it back as a failed call of that
+remote's tool, with the caller's words and the `task_id`, and tells the caller. A task that
+ended first reports its own outcome instead. The session never sends the answer again by itself.
 
 `DelegationOptions(routing_model=None)` explicitly disables automatic routing. An explicit
 `task_id` then continues known work; omitting it starts new work. Unknown, foreign and terminal

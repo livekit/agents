@@ -10,7 +10,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
@@ -1261,8 +1261,9 @@ async def two_waiting_tasks(
             return route_answer(proposal)
         if proposal["proposed_call"]["request"] in questions:
             return call_route(proposal, "new")
-        selected = proposal["candidates"][proposal["selected_task"]]["task_id"]
-        return call_route(proposal, "respond", selected)
+        selected = proposal["candidates"][proposal["selected_task"]]
+        action = "respond" if selected["responses"] else "continue"
+        return call_route(proposal, action, selected["task_id"])
 
     def desk(history: ChatContext) -> str | list[FunctionToolCall]:
         if asked := asked_question(history):
@@ -1346,6 +1347,49 @@ async def test_one_answer_for_two_tasks_asking_the_same_question_is_clarified(pe
             "sales": ["open"],
             "stock": ["open"],
         }
+
+
+@pytest.mark.parametrize("failure", ["refused", "dropped"])
+async def test_an_answer_that_cannot_be_delivered_is_a_failed_tool_call(
+    peer: Peer, failure: Literal["refused", "dropped"]
+) -> None:
+    seen: list[ChatContext] = []
+
+    def desk(history: ChatContext) -> str | list[FunctionToolCall]:
+        seen.append(history)
+        if latest_human(history) == "Please try again.":
+            retried = any("again: Friday" in i.arguments for i in calls(history))
+            return "Sent." if retried else [retry]
+        return "One moment."
+
+    retry = tool_call("jobs", request="again: Friday", task_id="flight")
+    questions = {"Book a flight": ("flight", "Which day?")}
+
+    def route(_: dict[str, Any]) -> FunctionToolCall:
+        return tool_call("route_input_response", candidates=[0], unclear=False)
+
+    async with two_waiting_tasks(peer, questions, route, desk) as (session, _, _):
+        peer.lose_follow_ups = failure
+        await session.generate_reply(user_input="Friday")
+        failed = {"request": "Friday", "task_id": "flight"}
+        await until(
+            lambda: any(json.loads(call.arguments) == failed for h in seen for call in calls(h)),
+            "the model was not told that the answer did not arrive",
+        )
+        await session.wait_for_idle()
+        [call] = [i for i in calls(session.history) if json.loads(i.arguments) == failed]
+        [output] = [
+            i
+            for i in session.history.items
+            if i.type == "function_call_output" and i.call_id == call.call_id
+        ]
+        assert output.is_error and "Do not say it was passed on" in output.output
+        assert len(peer.messages) == 2, "an uncertain answer is never sent again by itself"
+
+        peer.lose_follow_ups = None
+        await session.generate_reply(user_input="Please try again.")
+        await until(lambda: len(peer.messages) == 3, "the model could not send it again")
+        assert peer.messages[-1]["taskId"] == "flight"
 
 
 async def test_a_reworded_question_in_a_group_can_receive_an_answer(peer: Peer) -> None:
@@ -1463,6 +1507,10 @@ def asked_question(history: ChatContext) -> str | None:
 
 def has_results(history: ChatContext) -> bool:
     return (last_input(history) or "").startswith(RESULTS)
+
+
+def calls(history: ChatContext) -> list[Any]:
+    return [item for item in history.items if item.type == "function_call"]
 
 
 def outputs(items: list[Any]) -> list[str]:

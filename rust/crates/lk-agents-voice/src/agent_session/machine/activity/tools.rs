@@ -593,7 +593,7 @@ impl VoiceDriver {
 
     /// Commit the pair to the record at once, so an earlier reply still sees it, deliver what it
     /// owes the person, and batch it for the deferred reply when it asks for one.
-    fn commit_pair(&mut self, running: &Running, id: String, pair: ToolExecution) {
+    pub(super) fn commit_pair(&mut self, running: &Running, id: String, pair: ToolExecution) {
         let ToolExecution { call, output, delivery, .. } = pair;
         let reply_required = output.reply_required;
         let source = Source::ToolUpdate { speech: running.speech, step: running.step };

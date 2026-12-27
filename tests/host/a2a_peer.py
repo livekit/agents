@@ -7,7 +7,7 @@ import asyncio
 import contextlib
 import json
 from collections.abc import AsyncIterator, Callable, Sequence
-from typing import Any
+from typing import Any, Literal
 
 import pytest_asyncio
 
@@ -47,6 +47,8 @@ class Peer:
         """How a ``CancelTask`` ends: ``canceled``; ``refused`` (not cancelable); ``lost``, which
         cancels the task but drops the reply; or ``lost_unconfirmed``, which drops the reply and
         leaves the task working. A later ``GetTask`` reads the task's state."""
+        self.lose_follow_ups: Literal["refused", "dropped"] | None = None
+        """How a message for a known task fails: an error reply, or a closed connection."""
         self._task_states: dict[str, Json] = {}
         self.received = asyncio.Event()
         self._release = asyncio.Event()
@@ -134,6 +136,13 @@ class Peer:
         message = params["message"]
         self.messages.append(message)
         self.received.set()
+        if "taskId" in message and self.lose_follow_ups is not None:
+            if self.lose_follow_ups == "dropped":
+                raise ConnectionError
+            error = {"code": -32603, "message": "The expert is unavailable"}
+            body = json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "error": error}).encode()
+            await self._respond(writer, "application/json", body)
+            return
         if self.events is not None:
             scripted = list(self.events(message))
             if self.response_gate is not None:

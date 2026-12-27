@@ -570,10 +570,24 @@ fn response_handoff(reused_call_ids: bool) {
             InputRequestState::Responding
         );
         // This fixture has no live transport to prepare a send. The answering reply
-        // omits travel, but the next reply can still claim the held response.
+        // omits travel, but a later reply can still claim the held response.
         assert!(requests.lock().last().unwrap().tools.is_empty());
+        for input in [Input::LlmEnd { chat: Ref::new(3) }, Input::Advance { ms: Millis(500) }] {
+            run.apply(&input).await;
+        }
+        let told = requests.lock().last().unwrap().clone();
+        assert!(
+            told.chat_ctx.items.iter().any(|item| matches!(item,
+                lk_agents_abi::ChatItem::FunctionCallOutput(output)
+                    if output.is_error && output.output.contains("may not have received it"))),
+            "the model still believes that the answer was forwarded"
+        );
         for input in [
-            Input::LlmEnd { chat: Ref::new(3) },
+            Input::LlmText {
+                chat: Ref::new(4),
+                text: AgentText("That did not go through.".into()),
+            },
+            Input::LlmEnd { chat: Ref::new(4) },
             Input::Advance { ms: Millis(500) },
             Input::GenerateReply { user_input: None, instructions: None, allow: None },
             Input::Advance { ms: Millis(100) },
@@ -585,11 +599,11 @@ fn response_handoff(reused_call_ids: bool) {
         // replace the original human message, and a repeated call must not send another answer.
         for input in [
             Input::LlmToolCall {
-                chat: Ref::new(4),
+                chat: Ref::new(5),
                 name: "travel".into(),
                 args: ToolArgs(r#"{"label":"the model rewrote Friday"}"#.into()),
             },
-            Input::LlmEnd { chat: Ref::new(4) },
+            Input::LlmEnd { chat: Ref::new(5) },
             Input::Advance { ms: Millis(100) },
         ] {
             run.apply(&input).await;
@@ -751,7 +765,7 @@ fn response_handoff(reused_call_ids: bool) {
         assert_eq!(send.message.text(), Some("Friday"));
         assert_eq!(
             requests.lock().len(),
-            4,
+            5,
             "the pending foreground tool already owns a planning turn; do not wake another"
         );
         assert!(
@@ -767,8 +781,8 @@ fn response_handoff(reused_call_ids: bool) {
                 text: AgentText("The response is with the existing task.".into()),
             },
             Input::Advance { ms: Millis(100) },
-            Input::LlmText { chat: Ref::new(5), text: AgentText("I will let you know.".into()) },
-            Input::LlmEnd { chat: Ref::new(5) },
+            Input::LlmText { chat: Ref::new(6), text: AgentText("I will let you know.".into()) },
+            Input::LlmEnd { chat: Ref::new(6) },
             Input::Advance { ms: Millis(500) },
         ] {
             run.apply(&input).await;

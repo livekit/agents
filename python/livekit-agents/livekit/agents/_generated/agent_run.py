@@ -252,7 +252,9 @@ class FunctionToolInfo:
     remote: str | None = None
     """A RemoteAgent's stable configured identity, independent of its model-visible name."""
     remote_scope: int | None = None
-    """Session-local index of the installed remote endpoint and credentials."""
+    """Session-local number of the remote's endpoint and token: the same for two tools that
+    reach it with the same access.
+    """
     local_agent: str | None = None
     """A transient local agent tool's child identity, kept separate from remote IDs."""
 

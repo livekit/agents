@@ -891,8 +891,14 @@ impl Experts {
 
     /// A response can be queued before the frontend receives its admission.
     pub(crate) fn owns_request(&self, reference: &InputRequestRef) -> bool {
-        self.delegations.values().any(|delegation| {
-            delegation.requests.values().any(|request| request.as_ref() == Some(reference))
+        self.asker(reference).is_some()
+    }
+
+    /// The call whose task asked this question, answered or not.
+    pub(crate) fn asker(&self, reference: &InputRequestRef) -> Option<&str> {
+        self.delegations.iter().find_map(|(output_id, delegation)| {
+            let asked = |request: &Option<_>| request.as_ref() == Some(reference);
+            delegation.requests.values().any(asked).then_some(output_id.as_str())
         })
     }
 
