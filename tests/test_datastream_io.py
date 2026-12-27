@@ -685,6 +685,62 @@ async def test_clear_buffer_discards_queued_readers_before_the_next_reply(active
         await receiver.aclose()
 
 
+@pytest.mark.parametrize("active", [False, True])
+async def test_new_header_does_not_drop_delayed_audio_from_the_previous_stream(active: bool):
+    """RTC can deliver reader chunks after it has dispatched both stream headers."""
+    receiver, on_stream, _clear = await _start_receiver()
+    try:
+        first = _FakeReader("s1")
+        on_stream(first, SENDER)
+        if active:
+            first.push(CHUNK)
+            assert isinstance(await _next(receiver), rtc.AudioFrame)
+
+        second = _FakeReader("s2")
+        on_stream(second, SENDER)
+        second.push(b"\x02" * len(CHUNK))
+        second.close()
+
+        # The first reader is healthy. Each chunk arrives before the idle deadline,
+        # even though together they take longer than one grace period.
+        for _ in range(2):
+            await asyncio.sleep(0.15)
+            first.push(CHUNK)
+        first.close()
+
+        for _ in range(2):
+            frame = await _next(receiver)
+            assert isinstance(frame, rtc.AudioFrame)
+            assert bytes(frame.data) == CHUNK
+        assert await _next(receiver) == AudioSegmentEnd()
+        frame = await _next(receiver)
+        assert isinstance(frame, rtc.AudioFrame)
+        assert bytes(frame.data) == b"\x02" * len(CHUNK)
+        assert await _next(receiver) == AudioSegmentEnd()
+    finally:
+        await receiver.aclose()
+
+
+async def test_clear_does_not_wait_for_a_superseded_reader_to_go_idle():
+    receiver, on_stream, clear = await _start_receiver()
+    try:
+        on_stream(_FakeReader("s1"), SENDER)
+        on_stream(_FakeReader("s2"), SENDER)
+        await asyncio.sleep(0.01)
+        assert clear(SimpleNamespace(caller_identity=SENDER)) == "ok"
+        fresh = _FakeReader("s3")
+        on_stream(fresh, SENDER)
+        fresh.push(CHUNK)
+        fresh.close()
+
+        assert await _next(receiver, timeout=0.05) == AudioSegmentEnd(interrupted=True)
+        assert await _next(receiver, timeout=0.05) == AudioSegmentEnd(interrupted=True)
+        assert isinstance(await _next(receiver, timeout=0.05), rtc.AudioFrame)
+        assert await _next(receiver, timeout=0.05) == AudioSegmentEnd()
+    finally:
+        await receiver.aclose()
+
+
 async def test_aborted_stream_ends_only_its_own_segment():
     receiver, on_stream, _clear = await _start_receiver()
     try:

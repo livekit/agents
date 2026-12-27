@@ -24,6 +24,9 @@ AUDIO_STREAM_TOPIC = "lk.audio_stream"
 # Fallback for the last segment: with no chunk or trailer for this long, assume the
 # trailer was lost and end the segment. Generous — audio is pushed faster than realtime.
 STREAM_IDLE_TIMEOUT = 10.0
+# RTC dispatches stream headers and byte chunks separately. Once another stream
+# is waiting, allow two default 100 ms frames of idle time for late chunks.
+SUPERSEDED_STREAM_IDLE_TIMEOUT = 0.2
 
 
 @dataclass
@@ -434,10 +437,8 @@ class DataStreamAudioReceiver(AudioReceiver):
         self._data_ch = utils.aio.Chan[rtc.AudioFrame | AudioSegmentEnd]()
 
         self._current_reader: rtc.ByteStreamReader | None = None
-        # Set when the current reader's trailer no longer matters: a new stream header
-        # arrived with a reader still open (the sender never overlaps streams, so the
-        # trailer was lost — the "avatar stops receiving audio" wedge), or clear_buffer
-        # discarded the segment. Ends the reader instead of blocking forever.
+        # A newer header shortens the idle timeout. An explicit clear closes the
+        # reader immediately, even if it is already on the shorter timeout.
         self._current_reader_superseded: asyncio.Event = asyncio.Event()
 
         self._rpc_send_ch = utils.aio.Chan[PlaybackFinishedEvent | _PlaybackStartedEvent]()
@@ -496,7 +497,6 @@ class DataStreamAudioReceiver(AudioReceiver):
 
             self._stream_readers.append(reader)
             if self._current_reader is not None:
-                # new segment started → the open reader's trailer is not coming
                 self._current_reader_superseded.set()
             self._stream_reader_changed.set()
 
@@ -644,10 +644,9 @@ class DataStreamAudioReceiver(AudioReceiver):
     async def _iter_reader(self, reader: rtc.ByteStreamReader) -> AsyncIterator[bytes]:
         """Yield the reader's chunks, but end the segment if its trailer is lost.
 
-        A queued chunk or trailer always wins the race, so a healthy segment is
-        unchanged. The segment ends early when the reader fails, is superseded by a
-        newer stream or a clear_buffer, or stays idle for ``STREAM_IDLE_TIMEOUT``
-        (the last-segment case).
+        A newer header can overtake the previous stream's chunks. Give that
+        reader a shorter idle timeout, renewed on each chunk, before advancing.
+        An explicit clear closes the reader and wakes any pending read.
         """
         superseded = asyncio.ensure_future(self._current_reader_superseded.wait())
         try:
@@ -659,11 +658,17 @@ class DataStreamAudioReceiver(AudioReceiver):
                         timeout=STREAM_IDLE_TIMEOUT,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
+                    if (
+                        superseded in done
+                        and next_chunk not in done
+                        and self._current_reader is not None
+                    ):
+                        await asyncio.wait({next_chunk}, timeout=SUPERSEDED_STREAM_IDLE_TIMEOUT)
                 except asyncio.CancelledError:
                     next_chunk.cancel()
                     raise
 
-                if next_chunk in done:
+                if next_chunk.done():
                     try:
                         chunk = next_chunk.result()
                     except StopAsyncIteration:
