@@ -2029,6 +2029,30 @@ async def test_stt_pipeline_does_not_recreate_stream(error: Exception, closing: 
         await pipeline.aclose()
 
 
+@pytest.mark.parametrize("fail", [False, True], ids=["returns-none", "node-error"])
+async def test_stopped_stt_pipeline_releases_audio(fail: bool) -> None:
+    async def stt_node(audio: AsyncIterable[rtc.AudioFrame], model_settings: ModelSettings) -> None:
+        if fail:
+            raise ValueError("bug in stt_node")
+        return None
+
+    recognition = _recognition(AgentSession())
+    pipeline = _STTPipeline(stt_node)
+    recognition._stt_pipeline = pipeline
+    recognition._vad_ch = aio.Chan()
+    frame = rtc.AudioFrame.create(16000, 1, 160)
+    try:
+        recognition._push_audio(frame)
+        assert [ev async for ev in pipeline.event_ch] == []
+        assert pipeline.audio_ch.empty()
+
+        recognition._push_audio(frame)
+        assert recognition._vad_ch.qsize() == 2
+        assert pipeline.audio_ch.empty()
+    finally:
+        await pipeline.aclose()
+
+
 @pytest.mark.usefixtures("_no_stt_reconnect_delay")
 async def test_stt_pipeline_recreation_uses_rebound_node() -> None:
     started_old = asyncio.Event()

@@ -185,6 +185,7 @@ def push_recognition() -> AudioRecognition:
     ar._sample_rate = None
     ar._stt_pipeline = MagicMock()
     ar._stt_pipeline.input_started_at = None
+    ar._stt_pipeline.audio_ch.closed = False
     ar._vad_ch = MagicMock()
     ar._interruption_ch = MagicMock()
     ar._session = MagicMock()
