@@ -1,0 +1,246 @@
+//! The results the person has not heard, kept until a reply about them plays to its end.
+
+use crate::agent_session::machine::activity::scheduling::SpeechId;
+use crate::generation::{PlanSpec, Request};
+use lk_agents_abi::{ChatContext, ChatItem, ChatMessage, FunctionCallOutput, Role};
+use std::collections::BTreeMap;
+use std::time::SystemTime;
+
+// the note quotes at most this tail of the heard reply
+const HEARD_MAX_CHARS: usize = 200;
+// the note is per request, never saved
+const NOTE_ID: &str = "lk.unheard_results_note";
+// user turns results are kept for at most, so the person can move on from them
+const TURNS: u32 = 3;
+
+#[derive(Debug)]
+struct Unheard {
+    output_id: String,
+    text: String,
+    arrived_at: SystemTime,
+}
+
+/// Outputs that ask for a reply, until a reply whose request held them plays to its end with words.
+#[derive(Debug, Default)]
+pub(crate) struct UnheardResults {
+    results: Vec<Unheard>,
+    /// What the person heard of the reply that left the results, `None` until a reply does.
+    heard: Option<String>,
+    turns: u32,
+    in_user_turn: bool,
+    /// The last message counted; one planned again, or recorded once planned, is the same turn.
+    counted: Option<String>,
+    /// The output ids each speech's current step can tell, until the step is judged.
+    replies: BTreeMap<SpeechId, Vec<String>>,
+}
+
+impl UnheardResults {
+    /// An output that asks for a reply is a result, listed once.
+    pub(crate) fn add(&mut self, output: &FunctionCallOutput) {
+        if !output.reply_required || self.results.iter().any(|r| r.output_id == output.id) {
+            return;
+        }
+        self.results.push(Unheard {
+            output_id: output.id.clone(),
+            text: output.output.clone(),
+            arrived_at: output.created_at,
+        });
+        self.turns = 0;
+    }
+
+    /// The person said something: the results go after their fourth turn.
+    pub(crate) fn user_message(&mut self, message: &ChatMessage) {
+        // what the person said before the results arrived is not about them
+        let Some(first) = self.results.first() else { return };
+        if message.created_at < first.arrived_at
+            || message.raw_text_content().is_none_or(|text| text.is_empty())
+            || self.counted.as_ref() == Some(&message.id)
+        {
+            return;
+        }
+        self.counted = Some(message.id.clone());
+        // messages with no reply between them are one turn
+        if !self.in_user_turn {
+            self.in_user_turn = true;
+            self.turns += 1;
+            if self.turns > TURNS {
+                (self.results, self.heard) = (Vec::new(), None);
+            }
+        }
+    }
+
+    /// The request of the step `speech` plans next. The step is about the results the request
+    /// holds, or all of them when it ends with the note.
+    pub(crate) fn plan(
+        &mut self,
+        speech: SpeechId,
+        spec: &PlanSpec,
+        record: &ChatContext,
+        instructions: &str,
+        pending: &[ChatItem],
+        now: SystemTime,
+    ) -> Request {
+        let mut request = spec.plan_pending(record, instructions, pending, now);
+        // the person's message counts first, as it can drop the results
+        if let Some(message) = spec.new_message.as_ref().filter(|m| m.role == Role::User) {
+            self.user_message(message);
+        }
+        let note = self.note();
+        let items = &request.chat_ctx.items;
+        let held =
+            |r: &&Unheard| note.is_some() || items.iter().any(|item| item.id() == r.output_id);
+        let about = self.results.iter().filter(held).map(|r| r.output_id.clone()).collect();
+        self.replies.insert(speech, about);
+        if let Some(note) = note {
+            request.chat_ctx.push(ChatMessage::text(NOTE_ID, Role::System, note, now));
+        }
+        request
+    }
+
+    /// The step `speech` was planned for will not be told to the person.
+    pub(crate) fn forget(&mut self, speech: SpeechId) {
+        self.replies.remove(&speech);
+    }
+
+    /// The planned step of `speech` ended, having played `text`.
+    pub(crate) fn reply_ended(&mut self, speech: SpeechId, text: &str, cut: bool) {
+        let Some(about) = self.replies.remove(&speech) else { return };
+        self.in_user_turn = false;
+        if !self.results.iter().any(|r| about.contains(&r.output_id)) {
+            return;
+        }
+        let text = text.trim();
+        if cut {
+            // a reply cut off before a word adds nothing to what the person heard
+            if !text.is_empty() || self.heard.is_none() {
+                self.heard = Some(text.to_owned());
+            }
+        } else if !text.is_empty() {
+            self.results.retain(|r| !about.contains(&r.output_id));
+            self.heard = None;
+        }
+    }
+
+    /// The note for the next reply, while a reply left the results unheard.
+    pub(crate) fn note(&self) -> Option<String> {
+        let heard = self.heard.as_deref()?;
+        let results: Vec<String> = self
+            .results
+            .iter()
+            .enumerate()
+            .map(|(i, r)| format!("{}. \"{}\"", i + 1, r.text))
+            .collect();
+        let heard = match heard.char_indices().rev().nth(HEARD_MAX_CHARS - 1) {
+            _ if heard.is_empty() => "They heard none of that reply.".to_owned(),
+            Some((at, _)) if at > 0 => format!("They heard up to: \"...{}\"", &heard[at..]),
+            _ => format!("They heard up to: \"{heard}\""),
+        };
+        let results = results.join("\n");
+        Some(format!(
+            "Your last reply may not have told the user these results:\n{results}\n{heard}\nIf that already told them a result, don't repeat it. In your next reply, tell them the rest in your own words. The calls behind these results are done, so don't make them again."
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    const SPEECH: SpeechId = SpeechId(1);
+
+    impl UnheardResults {
+        pub(crate) fn is_empty(&self) -> bool {
+            self.results.is_empty()
+        }
+    }
+
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn failed(results: &mut UnheardResults) {
+        results.add(&FunctionCallOutput::new("c1_out", "c1", "FAILED", false, at(1)));
+    }
+
+    /// A reply planned on a request that holds the output.
+    fn plan(results: &mut UnheardResults) {
+        let output = FunctionCallOutput::new("c1_out", "c1", "FAILED", false, at(1));
+        let record = ChatContext::new(vec![output.into()]);
+        results.plan(SPEECH, &PlanSpec::default(), &record, "", &[], at(2));
+    }
+
+    fn cut(results: &mut UnheardResults, text: &str) -> Option<String> {
+        plan(results);
+        results.reply_ended(SPEECH, text, true);
+        results.note()
+    }
+
+    fn user(results: &mut UnheardResults, text: &str, secs: u64) {
+        results.user_message(&ChatMessage::text(text, Role::User, text, at(secs)));
+    }
+
+    /// Results stay unheard after a cut-off reply until one plays out; a cut before a word keeps
+    /// what was heard.
+    #[test]
+    fn results_stay_unheard_after_a_cut_off_reply_until_one_plays_out() {
+        let mut results = UnheardResults::default();
+        failed(&mut results);
+        let note = cut(&mut results, "Unfortunately,").unwrap();
+        assert!(note.contains("1. \"FAILED\"\nThey heard up to: \"Unfortunately,\""), "{note}");
+
+        assert_eq!(cut(&mut results, "").as_ref(), Some(&note));
+
+        plan(&mut results);
+        results.reply_ended(SPEECH, "It failed.", false);
+        assert_eq!(results.note(), None);
+        assert!(results.is_empty());
+    }
+
+    /// A reply planned before a result arrived is not about it.
+    #[test]
+    fn a_reply_planned_before_the_results_is_not_about_them() {
+        let mut results = UnheardResults::default();
+        let record = ChatContext::new(Vec::new());
+        results.plan(SPEECH, &PlanSpec::default(), &record, "", &[], at(0));
+        failed(&mut results);
+        results.reply_ended(SPEECH, "Checking.", true);
+        assert_eq!(results.note(), None);
+        assert_eq!(results.results.len(), 1);
+    }
+
+    /// The note quotes the last 200 characters of what was heard.
+    #[test]
+    fn a_note_quotes_the_tail_of_a_long_heard_reply() {
+        let mut results = UnheardResults::default();
+        failed(&mut results);
+        let heard = format!("{}{}", "a".repeat(100), "b".repeat(200));
+        let note = cut(&mut results, &heard).unwrap();
+        assert!(note.contains(&format!("They heard up to: \"...{}\"", "b".repeat(200))), "{note}");
+    }
+
+    /// A result's own text is quoted as it is.
+    #[test]
+    fn a_note_quotes_a_result_that_reads_like_a_placeholder() {
+        let mut results = UnheardResults::default();
+        results.add(&FunctionCallOutput::new("c1_out", "c1", "{heard} {results}", false, at(1)));
+        let note = cut(&mut results, "The").unwrap();
+        assert!(note.contains("1. \"{heard} {results}\"\nThey heard up to: \"The\""), "{note}");
+    }
+
+    /// The results are dropped on the fourth user turn; messages with no reply between are one.
+    #[test]
+    fn results_are_kept_for_three_user_turns_at_most() {
+        let mut results = UnheardResults::default();
+        failed(&mut results);
+        let turns =
+            [&["Reschedule."][..], &["Tuesday.", "In the morning."], &["At ten."], &["Bye."]];
+        for (turn, said) in turns.iter().enumerate() {
+            cut(&mut results, "The");
+            for (i, text) in said.iter().enumerate() {
+                user(&mut results, text, 10 * turn as u64 + 3 + i as u64);
+            }
+            assert_eq!(results.is_empty(), turn == 3, "turn {turn}");
+        }
+    }
+}

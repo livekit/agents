@@ -31,5 +31,7 @@ pub mod tool_executor;
 pub mod trace;
 pub mod transcription;
 pub mod turn;
+#[allow(dead_code, reason = "the session does not list results yet")]
+mod unheard_results;
 pub mod unplayed_audio;
 pub mod workflows;
