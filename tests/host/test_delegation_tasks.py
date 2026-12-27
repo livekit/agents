@@ -1266,6 +1266,9 @@ async def test_one_utterance_answering_both_tasks_reaches_each_once(peer: Peer) 
         }
 
 
+RESULTS = "New results arrived from background tool calls"
+
+
 def instruction(history: ChatContext) -> tuple[str, Any]:
     """A presentation's instruction and the JSON data it carries, if any."""
     text = last_input(history) or ""
@@ -1298,12 +1301,14 @@ async def test_results_ready_together_are_presented_in_one_reply(peer: Peer) -> 
         return travel_task(message, task, f"{task} exported", completed=True)
 
     peer.events = events
-    presented: list[Any] = []
+    presented: list[list[str]] = []
+
+    def outputs(items: list[Any]) -> list[str]:
+        return [item.output for item in items if item.type == "function_call_output"]
 
     def desk(history: ChatContext) -> str | list[FunctionToolCall]:
-        head, data = instruction(history)
-        if head.startswith("Present "):
-            presented.append(data)
+        if (last_input(history) or "").startswith(RESULTS):
+            presented.append(outputs(history.items))
             return "Both reports are exported."
         if not any(item.type == "function_call" for item in history.items):
             return [
@@ -1327,19 +1332,9 @@ async def test_results_ready_together_are_presented_in_one_reply(peer: Peer) -> 
         await until(lambda: presented, "the results were not presented")
         await session.wait_for_idle()
         [together] = presented
-        assert sorted(together, key=lambda result: result["output"]) == [
-            {"tool": "jobs", "is_error": False, "output": "sales exported"},
-            {"tool": "jobs", "is_error": False, "output": "stock exported"},
-        ], "results ready together are one reply, not one per result"
-
-        def outputs() -> list[str]:
-            items = session.history.items
-            return [item.output for item in items if item.type == "function_call_output"]
-
-        await until(
-            lambda: outputs() == ["sales exported", "stock exported"],
-            "each call is not resolved exactly once",
-        )
+        results = ["sales exported", "stock exported"]
+        assert sorted(together) == results, "results ready together are one reply"
+        assert sorted(outputs(session.history.items)) == results, "each call has its result"
         assert assistant_replies(session).count("Both reports are exported.") == 1
 
 
@@ -1364,7 +1359,7 @@ async def test_a_question_stays_on_its_call_until_the_task_says_something_newer(
 
     def desk(history: ChatContext) -> str | FunctionToolCall:
         head, _ = instruction(history)
-        if head.startswith(("Ask the person", "Present ")):
+        if head.startswith(("Ask the person", RESULTS)):
             return "A room is 90 dollars"
         said = latest_human(history) or ""
         calls = [item for item in history.items if item.type == "function_call"]
@@ -1686,7 +1681,7 @@ async def test_an_answered_tasks_follow_up_is_asked_before_another_tasks_waiting
         head, data = instruction(history)
         if (asked := asked_question(head, data)) is not None:
             return asked
-        if head.startswith("Present "):
+        if head.startswith(RESULTS):
             return "Your flight is booked."
         if not any(item.type == "function_call" for item in history.items):
             return [
@@ -1938,7 +1933,7 @@ async def test_a_silent_answered_task_holds_other_questions_only_for_its_follow_
         head, data = instruction(history)
         if (asked := asked_question(head, data)) is not None:
             return asked
-        if head.startswith("Present "):
+        if head.startswith(RESULTS):
             return "Your flight is booked."
         if not any(item.type == "function_call" for item in history.items):
             return [
