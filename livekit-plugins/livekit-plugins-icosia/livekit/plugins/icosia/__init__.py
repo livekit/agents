@@ -19,13 +19,21 @@ from livekit.agents import Plugin
 from .audio import ICOSIA_SAMPLE_RATE, Pcm24kMonoResampler, downmix_int16_to_mono
 from .avatar import AvatarSession, IcosiaAudioOutput
 from .client import IcosiaAPIClient
-from .errors import IcosiaAPIError, IcosiaCommandError, IcosiaError
+from .errors import (
+    AvatarError,
+    AvatarErrorReason,
+    IcosiaAPIError,
+    IcosiaCommandError,
+    IcosiaError,
+)
 from .log import logger
 from .realtime import IcosiaRealtimeController
 from .types import CommandReceipt, SessionInfo, SessionReadyInfo
 from .version import __version__
 
 __all__ = [
+    "AvatarError",
+    "AvatarErrorReason",
     "AvatarSession",
     "CommandReceipt",
     "ICOSIA_SAMPLE_RATE",

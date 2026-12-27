@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import json
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -54,16 +55,21 @@ class IcosiaRealtimeController:
         session_id: str,
         *,
         max_reconnect_attempts: int = 3,
+        reconnect_base_delay_s: float = 0.5,
+        on_disconnect: Callable[[IcosiaError], None] | None = None,
     ) -> None:
         self._client = client
         self.session_id = session_id
         self._max_reconnect_attempts = max_reconnect_attempts
+        self._reconnect_base_delay_s = reconnect_base_delay_s
+        self._on_disconnect = on_disconnect
         self._ws: aiohttp.ClientWebSocketResponse[Any] | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
         self._ready_future: asyncio.Future[SessionReadyInfo] | None = None
         self._pending: dict[str, _PendingCommand] = {}
         self._closed = False
+        self._disconnect_notified = False
         self._last_start_payload: dict[str, Any] | None = None
         self._ready_info: SessionReadyInfo | None = None
 
@@ -121,28 +127,73 @@ class IcosiaRealtimeController:
         except Exception as exc:
             logger.warning("ICOSIA control WebSocket read error", exc_info=exc)
         finally:
+            if self._ws is ws:
+                self._ws = None
             close_code = close_code if close_code is not None else ws.close_code
             self._fail_pending(f"Control WebSocket closed (code={close_code})")
-            if not self._closed and close_code != 1008:
-                self._reconnect_task = asyncio.create_task(self._attempt_reconnect())
+            if not self._closed:
+                if close_code != 1008 and self._max_reconnect_attempts > 0:
+                    if self._reconnect_task is None or self._reconnect_task.done():
+                        self._reconnect_task = asyncio.create_task(
+                            self._attempt_reconnect(close_code)
+                        )
+                else:
+                    self._notify_disconnected(
+                        IcosiaError(f"ICOSIA control WebSocket closed (code={close_code})")
+                    )
 
-    async def _attempt_reconnect(self) -> None:
-        for attempt in range(self._max_reconnect_attempts):
-            if self._closed:
-                return
-            await asyncio.sleep(0.5 * (2**attempt))
-            try:
-                await self.connect()
-                if self._last_start_payload is not None and self._ws is not None:
-                    await self._ws.send_json(self._last_start_payload)
-                logger.info("Reconnected ICOSIA control WebSocket for session %s", self.session_id)
-                return
-            except Exception as exc:
-                logger.warning(
-                    "ICOSIA WebSocket reconnect attempt %d failed",
-                    attempt + 1,
-                    exc_info=exc,
+    async def _attempt_reconnect(self, close_code: int | None) -> None:
+        last_error: Exception | None = None
+        try:
+            for attempt in range(self._max_reconnect_attempts):
+                if self._closed:
+                    return
+                await asyncio.sleep(self._reconnect_base_delay_s * (2**attempt))
+                if self._closed:
+                    return
+                try:
+                    await self.connect()
+                    if self._closed:
+                        return
+                    if self._last_start_payload is not None and self._ws is not None:
+                        await self._ws.send_json(self._last_start_payload)
+                    if not self.is_connected:
+                        raise IcosiaError("Control WebSocket closed immediately after reconnect")
+                    logger.info(
+                        "Reconnected ICOSIA control WebSocket for session %s", self.session_id
+                    )
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    last_error = exc
+                    logger.warning(
+                        "ICOSIA WebSocket reconnect attempt %d failed",
+                        attempt + 1,
+                        exc_info=exc,
+                    )
+
+            if not self._closed:
+                detail = f": {last_error}" if last_error is not None else ""
+                self._notify_disconnected(
+                    IcosiaError(
+                        f"ICOSIA control WebSocket closed (code={close_code}) and failed "
+                        f"to reconnect after {self._max_reconnect_attempts} attempts{detail}"
+                    )
                 )
+        finally:
+            if self._reconnect_task is asyncio.current_task():
+                self._reconnect_task = None
+
+    def _notify_disconnected(self, err: IcosiaError) -> None:
+        if self._closed or self._disconnect_notified:
+            return
+        self._disconnect_notified = True
+        if self._on_disconnect is not None:
+            try:
+                self._on_disconnect(err)
+            except Exception:
+                logger.exception("Error in ICOSIA WebSocket disconnect callback")
 
     def _fail_pending(self, message: str) -> None:
         err = IcosiaError(message)
@@ -337,11 +388,14 @@ class IcosiaRealtimeController:
     async def aclose(self) -> None:
         """Send ``session.end`` and close the control WebSocket cleanly."""
         self._closed = True
+        current_task = asyncio.current_task()
         if self._reconnect_task is not None:
-            self._reconnect_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._reconnect_task
+            reconnect_task = self._reconnect_task
             self._reconnect_task = None
+            if reconnect_task is not current_task:
+                reconnect_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await reconnect_task
         ws = self._ws
         self._ws = None
         if ws is not None and not ws.closed:
@@ -350,8 +404,10 @@ class IcosiaRealtimeController:
             with contextlib.suppress(Exception):
                 await ws.close(code=1000, message=b"client closed")
         if self._reader_task is not None:
-            self._reader_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._reader_task
+            reader_task = self._reader_task
             self._reader_task = None
+            if reader_task is not current_task:
+                reader_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await reader_task
         self._fail_pending("Control session closed")

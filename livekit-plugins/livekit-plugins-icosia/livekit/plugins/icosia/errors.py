@@ -14,9 +14,27 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+AvatarErrorReason = Literal["websocket_disconnected", "participant_disconnected"]
+
 
 class IcosiaError(Exception):
     """Base exception for ICOSIA LiveKit plugin errors."""
+
+
+class AvatarError(BaseModel):
+    """Emitted when an active ICOSIA avatar fails and falls back to room audio."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    type: Literal["avatar_error"] = "avatar_error"
+    timestamp: float
+    label: str
+    error: Exception = Field(..., exclude=True)
+    recoverable: bool
+    reason: AvatarErrorReason
 
 
 class IcosiaAPIError(IcosiaError):

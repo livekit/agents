@@ -24,13 +24,14 @@ import pytest
 from aiohttp import WSMsgType, web
 
 from livekit import api as lk_api, rtc
-from livekit.agents import AgentSession
+from livekit.agents import Agent, AgentSession, ErrorEvent
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession
 from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 from livekit.agents.voice.transcription.synchronizer import TranscriptSynchronizer
 from livekit.plugins.icosia import (
     ICOSIA_SAMPLE_RATE,
+    AvatarError,
     AvatarSession,
     IcosiaAPIClient,
     IcosiaAPIError,
@@ -50,15 +51,22 @@ class _DummyAudioOutput(AudioOutput):
             capabilities=AudioOutputCapabilities(pause=False),
             sample_rate=24_000,
         )
+        self.captured_frames: int = 0
+        self.flushed_count: int = 0
 
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         await super().capture_frame(frame)
+        self.captured_frames += 1
+        self.on_playback_started(created_at=0.0)
 
     def flush(self) -> None:
         super().flush()
+        self.flushed_count += 1
+        self.on_playback_finished(playback_position=0.02, interrupted=False)
 
     def clear_buffer(self) -> None:
-        pass
+        if self._pending_playback_count > 0:
+            self.on_playback_finished(playback_position=0.0, interrupted=True)
 
 
 class _FakeOutput:
@@ -89,7 +97,8 @@ class _FakeAgentSession:
 
 
 class _FakeParticipant:
-    identity = "voice-agent-1"
+    def __init__(self, identity: str = "voice-agent-1") -> None:
+        self.identity = identity
 
 
 class _FakeRoom:
@@ -97,16 +106,23 @@ class _FakeRoom:
 
     def __init__(self) -> None:
         self.local_participant = _FakeParticipant()
+        self.remote_participants: dict[str, Any] = {}
         self.connected = True
+        self.handlers: dict[str, list[Any]] = {}
 
     def isconnected(self) -> bool:
         return self.connected
 
-    def on(self, _event: str, _callback: Any) -> None:
-        pass
+    def on(self, event: str, callback: Any) -> None:
+        self.handlers.setdefault(event, []).append(callback)
 
-    def off(self, _event: str, _callback: Any) -> None:
-        pass
+    def off(self, event: str, callback: Any) -> None:
+        if event in self.handlers and callback in self.handlers[event]:
+            self.handlers[event].remove(callback)
+
+    def emit(self, event: str, *args: Any) -> None:
+        for cb in list(self.handlers.get(event, [])):
+            cb(*args)
 
 
 @dataclass
@@ -118,6 +134,7 @@ class _MockIcosiaServer:
     fail_first_command_busy: bool = False
     fail_session_start: bool = False
     reject_ws_handshake: bool = False
+    ws_handshake_attempts: int = 0
     hold_speech_done: bool = False
     delete_delay_s: float = 0.0
 
@@ -241,6 +258,7 @@ class _MockIcosiaServer:
         return web.json_response({"id": request.match_info["session_id"], "keepalive": True})
 
     async def _handle_ws(self, request: web.Request) -> web.StreamResponse:
+        self.ws_handshake_attempts += 1
         if self.reject_ws_handshake:
             return web.Response(status=401, text="Unauthorized")
         if request.headers.get("Authorization") != f"Bearer {self.expected_api_key}":
@@ -835,5 +853,460 @@ async def test_closed_avatar_settles_in_flight_wrapped_reply_playout() -> None:
         await avatar.aclose()
         if sync is not None:
             await sync.aclose()
+        await session.aclose()
+        await server.stop()
+
+
+@pytest.mark.unit
+async def test_ws_reconnect_exhausted_falls_back_to_room_audio_and_emits_error() -> None:
+    server = _MockIcosiaServer()
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    fake_room = _FakeRoom()
+
+    session = AgentSession[Any]()
+    prev_sink = _DummyAudioOutput()
+    sync = TranscriptSynchronizer(next_in_chain_audio=prev_sink, next_in_chain_text=None)
+    session.output.audio = sync.audio_output
+
+    session_errors: list[ErrorEvent] = []
+    session_closes: list[Any] = []
+    avatar_errors: list[AvatarError] = []
+    session.on("error", session_errors.append)
+    session.on("close", session_closes.append)
+
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+    avatar.on("error", avatar_errors.append)
+
+    try:
+        await avatar.start(
+            session,
+            fake_room,  # type: ignore[arg-type]
+            livekit_url="wss://example.livekit.cloud",
+            livekit_api_key=lk_key,
+            livekit_api_secret=lk_secret,
+        )
+        assert avatar._controller is not None
+        avatar._controller._reconnect_base_delay_s = 0.01
+
+        # Reply 1 plays through the avatar
+        audio_out = session.output.audio
+        assert audio_out is not None
+        await audio_out.capture_frame(_pcm_frame())
+        audio_out.flush()
+        ev1 = await asyncio.wait_for(audio_out.wait_for_playout(), timeout=2.0)
+        assert ev1.interrupted is False
+        assert len(server.ws_audio_by_clip) == 1
+        assert prev_sink.captured_frames == 0
+
+        # Kill the control WS and refuse all 3 reconnect attempts
+        server.reject_ws_handshake = True
+        assert len(server._ws_connections) == 1
+        await server._ws_connections[0].close(code=1011, message=b"server died")
+
+        for _ in range(200):
+            if len(session_errors) > 0 and not server.active_sessions:
+                break
+            await asyncio.sleep(0.01)
+
+        # 1 initial handshake + 3 refused reconnect attempts
+        assert server.ws_handshake_attempts == 4
+        assert _audio_tail(session.output.audio) is prev_sink
+        assert server.active_sessions == {}
+        assert any(m == "DELETE" and p == "/v1/sessions/sess_1" for m, p, _ in server.requests)
+
+        assert len(avatar_errors) == 1
+        assert avatar_errors[0].reason == "websocket_disconnected"
+        assert avatar_errors[0].recoverable is True
+        assert isinstance(avatar_errors[0].error, IcosiaError)
+
+        assert len(session_errors) == 1
+        assert session_errors[0].source is avatar
+        assert session_errors[0].error is avatar_errors[0]
+        dumped = session_errors[0].model_dump()
+        assert dumped["error"]["reason"] == "websocket_disconnected"
+        assert dumped["error"]["recoverable"] is True
+        assert session_closes == []
+
+        # Replies 2..4 route cleanly to the restored room audio sink
+        for idx in range(3):
+            await audio_out.capture_frame(_pcm_frame())
+            audio_out.flush()
+            ev = await asyncio.wait_for(audio_out.wait_for_playout(), timeout=2.0)
+            assert ev.interrupted is False
+            assert prev_sink.captured_frames == idx + 1
+        assert len(server.ws_audio_by_clip) == 1
+    finally:
+        await avatar.aclose()
+        await sync.aclose()
+        await session.aclose()
+        await server.stop()
+
+
+@pytest.mark.unit
+async def test_ws_policy_close_1008_falls_back_immediately() -> None:
+    server = _MockIcosiaServer()
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    fake_room = _FakeRoom()
+
+    prev_sink = _DummyAudioOutput()
+    fake_session = _FakeAgentSession(initial_audio=prev_sink)
+    session_errors: list[ErrorEvent] = []
+    avatar_errors: list[AvatarError] = []
+    fake_session.on("error", session_errors.append)
+
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+    avatar.on("error", avatar_errors.append)
+
+    try:
+        await avatar.start(
+            fake_session,  # type: ignore[arg-type]
+            fake_room,  # type: ignore[arg-type]
+            livekit_url="wss://example.livekit.cloud",
+            livekit_api_key=lk_key,
+            livekit_api_secret=lk_secret,
+        )
+        await server._ws_connections[0].close(code=1008, message=b"policy violation")
+
+        for _ in range(100):
+            if len(session_errors) > 0:
+                break
+            await asyncio.sleep(0.01)
+
+        assert server.ws_handshake_attempts == 1
+        assert fake_session.output.audio is prev_sink
+        assert len(avatar_errors) == 1
+        assert avatar_errors[0].reason == "websocket_disconnected"
+        assert len(session_errors) == 1
+    finally:
+        await avatar.aclose()
+        await server.stop()
+
+
+@pytest.mark.unit
+async def test_avatar_participant_left_falls_back_to_room_audio_and_emits_error() -> None:
+    server = _MockIcosiaServer()
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    fake_room = _FakeRoom()
+    avatar_participant = _FakeParticipant(identity="icosia-avatar-agent")
+    other_participant = _FakeParticipant(identity="caller-user-1")
+    fake_room.remote_participants[avatar_participant.identity] = avatar_participant
+    fake_room.remote_participants[other_participant.identity] = other_participant
+
+    session = AgentSession[Any]()
+    prev_sink = _DummyAudioOutput()
+    sync = TranscriptSynchronizer(next_in_chain_audio=prev_sink, next_in_chain_text=None)
+    session.output.audio = sync.audio_output
+
+    session_errors: list[ErrorEvent] = []
+    session_closes: list[Any] = []
+    avatar_errors: list[AvatarError] = []
+    session.on("error", session_errors.append)
+    session.on("close", session_closes.append)
+
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+    avatar.on("error", avatar_errors.append)
+
+    try:
+        await avatar.start(
+            session,
+            fake_room,  # type: ignore[arg-type]
+            livekit_url="wss://example.livekit.cloud",
+            livekit_api_key=lk_key,
+            livekit_api_secret=lk_secret,
+        )
+
+        # Reply 1 plays through the avatar
+        audio_out = session.output.audio
+        assert audio_out is not None
+        await audio_out.capture_frame(_pcm_frame())
+        audio_out.flush()
+        ev1 = await asyncio.wait_for(audio_out.wait_for_playout(), timeout=2.0)
+        assert ev1.interrupted is False
+        assert len(server.ws_audio_by_clip) == 1
+        assert prev_sink.captured_frames == 0
+
+        # Unrelated participant leaving must NOT trigger fallback or error
+        fake_room.remote_participants.pop(other_participant.identity)
+        fake_room.emit("participant_disconnected", other_participant)
+        assert _audio_tail(session.output.audio) is avatar.audio_output
+        assert avatar_errors == []
+        assert session_errors == []
+
+        # Rejoined avatar participant (replaced in remote_participants) must NOT trigger fallback
+        rejoined = _FakeParticipant(identity="icosia-avatar-agent")
+        fake_room.remote_participants[rejoined.identity] = rejoined
+        fake_room.emit("participant_disconnected", avatar_participant)
+        assert _audio_tail(session.output.audio) is avatar.audio_output
+        assert avatar_errors == []
+
+        # Avatar participant leaves the room while control WS is still up and accepting audio
+        fake_room.remote_participants.pop(rejoined.identity)
+        fake_room.emit("participant_disconnected", rejoined)
+
+        # Fallback happens synchronously; remote session cleanup finishes in background
+        assert _audio_tail(session.output.audio) is prev_sink
+        assert len(avatar_errors) == 1
+        assert avatar_errors[0].reason == "participant_disconnected"
+        assert avatar_errors[0].recoverable is True
+        assert isinstance(avatar_errors[0].error, IcosiaError)
+        assert len(session_errors) == 1
+        assert session_errors[0].source is avatar
+        assert session_errors[0].error is avatar_errors[0]
+        assert session_closes == []
+
+        # Replies 2..4 route cleanly to the room audio sink instead of silent WS
+        for idx in range(3):
+            await audio_out.capture_frame(_pcm_frame())
+            audio_out.flush()
+            ev = await asyncio.wait_for(audio_out.wait_for_playout(), timeout=2.0)
+            assert ev.interrupted is False
+            assert prev_sink.captured_frames == idx + 1
+        assert len(server.ws_audio_by_clip) == 1
+
+        for _ in range(100):
+            if not server.active_sessions:
+                break
+            await asyncio.sleep(0.01)
+        assert server.active_sessions == {}
+        assert any(m == "DELETE" and p == "/v1/sessions/sess_1" for m, p, _ in server.requests)
+    finally:
+        await avatar.aclose()
+        await sync.aclose()
+        await session.aclose()
+        await server.stop()
+
+
+@pytest.mark.unit
+async def test_intentional_aclose_and_room_disconnect_do_not_emit_avatar_error() -> None:
+    server = _MockIcosiaServer()
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+
+    # 1. Intentional avatar.aclose() emits no error
+    room1 = _FakeRoom()
+    prev1 = _DummyAudioOutput()
+    session1 = _FakeAgentSession(initial_audio=prev1)
+    errors1: list[Any] = []
+    session1.on("error", errors1.append)
+    avatar1 = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+    avatar1.on("error", errors1.append)
+    try:
+        await avatar1.start(
+            session1,  # type: ignore[arg-type]
+            room1,  # type: ignore[arg-type]
+            livekit_url="wss://example.livekit.cloud",
+            livekit_api_key=lk_key,
+            livekit_api_secret=lk_secret,
+        )
+        await avatar1.aclose()
+        room1.emit("participant_disconnected", _FakeParticipant(identity="icosia-avatar-agent"))
+        assert session1.output.audio is prev1
+        assert errors1 == []
+    finally:
+        await avatar1.aclose()
+
+    # 2. Room disconnecting before participant_disconnected emits no avatar-lost error
+    room2 = _FakeRoom()
+    prev2 = _DummyAudioOutput()
+    session2 = _FakeAgentSession(initial_audio=prev2)
+    errors2: list[Any] = []
+    session2.on("error", errors2.append)
+    avatar2 = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+    avatar2.on("error", errors2.append)
+    try:
+        await avatar2.start(
+            session2,  # type: ignore[arg-type]
+            room2,  # type: ignore[arg-type]
+            livekit_url="wss://example.livekit.cloud",
+            livekit_api_key=lk_key,
+            livekit_api_secret=lk_secret,
+        )
+        room2.connected = False
+        room2.emit("disconnected")
+        room2.emit("participant_disconnected", _FakeParticipant(identity="icosia-avatar-agent"))
+        assert errors2 == []
+    finally:
+        await avatar2.aclose()
+        await server.stop()
+
+
+@pytest.mark.unit
+async def test_mid_speech_avatar_loss_settles_playout_and_next_reply_plays_on_room_audio() -> None:
+    server = _MockIcosiaServer(hold_speech_done=True)
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    fake_room = _FakeRoom()
+    avatar_participant = _FakeParticipant(identity="icosia-avatar-agent")
+    fake_room.remote_participants[avatar_participant.identity] = avatar_participant
+
+    session = AgentSession[Any]()
+    prev_sink = _DummyAudioOutput()
+    sync = TranscriptSynchronizer(next_in_chain_audio=prev_sink, next_in_chain_text=None)
+    session.output.audio = sync.audio_output
+
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+    try:
+        await avatar.start(
+            session,
+            fake_room,  # type: ignore[arg-type]
+            livekit_url="wss://example.livekit.cloud",
+            livekit_api_key=lk_key,
+            livekit_api_secret=lk_secret,
+        )
+        audio_out = session.output.audio
+        assert audio_out is not None
+        await audio_out.capture_frame(_pcm_frame())
+        audio_out.flush()
+        await asyncio.sleep(0.02)
+
+        # Avatar leaves while reply 1 is still waiting on command.done
+        fake_room.remote_participants.pop(avatar_participant.identity)
+        fake_room.emit("participant_disconnected", avatar_participant)
+
+        ev1 = await asyncio.wait_for(audio_out.wait_for_playout(), timeout=2.0)
+        assert ev1.interrupted is True
+        assert _audio_tail(session.output.audio) is prev_sink
+
+        # Reply 2 plays out cleanly on room audio
+        await audio_out.capture_frame(_pcm_frame())
+        audio_out.flush()
+        ev2 = await asyncio.wait_for(audio_out.wait_for_playout(), timeout=2.0)
+        assert ev2.interrupted is False
+        assert prev_sink.captured_frames == 1
+    finally:
+        await avatar.aclose()
+        await sync.aclose()
+        await session.aclose()
+        await server.stop()
+
+
+@pytest.mark.unit
+async def test_open_audio_clip_failure_does_not_leak_pending_playout() -> None:
+    server = _MockIcosiaServer()
+    base_url = await server.start()
+    client = IcosiaAPIClient(api_key=server.expected_api_key, base_url=base_url)
+    ctrl = IcosiaRealtimeController(client, "sess_1", max_reconnect_attempts=0)
+    from livekit.plugins.icosia import IcosiaAudioOutput
+
+    audio_out = IcosiaAudioOutput(ctrl)
+    try:
+        with pytest.raises(IcosiaError):
+            await audio_out.capture_frame(_pcm_frame())
+        audio_out.flush()
+        assert audio_out._pending_playback_count == 0
+        await asyncio.wait_for(audio_out.wait_for_playout(), timeout=1.0)
+    finally:
+        await audio_out.aclose()
+        await ctrl.aclose()
+        await client.aclose()
+        await server.stop()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mode", ["ws_reconnect_exhausted", "participant_left"])
+async def test_real_agent_session_say_four_replies_recovers_to_room_audio(mode: str) -> None:
+    server = _MockIcosiaServer()
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    fake_room = _FakeRoom()
+    avatar_participant = _FakeParticipant(identity="icosia-avatar-agent")
+    fake_room.remote_participants[avatar_participant.identity] = avatar_participant
+
+    prev_sink = _DummyAudioOutput()
+    session = AgentSession[Any]()
+    session.output.audio = prev_sink
+
+    session_errors: list[ErrorEvent] = []
+    session_closes: list[Any] = []
+    session.on("error", session_errors.append)
+    session.on("close", session_closes.append)
+
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+
+    async def _one_frame() -> Any:
+        yield _pcm_frame()
+
+    try:
+        # Start session first and avatar second, matching the README flow
+        await session.start(Agent(instructions="test"))
+        await avatar.start(
+            session,
+            fake_room,  # type: ignore[arg-type]
+            livekit_url="wss://example.livekit.cloud",
+            livekit_api_key=lk_key,
+            livekit_api_secret=lk_secret,
+        )
+        assert avatar._controller is not None
+        avatar._controller._reconnect_base_delay_s = 0.01
+
+        # Reply 1 is heard from the avatar
+        await session.say("reply 1", audio=_one_frame())
+        assert len(server.ws_audio_by_clip) == 1
+        assert prev_sink.captured_frames == 0
+
+        if mode == "ws_reconnect_exhausted":
+            server.reject_ws_handshake = True
+            await server._ws_connections[0].close(code=1011, message=b"server died")
+            for _ in range(200):
+                if len(session_errors) > 0:
+                    break
+                await asyncio.sleep(0.01)
+            expected_reason = "websocket_disconnected"
+        else:
+            fake_room.remote_participants.pop(avatar_participant.identity)
+            fake_room.emit("participant_disconnected", avatar_participant)
+            expected_reason = "participant_disconnected"
+
+        assert len(session_errors) == 1
+        assert isinstance(session_errors[0].error, AvatarError)
+        assert session_errors[0].error.reason == expected_reason
+        assert session_errors[0].error.recoverable is True
+        assert session_errors[0].source is avatar
+        assert session_closes == []
+
+        # Replies 2..4 are heard from the room audio sink
+        for idx in range(3):
+            await session.say(f"reply {idx + 2}", audio=_one_frame())
+            assert prev_sink.captured_frames == idx + 1
+        assert len(server.ws_audio_by_clip) == 1
+    finally:
+        await avatar.aclose()
         await session.aclose()
         await server.stop()

@@ -19,12 +19,13 @@ import contextlib
 import os
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from livekit import api as lk_api, rtc
 from livekit.agents import (
     NOT_GIVEN,
     AgentSession,
+    ErrorEvent,
     NotGivenOr,
     get_job_context,
     utils,
@@ -36,7 +37,7 @@ from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 
 from .audio import ICOSIA_SAMPLE_RATE, ICOSIA_SAMPLE_WIDTH_BYTES, Pcm24kMonoResampler
 from .client import IcosiaAPIClient
-from .errors import IcosiaError
+from .errors import AvatarError, AvatarErrorReason, IcosiaError
 from .log import logger
 from .realtime import IcosiaRealtimeController
 from .types import (
@@ -150,15 +151,17 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
             if finish_task is not None and not finish_task.done():
                 await asyncio.shield(finish_task)
 
-        await super().capture_frame(frame)
         if self._active_clip is None:
             self._resampler.reset()
             clip_id, done_fut = await self._controller.open_audio_clip(
                 when="now", wait_for_done=True
             )
+            await super().capture_frame(frame)
             now = time.time()
             self._active_clip = _ActiveClip(clip_id=clip_id, started_at=now, done_future=done_fut)
             self.on_playback_started(created_at=now)
+        else:
+            await super().capture_frame(frame)
 
         pcm = self._resampler.push(frame)
         if pcm:
@@ -278,7 +281,7 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
         self._bg_tasks.clear()
 
 
-class AvatarSession(BaseAvatarSession[Any]):
+class AvatarSession(BaseAvatarSession[Literal["error"]]):
     """LiveKit Agents avatar session backed by ICOSIA ICO-1 native BYO LiveKit output."""
 
     def __init__(
@@ -332,10 +335,18 @@ class AvatarSession(BaseAvatarSession[Any]):
         self._close_lock = asyncio.Lock()
         self._close_requested = False
         self._base_started = False
+        self._started = False
+        self._error_emitted = False
         self._reap_tasks: set[asyncio.Task[None]] = set()
         self._ready_info: SessionReadyInfo | None = None
         self._session_ref: AgentSession[Any] | None = None
+        self._room_ref: rtc.Room | None = None
+        self._room_was_connected = False
+        self._room_disconnected = False
         self._close_handler: Any = None
+        self._participant_disconnected_handler: Any = None
+        self._room_disconnected_handler: Any = None
+        self._room_connection_state_handler: Any = None
         self._closed = False
 
     @property
@@ -374,21 +385,130 @@ class AvatarSession(BaseAvatarSession[Any]):
             self._previous_audio_output = output.audio
             output.audio = sink
 
-    def _restore_audio_output(self) -> None:
+    def _restore_audio_output(self) -> bool:
         if self._session_ref is None or self._audio_output is None:
-            return
+            return False
         output = self._session_ref.output
         prev = self._previous_audio_output
         self._previous_audio_output = None
         if _audio_tail(output.audio) is not self._audio_output:
-            return
+            return False
         if prev is None:
             output.audio = None
-            return
+            return False
         if output.audio is self._audio_output or not hasattr(output, "replace_audio_tail"):
             output.audio = prev
         else:
             output.replace_audio_tail(prev)
+        return True
+
+    def _attach_room_listeners(self, room: rtc.Room) -> None:
+        self._room_ref = room
+        self._room_was_connected = bool(room.isconnected())
+        self._room_disconnected = False
+        if not hasattr(room, "on"):
+            return
+
+        def _on_participant_disconnected(participant: rtc.RemoteParticipant) -> None:
+            self._on_participant_disconnected(participant)
+
+        def _on_room_disconnected(*_args: Any) -> None:
+            self._room_disconnected = True
+
+        def _on_connection_state_changed(state: Any) -> None:
+            if state == rtc.ConnectionState.CONN_CONNECTED or room.isconnected():
+                self._room_was_connected = True
+
+        self._participant_disconnected_handler = _on_participant_disconnected
+        self._room_disconnected_handler = _on_room_disconnected
+        self._room_connection_state_handler = _on_connection_state_changed
+        room.on("participant_disconnected", _on_participant_disconnected)
+        room.on("disconnected", _on_room_disconnected)
+        room.on("connection_state_changed", _on_connection_state_changed)
+
+    def _detach_room_listeners(self) -> None:
+        room = self._room_ref
+        self._room_ref = None
+        if room is not None and hasattr(room, "off"):
+            if self._participant_disconnected_handler is not None:
+                with contextlib.suppress(Exception):
+                    room.off("participant_disconnected", self._participant_disconnected_handler)
+            if self._room_disconnected_handler is not None:
+                with contextlib.suppress(Exception):
+                    room.off("disconnected", self._room_disconnected_handler)
+            if self._room_connection_state_handler is not None:
+                with contextlib.suppress(Exception):
+                    room.off("connection_state_changed", self._room_connection_state_handler)
+        self._participant_disconnected_handler = None
+        self._room_disconnected_handler = None
+        self._room_connection_state_handler = None
+
+    def _on_controller_disconnected(self, error: IcosiaError) -> None:
+        self._handle_avatar_lost(reason="websocket_disconnected", error=error)
+
+    def _on_participant_disconnected(self, participant: rtc.RemoteParticipant) -> None:
+        if getattr(participant, "identity", None) != self._avatar_participant_identity:
+            return
+        if self._room_disconnected:
+            return
+        if (
+            self._room_was_connected
+            and self._room_ref is not None
+            and not self._room_ref.isconnected()
+        ):
+            return
+        remote_participants = getattr(self._room_ref, "remote_participants", None)
+        if isinstance(remote_participants, dict):
+            current = remote_participants.get(participant.identity)
+            if current is not None and current is not participant:
+                return
+        self._handle_avatar_lost(
+            reason="participant_disconnected",
+            error=IcosiaError(
+                f"ICOSIA avatar participant '{participant.identity}' left the room unexpectedly"
+            ),
+        )
+
+    def _handle_avatar_lost(self, *, reason: AvatarErrorReason, error: IcosiaError) -> None:
+        if not self._started or self._close_requested or self._closed or self._error_emitted:
+            return
+        self._error_emitted = True
+        self._close_requested = True
+
+        agent_session = self._session_ref
+        self._detach_room_listeners()
+        fallback_restored = self._restore_audio_output()
+
+        logger.warning(
+            "ICOSIA avatar lost (%s); %s",
+            reason,
+            "fell back to previous audio output"
+            if fallback_restored
+            else "detached avatar audio output",
+            exc_info=error,
+        )
+
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self.aclose())
+            self._close_task.add_done_callback(_consume_task_exception)
+
+        avatar_error = AvatarError(
+            timestamp=time.time(),
+            label="livekit.plugins.icosia.AvatarSession",
+            error=error,
+            recoverable=fallback_restored,
+            reason=reason,
+        )
+        try:
+            self.emit("error", avatar_error)
+        except Exception:
+            logger.exception("Error in ICOSIA AvatarSession error listener")
+
+        if agent_session is not None and hasattr(agent_session, "emit"):
+            try:
+                agent_session.emit("error", ErrorEvent(error=avatar_error, source=self))
+            except Exception:
+                logger.exception("Error in AgentSession error listener")
 
     async def start(
         self,
@@ -449,6 +569,7 @@ class AvatarSession(BaseAvatarSession[Any]):
                     self._provisioning_task.cancel()
                 elif not self._closed and self._close_task is None:
                     self._close_task = asyncio.create_task(self.aclose())
+                    self._close_task.add_done_callback(_consume_task_exception)
 
             self._close_handler = _on_close
             agent_session.on("close", _on_close)
@@ -515,7 +636,11 @@ class AvatarSession(BaseAvatarSession[Any]):
             if session.state == "queued":
                 session = await self._client.wait_for_session_slot(session.id)
 
-            controller = IcosiaRealtimeController(self._client, session.id)
+            controller = IcosiaRealtimeController(
+                self._client,
+                session.id,
+                on_disconnect=self._on_controller_disconnected,
+            )
             self._controller = controller
             return await controller.start_avatar(
                 avatar_id=avatar_id,
@@ -558,6 +683,8 @@ class AvatarSession(BaseAvatarSession[Any]):
             self._ready_info = ready
             self._audio_output = IcosiaAudioOutput(self._controller)
             self._attach_audio_output(agent_session, self._audio_output)
+            self._started = True
+            self._attach_room_listeners(room)
 
             if self._keepalive_interval_s > 0:
                 self._keepalive_task = asyncio.create_task(self._keepalive_loop())
@@ -690,6 +817,7 @@ class AvatarSession(BaseAvatarSession[Any]):
             ):
                 return
             self._closed = True
+            self._detach_room_listeners()
 
             if self._close_handler is not None and self._session_ref is not None:
                 if hasattr(self._session_ref, "off"):
