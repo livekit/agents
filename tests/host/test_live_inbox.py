@@ -480,22 +480,22 @@ async def test_a_turn_that_ends_canceled_or_rejected_leaves_the_outcome_to_a_pic
     assert "interrupted" not in json.dumps(saved)
 
 
-async def test_canceling_a_task_ends_the_request_of_a_picked_up_change(a2a_door: Door) -> None:
-    """The change's request ends canceled while its handler still loads, and its run is refused."""
+async def test_a_cancel_stops_a_change_that_never_calls_the_agent(a2a_door: Door) -> None:
+    """Both requests end and nothing runs, though the task's tool belongs to the conversation."""
     service = BookingService()
     agent = front_desk(service)
-    entered, go = asyncio.Event(), asyncio.Event()
-    refused: list[bool] = []
+    entered = asyncio.Event()
+    stopped: list[str] = []
 
     async def handler(ctx: A2ASessionContext) -> object:
-        change = ctx.messages[0].message_id == "m-change"
-        if change:
-            entered.set()
-            await go.wait()
+        message = ctx.messages[0].message_id
         try:
+            if message == "m-change":
+                entered.set()
+                await asyncio.Event().wait()
             return await agent.run(ctx.message, context=ctx.store.bind())
         except asyncio.CancelledError:
-            refused.append(change)
+            stopped.append(message)
             raise
 
     async with (
@@ -510,11 +510,8 @@ async def test_canceling_a_task_ends_the_request_of_a_picked_up_change(a2a_door:
             params = {"id": task, "contextId": thread}
             cancel = {"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": params}
             assert "result" in (await door.post("/v1", json=cancel)).json()
-            await asyncio.wait_for(changed.reader, timeout=5)
-            assert refused == [False], "the change's handler still loads"
-            go.set()
-            await asyncio.wait_for(booking.reader, timeout=5)
-    assert refused == [False, True] and service.effects == []
+            await asyncio.wait_for(asyncio.gather(booking.reader, changed.reader), timeout=5)
+    assert sorted(stopped) == ["m-booking", "m-change"] and service.effects == []
     for stream in (booking, changed):
         assert stream.final()["taskId"] == task
         assert stream.final()["status"]["state"] == "TASK_STATE_CANCELED"  # type: ignore[index]

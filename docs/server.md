@@ -637,9 +637,10 @@ When the last handler raises after its `agent.run` returned, the task fails and 
 raises in the task's other handlers.
 A cancel stored in the last second before the last handler returns is not seen: the task is
 cancelled, but the other handlers get the result.
-The last turn to end gives the outcome: while a picked-up message has not had its turn, the
-answer, question or failure of another turn is not sent. A handler that returns or raises without
-`agent.run` has had its turn; one that never returns keeps the task open until it is cancelled.
+The last turn to end gives the outcome: while a picked-up message has not had its turn, no end of
+another turn is sent, whether an answer, a question, a failure, a rejection or a handler's own
+cancellation. A handler that returns or raises without `agent.run` has had its turn; one that never
+returns keeps the task open until a client cancels the task, which stops all of its handlers.
 A handler that returns after that outcome keeps all of its context and application writes, or
 none when another handler saved that context after this one loaded it and the two differ: its
 run then ends `failed` with `context-version-conflict`.

@@ -11,11 +11,11 @@ impl Turn {
     pub(super) async fn cancel_live_tasks(
         &self,
         call: &mut Call,
-        tasks: Vec<String>,
+        sources: Vec<(String, String)>,
     ) -> Result<Completion, StorageError> {
         let unowned = match call.managed.commands() {
-            Some(owner) => self.owner_receipt(call, owner.cancel_live_tasks(tasks)).await?,
-            None => tasks,
+            Some(owner) => self.owner_receipt(call, owner.cancel_live_tasks(sources)).await?,
+            None => sources.into_iter().map(|(source, _)| source).collect(),
         };
         Ok(Completion::CancelledLive(unowned))
     }

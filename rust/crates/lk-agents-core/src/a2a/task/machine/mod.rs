@@ -51,7 +51,8 @@ pub enum Operation {
         messages: Vec<lk_agents_abi::ChatMessage>,
     },
     CommitDialogue(String),
-    CancelLive(Vec<String>),
+    /// Cancels the tasks of these sources, each with its task, in the conversation.
+    CancelLive(Vec<(String, String)>),
     CancelSource(String),
     /// A live foreground wait continues servicing every retained source's reports.
     NextAll {
@@ -232,6 +233,7 @@ pub enum HandlerEvent {
 #[derive(Debug)]
 pub enum Completion {
     DialoguePrepared(Value),
+    /// The canceled sources the conversation does not stop: their handlers are still to close.
     CancelledLive(Vec<String>),
     Task(Option<TaskRow>),
     Tasks(Vec<TaskRow>),

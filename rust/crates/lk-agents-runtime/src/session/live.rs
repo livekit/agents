@@ -5,7 +5,7 @@ use lk_agents_abi::session::snapshot::SessionSnapshot;
 impl CommandPort {
     pub(crate) async fn cancel_live_tasks(
         &self,
-        tasks: Vec<String>,
+        sources: Vec<(String, String)>,
     ) -> Result<Vec<String>, StorageError> {
         let owner = self.live.as_ref().ok_or_else(|| {
             StorageError::Invalid("the conversation has no live endpoint owner".into())
@@ -13,7 +13,7 @@ impl CommandPort {
         let (done, receipt) = signal::once();
         owner
             .owner
-            .send(OwnerCommand::CancelTasks { tasks, done })
+            .send(OwnerCommand::CancelTasks { sources, done })
             .await
             .map_err(|_| StorageError::Invalid("the conversation owner ended".into()))?;
         receipt.wait().await.map_err(|_| {

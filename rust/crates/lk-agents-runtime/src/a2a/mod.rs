@@ -389,7 +389,7 @@ impl Turn {
         operation: Operation,
     ) -> Result<Completion, StorageError> {
         Ok(match operation {
-            Operation::CancelLive(tasks) => self.cancel_live_tasks(call, tasks).await?,
+            Operation::CancelLive(sources) => self.cancel_live_tasks(call, sources).await?,
             Operation::CancelSource(source) => {
                 if let Some(handler) = call.handlers.get_mut(&source) {
                     handler.cancel();
