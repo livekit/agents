@@ -181,17 +181,10 @@ fn held_remote_responses_remain_distinct_until_a_proposed_call_selects_one() {
         before,
         "classification never reserves a response itself"
     );
-    assert!(
-        routing::request(
-            &before,
-            "flights",
-            "https://flights.test",
-            json!({}),
-            Some("unknown"),
-            &offered
-        )
-        .is_err()
-    );
+    let unknown = Some("unknown");
+    let unknown =
+        routing::request(&before, "flights", "https://flights.test", json!({}), unknown, &offered);
+    assert_eq!(unknown.unwrap().selected_task, None);
 }
 
 #[test]

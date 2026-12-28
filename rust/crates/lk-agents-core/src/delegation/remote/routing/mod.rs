@@ -144,8 +144,26 @@ pub fn request(
 ) -> Result<CallRoutingRequest, StorageError> {
     let remote = crate::session::remote::state(state, remote_id, endpoint)?;
     let selected_task = selected_task
+        // an ID that no remote has saved, or that names ended work, names no task; words held as
+        // the answer to the ended task's own question are not a request of their own
+        .filter(|task_id| {
+            state.remote_agents.values().any(|remote| remote.tasks.contains_key(*task_id))
+                && !ended(remote, task_id)
+                || offered.iter().any(|candidate| {
+                    candidate.response.is_some()
+                        && candidate.reference.remote().is_some_and(|(owner, target, _)| {
+                            owner == remote_id && target.task_id == *task_id
+                        })
+                })
+        })
         .map(|task_id| {
-            let remote = remote.ok_or_else(|| invalid("this remote has no known tasks"))?;
+            let remote =
+                remote.filter(|remote| remote.tasks.contains_key(task_id)).ok_or_else(|| {
+                    invalid(
+                        "the task belongs to another remote agent in this conversation; use that \
+                         agent's tool to continue it, or omit task_id to start new work here",
+                    )
+                })?;
             crate::session::remote::task(remote, task_id)
         })
         .transpose()?;
@@ -212,6 +230,13 @@ pub fn admit(
         {
             Ok(CallAdmission::Skip(task))
         }
+        // an ended task cannot continue, offered so or ended since: its message is new work
+        Some(Ok(CallRoute::Continue(task)))
+            if ended(remote, &task.task_id)
+                && request.candidates.iter().any(|candidate| candidate.task == task) =>
+        {
+            Ok(CallAdmission::New)
+        }
         Some(Ok(CallRoute::Continue(task))) => {
             validate_task(remote, request, &task)?;
             Ok(CallAdmission::Continue(task))
@@ -274,6 +299,12 @@ pub fn admit(
             "the remote call's destination is unclear or routing was unavailable; clarify or retry without guessing a task",
         )),
     }
+}
+
+fn ended(remote: Option<&RemoteAgentState>, task_id: &str) -> bool {
+    remote
+        .and_then(|remote| remote.tasks.get(task_id))
+        .is_some_and(|saved| saved.task.status.state.is_terminal())
 }
 
 fn validate_task(

@@ -42,7 +42,7 @@ from tests.fakes import (
     until,
 )
 
-from .a2a_peer import Peer
+from .a2a_peer import Peer, serving
 
 
 @dataclass
@@ -248,31 +248,29 @@ async def test_custom_remote_schema_keeps_business_data_and_strips_task_routing(
     assert peer.messages[1]["contextId"] == "trip"
 
 
-@pytest.mark.parametrize("task_id", ["missing", "remote-task"])
-async def test_unknown_or_terminal_task_returns_tool_feedback_without_dispatch(
-    peer: Peer, task_id: str
-) -> None:
-    remote = RemoteAgent(peer.url, name="flights", description="Book flights.")
-    agent = Agent(
-        name="desk",
-        instructions="Help.",
-        tools=[remote.as_tool()],
-        llm=FakeLLM(
-            [
-                tool_call("flights", request="Book"),
-                "Booked.",
-                tool_call("flights", request="Correct it", task_id=task_id),
-                "That task cannot be continued.",
-            ]
-        ),
-    )
-    store = ContextStore()
-    await agent.run("Book", context=store.bind())
-    result = await agent.run("Correct it", context=store.bind())
-    outputs = [item for item in result.new_messages() if item.type == "function_call_output"]
-    assert outputs[-1].is_error
-    assert ("unknown" if task_id == "missing" else "ended") in outputs[-1].output
-    assert len(peer.messages) == 1, "invalid task routing must fail before the network send"
+async def test_another_remotes_task_returns_tool_feedback_without_dispatch(peer: Peer) -> None:
+    async with serving() as hotels:
+        remotes = [RemoteAgent(peer.url, name="flights"), RemoteAgent(hotels.url, name="hotels")]
+        agent = Agent(
+            name="desk",
+            instructions="Help.",
+            tools=[remote.as_tool() for remote in remotes],
+            llm=FakeLLM(
+                [
+                    tool_call("flights", request="Book"),
+                    "Booked.",
+                    tool_call("hotels", request="Correct it", task_id="remote-task"),
+                    "Which one do you mean?",
+                ]
+            ),
+        )
+        store = ContextStore()
+        await agent.run("Book", context=store.bind())
+        result = await agent.run("Correct it", context=store.bind())
+        outputs = [item for item in result.new_messages() if item.type == "function_call_output"]
+        assert outputs[-1].is_error
+        assert "belongs to another remote agent" in outputs[-1].output
+        assert not hotels.messages, "an ambiguous call must fail before the network send"
 
 
 async def test_reused_provider_call_ids_do_not_recover_an_earlier_business_request(
@@ -1210,6 +1208,84 @@ async def test_a_follow_up_refused_because_its_task_just_ended_says_so(
         assert refusal.is_error
         assert "the task has ended; start new work without task_id" in refusal.output
         assert peer.methods == ["SendStreamingMessage", "SendStreamingMessage", "GetTask"]
+
+
+@pytest.mark.parametrize("routed", [False, True], ids=["no-routing-model", "another-task-open"])
+@pytest.mark.parametrize("made_up", [None, "f_12345"], ids=["ended", "made-up"])
+async def test_a_call_that_names_no_open_task_is_new_work_in_its_conversation(
+    a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]],
+    made_up: str | None,
+    routed: bool,
+) -> None:
+    """A routing model chooses among the open tasks only; the call reads that its ID is not one."""
+    turns = ["Find a flight", *(["Find a hotel"] if routed else []), "The cheapest one"]
+    release = asyncio.Event()
+    received: list[tuple[str, str, str]] = []
+    proposals: list[dict[str, Any]] = []
+
+    async def travel(ctx: agents_a2a.A2ASessionContext) -> str | InputRequired:
+        words = ctx.message.text_content or ""
+        received.append((words, ctx.task_id, ctx.thread.id))
+        if words == "Find a hotel":
+            return InputRequired("Which city?")
+        if words == "The cheapest one":
+            await release.wait()
+            return "Booked the cheapest"
+        return "Which one would you prefer?"
+
+    def frontend(history: ChatContext) -> str | FunctionToolCall:
+        latest = latest_human(history)
+        calls = [item for item in history.items if item.type == "function_call"]
+        if latest not in turns or any(latest in call.arguments for call in calls):
+            return "Okay."
+        named = (made_up or received[0][1]) if latest == "The cheapest one" else None
+        return tool_call("travel", request=latest, task_id=named)
+
+    def route(history: ChatContext) -> FunctionToolCall:
+        proposal = routing_input(history)
+        if "proposed_call" not in proposal:
+            return tool_call("route_input_response", candidates=[], unclear=False)
+        proposals.append(proposal)
+        return call_route(proposal, "new")
+
+    delegation = DelegationOptions(routing_model=FakeLLM(route) if routed else None)
+    async with (
+        a2a_door(travel) as door,
+        VoiceSession(vad=None, delegation=delegation) as session,
+    ):
+        remote = RemoteAgent(str(door.base_url).rstrip("/"), name="travel", token="t")
+        await session.start(
+            Agent(
+                name="desk",
+                instructions="Help with travel.",
+                tools=[remote.as_tool()],
+                llm=FakeLLM(frontend),
+            )
+        )
+        for index, (turn, reply) in enumerate(
+            zip(turns, ["prefer?", *(["Which city?"] if routed else []), "is running"], strict=True)
+        ):
+            await session.generate_reply(user_input=turn)
+            await until(
+                lambda index=index, reply=reply: (  # type: ignore[misc]
+                    len(call_outputs(session)) > index
+                    and reply in call_outputs(session)[index].output
+                ),
+                f"{turn!r} never read {reply!r}",
+            )
+        ended, latest = received[0], received[-1]
+        assert latest[0] == "The cheapest one" and latest[1] != ended[1] and latest[2] == ended[2]
+        fact = call_outputs(session)[-1].output
+        assert f"task {latest[1]} is running as new work, because task_id" in fact
+        assert f'"{made_up or ended[1]}" names no open task' in fact
+        release.set()
+        await until(
+            lambda: "Booked the cheapest" in call_outputs(session)[-1].output,
+            "the new work's result never arrived",
+        )
+        if routed:
+            assert proposals[-1]["selected_task"] is None
+            assert [c["task_id"] for c in proposals[-1]["candidates"]] == [received[1][1]]
 
 
 async def test_a_forwarded_voice_answer_is_not_reasked_when_the_agent_returns(peer: Peer) -> None:

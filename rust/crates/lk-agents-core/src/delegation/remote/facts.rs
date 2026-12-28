@@ -41,18 +41,22 @@ pub fn request_summary(arguments: &Value) -> String {
 }
 
 /// The fact that releases a call's step while the remote works. `task_id` is `None` while the
-/// peer has not assigned one: the work cannot be targeted until it does.
-pub fn running(task_id: Option<&str>, request: &str) -> String {
+/// peer has not assigned one: the work cannot be targeted until it does. `not_open` is the
+/// ID the call named, when it names no open task and the call became new work.
+pub fn running(task_id: Option<&str>, request: &str, not_open: Option<&str>) -> String {
+    let new_work = not_open
+        .map(|id| format!(" as new work, because task_id {id:?} names no open task"))
+        .unwrap_or_default();
     match task_id.filter(|id| !id.is_empty()) {
         Some(id) => format!(
-            "Remote task {id} is running ({request:?}). Its progress, questions and result \
-             arrive separately. To continue, correct or cancel this work, pass task_id \
+            "Remote task {id} is running{new_work} ({request:?}). Its progress, questions and \
+             result arrive separately. To continue, correct or cancel this work, pass task_id \
              {id:?}; never say the ID to the person."
         ),
         None => format!(
-            "The remote request ({request:?}) was sent, but the remote agent has not given it a \
-             task ID yet, so it cannot be continued or cancelled by ID. Its progress, questions \
-             and result arrive separately."
+            "The remote request ({request:?}) was sent{new_work}, but the remote agent has \
+             not given it a task ID yet, so it cannot be continued or cancelled by ID. Its \
+             progress, questions and result arrive separately."
         ),
     }
 }
@@ -78,7 +82,7 @@ mod tests {
 
     #[test]
     fn the_running_fact_names_the_raw_task_id_and_its_request() {
-        let fact = running(Some("AT_export-7"), "Export the March invoices");
+        let fact = running(Some("AT_export-7"), "Export the March invoices", None);
         assert!(fact.contains("Remote task AT_export-7 is running"), "{fact}");
         assert!(fact.contains("\"Export the March invoices\""), "{fact}");
         assert!(fact.contains("task_id \"AT_export-7\""), "{fact}");
@@ -88,7 +92,7 @@ mod tests {
     #[test]
     fn before_the_peer_assigns_an_id_the_fact_says_so() {
         for missing in [None, Some("")] {
-            let fact = running(missing, "Export");
+            let fact = running(missing, "Export", None);
             assert!(fact.contains("has not given it a task ID yet"), "{fact}");
             assert!(!fact.contains("task_id"), "{fact}");
         }
