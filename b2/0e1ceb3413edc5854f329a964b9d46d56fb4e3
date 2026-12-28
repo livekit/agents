@@ -1,0 +1,23 @@
+rust/crates/lk-agents-inference/src/llm/gateway/request.rs
+  s_c03e14b2117801::t_48092dd0a019a6 73
+rust/crates/lk-agents-inference/src/llm/gateway/request_tests.rs
+  s_c03e14b2117801::t_48049f6209832d 229-264
+rust/crates/lk-agents-inference/src/llm/request.rs
+  s_c03e14b2117801::t_f40b24ad56105b 93-97,100,102-112,116-117,213-271
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b20e1ceb3413edc5854f329a964b9d46d56fb4e3",
+  "prompts": {},
+  "sessions": {
+    "s_c03e14b2117801": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "005c0fe5-36e6-4c2b-b870-2c30f2e0470e",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
