@@ -729,6 +729,59 @@ fn a_remote_question_can_be_answered_on_every_task_it_was_asked_on_and_on_no_oth
     );
 }
 
+/// A saved remote question without a record belongs to the tasks that called its remote task,
+/// wherever it was presented.
+#[test]
+fn a_restored_question_without_a_record_belongs_to_the_tasks_that_called_its_remote_task() {
+    let said = |task: &str| {
+        let mut message = message(task, Role::User, "Find flights");
+        agent_run::execution::record(&mut message.extra, task, None);
+        ChatItem::from(message)
+    };
+    let call = |id: &str, recorded: Option<&str>| {
+        let mut call = function_call(id);
+        if let Some(task) = recorded {
+            agent_run::execution::record(&mut call.extra, task, None);
+        }
+        ChatItem::from(call)
+    };
+    let (first, second) = ("task-42", "task-43");
+    let cases = [
+        (vec![said(first), call("start", None), said(second)], false, [true, false]),
+        (vec![said(first), said(second), call("start", Some(first))], false, [true, false]),
+        (
+            vec![said(first), call("start", None), said(second), call("again", None)],
+            true,
+            [true, true],
+        ),
+    ];
+    for (mut history, shared, offered) in cases {
+        let mut driver =
+            Driver::new(config(false, ChatHistory::Fresh, false), None, "Find flights");
+        let mut reference = question(&mut driver.session);
+        if shared {
+            reference = question_for(&mut driver.session, "again", "flight", "seat");
+        }
+        present(&mut driver, vec![reference.clone()]);
+        let mut state = driver.session.snapshot();
+        let root = state.root_frame_id.clone();
+        for (id, request) in &mut state.remote_agents.get_mut("flights").unwrap().requests {
+            request.origin = Some(lk_agents_abi::session::ToolCallRef {
+                agent_id: root.value.clone(),
+                call_id: id.clone(),
+            });
+        }
+        let heard = state.chat_history.iter().find(|said| said.id == "heard").unwrap();
+        history.push(heard.clone().into());
+        state.frames.get_mut(&root).unwrap().history = history;
+        let saved = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+        let restored = Session::new(driver.config.clone(), super::input(Some(saved))).unwrap();
+        let on =
+            |task| restored.offered(task, true).iter().any(|asked| asked.reference == reference);
+        assert_eq!([first, second].map(on), offered);
+    }
+}
+
 /// On a live owner that a delegated request opened, a turn resumed after a child agent is
 /// offered the questions its own kind of caller can answer.
 #[test]
