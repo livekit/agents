@@ -1329,30 +1329,79 @@ async def test_reconnect_carries_over_an_unacknowledged_function_result(
     )
     await session.update_chat_ctx(chat_ctx)
     await wait_for(lambda: conn.of_type("conversation.item.create"))
+    await user_turn(conn, item_id="user_2", transcript="When will it arrive?")
+    await wait_for(lambda: len(session.chat_ctx.items) == 3)
 
     # the connection drops before Zoom acknowledges the result
     await conn.ws.close()
     conn2 = await fake.conn(1)
     await wait_for(lambda: conn2.of_type("session.update"))
     instructions = conn2.of_type("session.update")[0]["session"]["think"]["instructions"]
-    assert 'assistant called get_order_status({"order_id":"123"})' in instructions
-    assert instructions.rstrip().endswith("get_order_status returned: shipped")
-    # it isn't sent again as an item the new session never asked for
-    await session.update_chat_ctx(chat_ctx)
-    await asyncio.sleep(0.05)
-    assert not conn2.of_type("conversation.item.create")
-
-    # on a later reconnection it still follows its call
-    await user_turn(conn2, item_id="user_2", transcript="When will it arrive?")
-    await wait_for(lambda: len(session.chat_ctx.items) == 3)
-    await conn2.ws.close()
-    conn3 = await fake.conn(2)
-    await wait_for(lambda: conn3.of_type("session.update"))
-    instructions = conn3.of_type("session.update")[0]["session"]["think"]["instructions"]
     assert instructions.rstrip().endswith(
         'assistant called get_order_status({"order_id":"123"})\n'
         "get_order_status returned: shipped\n"
         "user: When will it arrive?"
+    )
+    # it isn't sent again as an item the new session never asked for
+    await session.update_chat_ctx(chat_ctx)
+    await asyncio.sleep(0.05)
+    assert not conn2.of_type("conversation.item.create")
+    await session.aclose()
+
+
+async def test_reconnect_keeps_function_results_in_the_order_sent(
+    server: tuple[FakeVoiceAgent, str], http: aiohttp.ClientSession
+) -> None:
+    fake, url = server
+    fake.ack_outputs = False
+    acked: list[str] = []
+
+    async def on_event(conn: Conn, event: dict[str, Any]) -> None:
+        if event["type"] == "conversation.item.create" and not acked:
+            acked.append(event["item"]["call_id"])
+            await conn.add_item(
+                {"id": "item_out_1", "status": "completed", **event["item"]},
+                event_type="conversation.item.created",
+            )
+
+    fake.on_event = on_event
+    session = await start(make_model(url, http, conn_options=FAST_RETRY), tools=[get_order_status])
+    gens: list[llm.GenerationCreatedEvent] = []
+    session.on("generation_created", gens.append)
+    conn = await fake.conn()
+    await user_turn(conn, transcript="Status of orders 1 and 2?")
+    for order_id in ("1", "2"):
+        await function_call(
+            conn,
+            response_id=f"resp_{order_id}",
+            item_id=f"item_fc_{order_id}",
+            call_id=f"call_{order_id}",
+            arguments=f'{{"order_id":"{order_id}"}}',
+        )
+    await wait_for(lambda: len(gens) == 2)
+    await asyncio.wait_for(asyncio.gather(*(collect(gen) for gen in gens)), 2)
+    chat_ctx = session.chat_ctx.copy()
+    for order_id in ("1", "2"):
+        chat_ctx.items.append(
+            llm.FunctionCallOutput(
+                call_id=f"call_{order_id}",
+                name="get_order_status",
+                output=f"order {order_id} shipped",
+                is_error=False,
+            )
+        )
+    await session.update_chat_ctx(chat_ctx)
+    await wait_for(lambda: len(conn.of_type("conversation.item.create")) == 2)
+    await wait_for(lambda: len(session.chat_ctx.items) == 4)
+    await conn.ws.close()
+
+    conn2 = await fake.conn(1)
+    await wait_for(lambda: conn2.of_type("session.update"))
+    instructions = conn2.of_type("session.update")[0]["session"]["think"]["instructions"]
+    assert instructions.rstrip().endswith(
+        'assistant called get_order_status({"order_id":"2"})\n'
+        "function returned: order 1 shipped\n"
+        "get_order_status returned: order 2 shipped"
     )
     await session.aclose()
 
