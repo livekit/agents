@@ -1,0 +1,16 @@
+{
+  "dispatch_rule": {
+    "name": "Inbound calls with AI caller detection",
+    "rule": {
+      "dispatchRuleIndividual": {
+        "roomPrefix": "call-"
+      }
+    },
+    "roomConfig": {
+      "agents": [
+        { "agentName": "caller-detection-demo-bot" },
+        { "agentName": "krisp-caller-detection" }
+      ]
+    }
+  }
+}

@@ -27,6 +27,10 @@ authentication backends, exposed under the ``auth`` sub-namespace:
 Turn taking and interruption prediction run on the public ``krisp_audio``
 wheel with ``.kef`` models, plus a license key on Krisp's UAR builds.
 
+:class:`AICallerDetector` is separate from noise reduction. It streams a caller's
+audio to the Krisp AI Caller Detection API and authenticates with a Krisp API key
+(``KRISP_API_KEY``).
+
 The PascalCase classes (:class:`LiveKitCloudAuthProvider`,
 :class:`KrispLicenseAuthProvider`) remain available for type annotations.
 """
@@ -35,6 +39,14 @@ from livekit.agents import Plugin
 
 from . import auth
 from .auth import KrispLicenseAuthProvider, LiveKitCloudAuthProvider
+from .caller_detection import (
+    AICallerDetector,
+    CallerDetectionMode,
+    CallerDetectionResult,
+    CallerDetectionStream,
+    CallerVerdict,
+    synthetic_score,
+)
 from .interruption import InterruptionDetector, InterruptionDetectorStream
 from .log import logger
 from .turn_detector import TurnDetector, TurnDetectorStream
@@ -55,6 +67,12 @@ __all__ = [
     "TurnDetectorStream",
     "InterruptionDetector",
     "InterruptionDetectorStream",
+    "AICallerDetector",
+    "CallerDetectionMode",
+    "CallerDetectionResult",
+    "CallerDetectionStream",
+    "CallerVerdict",
+    "synthetic_score",
     "auth",
     "__version__",
 ]

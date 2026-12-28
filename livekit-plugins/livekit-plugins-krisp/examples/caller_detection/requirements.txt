@@ -1,0 +1,6 @@
+# livekit-plugins-krisp is installed from this repository until a release includes
+# AICallerDetector; see the Dockerfile and README.
+livekit-agents>=1.9.7
+python-dotenv>=1.0
+opentelemetry-sdk>=1.30
+opentelemetry-exporter-otlp-proto-http>=1.30

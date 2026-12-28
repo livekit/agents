@@ -9,6 +9,7 @@ Real-time noise reduction for LiveKit voice agents using [Krisp's VIVA SDK](http
 - **`TurnDetector`**: End-of-turn detection with Krisp VIVA Turn Taking *(Krisp license only)*
 - **`InterruptionDetector`**: Tells genuine interruptions from backchannels with Krisp VIVA
   Interruption Prediction *(Krisp license only)*
+- **`AICallerDetector`**: Detects whether a caller's voice is synthetic, using the Krisp AI Caller Detection API. See [AI Caller Detection](#ai-caller-detection)
 
 ## Installation
 
@@ -238,3 +239,30 @@ notices are shipped inside the wheel.
 The **Krisp license alternative** (`KrispLicenseAuthProvider`) instead needs a manual install of the proprietary Krisp
 Audio SDK together with your own Krisp license key and model file, governed by your agreement
 with [Krisp](https://krisp.ai).
+
+## AI Caller Detection
+
+`AICallerDetector` streams one participant's audio to the Krisp AI Caller Detection API and
+returns one result: a verdict and a score for how likely the voice is synthetic. It is separate
+from noise reduction and authenticates with a Krisp API key (`KRISP_API_KEY`).
+
+```python
+from livekit.plugins import krisp
+
+detector = krisp.AICallerDetector()  # reads KRISP_API_KEY
+async with detector.stream(metadata={"call_id": room_name}) as stream:
+    async for event in audio_stream:      # rtc.AudioStream of the caller's track
+        stream.push_frame(event.frame)
+    ...
+    result = await stream.result()
+    # result.verdict: human | uncertain | suspicious | synthetic | unknown
+    # result.synthetic_score: 0 to 1, or None when the verdict is unknown
+```
+
+The stream sends audio in real time and fills gaps with silence, retries a failed session once,
+and always resolves to a result: an API or network failure gives `verdict="unknown"` with a
+`reason` instead of raising.
+
+[`examples/caller_detection`](examples/caller_detection) is a ready-to-run connector built on it:
+a hidden agent that screens the caller on a SIP call and publishes the result as a room data
+message and an OpenTelemetry event.
