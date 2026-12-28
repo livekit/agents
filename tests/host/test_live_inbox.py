@@ -983,6 +983,40 @@ async def test_a_per_channel_map_runs_delegation_live_and_batches_direct_message
         assert MERGED_INTO not in json.dumps(stream.events)
 
 
+async def test_direct_messages_to_a_delegated_live_task_each_stream_their_reply(
+    a2a_door: Door,
+) -> None:
+    """Under `batch`, both messages of one turn, and a resend, name the task the live owner runs
+    and get the turn's reply before the outcome."""
+    service = BookingService()
+    async with (
+        a2a_door(
+            handler_for(front_desk(service)), inbox={"delegation": "live", "a2a": "batch"}
+        ) as door,
+        streaming(door, send("Reserve a room.", "m-booking", kind="delegation")) as booking,
+    ):
+        await until(service.acknowledged.is_set, "the booking's first turn did not reply")
+        task, thread = booking.task["id"], booking.task["contextId"]
+        side = send("Is breakfast included?", "m-side", context_id=thread, kind="delegation")
+        taxi = send("Book a taxi.", "m-direct-1", context_id=thread, task_id=task)
+        check_in = send("When is check-in?", "m-direct-2", context_id=thread, task_id=task)
+        async with streaming(door, side), streaming(door, taxi) as first:
+            await until(service.pause.started.is_set, "the side question's turn did not start")
+            await until(lambda: first.events, "the first direct message was not admitted")
+            async with streaming(door, check_in) as last:
+                await until(lambda: last.events, "the second direct message was not admitted")
+                service.pause.release()
+                await until(lambda: first.progress() and last.progress(), "a reply was lost", 5)
+                service.gate.set()
+                await asyncio.wait_for(asyncio.gather(first.reader, last.reader), timeout=5)
+        async with streaming(door, taxi) as resend:
+            await asyncio.wait_for(resend.reader, timeout=5)
+        for stream in (first, last, resend):
+            assert stream.task["id"] == stream.final()["taskId"] == task
+            assert stream.progress() == ["Your taxi is booked and check-in is at 3pm."]
+            assert stream.answer() == ["Booked reservation R1."]
+
+
 async def test_a_standalone_bound_run_settles_its_held_tool_before_returning() -> None:
     """Outside a live endpoint a bound run is not a hidden live owner: admitted progress does
     not release the run, which returns only once the body it started has delivered its result."""
