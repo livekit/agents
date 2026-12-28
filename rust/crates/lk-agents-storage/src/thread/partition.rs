@@ -95,6 +95,15 @@ impl Partition {
             .await
     }
 
+    /// Confirms that the waiter of a `submitted` row is alive, so that no newer message takes the
+    /// partition before it: due before the row is [`LEASE_WAIT_TIMEOUT`] old.
+    pub async fn confirm_waiting(&self, task_id: &str) -> Result<(), StorageError> {
+        let confirm = || async move {
+            self.thread.exec(ConfirmWaiting { partition_key: &self.name, task_id }).await
+        };
+        self.thread.resend(StorageWrite::Submit).send(confirm).await.map(drop)
+    }
+
     /// A cancellation checkpoint: the task's current status.
     pub async fn checkpoint(&self, task_id: &str) -> Result<Option<TaskState>, StorageError> {
         db::checkpoint(&*self.thread.conn, &self.name, task_id).await

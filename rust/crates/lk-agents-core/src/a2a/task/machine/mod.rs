@@ -10,6 +10,7 @@ use super::effects::A2aTaskEffect;
 use std::time::Duration;
 
 use lk_agents_abi::a2a::metadata::MERGED_INTO_KEY;
+use lk_agents_abi::a2a::options::LEASE_WAIT_TIMEOUT;
 use lk_agents_abi::a2a_protocol as a2a;
 use lk_agents_abi::agent::run::RunError;
 use lk_agents_abi::storage::StorageError;
@@ -98,6 +99,9 @@ pub enum Operation {
         access: Access,
         /// What the acquire does with `task_id`'s row.
         pickup: TaskPickup,
+        /// While the open waits, `task_id`'s row is confirmed each time this passed since its
+        /// last write; `None` never.
+        confirm_every: Option<Duration>,
     },
     ReadTask(String),
     ReadInbox,
@@ -623,6 +627,9 @@ impl TaskMachine {
                     channel: Some(self.message.channel.clone()),
                     access,
                     pickup,
+                    // two confirmations may fail before the row counts as a dead waiter's
+                    confirm_every: (access == Access::Exclusive(WhenHeld::Wait))
+                        .then_some(LEASE_WAIT_TIMEOUT / 3),
                 }
             }
         }
@@ -697,6 +704,7 @@ impl TaskMachine {
             channel: None,
             access: Access::Exclusive(WhenHeld::Reject),
             pickup: TaskPickup::Leave,
+            confirm_every: None,
         }
     }
 

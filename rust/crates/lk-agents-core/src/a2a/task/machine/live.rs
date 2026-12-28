@@ -357,6 +357,7 @@ impl TaskMachine {
             channel: None,
             access: Access::Kept,
             pickup: TaskPickup::Leave,
+            confirm_every: None,
         }
     }
 

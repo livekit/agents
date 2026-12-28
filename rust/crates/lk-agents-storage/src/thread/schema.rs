@@ -115,8 +115,8 @@ statement! {
 statement! {
     /// Takes the partition when nobody holds it, its lease lapsed, or this holder already has it,
     /// unless an older message is still waiting for it: waiters go in arrival order. A waiting
-    /// message stops counting once its row is older than `wait_ms`
-    /// (its waiter died) or once it is queued in the inbox (drained as one batch). A run with no
+    /// message stops counting once its waiter has not confirmed it for `wait_ms`
+    /// ([`ConfirmWaiting`]: the waiter died) or once it is queued in the inbox (drained as one batch). A run with no
     /// task row is not ordered. Answers the partition's version when taken.
     TakeLease<'a> {
         partition_key: &'a str,
@@ -290,6 +290,14 @@ SELECT :task_id, :partition_key, :endpoint,
 FROM inbox
 WHERE partition_key = :partition_key AND message_id = :message_id AND task_id = :task_id
   AND NOT EXISTS (SELECT 1 FROM tasks WHERE partition_key = :partition_key AND message_id = :message_id)
+"#
+}
+
+statement! {
+    /// The message's waiter is alive: its row keeps its place in [`TakeLease`]'s order.
+    ConfirmWaiting<'a> { partition_key: &'a str, task_id: &'a str } => r#"
+UPDATE tasks SET updated_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+WHERE partition_key = :partition_key AND task_id = :task_id AND status = 'submitted'
 "#
 }
 

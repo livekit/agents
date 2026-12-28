@@ -72,7 +72,14 @@ impl TaskMachine {
         self.task_ids.clear();
         self.phase = Phase::Run { path: Path::Drain, step: RunStep::Open };
         let access = if self.leased { Access::Kept } else { Access::Exclusive(WhenHeld::Reject) };
-        Ok(Some(Operation::Open { run_id, task_id, channel, access, pickup: TaskPickup::Leave }))
+        Ok(Some(Operation::Open {
+            run_id,
+            task_id,
+            channel,
+            access,
+            pickup: TaskPickup::Leave,
+            confirm_every: None,
+        }))
     }
 
     /// The next inbox row to pick up; past the last, the batch's turn or the commit of nothing.

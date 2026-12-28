@@ -16,14 +16,20 @@ use lk_agents_abi::errors::{HostError, HostErrorKind, ProviderError};
 use lk_agents_abi::llm::chat_context::protocol::{decode_chat_item, encode_chat_item};
 use lk_agents_abi::{Clock, Spawner};
 use lk_agents_core::a2a::{
-    DebounceSpec, HandlerOutput, PendingCall, Policy, PolicySpec, TurnHost, TurnOptions, TurnResult,
+    DebounceSpec, HandlerOutput, PendingCall, Policy, PolicySpec, TurnHost, TurnOptions,
+    TurnResult, artifact_text,
 };
-use lk_agents_net::clock::RealClock;
+use lk_agents_net::clock::{RealClock, SimClock};
 use lk_agents_net::env::{ProcessEnv, ProcessError};
+use lk_agents_net::owned::Background;
 use lk_agents_storage::TaskWrite;
-use lk_agents_storage::testing::Backend;
+use lk_agents_storage::backends::sqlite::{FileConnection, Workers};
+use lk_agents_storage::testing::{Backend, TempDir};
+use lk_agents_storage::thread::LeaseTiming;
 use lk_agents_storage::thread::db::Receive;
-use lk_agents_storage::thread::run::{ItemRow, MERGED_INTO_KEY, RunOutcome, TaskState};
+use lk_agents_storage::thread::run::{
+    ItemRow, LEASE_WAIT_TIMEOUT, MERGED_INTO_KEY, RunOutcome, TaskState,
+};
 use lk_agents_storage::thread::schema::{Ask, TaskData};
 use lk_agents_storage::timestamp;
 use lk_agents_storage::{RunOptions, Thread, shortuuid};
@@ -910,6 +916,50 @@ lk_agents_storage::contract!(
     a_lease_timeout_fails_the_early_row,
     a_rejected_message_leaves_no_submitted_row,
 );
+
+/// Corrections that wait longer than the lease timeout still run in the order they arrived,
+/// whichever polls first once the partition is free. The database reads the paused clock too.
+#[tokio::test(start_paused = true)]
+async fn corrections_keep_their_order_after_a_wait_past_the_lease_timeout() {
+    for release_ms in (0..1000).step_by(100) {
+        let (dir, clock) = (TempDir::new("lk-agents-order-"), Arc::new(SimClock::new()));
+        let spawner = spawner()().unwrap();
+        let background = Background::new(Arc::default(), spawner.clone(), clock.clone());
+        let workers = Workers { spawner, background: background.clone() };
+        let conn = FileConnection::open(dir.0.join("thread.sqlite"), true, workers).await.unwrap();
+        let timing = LeaseTiming::default();
+        let s = Thread::new(Arc::new(conn), "AT_1", timing, Default::default(), background);
+        let s = s.await.unwrap();
+        let (entered, gate) = (Gate::new(), Gate::new());
+        let slow =
+            Behavior::Slow { entered: entered.clone(), gate: gate.clone(), output: "booked" };
+        let send = |id: &str, target: Option<&str>, behavior: Behavior| {
+            let (host, options) = (Fake::new(behavior), options(Some(Policy::Queue)));
+            let turn = Turn::new(
+                s.clone(),
+                id,
+                PARTITION_KEY,
+                host,
+                clock.clone(),
+                self::spawner(),
+                options,
+            );
+            let (message, task_id) = (a2a(id, id, None, target), Some(format!("AST_{id}")));
+            tokio::spawn(async move { turn.run(message, task_id).await.unwrap() })
+        };
+        let first = send("friday", None, slow);
+        entered.wait().await;
+        let saturday = send("saturday", Some("AST_friday"), Behavior::Echo);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let sunday = send("sunday", Some("AST_friday"), Behavior::Echo);
+        tokio::time::sleep(LEASE_WAIT_TIMEOUT * 3 / 2 + Duration::from_millis(release_ms)).await;
+        gate.set();
+        for reply in [first, saturday, sunday] {
+            let answer = artifact_text(&reply.await.unwrap().task);
+            assert_eq!(answer, Some(json!("reply to: sunday")), "released at {release_ms} ms");
+        }
+    }
+}
 
 /// A save refused past its resends fails the original task `storage-unavailable`, its staged
 /// changes absent: no new task, no answer in the history. A save refused as too large does too:

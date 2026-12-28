@@ -24,7 +24,7 @@ from livekit.agents import (
     persisted,
 )
 from livekit.agents._generated.a2a_metadata import KIND, MERGED_INTO
-from livekit.agents.a2a import A2ASessionContext, RemoteAgent
+from livekit.agents.a2a import A2ASessionContext, AgentClient, RemoteAgent
 from livekit.agents.llm import ChatContext, FunctionCallOutput
 from livekit.agents.storage import ContextStore
 from tests.fakes import FakeLLM, Hang, Reply, tool_call, until
@@ -677,6 +677,37 @@ async def test_a_batched_correction_keeps_its_task_when_another_message_follows(
                     (task, "Actually Saturday"),
                     (side.task["id"], "Any parking?"),
                 ]
+
+
+@pytest.mark.parametrize("inbox", ["queue", "live"])
+async def test_a_corrected_answer_replaces_the_text_already_streamed(
+    a2a_door: Door, inbox: str
+) -> None:
+    """The first caller's stream and reply end with the corrected answer alone."""
+    release = asyncio.Event()
+    turns: list[A2ASessionContext] = []
+
+    async def book(ctx: A2ASessionContext) -> AsyncIterator[str]:
+        turns.append(ctx)
+        if len(turns) == 1:
+            await release.wait()
+            yield "Friday"
+        else:
+            yield "Saturday"
+
+    async with a2a_door(book, inbox=inbox) as door:
+        client = AgentClient(str(door.base_url).rstrip("/"), token="t")
+        first = await client.send("Book Friday")
+        await until(lambda: turns, "the booking did not start")
+        change = await client.send(
+            "Actually Saturday", thread_id=first.thread_id, task_id=turns[0].task_id
+        )
+        release.set()
+        for reply in (first, change):
+            update = [update async for update in reply][-1]
+            assert [part.text for a in update.artifacts for part in a.parts] == ["Saturday"]
+            assert update.text == "Saturday"
+        await client.aclose()
 
 
 async def test_a_follow_up_reaches_a_managed_agent_whose_tool_asked_as_a_new_message(

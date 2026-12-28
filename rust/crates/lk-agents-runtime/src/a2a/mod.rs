@@ -11,7 +11,7 @@ use lk_agents_abi::a2a::metadata::REASON_KEY;
 use lk_agents_abi::a2a::turn::{Turn as TurnContract, TurnEvent};
 use lk_agents_abi::storage::context::ContextScope;
 use lk_agents_abi::storage::thread::{AbandonReason, RunOutcome, TaskReason, TaskWrite};
-use lk_agents_abi::{Clock, HOST_TEARDOWN_TIMEOUT, Spawner};
+use lk_agents_abi::{Clock, HOST_TEARDOWN_TIMEOUT, Spawner, Ts};
 use lk_agents_core::a2a::task::{
     A2aTaskEffect, A2aTaskEvent, Access, Completion, Handle, HandlerEvent, Operation, PartitionRun,
     RunEnd, Stage, TaskMachine,
@@ -46,6 +46,8 @@ struct Call {
     checkpoints: tokio::sync::mpsc::Receiver<checkpoint::Write>,
     deferred: std::collections::VecDeque<Completion>,
     submitted: Option<Submitted>,
+    /// When the `submitted` row was last written, no later than its own time.
+    confirmed_at: Ts,
     /// Where the turn's background work (an unanswered task's cancel) runs.
     spawner: Arc<dyn Spawner>,
 }
@@ -337,6 +339,7 @@ impl Turn {
             checkpoints,
             deferred: std::collections::VecDeque::new(),
             submitted: None,
+            confirmed_at: epoch,
             spawner,
         };
         let mut effects = machine.handle(A2aTaskEvent::Start, elapsed());
@@ -413,6 +416,7 @@ impl Turn {
                     spawner: call.spawner.clone(),
                     answered: false,
                 });
+                call.confirmed_at = self.clock.now();
                 let inserted =
                     call.partition_key.submit_at(&task, self.endpoint.as_deref()).await?;
                 if let (false, Some(submitted)) = (inserted, call.submitted.as_mut()) {
@@ -434,14 +438,34 @@ impl Turn {
                 }
                 Completion::Done
             }
-            Operation::Open { run_id, task_id, channel, access, pickup } => {
+            Operation::Open { run_id, task_id, channel, access, pickup, confirm_every } => {
                 let options = RunOptions {
                     channel,
                     pickup,
                     wait_timeout: machine.wait_timeout(),
-                    ..RunOptions::new(run_id, task_id)
+                    ..RunOptions::new(run_id, task_id.as_str())
                 };
-                call.open_run(access, options).await?
+                let Some(every) = confirm_every else {
+                    return call.open_run(access, options).await;
+                };
+                let (waiting, mut confirmed_at) = (call.partition_key.clone(), call.confirmed_at);
+                let confirm = async {
+                    loop {
+                        self.clock.wait_until(confirmed_at.saturating_add(every)).await;
+                        let now = self.clock.now();
+                        if let Err(error) = waiting.confirm_waiting(&task_id).await {
+                            log::debug!(target: lk_agents_abi::LOG_TARGET, taskId = task_id.as_str(); "the wait for the partition_key was not confirmed: {error}");
+                        }
+                        confirmed_at = now;
+                    }
+                };
+                let opened = tokio::select! {
+                    biased;
+                    opened = call.open_run(access, options) => opened,
+                    never = confirm => never,
+                };
+                call.confirmed_at = confirmed_at;
+                opened?
             }
             Operation::ReadInbox => Completion::Inbox(call.partition_key.routed_inbox().await?),
             Operation::Pickup(task_id) => {
@@ -909,6 +933,7 @@ mod lease_tests {
             checkpoints,
             deferred: std::collections::VecDeque::new(),
             submitted: None,
+            confirmed_at: Ts::ZERO,
             spawner: spawner().unwrap(),
         };
         let result = turn.next_event(&mut call, Some(false)).await;
