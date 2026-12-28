@@ -349,7 +349,8 @@ The [conversation data part](protocol/a2a.md#conversation-data-part) is availabl
 `ctx.caller_history` for the last message in the batch. When the handler runs
 `ctx.message` with its bound session, the model sees a separate user message
 before each request. This message labels lines as `caller` or `frontend` and marks
-them as context only. Incoming lines take priority over older context. If a peer
+them as context only. It also marks a frontend line that the caller cut off, and says
+that they did not get the rest. Incoming lines take priority over older context. If a peer
 exceeds the limit, a discarded correction removes only the old version of that
 line. Unrelated lines remain eligible within the same limits.
 An open task keeps the most recent lines privately under the same limits. Closing

@@ -451,14 +451,21 @@ pub(crate) fn model_context(
         let mut current = Vec::new();
         if let Ok(Some(history)) = CallerHistory::from_message(&message.raw) {
             current.extend(history.items.into_iter().filter_map(|item| {
-                let Item::Message { role, id, content, .. } = item else { return None };
+                let Item::Message { role, id, content, interrupted, .. } = item else {
+                    return None;
+                };
                 let from_frontend = match role {
                     Role::User => false,
                     Role::Assistant => true,
                     Role::System | Role::Developer => return None,
                 };
                 let text = content.join("\n");
-                (!text.trim().is_empty()).then_some(CallerLine { id, text, from_frontend })
+                (!text.trim().is_empty()).then_some(CallerLine {
+                    id,
+                    text,
+                    from_frontend,
+                    interrupted,
+                })
             }));
             // A custom peer can exceed the budget. A trimmed revision invalidates
             // only its own earlier version, including one from this batch.
@@ -470,18 +477,23 @@ pub(crate) fn model_context(
             }
         }
         if (!prior.is_empty() || !current.is_empty()) && !message.parts.is_empty() {
+            let mut cut_off = "";
             let dialogue: Vec<_> = prompt_lines(&prior, &current)
                 .into_iter()
                 .map(|line| {
-                    if line.from_frontend {
-                        serde_json::json!({"frontend": line.text})
-                    } else {
-                        serde_json::json!({"caller": line.text})
+                    if !line.from_frontend {
+                        return serde_json::json!({"caller": line.text});
                     }
+                    let mut shown = serde_json::json!({"frontend": line.text});
+                    if line.interrupted {
+                        shown["interrupted"] = true.into();
+                        cut_off = "The caller did not get the rest of a line marked interrupted. ";
+                    }
+                    shown
                 })
                 .collect();
             notes.push((start, format!(
-                "Recent dialogue with the frontend agent (context only). Use the current message for requests and confirmations. {}\nCurrent message follows.\n",
+                "Recent dialogue with the frontend agent (context only). {cut_off}Use the current message for requests and confirmations. {}\nCurrent message follows.\n",
                 Value::Array(dialogue)
             )));
             if same_task {

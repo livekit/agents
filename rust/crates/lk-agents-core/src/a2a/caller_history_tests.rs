@@ -217,7 +217,7 @@ fn caller_history_shares_only_selected_public_extra_and_never_internal_nested_da
 }
 
 fn line(id: impl ToString, text: impl Into<String>) -> CallerLine {
-    CallerLine { id: id.to_string(), text: text.into(), from_frontend: false }
+    CallerLine { id: id.to_string(), text: text.into(), from_frontend: false, interrupted: false }
 }
 
 #[test]
@@ -310,6 +310,27 @@ fn a_trimmed_revision_invalidates_an_earlier_line_in_the_same_batch() {
     let mut saved = Vec::new();
     model_context(&[first, second], &mut saved);
     assert_eq!(saved, [CallerLine { from_frontend: true, ..line("delivery", "Ship today?") }]);
+}
+
+#[test]
+fn a_question_the_caller_cut_off_stays_marked_for_the_backend() {
+    let asked = "Shall I charge $106 to your";
+    let answer = order_message(
+        "answer",
+        json!([
+            {"type":"message", "id":"ask", "role":"assistant", "content":[asked], "interrupted":true, "created_at":1},
+            {"type":"message", "id":"yes", "role":"user", "content":["Yes"], "created_at":2}
+        ]),
+    );
+    let mut saved = Vec::new();
+    let note = "The caller did not get the rest of a line marked interrupted.";
+    // The task keeps the mark for its next message too.
+    for message in [answer, order_message("next", json!([]))] {
+        let prompt = model_context(&[message], &mut saved).pop().unwrap().1;
+        let lines = json!([{"frontend": asked, "interrupted": true}, {"caller": "Yes"}]);
+        assert!(prompt.contains(&lines.to_string()) && prompt.contains(note), "{prompt}");
+    }
+    assert!(!corrected_prompt(&mut Vec::new()).contains("interrupted"));
 }
 
 #[test]

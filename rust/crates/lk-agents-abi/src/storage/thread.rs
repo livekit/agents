@@ -631,6 +631,7 @@ mod tests {
             id: "m".into(),
             text: "Which airport?".into(),
             from_frontend: true,
+            interrupted: true,
         }];
         let patch = TaskPatch { caller_transcript: Some(lines.clone()), ..TaskPatch::default() };
         let task = merge_write("flight", None, TaskState::InputRequired, patch).unwrap();

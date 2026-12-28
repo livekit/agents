@@ -54,6 +54,8 @@ pub struct CallerLine {
     /// Earlier tasks stored only the caller's words.
     #[cfg_attr(feature = "serde", serde(default))]
     pub from_frontend: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub interrupted: bool,
 }
 
 /// A task's pending question and handler settlement.
