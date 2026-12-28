@@ -1,0 +1,14 @@
+docs/proposals/amd.md
+  h_a827ab16c3c189 124-125,248,415-417,439,450,467-469,477-483,485-491,501-503,506-507
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2db1c7b2a21d8f9584da433f426abedf270ab00d",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
