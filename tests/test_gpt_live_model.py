@@ -5,6 +5,7 @@ import base64
 import contextlib
 import json
 import logging
+import sys
 import time
 from collections.abc import AsyncGenerator, Callable, Iterator
 from dataclasses import dataclass, field
@@ -97,7 +98,7 @@ class _LifecycleWS:
         self.start = start
         self.disconnect_on_start = disconnect_on_start
         self.sent: list[dict[str, Any]] = []
-        self.incoming: asyncio.Queue[aiohttp.WSMessage] = asyncio.Queue()
+        self.incoming: asyncio.Queue[aiohttp.WSMessage | Exception] = asyncio.Queue()
         self.started = asyncio.Event()
         self.close_requested = asyncio.Event()
         self.closed = asyncio.Event()
@@ -118,7 +119,10 @@ class _LifecycleWS:
             self.close_requested.set()
 
     async def receive(self) -> aiohttp.WSMessage:
-        return await self.incoming.get()
+        msg = await self.incoming.get()
+        if isinstance(msg, Exception):
+            raise msg
+        return msg
 
     async def close(self) -> None:
         self.closed.set()
@@ -993,7 +997,13 @@ async def _idle_session(
     **options: Any,
 ) -> AsyncGenerator[tuple[_FakeWS | _LifecycleWS, llm.RealtimeSession, GPTLiveSession], None]:
     if sockets:
-        monkeypatch.setattr(GPTLiveSession, "_create_ws_conn", AsyncMock(side_effect=sockets))
+        connections = iter(sockets)
+
+        async def connect(self: GPTLiveSession) -> _LifecycleWS:
+            await asyncio.sleep(0)  # A real handshake yields even with eager tasks.
+            return next(connections)
+
+        monkeypatch.setattr(GPTLiveSession, "_create_ws_conn", connect)
     ws = sockets[0] if sockets else _connect_hook(monkeypatch)
     model = GPTLiveModel(api_key="sk-test", **options)
     rt = llm.DuplexRealtimeAdapter(model, pause_after_inactivity=pause).session()
@@ -1007,6 +1017,27 @@ async def _idle_session(
     finally:
         await rt.aclose()
         await model.aclose()
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="eager tasks are Python 3.12+")
+async def test_idle_waits_for_speech_with_eager_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
+    first, second = _LifecycleWS(), _LifecycleWS()
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        async with _idle_session(monkeypatch, first, second) as (_, _, raw):
+            assert raw._duplex_idle
+            raw._duplex_idle.set_vad_available(True)
+            await asyncio.wait_for(first.close_requested.wait(), 1)
+            first.emit({"type": "session.closed", "reason": "close_requested"})
+            await asyncio.sleep(0.1)
+            assert not second.started.is_set()
+            raw._duplex_idle.speech(True)
+            await asyncio.wait_for(second.started.wait(), 1)
+            second.emit({"type": "session.closed", "reason": "close_requested"})
+    finally:
+        loop.set_task_factory(previous)
 
 
 async def test_speech_detection_during_initial_setup_keeps_queued_audio(
@@ -1025,15 +1056,23 @@ async def test_speech_detection_during_initial_setup_keeps_queued_audio(
         ws.emit({"type": "session.closed", "reason": "close_requested"})
 
 
-async def test_clear_discards_unsent_audio_even_with_a_tool_answer(
+@pytest.mark.parametrize("mute", [False, True], ids=["clear", "mute"])
+async def test_only_mute_discards_committed_audio_before_the_sender_runs(
     monkeypatch: pytest.MonkeyPatch,
+    mute: bool,
 ) -> None:
     async with _idle_session(monkeypatch, delegation="client") as (ws, rt, raw):
+        rt.push_audio(_numbered_frame(41))
+        rt.commit_audio()
         rt.push_audio(_numbered_frame(42))
-        raw.append_commentary("The order is ready.")
-        rt.clear_audio()
+        raw.append_commentary("The order is ready.")  # A tool answer does not commit input.
+        if mute:
+            raw.mute_input()
+        else:
+            rt.clear_audio()
         await asyncio.sleep(0.05)
-        assert _numbered_traffic(ws.sent) == ["session.start", "session.commentary.append"]
+        assert _sent_pcm(ws.sent) == (b"" if mute else bytes(_numbered_frame(41).data))
+        assert any(e["type"] == "session.commentary.append" for e in ws.sent)
 
 
 async def test_idle_delivers_continuous_speech_through_the_last_sample(
@@ -1057,9 +1096,9 @@ async def test_idle_delivers_continuous_speech_through_the_last_sample(
 
 
 @pytest.mark.parametrize("start", ["active", "paused", "mid_turn"])
-@pytest.mark.parametrize("clear_next_turn", [False, True])
+@pytest.mark.parametrize("commit_next_turn", [False, True])
 async def test_manual_commit_delivers_audio_once_before_requesting_a_reply(
-    monkeypatch: pytest.MonkeyPatch, start: str, clear_next_turn: bool
+    monkeypatch: pytest.MonkeyPatch, start: str, commit_next_turn: bool
 ) -> None:
     async with _idle_session(monkeypatch, pause=0.4) as (ws, rt, raw):
         assert raw._duplex_idle
@@ -1077,16 +1116,18 @@ async def test_manual_commit_delivers_audio_once_before_requesting_a_reply(
             raw._duplex_idle.speech(True, speech_duration=0.65)
         rt.commit_audio()
         reply = rt.generate_reply()
-        rt.push_audio(_numbered_frame(7))
-        if clear_next_turn:
-            rt.clear_audio()
-        else:
+        # A later commit must survive a clear without moving the pending reply.
+        next_turn = _pcm(0.2, duration_ms=150)
+        rt.push_audio(next_turn)
+        if commit_next_turn:
             rt.commit_audio()
+            rt.push_audio(_numbered_frame(8))
+        rt.clear_audio()
         await asyncio.sleep(0.15)
         reply.cancel()
         ask = _numbered_traffic(ws.sent).index("session.commentary.append")
         assert _sent_pcm(ws.sent[:ask]) == b"".join(bytes(f.data) for f in frames)
-        expected = b"" if clear_next_turn else bytes(_numbered_frame(7).data)
+        expected = bytes(next_turn.data) if commit_next_turn else b""
         assert _sent_pcm(ws.sent[ask:]) == expected
 
 
@@ -1114,6 +1155,28 @@ async def test_wake_only_sends_the_outstanding_reply_request(
             assert not asks
         else:
             assert len(asks) == 1 and asks[0].endswith("Current")
+
+
+@pytest.mark.parametrize("quiet, expected", [(0, [2, 3]), (60, [3])])
+async def test_idle_wake_discards_stale_queued_audio_and_sends_the_prefix_once(
+    monkeypatch: pytest.MonkeyPatch, quiet: int, expected: list[int]
+) -> None:
+    async def stalled(data: str) -> None:
+        await asyncio.Event().wait()
+
+    async with _idle_session(monkeypatch) as (ws, rt, raw):
+        assert raw._duplex_idle
+        raw._duplex_idle.set_vad_available(True)
+        with patch.object(ws, "send_str", stalled):
+            rt.push_audio(_numbered_frame(1))
+            await asyncio.sleep(4.15)
+        rt.push_audio(_numbered_frame(2))  # Still in the queue when the drain times out.
+        await asyncio.sleep(0.15 + quiet)
+        assert raw._paused_for_inactivity
+        raw._duplex_idle.speech(True)
+        rt.push_audio(_numbered_frame(3))
+        await asyncio.sleep(0.05)
+        assert _sent_pcm(ws.sent) == b"".join(bytes(_numbered_frame(i).data) for i in expected)
 
 
 @pytest.mark.parametrize("blocked_for", [0.4, 5.0])
@@ -1160,6 +1223,7 @@ async def test_idle_only_arms_with_a_local_vad_and_saves_tool_changes_until_wake
         assert raw._paused_for_inactivity
         await rt.update_tools([_get_weather])
         raw.append_instructions("Ask before booking.")
+        raw.append_thinking("Pickup is available.")
         await asyncio.sleep(0.1)
         assert _numbered_traffic(ws.sent) == [
             "session.start",
@@ -1180,13 +1244,32 @@ async def test_idle_only_arms_with_a_local_vad_and_saves_tool_changes_until_wake
         await asyncio.sleep(0.05)
         assert reply.result().user_initiated
         cfg = ws.sent[-2]["session"]
-        assert cfg["instructions"] == "Be brief."
+        assert cfg["instructions"] == "Be brief.\n\nAsk before booking."
         assert [item["content"][0]["text"] for item in cfg["input"]] == [
             "a prior turn",
             "The caller is a premium customer.",
-            "Ask before booking.",
+            "Pickup is available.",
         ]
         assert cfg["delegation"]["responses"]["tools"][0]["name"] == "_get_weather"
+
+
+async def test_idle_wake_preserves_standing_instructions_beyond_the_history_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _idle_session(monkeypatch) as (ws, rt, raw):
+        assert raw._duplex_idle
+        raw.append_instructions("Ask before booking.")
+        raw._duplex_idle.set_vad_available(True)
+        await asyncio.sleep(0.3)
+        ctx = rt.chat_ctx
+        for i in range(128):
+            ctx.add_message(role="user", content=str(i))
+        await rt.update_chat_ctx(ctx)
+        raw._duplex_idle.speech(True)
+        await asyncio.sleep(0.05)
+        cfg = ws.sent[-1]["session"]
+        assert cfg["instructions"] == "Be brief.\n\nAsk before booking."
+        assert [msg["content"][0]["text"] for msg in cfg["input"]] == [str(i) for i in range(128)]
 
 
 async def test_idle_wake_keeps_client_answers_without_the_previous_session_ids(
@@ -1195,6 +1278,11 @@ async def test_idle_wake_keeps_client_answers_without_the_previous_session_ids(
     async with _idle_session(monkeypatch, delegation="client") as (ws, _, raw):
         assert raw._duplex_idle
         raw._duplex_idle.set_vad_available(True)
+        created: list[GPTLiveDelegation] = []
+        raw.on("delegation_created", created.append)
+        raw.delegate()
+        raw.append_thinking("Pickup only.", delegation_id=created[0].id)
+        raw.append_instructions("Confirm the pickup time.", delegation_id=created[0].id)
         for key in ("d1", "d2"):
             raw._handle_event(
                 {
@@ -1204,15 +1292,26 @@ async def test_idle_wake_keeps_client_answers_without_the_previous_session_ids(
             )
         raw.append_thinking("Still checking.", delegation_id="d1")
         await asyncio.sleep(0.3)
-        assert raw._paused_for_inactivity and ws.sent[-2]["delegation_id"] == "d1"
+        assert raw._paused_for_inactivity
+        assert [(e["content"], e["delegation_id"]) for e in ws.sent[1:-1]] == [
+            ("Pickup only.", None),
+            ("Confirm the pickup time.", None),
+            ("Still checking.", "d1"),
+        ]
         # An answer can wake the model or arrive after a different answer wakes it.
+        start = len(ws.sent)
         raw.append_commentary("Order ready.", delegation_id="d1")
+        raw.append_instructions("Offer pickup.", delegation_id="d1")
         await asyncio.sleep(0.05)
         raw.append_commentary("Pickup today.", delegation_id="d2")
         await asyncio.sleep(0.05)
-        assert not ws.sent[-3]["session"].get("input")
-        assert [(e["content"], e["delegation_id"]) for e in ws.sent[-2:]] == [
+        # Only the local delegation's note and rule apply to the whole session.
+        cfg = ws.sent[start]["session"]
+        assert cfg["instructions"] == "Be brief.\n\nConfirm the pickup time."
+        assert [m["content"][0]["text"] for m in cfg["input"]] == ["Pickup only."]
+        assert [(e["content"], e["delegation_id"]) for e in ws.sent[start + 1 :]] == [
             ("Order ready.", None),
+            ("Offer pickup.", None),
             ("Pickup today.", None),
         ]
 
@@ -1233,12 +1332,38 @@ async def test_idle_waits_for_the_voice_after_the_backend_finishes(
         assert _numbered_traffic(ws.sent) == ["session.start", "session.close"]
 
 
-@pytest.mark.parametrize("usage", ["before_wake", "after_wake", "missing"])
+async def test_idle_wake_keeps_the_last_words_received_during_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, second = _LifecycleWS(), _LifecycleWS()
+    async with _idle_session(monkeypatch, first, second) as (_, rt, raw):
+        assert raw._duplex_idle
+        finals: list[str] = []
+        rt.on(
+            "input_audio_transcription_completed",
+            lambda ev: finals.append(ev.transcript) if ev.is_final else None,
+        )
+        raw._duplex_idle.set_vad_available(True)
+        first.emit(_transcript("user", "turn", 0))
+        await asyncio.wait_for(first.close_requested.wait(), 1)
+        first.emit(_transcript("user", " left", 200))
+        first.emit(_transcript("assistant", "unplayed", 500))
+        first.emit({"type": "session.closed", "reason": "close_requested"})
+        raw._duplex_idle.speech(True)
+        await asyncio.wait_for(second.started.wait(), 1)
+        assert finals == ["turn left"]
+        assert [m["content"][0]["text"] for m in second.sent[0]["session"]["input"]] == finals
+        second.emit({"type": "session.closed", "reason": "close_requested"})
+
+
+@pytest.mark.parametrize("usage", ["before_wake", "after_wake", "missing", "reset"])
 async def test_idle_wake_collects_usage_without_blocking_on_a_missing_close_ack(
     monkeypatch: pytest.MonkeyPatch, usage: str
 ) -> None:
     first, second = _LifecycleWS(), _LifecycleWS(start=False)
-    async with _idle_session(monkeypatch, first, second) as (_, rt, raw):
+    async with _idle_session(
+        monkeypatch, first, second, conn_options=APIConnectOptions(max_retry=0)
+    ) as (_, rt, raw):
         reports: list[float] = []
         raw.on("metrics_collected", lambda ev: reports.append(ev.session_duration))
         assert raw._duplex_idle
@@ -1255,8 +1380,10 @@ async def test_idle_wake_collects_usage_without_blocking_on_a_missing_close_ack(
         raw._duplex_idle.speech(True)
         if usage == "after_wake":
             asyncio.get_running_loop().call_later(0.2, first.emit, closed)
+        if usage == "reset":
+            first.incoming.put_nowait(ConnectionResetError())
         await asyncio.sleep(1.1)
-        assert reports == ([] if usage == "missing" else [9])
+        assert reports == ([] if usage in ("missing", "reset") else [9])
         assert second.started.is_set(), "the old close handshake blocked the next session"
         rt.push_audio(_numbered_frame(456))
         await asyncio.sleep(0.15)
@@ -1411,27 +1538,27 @@ async def test_idle_wake_honors_the_configured_start_timeout(
         last.emit({"type": "session.closed", "reason": "close_requested"})
 
 
-@pytest.mark.parametrize("failure", ["drop", "timeout", "recycle"])
+@pytest.mark.parametrize("failure", ["startup", "drop", "timeout", "recycle"])
 async def test_idle_retry_sends_history_once_and_keeps_explicit_requests(
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ) -> None:
     first, stalled, retry = _LifecycleWS(), _LifecycleWS(start=False), _LifecycleWS()
+    sockets = (stalled, retry) if failure == "startup" else (first, stalled, retry)
     async with _idle_session(
         monkeypatch,
-        first,
-        stalled,
-        retry,
+        *sockets,
         max_session_duration=0.4 if failure == "recycle" else None,
         conn_options=APIConnectOptions(timeout=0.6),
     ) as (_, rt, raw):
         assert raw._duplex_idle
         errors: list[llm.RealtimeModelError] = []
         raw.on("error", errors.append)
-        raw._duplex_idle.set_vad_available(True)
-        await asyncio.wait_for(first.close_requested.wait(), 1)
-        first.emit({"type": "session.closed", "reason": "close_requested"})
-        raw._duplex_idle.speech(True)
+        if failure != "startup":
+            raw._duplex_idle.set_vad_available(True)
+            await asyncio.wait_for(first.close_requested.wait(), 1)
+            first.emit({"type": "session.closed", "reason": "close_requested"})
+            raw._duplex_idle.speech(True)
         await asyncio.wait_for(stalled.started.wait(), 1)
         context = rt.chat_ctx
         context.add_message(role="user", content="Meet me in Warsaw.")
@@ -1439,19 +1566,35 @@ async def test_idle_retry_sends_history_once_and_keeps_explicit_requests(
         await rt.update_tools([_get_weather])
         raw.append_instructions("Ask before booking.")
         raw.append_thinking("Check availability.")
+        types = gpt_live_model.types
+        raw.send_event(
+            types.InstructionsAppendEvent(
+                event_id="saved_note", content="Queued.", delegation_id=None
+            )
+        )
+        settings = types.ResponsesConfig(tool_choice="none")
+        update = types.SessionUpdateConfig(delegation=types.Delegation(responses=settings))
+        raw.send_event(types.SessionUpdateEvent(event_id="custom", session=update))
         rt.push_audio(_numbered_frame(123))
-        if failure == "drop":
+        if failure in ("startup", "drop"):
             await stalled.close()
         await asyncio.wait_for(retry.started.wait(), 1)
         await asyncio.sleep(0.1)
         # A session that never starts must consume a retry, even if its lifetime expires first.
         assert [e.recoverable for e in errors] == [True]
-        assert _numbered_traffic(retry.sent) == ["session.start", "session.thinking.append", 123]
-        assert retry.sent[1]["content"] == "Check availability."
+        assert _numbered_traffic(retry.sent) == [
+            "session.start",
+            "session.instructions.append",
+            "session.update",
+            123,
+        ]
+        assert retry.sent[1]["content"] == "Queued."
+        assert retry.sent[2]["event_id"] == "custom"
         config = retry.sent[0]["session"]
+        assert config["instructions"] == "Be brief.\n\nAsk before booking."
         assert [m["content"][0]["text"] for m in config["input"]] == [
             "Meet me in Warsaw.",
-            "Ask before booking.",
+            "Check availability.",
         ]
         assert config["delegation"]["responses"]["tools"][0]["name"] == "_get_weather"
         retry.emit({"type": "session.closed", "reason": "close_requested"})

@@ -258,7 +258,6 @@ class GeminiLiveDuplexSession(
         self._created_fut: asyncio.Future[None] = asyncio.Future()
         self._interaction_id: str | None = None
         self._interaction_busy = False
-        self._last_input: dict[str, Any] | None = None
         # where the input audio sent so far reaches, on the perf_counter clock
         self._audio_sent_until = 0.0
         self._last_audio_pushed_at = float("-inf")
@@ -435,7 +434,8 @@ class GeminiLiveDuplexSession(
             self._end_transcript(transcript)
         self._transcripts.clear()
         self._interaction_busy = False
-        self._last_input = None
+        if idle := self._duplex_idle:
+            idle.reset_input()
         self._epoch += 1
         # every call is now a lost one, kept until its result arrives or it is evicted
         while len(self._calls) > _MAX_LOST_CALLS:
@@ -472,6 +472,11 @@ class GeminiLiveDuplexSession(
             )
         self._reset_input()
         self._interaction_id = None
+
+    def _reset_input(self) -> None:
+        self._bstream.clear()
+        self._input_resampler = None
+        self._input_pending = False
 
     def _create_ws_url_and_headers(self) -> tuple[str, dict[str, str]]:
         """The URL and headers of a new connection; each connection asks again."""
@@ -552,8 +557,8 @@ class GeminiLiveDuplexSession(
                 if is_result:
                     self._unsent_result = msg
                 await self._ws_send(ws_conn, msg)
-                if msg is self._last_input:
-                    self._last_input = None
+                if idle is not None:
+                    idle.input_done(msg)
                 if is_result:
                     self._unsent_result = None
                     self._result_lk_ids.pop(msg.get("call_id", ""), None)
@@ -642,7 +647,10 @@ class GeminiLiveDuplexSession(
                     continue
                 if self._idle_requested:
                     kind = event.get("event_type")
-                    if kind in ("output.transcript.delta", "output.transcript.stop"):
+                    if kind == "output.transcript.start":
+                        if str(event.get("source", "")).lower() != "user":
+                            continue
+                    elif kind in ("output.transcript.delta", "output.transcript.stop"):
                         turn = self._transcripts.get(event.get("transcript_id", ""))
                         if turn is None or turn.source != "user":
                             continue
@@ -862,8 +870,9 @@ class GeminiLiveDuplexSession(
         )
         if kind != "request":
             raise api_error
-        if not self._idle_requested:
-            self._emit_error(api_error, recoverable=True)
+        if self._idle_requested:
+            return
+        self._emit_error(api_error, recoverable=True)
 
     def _handle_usage(self, usage: dict[str, Any], *, cancelled: bool) -> None:
         # reported cumulatively per interaction, so only the delta goes to the collectors
@@ -978,25 +987,15 @@ class GeminiLiveDuplexSession(
             for nf in self._bstream.write(f.data.tobytes()):
                 self._send_frame(nf)
 
-    @property
-    def _input_drained(self) -> bool:
-        return self._last_input is None
-
-    def _reset_input(self) -> None:
-        self._bstream.clear()
-        self._input_resampler = None
-        self._input_pending = False
-
     def _clear_idle_audio(self) -> None:
         self._reset_input()
-        self._audio_sent_until = 0.0
-        self._last_input = None
-        if self._msg_ch.closed:
-            return
-        for _ in range(self._msg_ch.qsize()):
-            msg = self._msg_ch.recv_nowait()
-            if msg.get("event_type") != "input.audio.append":
-                self._msg_ch.send_nowait(msg)
+        if idle := self._duplex_idle:
+            dropped = idle.clear_queued_audio(
+                self._msg_ch, lambda msg: msg.get("event_type") == "input.audio.append"
+            )
+            # Keepalive must still account for the audio that survived the clear.
+            size = sum(len(base64.b64decode(msg["data"])) for msg in dropped)
+            self._audio_sent_until -= size / (2 * NUM_CHANNELS * INPUT_SAMPLE_RATE)
 
     def _flush_input(self) -> None:
         if not self._input_pending:
@@ -1018,8 +1017,8 @@ class GeminiLiveDuplexSession(
     def _send_frame(self, frame: rtc.AudioFrame) -> None:
         data = base64.b64encode(frame.data).decode("ascii")
         msg = self._send_audio(data, frame.samples_per_channel)
-        if self._duplex_idle is not None:
-            self._last_input = msg
+        if idle := self._duplex_idle:
+            idle.last_input = msg
 
     def _send_audio(self, data: str, samples: int) -> dict[str, Any]:
         now = time.perf_counter()

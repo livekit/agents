@@ -1338,6 +1338,7 @@ class AgentActivity(RecognitionHooks):
                 self._delegation_spans = reuse_resources.delegation_spans
                 reuse_resources.delegation_spans = {}
 
+                # clear any stale audio/generation state
                 self._rt_session.interrupt()
                 # The duplex buffer can still hold the caller's turn during reconnect.
                 if self._duplex_idle is None:
@@ -1869,8 +1870,8 @@ class AgentActivity(RecognitionHooks):
         # A detached or disabled microphone cannot deliver the end of a VAD segment.
         # Keep speech already captured for push-to-talk.
         if (
-            (agent_input.audio is None or not agent_input.audio_enabled)
-            and self._duplex_idle is not None
+            self._duplex_idle is not None
+            and (agent_input.audio is None or not agent_input.audio_enabled)
             and self._audio_recognition is not None
             and not self._session._is_closing()
         ):

@@ -72,6 +72,7 @@ _ASK_BARE = f"Reply to the caller now. {_SPEAK_NOW}"
 # session.closed carries the final usage; the service drains first
 _SESSION_CLOSE_TIMEOUT = 5.0
 _CLOSING_EVENTS = frozenset({"session.usage.updated", "session.closed", "decision.event"})
+_IDLE_DRAIN_EVENTS = _CLOSING_EVENTS | {"error", "session.input_transcript.delta"}
 _FATAL_ERROR_CODES = frozenset(
     {
         "insufficient_quota",
@@ -475,12 +476,14 @@ class GPTLiveModel(llm.DuplexModel):
             await self._owned_detector.aclose()
 
 
-class _HistoryAppend(types.ThinkingAppendEvent):
-    """A chat update already included in the next session.start."""
+# Only these SDK updates are already included in the next session.start.
+class _SavedInstructions(types.InstructionsAppendEvent): ...
 
 
-class _ReplyRequest(types.CommentaryAppendEvent):
-    """A reply request commits the preceding audio. Tool commentary does not."""
+class _SavedThinking(types.ThinkingAppendEvent): ...
+
+
+class _SavedConfig(types.SessionUpdateEvent): ...
 
 
 class GPTLiveSession(
@@ -513,6 +516,7 @@ class GPTLiveSession(
         self._tools = llm.ToolContext.empty()
         # the agent's instructions, set by _update_session before session.start and immutable after
         self._instructions: str | None = None
+        self._standing_instructions: list[str] = []
         self._msg_ch = utils.aio.Chan[types.ClientEvent | dict[str, Any]]()
         self._audio_ch = utils.aio.Chan[llm.DuplexAudioFrame]()
         self._input_resampler: rtc.AudioResampler | None = None
@@ -588,9 +592,12 @@ class GPTLiveSession(
     def _clear_idle_audio(self) -> None:
         self._bstream.clear()
         self._input_resampler = None
-        self._trim_queued_audio(clear=True)
+        if idle := self._duplex_idle:
+            idle.clear_queued_audio(
+                self._msg_ch, lambda msg: isinstance(msg, types.InputAudioAppendEvent)
+            )
 
-    def _trim_queued_audio(self, *, clear: bool = False) -> None:
+    def _trim_queued_audio(self) -> None:
         if self._msg_ch.closed:
             return
         queued: list[types.ClientEvent | dict[str, Any]] = []
@@ -600,15 +607,12 @@ class GPTLiveSession(
         kept: list[types.ClientEvent | dict[str, Any]] = []
         kept_samples = dropped_samples = 0
         for event in reversed(queued):
-            # A request to speak commits earlier audio. Only mute clears that turn too.
-            if clear and not self._input_muted and isinstance(event, _ReplyRequest):
-                clear = False
             if isinstance(event, types.InputAudioAppendEvent):
-                if clear:
-                    continue
                 samples = len(event.audio) * 3 // 4 // (2 * NUM_CHANNELS)
                 if dropped_samples or kept_samples + samples > _MAX_QUEUED_INPUT_AUDIO_SAMPLES:
                     dropped_samples += samples
+                    if idle := self._duplex_idle:
+                        idle.input_done(event)
                     continue
                 kept_samples += samples
             kept.append(event)
@@ -675,11 +679,16 @@ class GPTLiveSession(
             )
         items.reverse()
 
+        # Standing rules must outlast the capped conversation history.
+        instructions = self._instructions
+        if self._standing_instructions:
+            instructions = "\n\n".join(filter(None, [instructions, *self._standing_instructions]))
+
         return types.SessionStartEvent(
             event_id=utils.shortuuid("session_start_"),
             session=types.SessionConfig(
                 model=self._opts.model,
-                instructions=self._instructions,
+                instructions=instructions,
                 input=items or None,
                 audio=types.AudioConfig(
                     format=types.AudioFormat(type="audio/pcm", rate=SAMPLE_RATE),
@@ -704,8 +713,9 @@ class GPTLiveSession(
         """A sparse session.update: only the backend settings can change once started."""
         if self._opts.delegation != "responses" or not self._session_start_sent:
             return
+        update = _SavedConfig if self._duplex_idle else types.SessionUpdateEvent
         self.send_event(
-            types.SessionUpdateEvent(
+            update(
                 event_id=utils.shortuuid("delegation_update_"),
                 session=types.SessionUpdateConfig(
                     delegation=types.Delegation(type="responses", responses=responses)
@@ -718,7 +728,6 @@ class GPTLiveSession(
     @utils.log_exceptions(logger=logger)
     async def _main_task(self) -> None:
         max_retries = self._opts.conn_options.max_retry
-        idle = self._duplex_idle
         reconnecting = False
 
         try:
@@ -761,7 +770,9 @@ class GPTLiveSession(
                     error = APIConnectionError("GPT-Live session failed", retryable=False)
                     self._emit_error(error, recoverable=False)
                     raise error from None
-                if idle is not None and idle.requested.is_set():
+                if (idle := self._duplex_idle) is not None and idle.requested.is_set():
+                    # A stalled sender may still hold a copy of the wake prefix.
+                    self._clear_idle_audio()
                     self._end_speech("user")
                     if not await idle.wait_for_resume():
                         return
@@ -774,12 +785,10 @@ class GPTLiveSession(
         # a new connection is a new session, reseeded from the history; the rest of what the
         # dropped one was carrying never arrives
         self._session_delegation_ids.clear()
-        if self._paused_for_inactivity and not self._msg_ch.closed:
-            # If setup failed mid-wake, the next session.start includes these updates.
-            updates = (_HistoryAppend, types.InstructionsAppendEvent, types.SessionUpdateEvent)
+        if self._duplex_idle and not self._msg_ch.closed:
             for _ in range(self._msg_ch.qsize()):
                 msg = self._msg_ch.recv_nowait()
-                if not isinstance(msg, updates):
+                if not isinstance(msg, (_SavedInstructions, _SavedThinking, _SavedConfig)):
                     self._msg_ch.send_nowait(msg)
         self._bstream.clear()
         self._input_resampler = None
@@ -914,10 +923,10 @@ class GPTLiveSession(
             self._trim_queued_audio()
             async for msg in self._msg_ch:
                 self._writing_input = isinstance(msg, types.InputAudioAppendEvent)
+                if idle is not None:
+                    idle.input_done(msg)
                 await self._ws_send(ws_conn, msg)
                 self._writing_input = False
-                if idle and type(msg) is types.ThinkingAppendEvent and msg.delegation_id is None:
-                    self._history.add_message(role="developer", content=msg.content)
 
             await _close_ws()
 
@@ -943,9 +952,11 @@ class GPTLiveSession(
                 event = json.loads(msg.data)
                 self.emit("openai_server_event_received", event)
                 # while closing only the shutdown events matter; the framework has torn down
-                if self._closing or (self._idle_requested and event.get("type") != "error"):
-                    if event.get("type") not in _CLOSING_EVENTS:
-                        continue
+                if self._closing and event.get("type") not in _CLOSING_EVENTS:
+                    continue
+                # An idle pause still needs the caller's last words for the next session.
+                if self._idle_requested and event.get("type") not in _IDLE_DRAIN_EVENTS:
+                    continue
                 try:
                     self._handle_event(event)
                 except Exception as e:
@@ -979,6 +990,9 @@ class GPTLiveSession(
                     raise APIConnectionError("GPT-Live session did not start")
                 await utils.aio.cancel_and_wait(send_task)
                 await _close_ws()
+        except APIConnectionError as e:
+            if not self._idle_requested or not e.retryable:
+                raise
         finally:
             self._writing_input = False
             await utils.aio.cancel_and_wait(*tasks)
@@ -1572,9 +1586,10 @@ class GPTLiveSession(
 
     def _send_audio(self, packets: list[rtc.AudioFrame]) -> None:
         for packet in packets:
-            self.send_event(
-                types.InputAudioAppendEvent(audio=base64.b64encode(packet.data).decode("utf-8"))
-            )
+            msg = types.InputAudioAppendEvent(audio=base64.b64encode(packet.data).decode("utf-8"))
+            if idle := self._duplex_idle:
+                idle.last_input = msg
+            self.send_event(msg)
 
     def create_decision(self) -> str:
         """Evaluate the Decisions delegation's questions and return the command event id.
@@ -1591,10 +1606,6 @@ class GPTLiveSession(
 
     def append_instructions(self, text: str, *, delegation_id: str | None = None) -> None:
         """Add a standing rule to the model's instructions, capped at 500 tokens."""
-        if self._duplex_idle and delegation_id is None:
-            self._history.add_message(role="developer", content=text)
-            if not self._session_start_sent or self._idle_requested:
-                return
         self._append(types.InstructionsAppendEvent, text, delegation_id)
 
     def append_thinking(self, text: str, *, delegation_id: str | None = None) -> None:
@@ -1620,6 +1631,17 @@ class GPTLiveSession(
         if delegation_id in self._local_delegation_ids:
             # the service would refuse an id it never issued; without one the model just says it
             delegation_id = None
+        if self._duplex_idle and delegation_id is None:
+            if event_cls is types.InstructionsAppendEvent:
+                self._standing_instructions.append(text)
+                event_cls = _SavedInstructions
+            elif event_cls is types.ThinkingAppendEvent:
+                self._history.add_message(role="developer", content=text)
+                event_cls = _SavedThinking
+            if event_cls in (_SavedInstructions, _SavedThinking) and (
+                not self._session_start_sent or self._idle_requested
+            ):
+                return
         self.send_event(
             event_cls(
                 event_id=utils.shortuuid("append_"), delegation_id=delegation_id, content=text
@@ -1731,6 +1753,15 @@ class GPTLiveSession(
             )
         )
 
+    def _append_chat(self, text: str, *, instruction: bool) -> None:
+        # Chat items already belong to history. An explicit append saves its own context.
+        if self._duplex_idle:
+            self._append(_SavedInstructions if instruction else _SavedThinking, text, None)
+        elif instruction:
+            self.append_instructions(text)
+        else:
+            self.append_thinking(text)
+
     async def _append_items(self, items: list[llm.ChatItem]) -> None:
         self._history.insert(items)
         if not self._session_start_sent or self._idle_requested:
@@ -1744,10 +1775,7 @@ class GPTLiveSession(
         for item in items:
             if isinstance(item, llm.ChatMessage) and item.role in ("system", "developer"):
                 if text := item.text_content:
-                    if self._duplex_idle:
-                        self._append(types.InstructionsAppendEvent, text, None)
-                    else:
-                        self.append_instructions(text)
+                    self._append_chat(text, instruction=True)
             elif isinstance(item, llm.FunctionCallOutput) and (
                 item.call_id in self._backend_open_calls
                 or any(item.call_id in c for c in self._backend_running_responses.values())
@@ -1757,10 +1785,7 @@ class GPTLiveSession(
                 lines.append("{}: {}".format(*rendered))
 
         if lines:
-            if self._duplex_idle:
-                self._append(_HistoryAppend, "\n".join(lines), None)
-            else:
-                self.append_thinking("\n".join(lines))
+            self._append_chat("\n".join(lines), instruction=False)
 
         for output in backend_outputs:
             self.send_event(
@@ -1804,14 +1829,8 @@ class GPTLiveSession(
         tool_choice: NotGivenOr[llm.ToolChoice] = NOT_GIVEN,
         tools: NotGivenOr[list[llm.Tool]] = NOT_GIVEN,
     ) -> None:
-        def ask(text: str) -> None:
-            if self._duplex_idle:
-                self._append(_ReplyRequest, text, None)
-            else:
-                self.append_commentary(text)
-
         if is_given(instructions):
-            ask(f"{_ASK_INSTRUCTED}\n\n{instructions}")
+            self.append_commentary(f"{_ASK_INSTRUCTED}\n\n{instructions}")
             return
         # a typed message still the newest thing said rides in the ask, once; after speech has
         # moved the conversation on, the ask points at the context instead
@@ -1830,7 +1849,7 @@ class GPTLiveSession(
             else None
         )
         self._asked_item_id = newest.id if newest is not None else None
-        ask(f"{_ASK_TYPED}\n\n{typed}" if typed else _ASK_BARE)
+        self.append_commentary(f"{_ASK_TYPED}\n\n{typed}" if typed else _ASK_BARE)
 
     def _update_options(
         self, *, tool_choice: NotGivenOr[llm.ToolChoice | None] = NOT_GIVEN

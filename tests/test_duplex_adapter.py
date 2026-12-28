@@ -1284,7 +1284,7 @@ async def test_idle_keeps_listening_until_vad_is_restored(
 
 @pytest.mark.parametrize(
     "min_speech_duration, pause_after, ready_delay",
-    [(0.025, 0.2, 0), (0.325, 0.05, 0.25), (0.325, 0.55, 0)],
+    [(0.025, 0.2, 0), (0.325, 0.05, 4.1), (0.325, 0.55, 0)],
     ids=["ordinary", "late_socket", "speech_before_pause"],
 )
 async def test_local_idle_keeps_recording_and_preserves_speech_through_reconnect(
@@ -1337,10 +1337,13 @@ async def test_local_idle_keeps_recording_and_preserves_speech_through_reconnect
             mic.push(frame)
             await asyncio.sleep(0.1)
         if ready_delay:
-            await asyncio.sleep(ready_delay)  # the caller finishes before the socket is ready
+            await asyncio.sleep(ready_delay)
+            mic.push(frames[-1])  # More audio arrives while the handshake is still pending.
+            await _settle()
         assert raw._paused_for_inactivity and not raw.pushed
         ready.set()
-        mic.push(frames[-1])
+        if not ready_delay:
+            mic.push(frames[-1])
         await _settle()
         assert not raw._paused_for_inactivity
         await asyncio.sleep(1.05)
@@ -1661,18 +1664,23 @@ async def test_idle_request_discards_stale_input_and_waits_for_the_reply(clear: 
         await rt.aclose()
 
 
-async def test_next_wake_does_not_repeat_a_committed_turn() -> None:
+@pytest.mark.parametrize("delay", [0, 4.1])
+async def test_next_wake_does_not_repeat_a_committed_turn(delay: float) -> None:
     model = _FakeDuplexModel(supports_inactivity_pause=True)
     rt = llm.DuplexRealtimeAdapter(model, pause_after_inactivity=0.1).session()
     raw = model.session_obj
     assert raw and raw._duplex_idle
     try:
         raw._duplex_idle.set_vad_available(True)
-        raw.connect()
+        ready = raw.connect()
+        ready.clear()
         await asyncio.sleep(0.15)
         first, second = _frame(0.2), _frame(0.4)
         rt.push_audio(first)
         rt.commit_audio()
+        # A slow handshake must not age out a short push-to-talk turn.
+        await asyncio.sleep(delay)
+        ready.set()
         await asyncio.sleep(0.15)
         assert raw._paused_for_inactivity
         rt.push_audio(second)

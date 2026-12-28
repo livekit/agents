@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections import deque
 from collections.abc import Callable
+from typing import TypeVar
 
 from livekit import rtc
 
 from ..log import logger
+from ..utils.aio import Chan
 from .duplex import DuplexSession
 
+_T = TypeVar("_T")
 _MAX_INPUT = 4.0
 _PRE_ROLL = 0.25
 
@@ -33,6 +37,9 @@ class _DuplexIdle:
         self._sent = 0
         self._commit: int | None = None
         self._reply: Callable[[], None] | None = None
+        self._reply_at = 0
+        self.last_input: object | None = None
+        self._committed_input: object | None = None
 
     @property
     def accepting_audio(self) -> bool:
@@ -52,7 +59,9 @@ class _DuplexIdle:
         if deadline is None:
             self._session._flush_input()
             deadline = self._loop.time() + _MAX_INPUT
-        if not self._session._input_drained and self._loop.time() < deadline:
+        if (
+            self.last_input is not None or not self._session._input_drained
+        ) and self._loop.time() < deadline:
             self._timer = self._loop.call_later(0.05, self._pause, deadline)
             return
         self._connected = False
@@ -77,8 +86,10 @@ class _DuplexIdle:
         if self.accepting_audio:
             self._forget_sent()
         elif not self._wake.is_set():
+            # Only the speech prefix expires. Once selected, audio is bounded by duration.
             if keep_input or not self._vad_available:
                 self._forget_sent()
+                self._trim(max_age=_MAX_INPUT)
             else:
                 self._trim(
                     _PRE_ROLL + speech_duration, _MAX_INPUT if speech_duration else _PRE_ROLL
@@ -110,16 +121,14 @@ class _DuplexIdle:
         self._connected = True
         self.parked = False
         self._wake.clear()
-        self._trim()
         self._sent = 0
-        # A reply belongs after the committed microphone input, before the next turn.
+        # A later commit must not move an earlier reply past the next turn.
         while self._frames or self._commit is not None:
-            if self._commit == 0:
-                self._session._flush_input()
+            if self._commit == 0 or (self._reply is not None and self._reply_at == 0):
                 reply, self._reply = self._reply, None
-                self._commit = None
-                if reply:
-                    reply()
+                if self._commit == 0:
+                    self._commit = None
+                self._commit_input(reply)
             else:
                 self._session.push_audio(self._pop())
         self.activity()
@@ -132,12 +141,44 @@ class _DuplexIdle:
                 return
         self.wake(keep_input=reply is None)
         if self.accepting_audio:
-            self._session._flush_input()
-            if reply:
-                reply()
-        elif reply or not self._reply:
+            self._commit_input(reply)
+        else:
             self._commit = len(self._frames)
-            self._reply = reply
+            if reply is not None:
+                self._reply = reply
+                self._reply_at = self._commit
+
+    def _commit_input(self, reply: Callable[[], None] | None) -> None:
+        self._session._flush_input()
+        self._committed_input = self.last_input
+        if reply:
+            reply()
+
+    def input_done(self, msg: object) -> None:
+        if msg is self.last_input:
+            self.last_input = None
+        if msg is self._committed_input:
+            self._committed_input = None
+
+    def reset_input(self) -> None:
+        self.last_input = self._committed_input = None
+
+    def clear_queued_audio(self, queue: Chan[_T], is_audio: Callable[[_T], bool]) -> list[_T]:
+        if queue.closed:
+            return []
+        # A clear discards only the next turn. Mute also discards committed input.
+        if self._muted:
+            self._committed_input = None
+        self.last_input = self._committed_input
+        queued = [queue.recv_nowait() for _ in range(queue.qsize())]
+        end = next((i for i, msg in enumerate(queued) if msg is self._committed_input), -1)
+        dropped = []
+        for i, msg in enumerate(queued):
+            if i > end and is_audio(msg):
+                dropped.append(msg)
+            else:
+                queue.send_nowait(msg)
+        return dropped
 
     def push_audio(self, frame: rtc.AudioFrame) -> None:
         if self._session._closing or not frame.samples_per_channel:
@@ -162,13 +203,15 @@ class _DuplexIdle:
             self._sent -= 1
         if self._commit:
             self._commit -= 1
+        if self._reply_at:
+            self._reply_at -= 1
         return frame
 
     def _forget_sent(self) -> None:
         while self._sent:
             self._pop()
 
-    def _trim(self, limit: float = _MAX_INPUT, max_age: float = _MAX_INPUT) -> None:
+    def _trim(self, limit: float = _MAX_INPUT, max_age: float = math.inf) -> None:
         cutoff = self._loop.time() - max_age
         while self._frames:
             start, frame = self._frames[0]
@@ -206,6 +249,7 @@ class _DuplexIdle:
         self._sent = 0
         self._duration = 0.0
         self._commit = 0 if self._reply else None
+        self._reply_at = 0
         self._session._clear_idle_audio()
 
     def close(self) -> None:
@@ -216,6 +260,7 @@ class _DuplexIdle:
             self._wake.set()
         self.parked = False
         self._commit = self._reply = None
+        self.reset_input()
         self._sent = 0
         self._duration = 0.0
         self._frames.clear()

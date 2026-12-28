@@ -1682,6 +1682,24 @@ async def test_idle_flushes_a_partial_packet_before_disconnect(ws: _FakeWS) -> N
         assert [chunk for chunk in audio if any(chunk)] == [pcm]
 
 
+async def test_clear_keeps_committed_audio_before_the_sender_runs(ws: _FakeWS) -> None:
+    async with _websocket(ws, pause_after_inactivity=1) as (rt, _):
+        first = len(ws.of_type("input.audio.append"))
+        # Identical partial packets must be kept through the second commit.
+        pcm = b"\x01\x00" * 4000
+        for _ in range(2):
+            rt.push_audio(rtc.AudioFrame(pcm, 16000, 1, 4000))
+            rt.commit_audio()
+        rt.push_audio(rtc.AudioFrame(b"\x02\x00" * 7200, 16000, 1, 7200))
+        rt.clear_audio()
+        # Keepalive silence is not due until the committed audio runs out.
+        await asyncio.sleep(0.3)
+        audio = ws.of_type("input.audio.append")[first:]
+        assert b"".join(base64.b64decode(e["data"]) for e in audio) == pcm * 2
+        await asyncio.sleep(0.4)
+        assert not any(base64.b64decode(ws.of_type("input.audio.append")[-1]["data"]))
+
+
 async def test_cleared_input_does_not_delay_pause_behind_a_stalled_update(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1716,7 +1734,8 @@ async def test_idle_final_usage_reaches_raw_events_and_metrics(ws: _FakeWS) -> N
     assert [e["usage"]["total_audio_seconds"] for e in events] == [3, 4]
 
 
-async def test_idle_finishes_the_user_turn_before_pause_even_without_a_stop(ws: _FakeWS) -> None:
+@pytest.mark.parametrize("late_start", [False, True])
+async def test_idle_finishes_the_user_turn_before_pause(ws: _FakeWS, late_start: bool) -> None:
     async with _websocket(ws) as (rt, raw):
         assert raw._duplex_idle
         events: list[tuple[str, bool]] = []
@@ -1730,12 +1749,23 @@ async def test_idle_finishes_the_user_turn_before_pause_even_without_a_stop(ws: 
             "input_speech_stopped",
             lambda ev: events.append(("stopped", raw._paused_for_inactivity)),
         )
+        if late_start:
+            await asyncio.sleep(0.25)
+            assert ws.of_type("interaction.disconnect")
         ws.incoming.put_nowait(
-            {"event_type": "output.transcript.start", "transcript_id": "u1", "source": "user"}
+            {"event_type": "output.transcript.start", "transcript_id": "u1", "source": "USER"}
         )
         delta = {"event_type": "output.transcript.delta", "transcript_id": "u1"}
         ws.incoming.put_nowait({**delta, "text": "turn"})
-        ws.on_disconnect = {**delta, "text": " left"}
+        if late_start:
+            ws.incoming.put_nowait(
+                {"event_type": "output.transcript.start", "transcript_id": "m1", "source": "model"}
+            )
+            ws.incoming.put_nowait({**delta, "transcript_id": "m1", "text": "unplayed"})
+            ws.incoming.put_nowait({**delta, "text": " left"})
+            ws.incoming.put_nowait({"event_type": "output.transcript.stop", "transcript_id": "u1"})
+        else:
+            ws.on_disconnect = {**delta, "text": " left"}  # No stop before the socket closes.
         await asyncio.sleep(0.5)
         assert events == [("turn left", False), ("stopped", False)]
         assert raw._paused_for_inactivity
@@ -1743,7 +1773,7 @@ async def test_idle_finishes_the_user_turn_before_pause_even_without_a_stop(ws: 
         raw._duplex_idle.speech(True)
         await asyncio.sleep(0.05)
         _, fresh = ws.of_type("interaction.create")
-        assert fresh["input"][0]["content"][0]["text"] == "turn left"
+        assert [msg["content"][0]["text"] for msg in fresh["input"]] == ["turn left"]
         ws.incoming.put_nowait({"event_type": "output.transcript.stop", "transcript_id": "u1"})
         await asyncio.sleep(0.05)
         assert not raw._paused_for_inactivity
