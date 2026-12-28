@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, call
 import pytest
 
 from livekit import rtc
-from livekit.agents import AMD, Agent, AgentSession, AMDLifecycle
+from livekit.agents import AMD, Agent, AgentSession, AMDLifecycle, LanguageCode
 from livekit.agents.inference.eot.base import (
     PREFIX_PADDING,
     TurnDetectorOptions,
@@ -672,3 +672,39 @@ async def test_turn_without_a_known_start_keeps_the_detector_count() -> None:
 
     assert ar._user_turn_start is not None
     stream.on_start_of_user_speech.assert_not_called()
+
+
+@pytest.mark.parametrize("stt_turn_ended", [False, True])
+async def test_open_stt_turn_waits_for_the_stt_to_end_it_after_a_handoff(
+    stt_turn_ended: bool,
+) -> None:
+    """With STT turn detection only the STT's end of speech ends an adopted turn."""
+
+    session = MagicMock()
+    session.options.interruption = {}
+
+    def recognition() -> AudioRecognition:
+        return AudioRecognition(
+            session,
+            hooks=MagicMock(),
+            endpointing=MagicMock(),
+            stt=MagicMock(),
+            vad=None,
+            interruption_detection=None,
+            turn_detection="stt",
+        )
+
+    old, new = recognition(), recognition()
+    old._audio_transcript = "my account number is"
+    old._stt_turn_ended = stt_turn_ended
+    old._last_language = LanguageCode("en")
+    turn = old._detach_open_user_turn()
+    assert turn is not None
+    assert old._detach_open_user_turn() is None
+
+    new._run_eou_detection = MagicMock()
+    new._adopt_open_user_turn(turn)
+
+    assert new._audio_transcript == "my account number is"
+    assert new._last_language == "en"
+    assert new._run_eou_detection.called is stt_turn_ended
