@@ -1,0 +1,16 @@
+rust/crates/lk-agents-fuzz/src/record/mod.rs
+  h_a827ab16c3c189 23,25
+rust/crates/lk-agents-fuzz/src/record/realtime.rs
+  h_a827ab16c3c189 1-29
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ee0a03a7ae13eb818358179251bed4730b25c101",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
