@@ -1066,6 +1066,39 @@ async def test_a_change_whose_reply_was_cut_carries_the_result(peer: Peer) -> No
         assert change.output == "Booked for Saturday"
 
 
+@pytest.mark.parametrize("proved", [True, False])
+async def test_a_change_with_a_lost_acknowledgement_is_credited_only_when_proved(
+    peer: Peer, proved: bool
+) -> None:
+    """The peer drops its reply to the second change, then a read returns the ended task."""
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        [ended] = travel_task(message, "trip", "Booked for Sunday", completed=True)
+        if message["parts"][0]["text"] == "Actually Sunday":
+            taken = peer.messages if proved else peer.messages[:-1]
+            peer.task_snapshot = {**ended["task"], "history": taken}
+            return []
+        return [
+            {"task": {**ended["task"], "status": {"state": "TASK_STATE_WORKING"}}},
+            asyncio.Event(),
+        ]
+
+    peer.events = events
+    async with travel_desk(peer, "continue", "trip") as session:
+        await session.generate_reply(user_input="Actually Saturday")
+        await until(lambda: len(call_outputs(session)) == 2, "the first change never ended")
+        await session.generate_reply(user_input="Actually Sunday")
+        await until(
+            lambda: any("Booked for Sunday" in o.output for o in call_outputs(session)),
+            "the result never arrived",
+        )
+        await until(lambda: len(call_outputs(session)) == 3, "the second change never ended")
+        _, saturday, sunday = call_outputs(session)
+        assert ("Booked for Sunday" in sunday.output, sunday.is_error) == (proved, not proved)
+        assert ("Booked for Sunday" in saturday.output) == (not proved)
+        assert peer.methods == ["SendStreamingMessage"] * 3 + ["GetTask"]
+
+
 async def test_a_follow_up_refused_because_its_task_just_ended_says_so(
     peer: Peer,
 ) -> None:

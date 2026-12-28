@@ -20,6 +20,17 @@ fn count(steps: &[RemoteStep], want: impl Fn(&RemoteStep) -> bool) -> usize {
     steps.iter().filter(|step| want(step)).count()
 }
 
+/// What each call reads in the conversation, in order.
+fn outputs(run: &Run) -> Vec<String> {
+    use lk_agents_abi::voice::session::VoiceSession as _;
+    let history = run.registry.session().unwrap().agent_chat_ctx();
+    let outputs = history.into_iter().filter_map(|item| match item {
+        lk_agents_abi::ChatItem::FunctionCallOutput(output) => Some(output.output),
+        _ => None,
+    });
+    outputs.collect()
+}
+
 fn print(steps: &[RemoteStep]) {
     for step in steps {
         println!("{step:?}");
@@ -56,7 +67,8 @@ fn each_remote_question_is_presented_once_through_progress_bursts() {
 }
 
 // Catches: an answer whose acknowledgement was lost after the peer applied it being sent again,
-// so the remote booking receives the person's reply twice.
+// so the remote booking receives the person's reply twice; or its call reading an error while the
+// result of the still working task lands on the first call.
 #[test]
 fn a_reply_whose_acknowledgement_was_lost_reaches_the_peer_once() {
     simulate(async {
@@ -65,6 +77,12 @@ fn a_reply_whose_acknowledgement_was_lost_reaches_the_peer_once() {
         let mut call = Call::new();
         delegate(&mut run, &mut call, "Book a table for two", 3_000).await;
         answer(&mut run, &mut call, "Friday", 3_000).await;
+        let outputs = outputs(&run);
+        assert!(
+            matches!(outputs.as_slice(), [first, answer]
+                    if first.contains("has ended") && *answer == result("task-1")),
+            "{outputs:?}"
+        );
         // The frontend tries again with the same words; the peer already has them.
         call.next_call = Some("Friday".into());
         call.prompt(&mut run).await;
@@ -121,7 +139,6 @@ fn the_result_resolves_its_original_call_once() {
 // continued the task, so the result is written above the change it answers.
 #[test]
 fn a_result_right_after_a_change_is_on_the_changes_call() {
-    use lk_agents_abi::voice::session::VoiceSession as _;
     for schedule in 0..64 {
         simulate(async move {
             // every other peer replies to the change right before the outcome, on the same stream
@@ -131,17 +148,7 @@ fn a_result_right_after_a_change_is_on_the_changes_call() {
             let mut call = Call::new();
             delegate(&mut run, &mut call, "Book a table for two", 1_000).await;
             answer(&mut run, &mut call, "Friday", 1_000).await;
-            let outputs: Vec<_> = run
-                .registry
-                .session()
-                .unwrap()
-                .agent_chat_ctx()
-                .into_iter()
-                .filter_map(|item| match item {
-                    lk_agents_abi::ChatItem::FunctionCallOutput(output) => Some(output.output),
-                    _ => None,
-                })
-                .collect();
+            let outputs = outputs(&run);
             call.hang_up(&mut run).await;
             assert!(
                 matches!(outputs.as_slice(), [first, change]

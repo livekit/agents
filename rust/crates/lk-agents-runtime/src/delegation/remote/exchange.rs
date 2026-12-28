@@ -49,16 +49,22 @@ impl Delegation {
             };
             self.driver_elsewhere(&task).await?
         };
-        let first_call_id = elsewhere.as_ref().map_or(self.driver.call_id(), |d| d.call_id());
+        self.call_forwarded(
+            call_id,
+            elsewhere.as_ref().map_or(self.driver.call_id(), |d| d.call_id()),
+        );
+        let Some(driver) = elsewhere else { return Ok(Some(reply)) };
+        close_observation(reply).await?;
+        driver.reconcile().await;
+        Ok(None)
+    }
+
+    fn call_forwarded(&self, call_id: Option<&str>, first_call_id: &str) {
         if let (Some(owner), Some(call_id)) = (&self.request.owner, call_id)
             && call_id != first_call_id
         {
             owner.call_forwarded(call_id, first_call_id);
         }
-        let Some(driver) = elsewhere else { return Ok(Some(reply)) };
-        close_observation(reply).await?;
-        driver.reconcile().await;
-        Ok(None)
     }
 
     pub(super) async fn driver_elsewhere(
@@ -106,6 +112,10 @@ impl Delegation {
             driver::Message::Cancel { .. } => {
                 unreachable!("task controls are handled before messages")
             }
+        };
+        let message_id = match &command.message {
+            driver::Message::Resume { request, .. } => Some(request.message.message_id.clone()),
+            _ => message.as_ref().and_then(|message| message.message_id.clone()),
         };
         // The old source is fully closed before another exchange starts, so an artifact delta
         // can never be observed by two local response streams for this task.
@@ -165,12 +175,17 @@ impl Delegation {
                 }
                 // A send may have committed before losing its acknowledgement, or the task
                 // may have ended while the old stream closed. Reconcile; never resend it.
-                if !refused {
-                    command.done.resolve(Err(error));
-                    return self.reconcile_task().await.map(Some);
-                }
                 let event = self.reconcile_task().await;
-                if matches!(event, Ok(RemoteEvent::Outcome { .. })) {
+                // only the message's own id in the task's history proves that the peer took it
+                if !refused
+                    && let (Some(id), Some(read)) = (&message_id, &self.journal)
+                    && read.observed_message(id)
+                {
+                    self.call_forwarded(command.call_id.as_deref(), self.driver.call_id());
+                    command.done.resolve(Ok(()));
+                    return event.map(Some);
+                }
+                if refused && matches!(event, Ok(RemoteEvent::Outcome { .. })) {
                     // the peer refused a message to a task that has just ended
                     error = AgentClientError::InvalidInput(
                         lk_agents_core::session::remote::TASK_ENDED.into(),

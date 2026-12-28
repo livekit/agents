@@ -18,6 +18,8 @@ pub struct Journal {
     origin: Option<ToolCallRef>,
     input_request: Option<InputRequestRef>,
     observed_input: Mutex<Option<InputRequestRef>>,
+    /// The ids in the task's history as the peer last sent it here.
+    observed_messages: Mutex<Vec<String>>,
     /// An event of this exchange is saved, so recovery knows which task to read.
     task_saved: AtomicBool,
     /// Streamed answer chunks received since the last checkpoint, merged into one update.
@@ -42,6 +44,7 @@ impl Journal {
             origin,
             input_request,
             observed_input: Mutex::new(None),
+            observed_messages: Mutex::default(),
             task_saved: AtomicBool::new(false),
             chunks: Mutex::new(None),
             control_scope: None,
@@ -56,6 +59,11 @@ impl Journal {
     /// Only this exchange's acknowledged observation can be attached to its presentation.
     pub fn observed_input(&self) -> Option<InputRequestRef> {
         self.observed_input.lock().clone()
+    }
+
+    /// The peer's own history shows that it took this message.
+    pub fn observed_message(&self, message_id: &str) -> bool {
+        self.observed_messages.lock().iter().any(|id| id == message_id)
     }
 
     /// A partial answer proves no outcome, so its chunks wait for the next checkpoint: one write
@@ -175,6 +183,10 @@ impl RequestObserver for Journal {
             let held = self.chunks.lock().take();
             self.record_chunks(held).await?;
             let raw = response.clone();
+            if let a2a::StreamResponse::Task(task) = &raw {
+                *self.observed_messages.lock() =
+                    task.history.iter().flatten().map(|sent| sent.message_id.clone()).collect();
+            }
             let response = if request.task_response {
                 match response {
                     a2a::StreamResponse::Task(task) => A2AResponse::Task(task),
