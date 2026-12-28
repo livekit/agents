@@ -349,9 +349,7 @@ Until the task ends, its first call keeps the running fact or the open question.
 written when the steps that made the first and the newest call are recorded, so a slow local tool
 in either step holds it back. If one of them never is, as when the session closes first, the other
 call takes the outcome. When a desk attaches a message that names no task to a running task,
-an outcome that arrives at the same moment can stay on the earlier call. On a `live` desk, a change
-can be accepted when its task ends before the change's handler reaches the conversation. The task's
-last answer, made without the change, is then the output of the change's call. The application's
+an outcome that arrives at the same moment can stay on the earlier call. The application's
 `ToolCallEnded` still names the first call, whose body is what ended, and comes when the task ends,
 also while the history waits to write the outcome on the newest one.
 
@@ -665,10 +663,8 @@ to information already sent.
 #### C1. The person changes or repeats a running request
 
 The frontend identifies affected work and preserves unchanged constraints. An earlier result
-cannot satisfy a revised request, except when a `live` backend accepts the change
-[too late to use it](#targeting-a-remote-task). Repetition alone does not authorize another
-business action. An explicit `task_id` continues known work; continuation does not undo
-committed effects.
+cannot satisfy a revised request. Repetition alone does not authorize another business action.
+An explicit `task_id` continues known work; continuation does not undo committed effects.
 
 With a routing model, a change, a correction or an added detail continues the running task:
 the backend receives it as one more message. On a `queue` backend the running turn ends first,
@@ -683,8 +679,8 @@ result; otherwise the call is sent. Routing never cancels or replaces a task. Th
 | Its message reached a task that had just ended | `the task has ended; start new work without task_id` |
 
 **Example:** "Find a table Friday for six" becomes "Make it Saturday". Six remains the party
-size. The same task receives "Make it Saturday", and once the backend's conversation has it, a
-Friday result cannot be presented as Saturday's booking.
+size, and a Friday result cannot be presented as Saturday's booking. The same task receives
+"Make it Saturday".
 
 #### C2. A change answers an open question
 
