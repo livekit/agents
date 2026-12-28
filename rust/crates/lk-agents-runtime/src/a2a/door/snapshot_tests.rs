@@ -182,3 +182,43 @@ async fn a_subscription_to_a_streaming_task_follows_on_from_the_task_it_begins_w
     door.aclose().await;
     store.close().await;
 }
+
+/// A finished task whose stream was closed with nothing in it, as when its first write failed,
+/// still begins with a task: the one stored, without a cursor, as the only event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_task_whose_stream_is_empty_begins_with_its_stored_task() {
+    use lk_agents_abi::storage::Storage as _;
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(BurstHost));
+    // Its turn runs on a worker that keeps no streams.
+    let env = lk_agents_net::env::ProcessEnv::current_runtime();
+    let local = Some(lk_agents_abi::storage::LocalStorageOptions {
+        directory: Some(store.dir.as_ref().unwrap().display().to_string()),
+        project_id: "default".into(),
+    });
+    let plain = Arc::new(
+        lk_agents_storage::storage::Namespace::new(&env, local, None, None, None, None, None, None)
+            .unwrap(),
+    );
+    let other = Door::new(&env, plain.clone(), config(), Arc::new(BurstHost), None).unwrap();
+    let sent = frames(
+        &other,
+        "SendStreamingMessage",
+        json!({"message": {"messageId": "go", "role": "ROLE_USER", "parts": [{"text": "go"}]}}),
+    )
+    .await;
+    assert_eq!(state(&sent.last().unwrap().1), Some("TASK_STATE_COMPLETED"));
+    let task = &sent[0].1["task"];
+    let (id, context) = (task["id"].as_str().unwrap(), task["contextId"].as_str().unwrap());
+    let streams = store.namespace.task_streams().await.unwrap().unwrap();
+    streams.writer(id, context, "test".into()).append(&[], true).await.unwrap();
+
+    let replay = frames(&door, "SubscribeToTask", json!({"id": id, "contextId": context})).await;
+    assert_eq!(replay.len(), 1, "{replay:?}");
+    assert_eq!(replay[0].0, None);
+    assert_eq!(replay[0].1["task"]["status"]["state"], "TASK_STATE_COMPLETED");
+    other.aclose().await;
+    plain.aclose().await;
+    door.aclose().await;
+    store.close().await;
+}

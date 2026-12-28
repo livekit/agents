@@ -523,7 +523,9 @@ impl Inner {
                     false
                 };
                 if let Some(row) = row.filter(|_| !told) {
-                    let last = if terminal || questioned {
+                    // Without a cursor, nothing sent yet: the subscription is still owed the task
+                    // as it stands, as it is stored, the stream having nothing to say.
+                    let last = if (terminal || questioned) && !snapshot {
                         wire::final_status(&row, &task.context_id)
                     } else {
                         a2a::StreamResponse::Task(wire::task(&row, &task.context_id, Some(0), true))
