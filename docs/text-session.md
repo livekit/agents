@@ -116,7 +116,8 @@ The [persistence guide](persistence.md#session-state-and-explicit-binding) owns 
 Configure `DelegationOptions(routing_model=...)` on TextSession, or pass the same options as
 `delegation=` to a bound Agent.run or Agent.run_stream. This separate model applies to the
 whole conversation. It checks presented unresolved requests before the current agent plans,
-then separately checks proposed remote tool calls against known work. Set `routing_model=None`
+then separately checks proposed remote tool calls against known work. A message from a delegating
+caller is checked only against the questions asked on the task it names. Set `routing_model=None`
 to disable automatic routing and use explicit remote `task_id` selection.
 
 The current agent receives the whole human message. Recognition can retain a response while

@@ -11,13 +11,44 @@ impl Session {
         now: lk_agents_abi::Ts,
         effects: &mut Vec<super::SessionEffect>,
     ) {
-        let human = crate::session::live::FrozenHuman {
-            message,
-            candidates: self.input_candidates(),
-            offered: crate::delegation::remote::routing::offered(&self.state),
-            history: self.state.chat_history.clone(),
-        };
+        let human = self.freeze_input(message, &self.state.execution_id, self.delegated);
         self.route_frozen_input(human, now, effects);
+    }
+
+    /// The questions a turn on `execution` can answer. A delegating caller names the task it
+    /// answers, so its turn is offered only the questions asked on that task.
+    pub(super) fn offered(&self, execution: &str, delegated: bool) -> Vec<InputCandidate> {
+        let mut offered = crate::delegation::remote::routing::offered(&self.state);
+        offered.retain(|asked| !delegated || input::asked_on(&self.state, asked, execution));
+        offered
+    }
+
+    /// The questions a message can answer as it arrives, and the dialogue to judge it in: a
+    /// delegated message is judged in its own execution's dialogue.
+    pub(super) fn freeze_input(
+        &self,
+        message: ChatMessage,
+        execution: &str,
+        delegated: bool,
+    ) -> crate::session::live::FrozenHuman {
+        let offered = self.offered(execution, delegated);
+        let (candidates, others): (Vec<_>, Vec<_>) = self
+            .input_candidates()
+            .into_iter()
+            .partition(|asked| offered.iter().any(|kept| kept.reference == asked.reference));
+        let mut history = self.state.chat_history.clone();
+        if delegated && !candidates.is_empty() {
+            let presents = |asked: &[InputCandidate], said: &ChatMessage| {
+                asked.iter().any(|asked| asked.presentation.id == said.id)
+            };
+            history.retain(|said| {
+                presents(&candidates, said)
+                    || !presents(&others, said)
+                        && input::execution_of(&self.state, &said.id)
+                            .is_none_or(|on| on == execution)
+            });
+        }
+        crate::session::live::FrozenHuman { message, candidates, offered, history }
     }
 
     /// Input received behind a live body keeps the occurrences the person could actually

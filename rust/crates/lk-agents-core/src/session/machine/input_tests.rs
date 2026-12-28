@@ -595,6 +595,84 @@ fn routing_precedes_the_current_agents_turn_and_checkpoints_the_selected_respons
     }));
 }
 
+/// A delegated message is offered only its own task's question; a direct one is offered every one.
+#[test]
+fn a_delegated_message_is_offered_only_the_questions_of_its_own_task() {
+    let mut asked = Driver::new(config(true, ChatHistory::Fresh, false), None, "Book");
+    asked.auto_release = false;
+    asked.reply("", &[("book", json!({"nights":2}))]);
+    asked.prepare(json!({"nights":2}));
+    asked.present_text();
+    let waiting = asked.turn().state;
+    let mut older = waiting.clone();
+    for frame in older.frames.values_mut() {
+        frame.input_requests.values_mut().for_each(|asked| asked.source_message.extra.clear());
+    }
+    assert_ne!(waiting, older, "the question records its task");
+    let cases = [(true, "task-42", true), (true, "task-43", false), (false, "task-43", true)];
+    for (state, (delegated, task, offered)) in
+        [waiting, older].iter().flat_map(|state| cases.map(|case| (state, case)))
+    {
+        let saved = serde_json::to_value(state).unwrap();
+        let input = SessionInput {
+            task_id: Some(task.into()),
+            delegated,
+            ..super::input(Some(serde_json::from_value(saved).unwrap()))
+        };
+        let mut session = Session::new(asked.config.clone(), input).unwrap();
+        let effects =
+            session.handle(SessionEvent::Start(message("next", Role::User, "yes")), Ts::ZERO);
+        let routed = effects.iter().any(|effect| matches!(effect, SessionEffect::RouteInput(_)));
+        assert_eq!(routed, offered, "delegated: {delegated}, on {task}");
+    }
+}
+
+/// A turn without a message, as after a child agent, is offered only its own task's questions.
+#[test]
+fn a_delegated_turn_without_a_message_is_offered_only_the_questions_of_its_own_task() {
+    for (asked_on, offered) in [("task-42", 1), ("task-43", 0)] {
+        let mut driver = Driver::new(config(false, ChatHistory::Fresh, false), None, "Book");
+        let name = local_question(&mut driver.session);
+        present(&mut driver, vec![name]);
+        let session = &mut driver.session;
+        let root = session.state.root_frame_id.clone();
+        let input = session.state.frames.get_mut(&root).unwrap().input_requests.get_mut("name");
+        agent_run::execution::record(&mut input.unwrap().source_message.extra, asked_on);
+        session.state.execution_id = "task-42".into();
+        session.delegated = true;
+        session.phase = Phase::NotStarted;
+        session.invoke(None, Ts::ZERO, &mut Vec::new());
+        assert_eq!(session.phase.invocation().unwrap().run.input_offers().len(), offered);
+    }
+}
+
+/// Retaining the same question again, during another task's turn, keeps the task that asked it.
+#[test]
+fn a_replayed_question_keeps_the_task_that_asked_it() {
+    let mut frame = SessionSnapshot::new("s".into(), "task-42".into(), "desk".into())
+        .frames
+        .into_values()
+        .next()
+        .unwrap();
+    let requirement = lk_agents_abi::agent::run::RunInputRequirement {
+        invocation_id: "run".into(),
+        call: lk_agents_abi::a2a::turn::PendingCall {
+            id: "call".into(),
+            name: "book".into(),
+            call_id: "call".into(),
+        },
+        question: "Which day?".into(),
+        verbatim: false,
+        input_request: None,
+        presentation_message_id: None,
+    };
+    let stamp = std::time::UNIX_EPOCH;
+    super::super::continuation::retain_input(&mut frame, &requirement, Some("task-42"), stamp);
+    let first = frame.clone();
+    super::super::continuation::retain_input(&mut frame, &requirement, Some("task-43"), stamp);
+    assert_eq!(frame, first);
+}
+
 #[test]
 fn routing_exposes_reservations_only_after_the_whole_group_is_accepted() {
     for stale in [false, true] {

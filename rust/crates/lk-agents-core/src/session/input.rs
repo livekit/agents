@@ -2,10 +2,11 @@
 //! actual delivery receipts and persistence; these rules contain no model or transport loop.
 
 use super::{InputAdmission, InputCandidate, InputRoute, SessionSnapshot};
+use crate::agent_run::execution;
 use lk_agents_abi::errors::Invalid;
 use lk_agents_abi::session::{InputRequestRef, InputRequestState, SessionInputCommand};
 use lk_agents_abi::storage::StorageError;
-use lk_agents_abi::{ChatMessage, Role};
+use lk_agents_abi::{ChatItem, ChatMessage, Role};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Transcript enrichment and storage normalization do not create another human answer.
@@ -388,6 +389,57 @@ fn retain(
     }
     agent.input_requests.insert(request_id, input);
     Ok(())
+}
+
+/// The execution of the nearest user message before an item, whichever agent holds it.
+pub fn execution_of(state: &SessionSnapshot, item_id: &str) -> Option<String> {
+    let mut frames = state.frames.values();
+    frames.find_map(|f| execution::recorded_by(&f.history, item_id))
+}
+
+/// Whether a question was asked on `execution`. The session records that when it retains the
+/// question; one without a record is looked up by order, and an unknown source counts as asked.
+pub fn asked_on(state: &SessionSnapshot, candidate: &InputCandidate, execution: &str) -> bool {
+    let mut calls: Vec<&str> = Vec::new();
+    let mut asked: Vec<String> = Vec::new();
+    match &candidate.reference {
+        InputRequestRef::Agent { agent_id, request_id } => {
+            let input = state
+                .frames
+                .get(&lk_agents_abi::text_session::FrameId { value: agent_id.clone() })
+                .and_then(|agent| agent.input_requests.get(request_id));
+            asked.extend(input.and_then(|i| execution::recorded(&i.source_message.extra)));
+            calls.extend(input.and_then(|i| Some(i.origin.as_ref()?.call_id.as_str())));
+        }
+        InputRequestRef::RemoteTask { remote_id, task, .. } => {
+            let requests = state.remote_agents.get(remote_id).into_iter();
+            calls.extend(
+                requests
+                    .flat_map(|remote| remote.requests.values())
+                    .filter(|request| request.task.as_ref() == Some(task))
+                    .filter_map(|request| Some(request.origin.as_ref()?.call_id.as_str())),
+            );
+            let items = state.frames.values().flat_map(|frame| &frame.history);
+            asked.extend(items.filter_map(|item| match item {
+                ChatItem::FunctionCall(call) if calls.contains(&call.id.as_str()) => {
+                    execution::recorded(&call.extra)
+                }
+                _ => None,
+            }));
+        }
+    }
+    if asked.is_empty() {
+        if calls.is_empty() {
+            calls.push(&candidate.presentation.id);
+        }
+        asked.extend(calls.into_iter().filter_map(|id| execution_of(state, id)));
+        log::warn!(
+            target: lk_agents_abi::LOG_TARGET,
+            "no task is recorded for the question {:?}; taking it from the message order: {asked:?}",
+            candidate.reference
+        );
+    }
+    asked.is_empty() || asked.iter().any(|on| on == execution)
 }
 
 /// Recognition includes presented questions from inactive agents. Dispatch eligibility is

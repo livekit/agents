@@ -172,10 +172,11 @@ readable. Batching requests is also distinct from merging business-task identiti
 
 Under the `queue` and `batch` request policies, a delegated message without `taskId` is new
 work with its own task, and every waiting task keeps waiting: a delegating caller names the
-task it answers. On `batch`, delegated messages share a turn only when they name the same task,
-or when none names a task. A direct message without `taskId` is taken as the answer to the
-newest waiting question: that task completes with `livekit/mergedInto` naming the message's
-own task.
+task it answers. Under every policy, a desk's saved conversation offers a delegated message
+only the pending questions of the task it names. On `batch`, delegated messages share a turn
+only when they name the same task, or when none names a task. A direct message without `taskId`
+is taken as the answer to the newest waiting question: that task completes with
+`livekit/mergedInto` naming the message's own task.
 
 Native noncompleted `RunResult` outcomes take precedence over application output. A final
 completed result becomes an artifact only when an actual task owns it; otherwise it becomes

@@ -1,3 +1,4 @@
+use lk_agents_abi::llm::chat_context::Extra;
 use lk_agents_abi::{ChatItem, ChatMessage, Role};
 use serde::{Deserialize, Serialize};
 
@@ -11,8 +12,22 @@ struct Execution {
     pending: bool,
 }
 
-fn stored(message: &ChatMessage) -> Option<Execution> {
-    serde_json::from_value(message.extra.get(EXECUTION_KEY)?.clone()).ok()
+fn stored(extra: &Extra) -> Option<Execution> {
+    serde_json::from_value(extra.get(EXECUTION_KEY)?.clone()).ok()
+}
+
+/// The execution recorded on a saved item.
+pub fn recorded(extra: &Extra) -> Option<String> {
+    stored(extra).map(|state| state.id)
+}
+
+/// Records the execution a saved item belongs to.
+pub fn record(extra: &mut Extra, id: &str) {
+    let state = Execution { id: id.to_owned(), pending: false };
+    extra.insert(
+        EXECUTION_KEY.into(),
+        serde_json::to_value(state).expect("execution identity contains only a string and boolean"),
+    );
 }
 
 /// The pending conversational identity recorded by the latest user turn.
@@ -26,7 +41,14 @@ pub fn pending_turn(history: &[ChatItem]) -> Option<(usize, String)> {
         ChatItem::Message(message) if message.role == Role::User => Some((at, message)),
         _ => None,
     })?;
-    stored(message).filter(|state| state.pending).map(|state| (at, state.id))
+    stored(&message.extra).filter(|state| state.pending).map(|state| (at, state.id))
+}
+
+/// The execution of the nearest user message at or before `item_id`: a guess, since a turn can
+/// run without a message of its own.
+pub fn recorded_by(history: &[ChatItem], item_id: &str) -> Option<String> {
+    let at = history.iter().position(|item| item.id() == item_id)?;
+    history[..=at].iter().rev().find_map(|item| recorded(&item.as_message()?.extra))
 }
 
 /// The transport owns A2A identity. A direct human reply continues the last pending execution;
@@ -39,19 +61,15 @@ pub fn bind(
 ) -> String {
     let execution = transport_id
         .map(str::to_owned)
-        .or_else(|| stored(message).map(|state| state.id))
+        .or_else(|| recorded(&message.extra))
         .or_else(|| pending(history))
         .unwrap_or_else(|| invocation_id.to_owned());
-    message.extra.insert(
-        EXECUTION_KEY.into(),
-        serde_json::to_value(Execution { id: execution.clone(), pending: false })
-            .expect("execution identity contains only a string and boolean"),
-    );
+    record(&mut message.extra, &execution);
     execution
 }
 
 pub(super) fn settle(message: &mut ChatMessage, pending: bool) {
-    if let Some(mut state) = stored(message) {
+    if let Some(mut state) = stored(&message.extra) {
         state.pending = pending;
         message.extra.insert(
             EXECUTION_KEY.into(),

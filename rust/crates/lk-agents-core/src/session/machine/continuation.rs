@@ -143,7 +143,8 @@ impl Session {
             frame.output = accepted;
         }
         frame.error = None;
-        if let Err(error) = self.retain_settled_inputs(&result, now) {
+        let execution = self.state.execution_id.clone();
+        if let Err(error) = self.retain_settled_inputs(&result, Some(&execution), now) {
             self.finish(Err(TextSessionError::Storage(error)), effects);
             return;
         }
@@ -189,10 +190,12 @@ impl Session {
     }
 
     /// Retain input occurrences independently of whether this result ends the human turn.
-    /// A recovery observation cannot consume the human input that arrived before it.
+    /// A recovery observation cannot consume the human input that arrived before it. The asking
+    /// `execution` is recorded with each question.
     pub(super) fn retain_settled_inputs(
         &mut self,
         result: &RunResult,
+        execution: Option<&str>,
         now: Ts,
     ) -> Result<(), lk_agents_abi::storage::StorageError> {
         let active_id = self.state.active_frame_id.clone();
@@ -227,7 +230,7 @@ impl Session {
             _ => None,
         };
         for requirement in &result.input_requirements {
-            let reference = retain_input(frame, requirement, stamp);
+            let reference = retain_input(frame, requirement, execution, stamp);
             if let Some(message_id) = requirement.presentation_message_id.as_ref().filter(|id| {
                 frame.visible_dialogue.iter().any(|message| {
                     message.id == **id
@@ -252,12 +255,7 @@ impl Session {
                 id.clone(),
                 lk_agents_abi::session::AgentInputRequest {
                     state: lk_agents_abi::session::InputRequestState::Open,
-                    source_message: lk_agents_abi::ChatMessage::text(
-                        &id,
-                        lk_agents_abi::Role::Assistant,
-                        &question.question,
-                        stamp,
-                    ),
+                    source_message: asked(&id, &question.question, execution, stamp),
                     response_message: None,
                     origin: result.pending_call.as_ref().map(|call| {
                         lk_agents_abi::session::ToolCallRef {
@@ -428,23 +426,44 @@ impl Session {
     }
 }
 
+/// A question as the session retains it, with the execution that asked it.
+fn asked(
+    id: &str,
+    question: &str,
+    execution: Option<&str>,
+    stamp: std::time::SystemTime,
+) -> lk_agents_abi::ChatMessage {
+    let role = lk_agents_abi::Role::Assistant;
+    let mut message = lk_agents_abi::ChatMessage::text(id, role, question, stamp);
+    if let Some(execution) = execution {
+        crate::agent_run::execution::record(&mut message.extra, execution);
+    }
+    message
+}
+
 /// Retain the source even when phrasing or delivery fails. Presentation requires its own receipt.
 pub(super) fn retain_input(
     frame: &mut SessionFrame,
     requirement: &lk_agents_abi::agent::run::RunInputRequirement,
+    execution: Option<&str>,
     stamp: std::time::SystemTime,
 ) -> lk_agents_abi::session::InputRequestRef {
+    // a remote question is saved with its remote task, so its asking call keeps the execution
+    if let (Some(_), Some(execution)) = (&requirement.input_request, execution) {
+        for item in &mut frame.history {
+            if let ChatItem::FunctionCall(call) = item
+                && call.id == requirement.call.id
+            {
+                crate::agent_run::execution::record(&mut call.extra, execution);
+            }
+        }
+    }
     requirement.input_request.clone().unwrap_or_else(|| {
         let id = format!("{}/input/{}", requirement.invocation_id, requirement.call.id);
         frame.input_requests.entry(id.clone()).or_insert_with(|| {
             lk_agents_abi::session::AgentInputRequest {
                 state: lk_agents_abi::session::InputRequestState::Open,
-                source_message: lk_agents_abi::ChatMessage::text(
-                    id.clone(),
-                    lk_agents_abi::Role::Assistant,
-                    &requirement.question,
-                    stamp,
-                ),
+                source_message: asked(&id, &requirement.question, execution, stamp),
                 response_message: None,
                 origin: Some(lk_agents_abi::session::ToolCallRef {
                     agent_id: frame.id.value.clone(),

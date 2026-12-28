@@ -236,12 +236,7 @@ impl Session {
                 }
                 // Capture the actual offered occurrences before recovery can observe a new
                 // question. Later observations cannot turn this human message into its answer.
-                let human = crate::session::live::FrozenHuman {
-                    message,
-                    candidates: self.input_candidates(),
-                    offered: crate::delegation::remote::routing::offered(&self.state),
-                    history: self.state.chat_history.clone(),
-                };
+                let human = self.freeze_input(message, &self.state.execution_id, self.delegated);
                 if let Some(resume) =
                     self.phase.invocation_mut().and_then(|invocation| invocation.recovery.as_mut())
                 {
@@ -448,7 +443,7 @@ impl Session {
         }
         if frame.pending_calls.iter().any(|call| call.status != ChildCallStatus::Approval) {
             let offered =
-                offered.unwrap_or_else(|| crate::delegation::remote::routing::offered(&self.state));
+                offered.unwrap_or_else(|| self.offered(&self.state.execution_id, self.delegated));
             self.deferred_input_offers.insert(active.clone(), offered);
             if let Some(mut message) = message {
                 let frame = self.state.frames.get_mut(&active).expect("the active frame exists");
@@ -556,10 +551,10 @@ impl Session {
         };
         let mut run = match AgentRun::new(agent.definition.clone(), input) {
             Ok(run) => {
-                let run =
-                    run.with_input_answers(answered).with_input_offers(offered.unwrap_or_else(
-                        || crate::delegation::remote::routing::offered(&self.state),
-                    ));
+                let run = run.with_input_answers(answered).with_input_offers(
+                    offered
+                        .unwrap_or_else(|| self.offered(&self.state.execution_id, self.delegated)),
+                );
                 let run = if self.live.is_some() { run.with_live_tools() } else { run };
                 if self.checkpoints { run.with_checkpoints() } else { run }
             }
@@ -820,12 +815,13 @@ impl Session {
                     let history = invocation.run.progress_history();
                     let mut approvals = self.approvals(invocation, &history);
                     let stamp = self.stamp(now);
+                    let execution = self.state.execution_id.clone();
                     let frame = self.active_frame_mut();
                     frame.history = history;
                     continuation::retain_approvals(&mut approvals, &frame.pending_calls);
                     frame.pending_calls = approvals;
                     for requirement in &input_requirements {
-                        continuation::retain_input(frame, requirement, stamp);
+                        continuation::retain_input(frame, requirement, Some(&execution), stamp);
                     }
                 }
                 self.failure_input_requirements = input_requirements;
