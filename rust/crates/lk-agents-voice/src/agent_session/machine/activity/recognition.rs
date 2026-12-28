@@ -24,6 +24,8 @@ use crate::trace::{
 pub(crate) struct DecidedTurn {
     pub(crate) info: EndOfTurnInfo,
     pub(crate) span: telemetry::UserTurnSpan,
+    /// The decision an AMD `Detach` settled for the turn, applied when it is answered.
+    pub(crate) settled: Option<crate::amd::ReplyDecision>,
 }
 
 /// A decided turn parked on the end-of-turn hook until the host answers or the bound passes.
@@ -36,6 +38,8 @@ pub(crate) struct PendingTurn {
     pub(crate) previous_outputs: std::collections::BTreeMap<String, String>,
     /// `None` when no host runs hooks.
     pub(crate) hook: Option<crate::agent_session::HookId>,
+    /// The decision an AMD `Detach` settled for the turn while its hook ran.
+    pub(crate) settled: Option<crate::amd::ReplyDecision>,
 }
 
 /// What a committed turn took of an interim, by identity: its utterance's final replaces exactly
@@ -102,7 +106,11 @@ impl super::AgentActivity {
             manual_turn_detection: self.audio_recognition.turn_detection_mode()
                 == crate::audio_recognition::TurnDetectionMode::Manual,
             current_speech: guard,
-            min_interruption_words: interruption.min_words() as usize,
+            // AMD classifies every turn, so short turns commit while it runs.
+            min_interruption_words: match self.gate {
+                Some(_) => 0,
+                None => interruption.min_words() as usize,
+            },
             new_transcript: &info.new_transcript,
             realtime_llm: self.realtime().is_some(),
             rt_turn_detection,
@@ -294,7 +302,9 @@ impl VoiceDriver {
     fn correct_user_words(&mut self, now: Ts, promoted: &PromotedWords, text: &str) {
         let turn = promoted.turn;
         let a = &mut self.activity;
+        let parked = a.gate.as_mut().and_then(|gate| gate.parked_info_mut());
         let deciding = (a.pending_turn.iter_mut().map(|t| &mut t.info))
+            .chain(parked)
             .chain(a.waiting_turns.iter_mut().map(|t| &mut t.info))
             .find(|info| info.turn_id == turn);
         let mut item_id = None;
@@ -328,29 +338,38 @@ impl VoiceDriver {
     }
 
     /// The newest reply, while none of it was heard, is cancelled and made again from the record.
+    /// A reply an AMD decision made is remade with the same request; while its run is attached,
+    /// only the latest turn's reply is, while its hold is silence or open.
     fn reply_again_unheard(&mut self, now: Ts, turn: TurnId) {
+        let Some(gated) = self.gate_remake(turn) else { return };
         let scheduling = &self.activity.speech_scheduler;
         let reply = scheduling.speeches().rev().find_map(|(id, handle)| {
             // A preemptive generation not yet adopted guesses a newer turn.
             let reply =
                 matches!(scheduling.kind(id)?, SpeechKind::TurnReply | SpeechKind::Preemptive)
-                    && scheduling.status(id)? != Status::Preemptive;
+                    && scheduling.status(id)? != Status::Preemptive
+                    && gated.as_ref().is_none_or(|(gated, _)| *gated == id);
             (reply && !handle.interrupted() && !handle.done()).then_some(id)
         });
         let Some(reply) = reply.filter(|id| !self.activity.spoke.contains(id)) else { return };
         let Some(user) = self.session.chat_ctx.user_turn_message(turn).cloned() else { return };
         self.force_interrupt_speech(now, reply, InterruptCause::Superseded);
         let interruptible = self.session.config.effective.turn.interruption.enabled();
-        self.start_speech(
-            now,
-            SpeechSpec {
-                // Replanning must recognize the corrected words before invoking the frontend;
-                // the previous verdict authorized only the earlier version of this same item.
-                new_message: Some(user),
-                turn: Some(turn),
-                ..SpeechSpec::new(SpeechKind::TurnReply, ReplySource::Llm, interruptible)
-            },
-        );
+        let spec = SpeechSpec {
+            // Replanning must recognize the corrected words before invoking the frontend;
+            // the previous verdict authorized only the earlier version of this same item.
+            new_message: Some(user),
+            turn: Some(turn),
+            ..SpeechSpec::new(SpeechKind::TurnReply, ReplySource::Llm, interruptible)
+        };
+        let Some((_, payload)) = gated else {
+            self.start_speech(now, spec);
+            return;
+        };
+        let speech = self.start_speech(now, payload.onto(spec));
+        if self.activity.speech_scheduler.contains(speech) {
+            self.gate_remade(turn, speech);
+        }
     }
 
     /// `StartOfSpeech` pauses playout at once; only `InferenceDone` may stop the agent, gated on
@@ -579,9 +598,11 @@ impl VoiceDriver {
             self.user_turn_dropped(info.turn_id);
             return;
         }
+        // Held under the AMD gate from this transition, before any hook runs.
+        self.gate_commit(now, &info);
         // User code is never cancelled: a newer turn waits for the older one's hook.
         let span = span.unwrap_or_else(telemetry::UserTurnSpan::none);
-        self.activity.waiting_turns.push_back(DecidedTurn { info, span });
+        self.activity.waiting_turns.push_back(DecidedTurn { info, span, settled: None });
         self.next_turn(now);
     }
 
@@ -597,6 +618,7 @@ impl VoiceDriver {
         let a = &self.activity;
         if a.waiting_turns.iter().any(|t| t.info.turn_id == info.turn_id)
             || a.pending_turn.as_ref().is_some_and(|t| t.info.turn_id == info.turn_id)
+            || a.gate.as_ref().and_then(|gate| gate.parked_turn()) == Some(info.turn_id)
         {
             return None;
         }
@@ -632,7 +654,7 @@ impl VoiceDriver {
     }
 
     fn begin_turn(&mut self, now: Ts, turn: DecidedTurn) {
-        let DecidedTurn { info, mut span } = turn;
+        let DecidedTurn { info, mut span, settled } = turn;
         // A turn that asks for a reply while the current speech cannot be interrupted is dropped,
         // before the hook and with no user item.
         if !info.skip_reply
@@ -648,14 +670,15 @@ impl VoiceDriver {
             span.end(&mut self.telemetry, telemetry::UserTurnOutcome::Dropped);
             self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
             self.user_turn_dropped(info.turn_id);
+            self.gate_turn_ended(info.turn_id, crate::amd::TurnEnd::Dropped);
             return;
         }
         // A turn that asks for no reply commits its item without `on_user_turn_completed`.
         if self.activity.hook_bound.is_some() && !info.skip_reply {
-            self.issue_turn_hook(now, info, span);
+            self.issue_turn_hook(now, info, span, settled);
         } else {
             span.end(&mut self.telemetry, telemetry::UserTurnOutcome::Committed);
-            self.finish_turn(now, info, Vec::new());
+            self.finish_turn(now, info, Vec::new(), settled);
         }
     }
 
@@ -663,6 +686,7 @@ impl VoiceDriver {
     /// with the hook's edits (none under `StopResponse`), and it is not answered.
     fn supersede_turn(&mut self, info: EndOfTurnInfo, edits: Vec<crate::agent::TurnEdit>) {
         self.activity.last_turn = Some(info.turn_id);
+        self.gate_turn_ended(info.turn_id, crate::amd::TurnEnd::Superseded);
         let mut text = None;
         for edit in edits {
             match edit {
@@ -683,14 +707,15 @@ impl VoiceDriver {
     }
 
     /// `StopResponse` ends it with no item and no reply; `skip_reply` commits the item and asks for
-    /// nothing.
+    /// nothing. `settled` is the decision an AMD `Detach` settled for the turn.
     pub(crate) fn finish_turn(
         &mut self,
         now: Ts,
         info: EndOfTurnInfo,
         edits: Vec<crate::agent::TurnEdit>,
+        settled: Option<crate::amd::ReplyDecision>,
     ) {
-        // Kept for the arriving agent.
+        // Kept for the arriving agent. No AMD run is attached inside a handoff's window.
         if self.activity.in_window() {
             self.hold_user_turn(now, info, Some(edits));
             return;
@@ -713,11 +738,13 @@ impl VoiceDriver {
                     self.activity.last_turn = Some(info.turn_id);
                     self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
                     self.user_turn_dropped(info.turn_id);
+                    self.gate_turn_ended(info.turn_id, crate::amd::TurnEnd::Stopped);
                     return;
                 }
             }
         }
         if info.skip_reply {
+            self.gate_turn_ended(info.turn_id, crate::amd::TurnEnd::SkipReply);
             self.activity.last_turn = Some(info.turn_id);
             self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
             let user = self.user_turn_item(&info, applied.user_text.as_deref());
@@ -728,6 +755,8 @@ impl VoiceDriver {
             );
             return;
         }
+        // A gated turn replies on its decision, or parks for it.
+        let Some((info, applied)) = self.gate_reply(now, info, applied, settled) else { return };
         // Before the reply exists: supersede an unheard late reply, then interrupt the current
         // speech if it allows it. A realtime session interrupts in `generate_reply`.
         if self.activity.realtime().is_none() {
@@ -736,13 +765,16 @@ impl VoiceDriver {
             }
             self.interrupt_for_user_turn(now);
         }
-        self.reply_to_turn(now, &info, applied);
+        self.reply_to_turn(now, &info, applied, None);
     }
 
     /// Stops the current speech if it allows it; otherwise the reply queues behind it.
     pub(crate) fn interrupt_for_user_turn(&mut self, now: Ts) {
-        let Some((current, _)) = self.activity.current_speech().filter(|(_, h)| h.interruptible())
-        else {
+        // A head the AMD gate holds counts as current.
+        let s = &self.activity.speech_scheduler;
+        let held = s.held_speech().and_then(|id| Some((id, s.speech(id)?)));
+        let current = self.activity.current_speech().or(held);
+        let Some((current, _)) = current.filter(|(_, h)| h.interruptible()) else {
             return;
         };
         match self.interrupt_speech(now, current, InterruptCause::UserTurn) {
@@ -880,7 +912,9 @@ impl VoiceDriver {
         let policy = self.session.config.effective.turn.preemptive;
         let live_at_final = std::mem::take(&mut self.activity.live_speech_at_final);
         let s = &self.activity.speech_scheduler;
-        let speaking = s.current_speech_uninterrupted() || live_at_final;
+        // A head the AMD gate holds counts as current.
+        let held = s.held_speech().and_then(|id| s.speech(id)).is_some_and(|h| !h.interrupted());
+        let speaking = s.current_speech_uninterrupted() || live_at_final || held;
         let refusal = if !policy.enabled() {
             Some(PreemptiveRefusal::Disabled)
         } else if self.activity.realtime().is_some() {

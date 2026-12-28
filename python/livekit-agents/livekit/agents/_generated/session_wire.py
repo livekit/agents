@@ -144,7 +144,7 @@ class RunRefusedWire:
 
     run: object | None
     """The host's object for the refused run (the future its `_run()` awaits)."""
-    cause: Literal["nested", "closing"]
+    cause: Literal["nested", "closing", "amd_attached"]
 
 
 @dataclass(kw_only=True, slots=True)
