@@ -465,7 +465,9 @@ async def test_voice_clarification_reuses_the_live_task_without_claiming_a_respo
             for item in session.history.items
             if item.type == "function_call_output" and item.id == f"{original.id}_out"
         )
-        assert "Remote task booking-42 is running" in pending.output
+        assert "Which date?" in pending.output
+        assert 'task_id "booking-42"' in pending.output
+        assert "is running" not in pending.output
         assert (
             any(
                 item.type == "message"
@@ -1055,12 +1057,16 @@ async def test_a_follow_up_refused_because_its_task_just_ended_says_so(
 async def test_a_forwarded_voice_answer_is_not_reasked_when_the_agent_returns(peer: Peer) -> None:
     """Native answer forwarding clears presentation even while the remote task keeps working."""
     peer.question = "Which date?"
+    pending: list[str] = []
 
     def frontend(history: ChatContext) -> str | FunctionToolCall:
         if (last_input(history) or "").startswith("Ask the person this"):
             return "Which date?"
         calls = [item for item in history.items if item.type == "function_call"]
         if latest_human(history) == "Any news?":
+            pending.extend(
+                item.output for item in history.items if item.type == "function_call_output"
+            )
             return "The Friday search is still running."
         if latest_human(history) == "Friday":
             if not any("Friday" in item.arguments for item in calls):
@@ -1124,6 +1130,8 @@ async def test_a_forwarded_voice_answer_is_not_reasked_when_the_agent_returns(pe
         await session.generate_reply(user_input="Any news?")
         await session.wait_for_idle()
         assert said(session, "The Friday search is still running.")
+        assert "Remote task remote-task is running" in pending[0]
+        assert "Which date?" not in pending[0]
         assert (
             sum(
                 item.type == "message"
@@ -1409,6 +1417,9 @@ async def test_one_utterance_answering_both_tasks_reaches_each_once(peer: Peer) 
         }
 
 
+RESULTS = "New results arrived from background tool calls"
+
+
 def instruction(history: ChatContext) -> tuple[str, Any]:
     """A presentation's instruction and the JSON data it carries, if any."""
     text = last_input(history) or ""
@@ -1441,12 +1452,14 @@ async def test_results_ready_together_are_presented_in_one_reply(peer: Peer) -> 
         return travel_task(message, task, f"{task} exported", completed=True)
 
     peer.events = events
-    presented: list[Any] = []
+    presented: list[list[str]] = []
+
+    def outputs(items: list[Any]) -> list[str]:
+        return [item.output for item in items if item.type == "function_call_output"]
 
     def desk(history: ChatContext) -> str | list[FunctionToolCall]:
-        head, data = instruction(history)
-        if head.startswith("Present "):
-            presented.append(data)
+        if (last_input(history) or "").startswith(RESULTS):
+            presented.append(outputs(history.items))
             return "Both reports are exported."
         if not any(item.type == "function_call" for item in history.items):
             return [
@@ -1470,20 +1483,119 @@ async def test_results_ready_together_are_presented_in_one_reply(peer: Peer) -> 
         await until(lambda: presented, "the results were not presented")
         await session.wait_for_idle()
         [together] = presented
-        assert sorted(together, key=lambda result: result["output"]) == [
-            {"tool": "jobs", "is_error": False, "output": "sales exported"},
-            {"tool": "jobs", "is_error": False, "output": "stock exported"},
-        ], "results ready together are one reply, not one per result"
-
-        def outputs() -> list[str]:
-            items = session.history.items
-            return [item.output for item in items if item.type == "function_call_output"]
-
-        await until(
-            lambda: outputs() == ["sales exported", "stock exported"],
-            "each call is not resolved exactly once",
-        )
+        results = ["sales exported", "stock exported"]
+        assert sorted(together) == results, "results ready together are one reply"
+        assert sorted(outputs(session.history.items)) == results, "each call has its result"
         assert assistant_replies(session).count("Both reports are exported.") == 1
+
+
+async def test_a_question_stays_on_its_call_until_the_task_says_something_newer(peer: Peer) -> None:
+    """The person cuts a question off and says "go on": the record has only the words they heard,
+    so without the question on its call the model makes up the rest."""
+    questions = ["A room is 90 dollars, or 120 with breakfast. Which one?", "For how many nights?"]
+    turns = 0
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any]]:
+        nonlocal turns
+        turns += 1
+        done = turns > len(questions)
+        text = "Booked" if done else questions[turns - 1]
+        task = travel_task(message, "hotel", text, completed=done)[0]["task"]
+        task["status"]["message"]["messageId"] = f"hotel-{turns}"
+        peer.task_snapshot = task
+        return [{"task": {**task, "status": {"state": "TASK_STATE_WORKING"}}}, {"task": task}]
+
+    peer.events = events
+    read: dict[str, str] = {}
+
+    def desk(history: ChatContext) -> str | FunctionToolCall:
+        head, _ = instruction(history)
+        if head.startswith(("Ask the person", RESULTS)):
+            return "A room is 90 dollars"
+        said = latest_human(history) or ""
+        calls = [item for item in history.items if item.type == "function_call"]
+        outputs = [item.output for item in history.items if item.type == "function_call_output"]
+        if not calls:
+            return tool_call("travel", request=said)
+        if said.startswith("Go on"):
+            read[said] = outputs[0]
+            return "Okay."
+        if len(calls) == ["Book a room", "With breakfast", "Two nights"].index(said):
+            return tool_call("travel", request=said, task_id="hotel")
+        return "One moment."
+
+    async with VoiceSession(
+        context=ContextStore().bind(), vad=None, delegation=DelegationOptions(routing_model=None)
+    ) as session:
+        await session.start(
+            Agent(
+                name="desk",
+                instructions="Help with travel.",
+                tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+                llm=FakeLLM(desk),
+            )
+        )
+        for n, said_next in enumerate(["Book a room", "With breakfast", "Two nights"], 1):
+            await session.generate_reply(user_input=said_next)
+
+            def presented(expected: int = n) -> bool:
+                return assistant_replies(session).count("A room is 90 dollars") == expected
+
+            await until(presented, "the question or the result was not presented")
+            await session.wait_for_idle()
+            await session.generate_reply(user_input=f"Go on {n}")
+
+    first, second, last = read["Go on 1"], read["Go on 2"], read["Go on 3"]
+    assert "Asked by remote task hotel" in first and questions[0] in first
+    assert questions[1] in second and questions[0] not in second
+    assert last == "Booked"
+
+
+async def test_continuing_one_remote_leaves_another_with_the_same_task_id_open(peer: Peer) -> None:
+    peer.new_task_id = "shared"
+
+    def desk(history: ChatContext) -> str | FunctionToolCall:
+        head, data = instruction(history)
+        if question := asked_question(head, data):
+            return question
+        calls = [i for i in history.items if i.type == "function_call"]
+        if not calls:
+            return tool_call("flight", request="Find flights")
+        if latest_human(history) == "Find hotels" and len(calls) == 1:
+            return tool_call("hotel", request="Find hotels")
+        if latest_human(history) == "Friday for the flight" and len(calls) == 2:
+            return tool_call("flight", request="Friday", task_id="shared")
+        return "Okay."
+
+    async with VoiceSession(
+        context=ContextStore().bind(), vad=None, delegation=DelegationOptions(routing_model=None)
+    ) as session:
+        await session.start(
+            Agent(
+                name="desk",
+                instructions="Help.",
+                tools=[
+                    RemoteAgent(peer.url, id=name, name=name).as_tool()
+                    for name in ("flight", "hotel")
+                ],
+                llm=FakeLLM(desk),
+            )
+        )
+        peer.question = "What flight date?"
+        await session.generate_reply(user_input="Find flights")
+        await until(lambda: said(session, "What flight date?"), "missing flight question")
+        await session.wait_for_idle()
+        peer.question = "What hotel budget?"
+        await session.generate_reply(user_input="Find hotels")
+        await until(lambda: said(session, "What hotel budget?"), "missing hotel question")
+        await session.wait_for_idle()
+        peer.hold = True
+        await session.generate_reply(user_input="Friday for the flight")
+        await until(lambda: len(peer.messages) == 3, "missing continuation")
+        await session.wait_for_idle()
+        outputs = [i.output for i in session.history.items if i.type == "function_call_output"]
+        assert not any("What flight date?" in output for output in outputs)
+        assert any("What hotel budget?" in output for output in outputs)
 
 
 async def test_an_unheard_progress_announcement_is_withdrawn_when_its_question_arrives(
@@ -1720,7 +1832,7 @@ async def test_an_answered_tasks_follow_up_is_asked_before_another_tasks_waiting
         head, data = instruction(history)
         if (asked := asked_question(head, data)) is not None:
             return asked
-        if head.startswith("Present "):
+        if head.startswith(RESULTS):
             return "Your flight is booked."
         if not any(item.type == "function_call" for item in history.items):
             return [
@@ -1972,7 +2084,7 @@ async def test_a_silent_answered_task_holds_other_questions_only_for_its_follow_
         head, data = instruction(history)
         if (asked := asked_question(head, data)) is not None:
             return asked
-        if head.startswith("Present "):
+        if head.startswith(RESULTS):
             return "Your flight is booked."
         if not any(item.type == "function_call" for item in history.items):
             return [
@@ -2027,14 +2139,19 @@ async def test_a_silent_answered_task_holds_other_questions_only_for_its_follow_
 
 def task_id_of(history: ChatContext, request: str) -> str:
     """The task ID the remote tool's own result gave for `request`, as the model reads it."""
+    calls = {
+        item.call_id
+        for item in history.items
+        if item.type == "function_call" and json.loads(item.arguments).get("request") == request
+    }
     for item in history.items:
-        if item.type == "function_call_output" and (
-            match := re.search(
-                rf'Remote task (\S+) is running \("{re.escape(request)}"\)', item.output
-            )
+        if (
+            item.type == "function_call_output"
+            and item.call_id in calls
+            and (match := re.search(r'task_id "([^"]+)"', item.output))
         ):
             return match.group(1)
-    raise AssertionError(f"no running fact names {request!r}")
+    raise AssertionError(f"no task ID for {request!r}")
 
 
 def spoken(session: VoiceSession) -> str:
