@@ -354,10 +354,12 @@ WHERE partition_key = :partition_key AND task_id = :task_id AND status = 'workin
 
 statement! {
     /// `tasks/cancel`: a row not yet terminal goes `canceled`, `metadata` merged over its own,
-    /// its pending question dropped and its replies kept. A terminal row is left as it is.
+    /// and only the replies kept of its `internal`. A terminal row is left as it is.
     CancelTask<'a> { partition_key: &'a str, task_id: &'a str, metadata: SqlValue } => r#"
 UPDATE tasks
-SET status = 'canceled', internal = jsonb_remove(internal, '$.ask', '$.answered'),
+SET status = 'canceled',
+  internal = CASE WHEN internal -> '$.replies' IS NOT NULL
+    THEN jsonb_object('replies', internal -> '$.replies') END,
   data = jsonb_set(data, '$.metadata', jsonb(json_patch(COALESCE(data -> '$.metadata', '{}'), :metadata))),
   updated_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
 WHERE partition_key = :partition_key AND task_id = :task_id AND status IN ('submitted', 'working', 'input-required')

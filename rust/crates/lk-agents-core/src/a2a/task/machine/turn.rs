@@ -355,7 +355,7 @@ impl TaskMachine {
         if !turn.drain || own_continuation {
             self.answer = Some((turn.answer_task.clone(), settled.output));
         }
-        if working && own_continuation {
+        if own_continuation && settled.transitions.iter().any(|t| !t.patch.replies.is_empty()) {
             // this request ran the turn, so its stream already carried the reply
             self.replied += 1;
         }

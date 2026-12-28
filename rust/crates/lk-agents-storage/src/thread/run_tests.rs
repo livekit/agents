@@ -444,6 +444,27 @@ async fn a_cancel_never_overwrites_a_terminal_task(backend: Backend) {
     fx.cleanup(&[&s]).await;
 }
 
+/// A cancel keeps only the replies of what the framework stored, whatever else is there.
+async fn a_cancel_keeps_only_the_replies(backend: Backend) {
+    let fx = backend.fixture(None).await;
+    let s = fx.thread().await;
+    let partition_key = s.partition(PARTITION_KEY);
+    let reply = json!({"message_id": "m2", "text": "Noted."});
+    for (task_id, internal, kept) in [
+        ("AST_1", json!({"answered": true, "other": 1, "replies": [reply]}), Some("Noted.")),
+        ("AST_2", json!({"answered": true, "other": 1}), None),
+    ] {
+        partition_key.submit(&submitted(task_id)).await.unwrap();
+        let sql =
+            format!("UPDATE tasks SET internal = jsonb('{internal}') WHERE task_id = '{task_id}'");
+        s.conn().batch(vec![crate::sql::Statement::raw(sql)]).await.unwrap();
+        let canceled = partition_key.cancel_task(task_id, Default::default()).await.unwrap();
+        let left = canceled.unwrap().internal.map(|i| (i.answered, i.replies[0].text.clone()));
+        assert_eq!(left, kept.map(|text| (false, text.to_owned())));
+    }
+    fx.cleanup(&[&s]).await;
+}
+
 /// A client's cancel during the run wins: the run's commit lands its history but cannot
 /// move the canceled row, in either race order.
 async fn a_commit_never_overwrites_a_canceled_task(backend: Backend) {
@@ -649,6 +670,7 @@ crate::contract!(
     a_concurrent_run_refuses_to_edit_or_delete_loaded_history,
     an_item_id_of_another_partition_fails_the_commit_without_mutation,
     a_cancel_never_overwrites_a_terminal_task,
+    a_cancel_keeps_only_the_replies,
     a_pickup_leaves_a_row_answered_working,
     a_commit_never_overwrites_a_canceled_task,
     a_concurrent_write_keeps_a_row_canceled_mid_turn,
