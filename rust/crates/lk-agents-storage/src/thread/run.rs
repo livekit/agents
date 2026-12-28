@@ -747,10 +747,9 @@ impl Tasks {
             .find(|r| r.internal.as_ref().is_some_and(|i| i.ask.is_some())))
     }
 
-    /// Insert or update one row; what the patch leaves `None` keeps the existing row's value. A
-    /// stored row that is already terminal (a client canceled it mid-turn) stays as it is, as the
-    /// commit would leave it; rewriting this run's own terminal write is refused. A new outcome
-    /// drops the exact wording of the one before it.
+    /// Insert or update one row: what the patch leaves `None` keeps the existing row's value, but a
+    /// new outcome drops the exact wording of the one before it. A stored row that is already
+    /// terminal stays as it is, and rewriting this run's own terminal write is refused.
     pub async fn write(
         &mut self,
         task_id: &str,

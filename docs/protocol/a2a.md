@@ -130,10 +130,11 @@ from the proposed Message/Task distinction. Closing an observer does not cancel 
 
 A task stream starts with its durable Task record, then zero or more working status updates,
 answer artifact chunks and the outcome update. Existing `answer` artifact and metadata
-conventions remain. Streamed text is provisional until the final answer: an answer that
-differs from it replaces it, under the same `artifactId` with `append: false`. A task can
-finish the current exchange in `input-required` or `working` without being terminal. Later
-input or completion events continue the same logical work.
+conventions remain. Streamed text is provisional until the outcome: an answer that differs
+from it replaces it, under the same `artifactId` with `append: false`. When a later turn's
+outcome has no answer (no output, a question or a failure), an empty text replaces what the
+turns streamed. A task can finish the current exchange in `input-required` or `working`
+without being terminal. Later input or completion events continue the same logical work.
 
 ```json
 {"jsonrpc": "2.0", "id": 1, "result": {"task": {"id": "AST_1", "contextId": "AT_x", "status": {"state": "TASK_STATE_SUBMITTED"}}}}

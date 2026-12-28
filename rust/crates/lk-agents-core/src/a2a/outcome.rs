@@ -480,6 +480,7 @@ pub fn result_for(record: TaskRow, thread_id: &str, run_id: Option<&str>) -> Tur
         task: record,
         thread_id: thread_id.to_owned(),
         run_id: run_id.map(str::to_owned),
+        overtaken: false,
     }
 }
 

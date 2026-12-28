@@ -377,3 +377,18 @@ fn a_handler_that_raises_after_the_tasks_outcome_ends_its_run_failed() {
         (lk_agents_abi::storage::thread::RunOutcome::Failed, Some("ValueError: late"))
     );
 }
+
+/// Two reports of one turn are one turn; a later message's turn on the task overtakes it.
+#[test]
+fn only_another_messages_turn_overtakes_a_tasks_turn() {
+    let mut machine = machine();
+    let source = admit(&mut machine, "task_A");
+    let turn = machine.live.turns[&source].clone();
+    let mut later = turn.clone();
+    later.task_ids = vec!["task_C".into()];
+    for (turn, overtaken) in [(turn.clone(), false), (turn, false), (later, true)] {
+        machine.turn = Some(turn);
+        machine.turn_step(Step::Settle, Completion::Done, Duration::ZERO).unwrap();
+        assert_eq!(machine.overtaken, overtaken);
+    }
+}

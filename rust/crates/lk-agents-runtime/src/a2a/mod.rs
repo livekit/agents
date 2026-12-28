@@ -454,7 +454,7 @@ impl Turn {
                         self.clock.wait_until(confirmed_at.saturating_add(every)).await;
                         let now = self.clock.now();
                         if let Err(error) = waiting.confirm_waiting(&task_id).await {
-                            log::debug!(target: lk_agents_abi::LOG_TARGET, taskId = task_id.as_str(); "the wait for the partition_key was not confirmed: {error}");
+                            log::debug!(target: lk_agents_abi::LOG_TARGET, taskId = task_id.as_str(); "the waiting message was not confirmed: {error}");
                         }
                         confirmed_at = now;
                     }

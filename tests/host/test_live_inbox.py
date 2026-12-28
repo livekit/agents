@@ -189,6 +189,11 @@ async def get_task(door: httpx.AsyncClient, task_id: str, context_id: str) -> di
     return (await door.post("/v1", json=body)).json()["result"]  # type: ignore[no-any-return]
 
 
+async def chunks(*parts: str) -> AsyncIterator[str]:
+    for part in parts:
+        yield part
+
+
 def handler_for(agent: Agent) -> Callable[[A2ASessionContext], object]:
     async def handler(ctx: A2ASessionContext) -> object:
         return await agent.run(ctx.message, context=ctx.store.bind())
@@ -734,6 +739,54 @@ async def test_an_overtaken_agent_turns_text_is_not_in_the_live_tasks_answer(
             update = [update async for update in reply][-1]
             assert update.text == "Check-in is at 3pm."
             assert [part.text for a in update.artifacts for part in a.parts] == [update.text]
+        await client.aclose()
+
+
+@pytest.mark.parametrize("inbox", ["queue", "live", "batch"])
+@pytest.mark.parametrize("outcome", [None, InputRequired("Which day?"), RuntimeError("closed")])
+async def test_text_of_an_overtaken_turn_goes_when_the_outcome_has_no_answer(
+    a2a_door: Door, inbox: str, outcome: object
+) -> None:
+    """No output, a question and a failure clear the text that the turn before them streamed."""
+    release = asyncio.Event()
+    turns: list[A2ASessionContext] = []
+
+    async def book(ctx: A2ASessionContext) -> object:
+        turns.append(ctx)
+        if len(turns) == 1:
+            await release.wait()
+            return await ctx.stream(chunks("Booked for Friday"))
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    async with (
+        a2a_door(book, inbox=inbox) as door,
+        streaming(door, send("Book Friday", "start")) as first,
+    ):
+        await until(lambda: turns and first.events, "the booking did not start")
+        task, thread = first.task["id"], first.task["contextId"]
+        change = send("Never mind", "change", context_id=thread, task_id=task)
+        async with streaming(door, change) as second:
+            await until(lambda: second.events, "the correction was not admitted")
+            release.set()
+            await asyncio.wait_for(first.reader, timeout=5)
+    streamed, cleared = (e["artifactUpdate"] for e in first.events if "artifactUpdate" in e)
+    assert cleared["artifact"]["artifactId"] == streamed["artifact"]["artifactId"]
+    assert (cleared["artifact"]["parts"], cleared["append"]) == ([{"text": ""}], False)
+
+
+@pytest.mark.parametrize("inbox", ["queue", "live", "batch"])
+async def test_text_of_a_lone_turn_with_no_output_stays(a2a_door: Door, inbox: str) -> None:
+    """A handler that streams text and returns nothing keeps its text when nobody overtook it."""
+
+    async def book(ctx: A2ASessionContext) -> None:
+        await ctx.stream(chunks("One moment"))
+
+    async with a2a_door(book, inbox=inbox) as door:
+        client = AgentClient(str(door.base_url).rstrip("/"), token="t")
+        update = [update async for update in await client.send("Book Friday")][-1]
+        assert update.text == "One moment"
         await client.aclose()
 
 

@@ -432,6 +432,10 @@ pub struct TaskMachine {
     pending: Option<u64>,
     /// The task being answered and the output of this worker's turn.
     answer: Option<(String, Option<Value>)>,
+    /// The message whose turn ended last on the task this request announced.
+    last_turn: Option<String>,
+    /// Another turn's outcome replaces the one a turn gave that task.
+    overtaken: bool,
     error: Option<StorageError>,
     run_id: Option<String>,
     poll: Option<Backoff>,
@@ -487,6 +491,8 @@ impl TaskMachine {
             sequence: 0,
             pending: None,
             answer: None,
+            last_turn: None,
+            overtaken: false,
             error: None,
             run_id: None,
             poll: None,
@@ -541,6 +547,7 @@ impl TaskMachine {
             result.answered_by = answered_by;
             result.output = answer.output;
         }
+        result.overtaken = self.overtaken;
         result
     }
 
@@ -627,7 +634,7 @@ impl TaskMachine {
                     channel: Some(self.message.channel.clone()),
                     access,
                     pickup,
-                    // two confirmations may fail before the row counts as a dead waiter's
+                    // one confirmation may fail before the row counts as a dead waiter's
                     confirm_every: (access == Access::Exclusive(WhenHeld::Wait))
                         .then_some(LEASE_WAIT_TIMEOUT / 3),
                 }
@@ -926,6 +933,7 @@ impl TaskMachine {
                     self.task_id = row.task_id.clone();
                     self.run_id = Some(run_id);
                     self.answer = None;
+                    self.overtaken = true;
                     return Ok(self.poll(now));
                 }
                 return Err(self.on_committed(task, run_id));
