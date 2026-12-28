@@ -179,13 +179,13 @@ completed result becomes an artifact only when an actual task owns it; otherwise
 a Message. Task completion is the execution owner's decision, not an arbitrary nested tool's
 return. See [response routing](../text-session.md#responses-to-requests-for-input).
 
-Under the `queue` request policy, a message to a working task is that task's next turn: the
-running turn's answer, question or failure is not the task's outcome, and both requests end
-with the next turn's outcome on the one task. A new message with
+Under the `queue` and `batch` request policies, a message to a working task is that task's next
+turn: the running turn's answer, question or failure is not the task's outcome, and both
+requests end with the next turn's outcome on the one task. A new message with
 `taskId` on a terminal task is rejected, while a resend gets the saved result; create new
 work in the same context, optionally using `referenceTaskIds`, rather than reopening it. While
-a message waits for its turn, the server confirms its `submitted` task from time to time,
-which moves the status `timestamp`.
+a message on `queue` waits for its turn, the server confirms its `submitted` task from time to
+time, which moves the status `timestamp`.
 
 ## Metadata keys
 

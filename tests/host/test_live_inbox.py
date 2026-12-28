@@ -221,7 +221,7 @@ async def test_a_held_tool_keeps_its_task_while_a_side_question_and_another_task
         assert MERGED_INTO not in json.dumps(task)
 
 
-@pytest.mark.parametrize("inbox", ["queue", "live"])
+@pytest.mark.parametrize("inbox", ["queue", "live", "batch"])
 async def test_an_admitted_correction_keeps_the_original_task_open(
     a2a_door: Door, inbox: str
 ) -> None:
@@ -263,7 +263,7 @@ async def test_an_admitted_correction_keeps_the_original_task_open(
 
 
 @pytest.mark.parametrize("asks", [True, False], ids=["question", "failure"])
-@pytest.mark.parametrize("inbox", ["queue", "live"])
+@pytest.mark.parametrize("inbox", ["queue", "live", "batch"])
 async def test_a_question_or_failure_of_an_overtaken_turn_is_not_sent(
     a2a_door: Door, inbox: str, asks: bool
 ) -> None:
@@ -369,7 +369,37 @@ async def test_a_batched_correction_keeps_its_task_when_another_message_follows(
                 ]
 
 
-@pytest.mark.parametrize("inbox", ["queue", "live"])
+async def test_two_changes_in_one_batch_turn_end_on_their_task(a2a_door: Door) -> None:
+    """The requests of a task end on that task when one `batch` turn takes both changes."""
+    release = asyncio.Event()
+    turns: list[str] = []
+
+    async def book(ctx: A2ASessionContext) -> str:
+        turns.append(ctx.message.text_content or "")
+        if len(turns) == 1:
+            await release.wait()
+        return f"Done: {turns[-1]}"
+
+    async with (
+        a2a_door(book, inbox="batch") as door,
+        streaming(door, send("Book Friday", "start")) as first,
+    ):
+        await until(lambda: turns and first.events, "the booking did not start")
+        task, thread = first.task["id"], first.task["contextId"]
+        day = send("Actually Saturday", "day", context_id=thread, task_id=task)
+        size = send("Seven people", "size", context_id=thread, task_id=task)
+        async with streaming(door, day) as second, streaming(door, size) as third:
+            await until(lambda: second.events and third.events, "the changes were not admitted")
+            release.set()
+            streams = (first, second, third)
+            await asyncio.wait_for(asyncio.gather(*(s.reader for s in streams)), timeout=5)
+            for stream in streams:
+                assert stream.task["id"] == stream.final()["taskId"] == task
+                assert stream.answer() == [f"Done: {turns[1]}"]
+    assert sorted(turns[1].splitlines()) == ["Actually Saturday", "Seven people"]
+
+
+@pytest.mark.parametrize("inbox", ["queue", "live", "batch"])
 async def test_a_corrected_answer_replaces_the_text_already_streamed(
     a2a_door: Door, inbox: str
 ) -> None:

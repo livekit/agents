@@ -641,7 +641,7 @@ impl TaskMachine {
     /// A resend can find its completed receipt before it observes the actual answer.
     fn continuation(&self, row: &TaskRow) -> Option<String> {
         let target = self.message.task_id.as_deref()?;
-        (matches!(self.policy, Policy::Queue | Policy::Live)
+        (matches!(self.policy, Policy::Queue | Policy::Batch | Policy::Live)
             && row.task_id == self.task_id
             && row.data.metadata.get(MERGED_INTO_KEY).and_then(Value::as_str) == Some(target))
         .then(|| target.to_owned())
@@ -649,7 +649,7 @@ impl TaskMachine {
 
     fn accepted_task(&self) -> String {
         match (&self.message.task_id, self.policy) {
-            (Some(target), Policy::Queue | Policy::Live) => target.clone(),
+            (Some(target), Policy::Queue | Policy::Batch | Policy::Live) => target.clone(),
             _ => self.task_id.clone(),
         }
     }
