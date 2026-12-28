@@ -46,8 +46,6 @@ from openai.types.chat import ChatCompletionToolChoiceOptionParam, completion_cr
 
 from .log import logger
 from .models import (
-    _REASONING_EFFORT_LOW_MODELS,
-    _REASONING_EFFORT_NONE_MODELS,
     _REASONING_EFFORT_TOOL_REQUIRES_NONE_MODELS,
     _TOOLS_REQUIRE_RESPONSES_API_MODELS,
     CerebrasChatModels,
@@ -64,7 +62,7 @@ from .models import (
     TogetherChatModels,
     VLMRunChatModels,
     XAIChatModels,
-    _supports_reasoning_effort,
+    _default_reasoning_effort,
 )
 from .utils import AsyncAzureADTokenProvider
 from .version import __version__
@@ -144,13 +142,11 @@ class LLM(llm.LLM):
         """
         super().__init__()
 
-        if not is_given(reasoning_effort) and _supports_reasoning_effort(model):
-            if model in _REASONING_EFFORT_NONE_MODELS:
-                reasoning_effort = "none"
-            elif model in _REASONING_EFFORT_LOW_MODELS:
-                reasoning_effort = "low"
-            else:
-                reasoning_effort = "minimal"
+        if (
+            not is_given(reasoning_effort)
+            and (effort := _default_reasoning_effort(model)) is not None
+        ):
+            reasoning_effort = effort
 
         self._opts = _LLMOptions(
             model=model,
