@@ -9,7 +9,16 @@ import msgpack
 import pytest
 
 from livekit import rtc
-from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, llm, utils
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    APIConnectionError,
+    APIConnectOptions,
+    APIStatusError,
+    function_tool,
+    llm,
+    utils,
+)
 from livekit.agents.utils.aio.channel import ChanEmpty
 from livekit.plugins.fishaudio.realtime import ConverseModel, ConverseSession
 from livekit.plugins.fishaudio.realtime.converse_model import (
@@ -20,6 +29,7 @@ from livekit.plugins.fishaudio.realtime.converse_model import (
     _text_rules_prompt,
 )
 
+from .fake_io import FakeAudioOutput
 from .fake_llm import FakeLLM, FakeLLMResponse
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
@@ -695,6 +705,433 @@ async def test_interrupt_cancels_the_reply_and_drops_its_audio(make_harness):
 
     harness.done(reply_id, "We open", " at nine.", status="interrupted", by="client")
     assert harness.session.chat_ctx.items[-1].text_content == "We open"
+
+
+class _Player:
+    """Plays the generations one after another in real time, as the framework's output does."""
+
+    def __init__(self, session: ConverseSession, *, start_delay: float = 0.0) -> None:
+        self._start_delay = start_delay
+        self._ends_at = 0.0
+        self._cleared = asyncio.Event()
+        # when each stretch of sound starts and ends, in ms since the player was made
+        self.heard: list[list[int]] = []
+        self._epoch = asyncio.get_running_loop().time()
+        self._generations: utils.aio.Chan[llm.GenerationCreatedEvent] = utils.aio.Chan()
+        session.on("generation_created", self._generations.send_nowait)
+        self._task = asyncio.create_task(self._run())
+
+    async def _run(self) -> None:
+        async for generation in self._generations:
+            async for message in generation.message_stream:
+                self._cleared.clear()
+                capture = asyncio.create_task(self._capture(message.audio_stream))
+                cleared = asyncio.create_task(self._cleared.wait())
+                await asyncio.wait([capture, cleared], return_when=asyncio.FIRST_COMPLETED)
+                await utils.aio.cancel_and_wait(capture, cleared)
+
+    async def _capture(self, audio_stream: Any) -> None:
+        await asyncio.sleep(self._start_delay)
+        async for frame in audio_stream:
+            starts_at = max(self._now(), self._ends_at)
+            self._ends_at = starts_at + frame.duration
+            if any(bytes(frame.data)):
+                start, end = round(starts_at * 1000), round(self._ends_at * 1000)
+                if self.heard and start - self.heard[-1][1] <= 1:
+                    self.heard[-1][1] = end
+                else:
+                    self.heard.append([start, end])
+        await asyncio.sleep(self._ends_at - self._now())
+
+    def _now(self) -> float:
+        return asyncio.get_running_loop().time() - self._epoch
+
+    def clear(self) -> None:
+        """Stop the generation being played and throw away what is left of it."""
+        now = round(self._now() * 1000)
+        self.heard = [[start, min(end, now)] for start, end in self.heard if start < now]
+        self._ends_at = self._now()
+        self._cleared.set()
+
+    async def aclose(self) -> None:
+        await utils.aio.cancel_and_wait(self._task)
+
+    def lengths(self) -> list[int]:
+        return [end - start for start, end in self.heard]
+
+
+@pytest.fixture
+async def make_player():
+    players: list[_Player] = []
+
+    def _make(harness: _Harness, **kwargs: Any) -> _Player:
+        player = _Player(harness.session, **kwargs)
+        players.append(player)
+        return player
+
+    yield _make
+
+    for player in players:
+        await player.aclose()
+
+
+async def _start_reply(harness: _Harness) -> str:
+    """Have a reply written, and Fish Audio about to say it."""
+    harness.session.say(_ANSWER)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    reply_id = harness.frames()[0]["reply_id"]
+    harness.event("reply.started", reply_id=reply_id, at_ms=1000)
+    return reply_id
+
+
+async def _send_audio(harness: _Harness, *timeline: tuple[int, bytes]) -> None:
+    """Hand over audio, each piece this many ms after the one before it."""
+    for wait_ms, data in timeline:
+        await asyncio.sleep(wait_ms / 1000)
+        harness.session._on_audio(data)
+
+
+@pytest.mark.parametrize("start_delay", [0.0, 0.1])
+async def test_speech_that_comes_in_bursts_is_played_whole(make_harness, make_player, start_delay):
+    harness = make_harness()
+    player = make_player(harness, start_delay=start_delay)
+    reply_id = await _start_reply(harness)
+
+    # how a recorded reply came: more than 250 ms apart, each before the last was played
+    bursts = [(0, 371), (425, 418), (371, 511), (244, 46), (265, 650), (481, 139)]
+    await _send_audio(harness, *[(wait_ms, _sound(ms)) for wait_ms, ms in bursts])
+    harness.done(reply_id, _ANSWER)
+    await asyncio.sleep(3)
+
+    assert player.lengths() == [sum(ms for _, ms in bursts)]
+
+
+async def test_output_that_starts_late_gets_no_silence_inside_speech(make_harness, make_player):
+    harness = make_harness()
+    player = make_player(harness, start_delay=0.1)
+    reply_id = await _start_reply(harness)
+
+    await _send_audio(harness, (0, _sound(40)), (200, _sound(40)), (100, _sound(40)))
+    harness.done(reply_id, _ANSWER)
+    await asyncio.sleep(3)
+
+    assert player.lengths() == [120]
+
+
+async def test_speech_that_runs_dry_is_not_held_back_further(make_harness, make_player):
+    harness = make_harness()
+    player = make_player(harness)
+    reply_id = await _start_reply(harness)
+
+    # 300 ms after all of the first was played
+    await _send_audio(harness, (0, _sound(100)), (600, _sound(100)))
+    harness.done(reply_id, _ANSWER)
+    await asyncio.sleep(3)
+
+    assert player.heard == [[200, 300], [600, 700]]
+
+
+async def test_reply_close_behind_another_has_a_cushion_of_its_own(make_harness, make_player):
+    harness = make_harness()
+    player = make_player(harness)
+    first_id = await _start_reply(harness)
+    await _send_audio(harness, (0, _sound(1000)))
+    harness.done(first_id, _ANSWER)
+    await _send_audio(harness, (1000, _silence(100)))
+
+    second_id = await _start_reply(harness)
+    await _send_audio(harness, (190, _sound(50)), (120, _sound(50)))
+    harness.done(second_id, _ANSWER)
+    await asyncio.sleep(3)
+
+    assert player.lengths() == [1000, 100]
+
+
+async def test_reply_after_discarded_speech_has_a_cushion(make_harness, make_player):
+    harness = make_harness()
+    player = make_player(harness)
+    first_id = await _start_reply(harness)
+    await _send_audio(harness, (0, _sound(1000)), (100, _silence(100)))
+    harness.done(first_id, _ANSWER)
+    await asyncio.sleep(0.2)
+    # the framework stops a speech that is written out without telling the session
+    player.clear()
+
+    second_id = await _start_reply(harness)
+    await _send_audio(harness, (150, _sound(50)), (120, _sound(50)))
+    harness.done(second_id, _ANSWER)
+    await asyncio.sleep(3)
+
+    assert player.lengths() == [100, 100]
+
+
+async def test_reply_after_an_interrupted_voice_sound_has_a_cushion(make_harness, make_player):
+    harness = make_harness()
+    player = make_player(harness)
+    await _send_audio(harness, (0, _sound(100)), (100, _sound(100)))
+    harness.session.interrupt()
+    player.clear()
+    # the voice goes on with a sound nobody hears any more
+    await _send_audio(harness, (50, _sound(400)), (100, _silence(100)))
+    heard_before = len(player.heard)
+
+    reply_id = await _start_reply(harness)
+    await _send_audio(harness, (50, _sound(50)), (120, _sound(50)))
+    harness.done(reply_id, _ANSWER)
+    await asyncio.sleep(3)
+
+    assert player.lengths()[heard_before:] == [100]
+
+
+@pytest.mark.parametrize("wait_ms", [20, 300])
+async def test_reply_that_takes_over_a_sound_does_not_break_it(make_harness, make_player, wait_ms):
+    harness = make_harness()
+    player = make_player(harness)
+
+    # the voice says "Okay", and the reply goes on from it without a pause
+    await _send_audio(harness, (0, _sound(400)))
+    reply_id = await _start_reply(harness)
+    await _send_audio(harness, (wait_ms, _sound(400)))
+    harness.done(reply_id, _ANSWER)
+    await asyncio.sleep(3)
+
+    assert len(harness.generations) == 2
+    assert player.lengths() == [800]
+
+
+async def test_reply_that_takes_over_a_partly_dropped_sound_does_not_break_it(
+    make_harness, make_player
+):
+    harness = make_harness(FakeLLMResponse(input="Greet.", content="Hi.", ttft=0.1, duration=0.1))
+    player = make_player(harness)
+
+    # the voice is in the middle of a sound when a reply is asked for; what comes before the
+    # reply has text is dropped, and the rest of the sound belongs to the reply
+    await _send_audio(harness, (0, _sound(200)))
+    harness.session.generate_reply(instructions="Greet.")
+    await _send_audio(harness, (50, _sound(46)), (150, _sound(100)))
+    harness.done(harness.frames()[0]["reply_id"], "Hi.")
+    await asyncio.sleep(3)
+
+    assert player.heard == [[200, 500]]
+
+
+class _TimedOutput(FakeAudioOutput):
+    """An output of an ``AgentSession`` that notes when each stretch of sound is heard."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._ends_at = 0.0
+        self.heard: list[list[int]] = []
+        self.epoch = 0.0
+
+    async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+        await super().capture_frame(frame)
+        now = asyncio.get_running_loop().time() - self.epoch
+        starts_at = max(now, self._ends_at)
+        self._ends_at = starts_at + frame.duration
+        if any(bytes(frame.data)):
+            start, end = round(starts_at * 1000), round(self._ends_at * 1000)
+            if self.heard and start - self.heard[-1][1] <= 1:
+                self.heard[-1][1] = end
+            else:
+                self.heard.append([start, end])
+
+
+class _WeatherAgent(Agent):
+    def __init__(self) -> None:
+        super().__init__(instructions="Answer.")
+
+    @function_tool
+    async def weather(self) -> str:
+        """The weather."""
+        return "12 degrees"
+
+
+async def test_reply_to_a_tool_result_adds_no_silence_inside_a_sound(monkeypatch):
+    async def _no_connection(self: ConverseSession) -> None:
+        return None
+
+    monkeypatch.setattr(ConverseSession, "_main_task", _no_connection)
+    tool_call = llm.FunctionToolCall(name="weather", arguments="{}", call_id="c1")
+    fake_llm = FakeLLM(
+        fake_responses=[
+            _response(_QUESTION, "Let me check.", tool_calls=[tool_call]),
+            _response("12 degrees", "It is twelve degrees."),
+        ]
+    )
+    model = ConverseModel(llm=fake_llm, api_key="test-key", http_session=MagicMock())
+    output = _TimedOutput()
+    interrupted_at: list[int] = []
+
+    async with AgentSession(llm=model) as session:
+        session.output.audio = output
+        await session.start(_WeatherAgent())
+        assert session._activity is not None
+        rt_session = session._activity._rt_session
+        assert isinstance(rt_session, ConverseSession)
+        harness = _Harness(rt_session)
+        interrupt = rt_session.interrupt
+
+        def _interrupt() -> None:
+            interrupted_at.append(round((asyncio.get_running_loop().time() - output.epoch) * 1000))
+            interrupt()
+
+        monkeypatch.setattr(rt_session, "interrupt", _interrupt)
+
+        harness.committed(approved_eager_id=None)
+        await _settle()
+        first_id = harness.frames()[0]["reply_id"]
+        harness.event("reply.started", reply_id=first_id, at_ms=1000)
+        output.epoch = asyncio.get_running_loop().time()
+        await _send_audio(harness, (0, _sound(100)), (240, _sound(100)))
+        harness.done(first_id, "Let me check.")
+
+        # all of it is played, then the framework asks for the reply to the tool result; the
+        # sound goes on without a silence
+        await asyncio.sleep(0.175)
+        second_id = harness.frames()[0]["reply_id"]
+        harness.event("reply.started", reply_id=second_id, at_ms=1415)
+        await _send_audio(harness, (5, _sound(100)))
+        harness.done(second_id, "It is twelve degrees.")
+        await asyncio.sleep(1)
+
+    # the framework interrupts the session first, though nothing is thrown away
+    assert 400 <= interrupted_at[0] < 420
+    assert output.heard == [[200, 400], [420, 520]]
+
+
+class _ScriptedWebSocket:
+    """A connection that starts the session, sends audio and is then lost."""
+
+    close_code = None
+
+    def __init__(self, *timeline: tuple[int, bytes]) -> None:
+        self._events: list[tuple[int, dict[str, Any]]] = [(0, {"type": "session.started"})]
+        for wait_ms, data in timeline:
+            self._events.append((wait_ms, {"type": "audio", "data": data}))
+
+    async def send_bytes(self, data: bytes) -> None:
+        return None
+
+    async def receive(self) -> Any:
+        message = MagicMock()
+        if not self._events:
+            await asyncio.sleep(0.4)
+            message.type = aiohttp.WSMsgType.CLOSED
+            return message
+        wait_ms, event = self._events.pop(0)
+        await asyncio.sleep(wait_ms / 1000)
+        message.type = aiohttp.WSMsgType.BINARY
+        message.data = msgpack.packb(event)
+        return message
+
+    async def close(self) -> None:
+        return None
+
+
+async def test_sound_on_a_new_connection_has_a_cushion(monkeypatch):
+    # the first connection is lost in the middle of a sound, the second starts with one
+    connections = [
+        _ScriptedWebSocket((100, _sound(300))),
+        _ScriptedWebSocket((100, _sound(50)), (120, _sound(50))),
+    ]
+
+    async def _connect_ws(self: ConverseSession) -> Any:
+        if not connections:
+            raise APIStatusError("no more connections", status_code=400, retryable=False)
+        return connections.pop(0)
+
+    monkeypatch.setattr(ConverseSession, "_connect_ws", _connect_ws)
+    model = ConverseModel(llm=FakeLLM(), api_key="test-key", http_session=MagicMock())
+    session = model.session()
+    player = _Player(session)
+    await asyncio.sleep(10)
+    await player.aclose()
+    await session.aclose()
+
+    assert player.lengths() == [300, 100]
+
+
+async def test_speech_after_a_long_pause_has_a_cushion_again(make_harness, make_player):
+    harness = make_harness()
+    player = make_player(harness)
+    reply_id = await _start_reply(harness)
+
+    # the reply waits for its LLM, and only the start of the silence is played
+    pause = [(100, _silence(100))] * 8
+    await _send_audio(harness, (0, _sound(100)), *pause, (100, _sound(50)), (120, _sound(50)))
+    harness.done(reply_id, _ANSWER)
+    await asyncio.sleep(3)
+
+    assert player.heard == [[200, 300], [1100, 1200]]
+
+
+@pytest.mark.parametrize(
+    ("held_back", "heard_at"),
+    [(6000 - 1, 650), (6000, 650), (6000 + 1, 850)],
+    ids=["below", "at", "above"],
+)
+async def test_only_a_pause_held_back_for_over_250_ms_gets_a_cushion(
+    make_harness, make_player, held_back, heard_at
+):
+    harness = make_harness()
+    player = make_player(harness)
+    reply_id = await _start_reply(harness)
+
+    # 300 ms of the pause are played, the rest comes in uneven frames and is held back
+    await _send_audio(harness, (0, _sound(100)), *[(100, _silence(100))] * 3)
+    held = [bytes(2 * samples) for samples in (1120, 1120, held_back - 2240)]
+    await _send_audio(harness, *zip((100, 0, 0), held, strict=True), (250, _sound(100)))
+    harness.done(reply_id, _ANSWER)
+    await asyncio.sleep(3)
+
+    assert player.heard == [[200, 300], [heard_at, heard_at + 100]]
+
+
+async def test_empty_audio_does_not_end_a_sound(make_harness, make_player):
+    harness = make_harness()
+    player = make_player(harness)
+    reply_id = await _start_reply(harness)
+    await _send_audio(harness, (0, _sound(100)))
+    harness.done(reply_id, _ANSWER)
+
+    reply_id = await _start_reply(harness)
+    await _send_audio(harness, (0, b""), (0, _sound(100)))
+    harness.done(reply_id, _ANSWER)
+    await asyncio.sleep(3)
+
+    assert player.heard == [[200, 400]]
+
+
+async def test_short_pause_is_not_made_longer(make_harness, make_player):
+    harness = make_harness()
+    player = make_player(harness)
+    reply_id = await _start_reply(harness)
+
+    pause = [(100, _silence(100))] * 2
+    await _send_audio(harness, (0, _sound(100)), *pause, (100, _sound(100)))
+    harness.done(reply_id, _ANSWER)
+    await asyncio.sleep(3)
+
+    assert player.heard == [[200, 300], [500, 600]]
+
+
+async def test_pauses_that_are_played_do_not_add_up_to_a_delay(make_harness, make_player):
+    harness = make_harness()
+    player = make_player(harness)
+    reply_id = await _start_reply(harness)
+
+    # all of each pause is forwarded, so playout never gets ahead of Fish Audio
+    timeline: list[tuple[int, bytes]] = [(0, _sound(100))]
+    for _ in range(5):
+        timeline += [(100, _silence(186)), (186, _silence(186)), (186, _sound(100))]
+    await _send_audio(harness, *timeline)
+    harness.done(reply_id, _ANSWER)
+    await asyncio.sleep(3)
+
+    assert player.heard == [[200 + 472 * n, 300 + 472 * n] for n in range(6)]
 
 
 async def test_push_audio_resamples_to_the_session_rate(make_harness):

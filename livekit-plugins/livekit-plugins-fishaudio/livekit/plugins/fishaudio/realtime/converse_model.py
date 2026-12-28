@@ -53,13 +53,13 @@ _INPUT_CUSHION_BYTES = 2 * _FRAME_BYTES
 _INPUT_CATCH_UP_TICKS = 10
 # Fish streams speech at playback pace in bursts, so playout starts behind this much silence.
 _JITTER_BUFFER_MS = 200
-# After this long without a forwarded frame the playout queue has drained.
-_PLAYOUT_IDLE = 0.25
 # Sound the voice makes between replies ends after this much silence.
 _AMBIENT_SILENCE_MS = 300
 # A pause inside a reply is played up to this long; a longer one, and the silence after the
 # last word, would only hold the playout back.
 _MAX_PAUSE_MS = 300
+# With more than this much of a pause held back, the speech after it gets a cushion again.
+_MAX_HELD_BACK_MS = 250
 # The voice's own sound stays muted for a tool call at most this long.
 _AMBIENT_MUTE_TIMEOUT = 5.0
 # The framework records a turn within moments; until then a context update may lack it.
@@ -136,8 +136,10 @@ class _Reply:
     first_audio_at: float | None = None
     first_call_id: str | None = None
     """The reply's first tool call that went to the framework."""
-    silence_ms: float = 0.0
+    silence_samples: int = 0
     """Silence forwarded since the last sound."""
+    held_back_samples: int = 0
+    """Silence not forwarded since the last sound."""
     held_calls: list[llm.FunctionCall] = field(default_factory=list)
     """Tool calls waiting for ``turn.committed``, or written after the reply was cut; a
     speculative reply must not run tools, and a cut one only if it is picked up again."""
@@ -364,7 +366,8 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         self._ambient_silence_ms = 0.0
         # a tool call is waiting for the floor since then, so the voice's own sound is not played
         self._ambient_muted_at: float | None = None
-        self._last_forward_at = 0.0
+        # Fish Audio's last audio was sound, played or not, so more sound now is the rest of it
+        self._in_sound = False
 
         self._conn_tag = utils.shortuuid("")
         self._turn_started_at: dict[str, float] = {}
@@ -590,6 +593,8 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         ws = await self._connect_ws()
         self._conn_tag = utils.shortuuid("")
         self._last_error = ""
+        # a new connection is a new stream
+        self._in_sound = False
         send_ch = utils.aio.Chan[dict[str, Any]]()
         self._send_ch = send_ch
         send_ch.send_nowait(self._session_start_frame())
@@ -813,9 +818,14 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         return speaking or pending
 
     def _on_audio(self, data: bytes) -> None:
+        if not data:
+            return
+
         # between replies Fish Audio sends exact zeros, so any other sample is sound
         silent = data.count(0) == len(data)
-        duration_ms = len(data) / 2 / SAMPLE_RATE * 1000
+        samples = len(data) // 2
+        starts_sound = not silent and not self._in_sound
+        self._in_sound = not silent
 
         owner = self._audio_owner()
         if owner is not None:
@@ -824,14 +834,19 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
                 # the framework stopped this reply; what is left of its sound is not played
                 return
             if not silent:
-                owner.silence_ms = 0.0
-                self._forward_audio(owner, data)
+                max_held_back = SAMPLE_RATE * _MAX_HELD_BACK_MS // 1000
+                starts_playout = not owner.has_audio or owner.held_back_samples > max_held_back
+                owner.silence_samples = 0
+                owner.held_back_samples = 0
+                self._forward_audio(owner, data, cushion=starts_playout and starts_sound)
                 return
             # a short pause is played as it comes; the rest of a long one, and the silence
             # after the last word, would only keep the playout busy
-            if owner.has_audio and owner.silence_ms < _MAX_PAUSE_MS:
-                owner.silence_ms += duration_ms
+            if owner.has_audio and owner.silence_samples < SAMPLE_RATE * _MAX_PAUSE_MS // 1000:
+                owner.silence_samples += samples
                 self._forward_audio(owner, data)
+            else:
+                owner.held_back_samples += samples
             return
 
         ambient = self._ambient
@@ -851,7 +866,7 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         if silent:
             if ambient is None:
                 return
-            self._ambient_silence_ms += duration_ms
+            self._ambient_silence_ms += samples / SAMPLE_RATE * 1000
             if self._ambient_silence_ms >= _AMBIENT_SILENCE_MS:
                 self._close_ambient()
                 return
@@ -865,18 +880,17 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
             self._ambient = ambient
             self._expose(ambient, modalities=["audio"])
         self._ambient_silence_ms = 0.0
-        self._forward_audio(ambient, data)
+        self._forward_audio(ambient, data, cushion=not ambient.has_audio and starts_sound)
 
-    def _forward_audio(self, reply: _Reply, data: bytes) -> None:
+    def _forward_audio(self, reply: _Reply, data: bytes, *, cushion: bool = False) -> None:
         if reply.audio_ch.closed:
             return
 
-        now = time.time()
-        if now - self._last_forward_at > _PLAYOUT_IDLE:
+        if cushion:
+            # only next to silence of Fish Audio's own: how much is still to be played is not
+            # known, and silence added anywhere else could be heard inside a word
             cushion_samples = SAMPLE_RATE * _JITTER_BUFFER_MS // 1000
             reply.audio_ch.send_nowait(_audio_frame(bytes(cushion_samples * 2)))
-        self._last_forward_at = now
-
         if not reply.has_audio:
             reply.has_audio = True
             reply.first_audio_at = time.time()
