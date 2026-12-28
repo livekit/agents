@@ -12,6 +12,7 @@ use std::time::Duration;
 use lk_agents_abi::a2a::metadata::{MERGED_INTO_KEY, REPLY_TO_KEY};
 use lk_agents_abi::a2a::turn::TurnEvent;
 use lk_agents_abi::a2a_protocol as a2a;
+use lk_agents_abi::agent::run::RunError;
 use lk_agents_abi::storage::StorageError;
 use lk_agents_abi::storage::TaskState;
 use lk_agents_abi::storage::thread::{
@@ -65,6 +66,8 @@ pub enum Operation {
     AcknowledgeLive {
         request_id: String,
         turn: u64,
+        /// What the task ended with in place of the turn's own result.
+        error: Option<RunError>,
     },
     NextSource {
         request_id: String,

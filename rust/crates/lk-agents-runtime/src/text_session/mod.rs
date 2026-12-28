@@ -39,7 +39,9 @@ enum DriverEvent {
     Core(Option<Box<SessionEvent>>),
     Routed(Box<SessionEvent>),
     Command(Box<SessionCommand>),
-    Committed(Box<SessionEvent>),
+    Committed(
+        Result<Option<lk_agents_abi::agent::run::RunError>, lk_agents_abi::storage::StorageError>,
+    ),
 }
 
 /// What opens an invocation: the core's `InvocationStarted`.
@@ -180,7 +182,7 @@ impl Driver {
                     DriverEvent::Core(self.report_event(invocation_id, report).map(Box::new))
                 }
                 event = input::routed(&self.routing), if !paused => DriverEvent::Routed(Box::new(event)),
-                event = live::committed(&self.live_commit), if !paused => DriverEvent::Committed(Box::new(event)),
+                receipt = live::committed(&self.live_commit), if !paused => DriverEvent::Committed(receipt),
                 settled = settle_work(&mut self.work), if !paused => DriverEvent::Core(settled.map(|(invocation_id, event)| Box::new(SessionEvent::Run { invocation_id, event }))),
                 _ = self.routing_background.tasks.wait_empty(&*clock, None), if self.finished && !paused => DriverEvent::Core(None),
             };
@@ -198,10 +200,7 @@ impl Driver {
                     self.routing.take();
                     Some(*event)
                 }
-                DriverEvent::Committed(event) => {
-                    self.live_committed(&event).await;
-                    Some(*event)
-                }
+                DriverEvent::Committed(receipt) => self.live_committed(receipt).await,
             };
             let Some(event) = event else { continue };
             effects.extend(self.session.handle(event, self.clock.now()));

@@ -134,8 +134,10 @@ pub struct LiveTurnReport {
     pub working: bool,
 }
 
-/// Native commit receipt, admitted separately from a handler's eventual return.
-pub type LiveTurnCommit = crate::BoxFuture<'static, Result<(), crate::storage::StorageError>>;
+/// Native commit receipt, admitted separately from a handler's eventual return: the error the
+/// task ended with in place of the turn's own result, if any.
+pub type LiveTurnCommit =
+    crate::BoxFuture<'static, Result<Option<RunError>, crate::storage::StorageError>>;
 
 /// Framework checkpoints belong to the leased endpoint owner, rather than any one handler.
 /// This native sender writes no application fields and grants no new execution authority.

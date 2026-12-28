@@ -1,4 +1,5 @@
 use super::*;
+use lk_agents_abi::agent::run::RunError;
 use lk_agents_abi::errors::Invalid;
 use lk_agents_abi::storage::{StorageError, Unapplied};
 use lk_agents_abi::text_session::{LiveTurnOrigin, LiveTurnReport};
@@ -10,18 +11,16 @@ pub(super) struct CommitWork {
     /// The task's outcome; `None` while the task has other open work.
     pub outcome: Option<TextSessionUpdate>,
     _task: ScopedTask,
-    result: signal::Cell<Option<SessionEvent>>,
+    result: signal::Cell<Option<Result<Option<RunError>, StorageError>>>,
 }
 
-pub(super) async fn committed(work: &Option<CommitWork>) -> SessionEvent {
+/// The receipt of `work`: what its task ended with in place of the turn's own result, if any.
+pub(super) async fn committed(work: &Option<CommitWork>) -> Result<Option<RunError>, StorageError> {
     let Some(work) = work else {
         return std::future::pending().await;
     };
-    work.result.wait().await.unwrap_or_else(|_| SessionEvent::LiveTurnCommitted {
-        turn: work.turn,
-        result: Err(StorageError::Invalid(
-            "the managed commit task ended without its receipt".into(),
-        )),
+    work.result.wait().await.unwrap_or_else(|_| {
+        Err(StorageError::Invalid("the managed commit task ended without its receipt".into()))
     })
 }
 
@@ -250,9 +249,7 @@ impl Driver {
         let task = self.routing_background.tasks.scoped(
             &*self.spawner,
             "managed turn commit",
-            async move {
-                done.resolve(SessionEvent::LiveTurnCommitted { turn, result: committed.await });
-            },
+            async move { done.resolve(committed.await) },
         );
         self.live_commit = Some(CommitWork {
             turn,
@@ -265,32 +262,47 @@ impl Driver {
     }
 
     /// The turn that ends a task ends every request whose own turn ended while the task was open.
-    pub(super) async fn live_committed(&mut self, event: &SessionEvent) {
-        let Some(CommitWork { origin, outcome, .. }) = self.live_commit.take() else {
-            return;
+    pub(super) async fn live_committed(
+        &mut self,
+        receipt: Result<Option<RunError>, StorageError>,
+    ) -> Option<SessionEvent> {
+        let CommitWork { turn, origin, outcome, .. } = self.live_commit.take()?;
+        let (ended, result) = match receipt {
+            Ok(ended) => (ended, Ok(())),
+            Err(error) => (None, Err(error)),
         };
+        let committed = result.is_ok();
+        let event = SessionEvent::LiveTurnCommitted { turn, result };
         let Some(mut outcome) = outcome else {
             if let Some(request) = self.live_requests.get_mut(&origin.request_id) {
                 request.awaits = Some(origin.task_ids);
             }
-            return;
+            return Some(event);
         };
         self.live_requests.remove(&origin.request_id);
-        if !matches!(event, SessionEvent::LiveTurnCommitted { result: Ok(()), .. }) {
-            return;
+        if !committed {
+            return Some(event);
         }
 
-        let ended: Vec<_> = self
+        let waiting: Vec<_> = self
             .live_requests
             .extract_if(.., |_, request| request.awaits.as_ref() == Some(&origin.task_ids))
             .collect();
+        if let Some(error) = ended {
+            outcome = TextSessionUpdate::Failed {
+                error: TextSessionError::Run(error),
+                input_requirements: Vec::new(),
+                provider_error: None,
+            };
+        }
         // the usage counts once, for the request whose turn made the outcome
         if let TextSessionUpdate::Finished(settled) = &mut outcome {
             settled.turn.result.usage = Usage::default();
         }
-        for (_, request) in ended {
+        for (_, request) in waiting {
             request.updates.send(outcome.clone()).await;
         }
+        Some(event)
     }
 }
 

@@ -468,11 +468,11 @@ impl Turn {
                 self.next_all(call, should_yield, pause).await?
             }
             Operation::LiveWait { pause } => self.wait_live(call, pause).await?,
-            Operation::AcknowledgeLive { request_id, turn } => {
+            Operation::AcknowledgeLive { request_id, turn, error } => {
                 let handler = call.handlers.get_mut(&request_id).ok_or_else(|| {
                     StorageError::Invalid("a managed commit lost its original handler".into())
                 })?;
-                handler.commit_live(turn, Ok(()));
+                handler.commit_live(turn, Ok(error));
                 if handler.returned() {
                     let handler =
                         call.handlers.remove(&request_id).expect("selected handler exists");

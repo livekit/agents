@@ -1,4 +1,5 @@
 use lk_agents_abi::a2a::turn::{HandlerOutput, HandlerPort, TurnEvent, TurnHost};
+use lk_agents_abi::agent::run::RunError;
 use lk_agents_abi::errors::ProviderError;
 use lk_agents_abi::{BoxFuture, Clock, Ts};
 use lk_agents_net::outbox::{Outbox, outbox};
@@ -69,7 +70,7 @@ impl ManagedOwner {
 
 pub struct ManagedWrite {
     pub report: lk_agents_abi::text_session::LiveTurnReport,
-    pub reply: oneshot::Sender<Result<(), lk_agents_abi::storage::StorageError>>,
+    pub reply: oneshot::Sender<Result<Option<RunError>, lk_agents_abi::storage::StorageError>>,
 }
 
 enum PendingReplies {
@@ -401,7 +402,7 @@ impl Handler {
     pub(super) fn commit_live(
         &mut self,
         turn: u64,
-        result: Result<(), lk_agents_abi::storage::StorageError>,
+        result: Result<Option<RunError>, lk_agents_abi::storage::StorageError>,
     ) {
         let old = std::mem::replace(&mut self.pending, PendingReplies::None);
         self.pending = match old {

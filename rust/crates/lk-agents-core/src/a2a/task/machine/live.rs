@@ -9,6 +9,8 @@ pub(super) struct LiveSchedule {
     pub(super) turns: std::collections::BTreeMap<String, Turning>,
     pub(super) managed: bool,
     pub(super) report: Option<LiveTurnReport>,
+    /// What the task ended with in place of the report's own result.
+    pub(super) ended: Option<RunError>,
     checkpoint_source: Option<String>,
     outputs: std::collections::VecDeque<SourceOutput>,
     opaque: OpaqueWrite,
@@ -405,7 +407,8 @@ impl TaskMachine {
                     let request_id = report.origin.request_id.clone();
                     let turn = report.turn;
                     self.phase = Phase::Live(LiveStep::Acknowledged);
-                    Operation::AcknowledgeLive { request_id, turn }
+                    let error = self.live.ended.take();
+                    Operation::AcknowledgeLive { request_id, turn, error }
                 } else {
                     self.open_live_run()
                 }

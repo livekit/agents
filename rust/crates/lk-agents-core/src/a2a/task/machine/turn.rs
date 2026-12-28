@@ -2,8 +2,10 @@ use super::PARTITION_POLL_PAUSE;
 use std::time::Duration;
 
 use lk_agents_abi::a2a::metadata::REPLY_TO_KEY;
-use lk_agents_abi::storage::thread::{ItemRow, TaskRow};
+use lk_agents_abi::agent::run::RunError;
+use lk_agents_abi::storage::thread::{ItemRow, RunOutcome, TaskRow};
 use lk_agents_abi::storage::{Ask, StorageError, TaskState};
+use lk_agents_abi::text_session::LiveTurnReport;
 
 use super::{
     Completion, Finish, Handle, HandlerEvent, LeaseAfterCommit, Operation, Path, Phase, RunEnd,
@@ -339,6 +341,16 @@ impl TaskMachine {
             live && turn.answer_task != own_task && turn.task_ids.contains(&own_task);
         if !turn.drain || own_continuation {
             self.answer = Some((turn.answer_task.clone(), settled.output));
+        }
+        // the last handler, or a client's cancel, can end the task otherwise than its model did
+        if let Some(LiveTurnReport { working: false, result, .. }) = &self.live.report
+            && matches!(&**result, Ok(native) if !native.result.interrupted)
+        {
+            self.live.ended = match settled.outcome {
+                RunOutcome::Failed => out.error.clone().map(RunError::Host),
+                RunOutcome::Canceled => Some(RunError::Cancelled),
+                _ => None,
+            };
         }
         let HandlerOutput { state, mut scope_writes, mut app_writes, usage, error, .. } = out;
         if error.is_some() {

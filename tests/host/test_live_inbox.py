@@ -386,6 +386,63 @@ async def test_a_later_handler_of_a_live_task_saves_its_context_only_if_unchange
         assert stored == [1, [[1], [1]]]
 
 
+@pytest.mark.parametrize("ending", ["failed", "canceled"])
+async def test_every_handler_of_a_live_task_gets_the_way_it_ended(
+    a2a_door: Door, ending: str
+) -> None:
+    """A task that ends in its last handler ends so for the others: no result, nothing saved."""
+    service = BookingService()
+    agent = front_desk(service)
+    checking = asyncio.Event()
+    raised: list[str] = []
+    stored: list[object] = []
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        app = await ctx.store.load_context(Desk())
+        async with ctx.store.independent_transaction() as tx:
+            await tx.execute("CREATE TABLE IF NOT EXISTS confirmed (answer TEXT)")
+        async with ctx.store.transaction() as tx:
+            stored[:] = await tx.fetch("SELECT answer FROM confirmed")
+        try:
+            result = await agent.run(ctx.message, context=ctx.store.bind(app))
+        except (Exception, asyncio.CancelledError) as error:
+            raised.append(repr(error))
+            raise
+        if ctx.messages[0].message_id == "m-booking":
+            checking.set()
+            if ending == "canceled":
+                await asyncio.Event().wait()
+            raise ValueError("no such reservation")
+        async with ctx.store.transaction() as tx:
+            await tx.execute("INSERT INTO confirmed VALUES (?)", [str(result.output)])
+        return result
+
+    async with (
+        a2a_door(handler, inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(lambda: booking.progress(), "the held tool's progress was not streamed")
+        task, thread = booking.task["id"], booking.task["contextId"]
+        follow_up = send("Make it two nights.", "m-change", context_id=thread, task_id=task)
+        async with streaming(door, follow_up) as change:
+            await until(lambda: change.progress(), "the reply was not streamed")
+            service.gate.set()
+            await asyncio.wait_for(checking.wait(), timeout=5)
+            if ending == "canceled":
+                params = {"id": task, "contextId": thread}
+                body = {"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": params}
+                await door.post("/v1", json=body)
+            await asyncio.wait_for(asyncio.gather(change.reader, booking.reader), timeout=5)
+            for stream in (change, booking):
+                state = stream.final()["status"]["state"]  # type: ignore[index]
+                assert state == f"TASK_STATE_{ending.upper()}"
+        await door.post("/v1", json=send("When is check-in?", "m-side", context_id=thread))
+
+    assert stored == []
+    expected = "no such reservation" if ending == "failed" else "CancelledError"
+    assert len(raised) == 1 and expected in raised[0], raised
+
+
 async def test_canceling_a_live_task_ends_the_request_that_already_got_its_reply(
     a2a_door: Door,
 ) -> None:
