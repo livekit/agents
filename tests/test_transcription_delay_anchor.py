@@ -19,7 +19,7 @@ from livekit.agents.voice.audio_recognition import (
     _compute_end_of_turn_metrics,
 )
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.no_concurrent]
 
 # the anchor rules are shared by both modes, so every test asserts both
 both_modes = pytest.mark.parametrize("mode", ["vad", "stt"])

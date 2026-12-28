@@ -499,7 +499,12 @@ class SpeechStream(stt.SpeechStream):
                 "please disable it and specify a language"
             )
 
-        super().__init__(stt=stt, conn_options=conn_options, sample_rate=opts.sample_rate)
+        super().__init__(
+            stt=stt,
+            conn_options=conn_options,
+            sample_rate=opts.sample_rate,
+            num_channels=opts.num_channels,
+        )
         self._opts = opts
         self._api_key = api_key
         self._session = http_session

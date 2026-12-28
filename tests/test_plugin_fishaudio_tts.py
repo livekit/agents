@@ -1,12 +1,21 @@
-"""Tests for Fish Audio TTS plugin configuration and request building."""
+"""Tests for Fish Audio TTS plugin configuration, request building and the websocket stream."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+from collections.abc import Callable
+
+import aiohttp
+import msgpack
 import pytest
 
+from livekit.agents import APIStatusError
 from livekit.agents.types import NOT_GIVEN
 
-pytestmark = pytest.mark.plugin("fishaudio")
+from .stt_reconnect import FakeWebSocket
+
+pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
 
 
 def test_default_model_is_s3_pro():
@@ -274,6 +283,231 @@ def test_normalize_loudness_kept_on_s2_pro_family():
         assert prosody == {"normalize_loudness": False}
 
 
+def test_language_omitted_by_default():
+    """An unset language is absent from the request so Fish detects it from the text."""
+    from livekit.plugins.fishaudio.tts import _build_tts_request
+
+    assert "language" not in _build_tts_request(TTS_opts(), text="hi")
+
+
+def test_constructor_sets_language():
+    """language flows onto the request, normalized to a BCP-47 tag."""
+    from livekit.plugins.fishaudio import TTS
+    from livekit.plugins.fishaudio.tts import _build_tts_request
+
+    tts = TTS(api_key="test-key", language="es_mx")
+    assert _build_tts_request(tts._opts, text="hi")["language"] == "es-MX"
+
+
+def test_update_options_sets_language():
+    """update_options forwards language onto the request."""
+    from livekit.plugins.fishaudio import TTS
+    from livekit.plugins.fishaudio.tts import _build_tts_request
+
+    tts = TTS(api_key="test-key")
+    tts.update_options(language="zh-TW")
+    assert _build_tts_request(tts._opts, text="hi")["language"] == "zh-TW"
+
+
+# ---------------------------------------------------------------------------
+# websocket stream
+# ---------------------------------------------------------------------------
+
+_PCM_100MS = b"\x00\x00" * 2400
+
+
+class FishSocket(FakeWebSocket):
+    """A Fish Audio TTS websocket that reacts to each message the plugin sends."""
+
+    def __init__(self, on_event: Callable[[FishSocket, str], None]) -> None:
+        super().__init__()
+        self._on_event = on_event
+
+    async def send_bytes(self, data: bytes) -> None:
+        await super().send_bytes(data)
+        self._on_event(self, msgpack.unpackb(data)["event"])
+
+    def respond(self, data: dict) -> None:
+        payload = msgpack.packb(data)
+        self.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.BINARY, payload, ""))
+
+    def server_close(self, code: int = 1000) -> None:
+        self.close_code = code
+        self.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, code, ""))
+
+
+class FishServer:
+    """Stands in for the HTTP session: each connection gets the next script."""
+
+    def __init__(self, *scripts: Callable[[FishSocket, str], None]) -> None:
+        self.sockets: list[FishSocket] = []
+        self._scripts = scripts
+
+    def ws_connect(self, *args, **kwargs) -> FishSocket:
+        ws = FishSocket(self._scripts[len(self.sockets)])
+        self.sockets.append(ws)
+        return ws
+
+
+def _speaks(ws: FishSocket, event: str) -> None:
+    if event == "stop":
+        ws.respond({"event": "audio", "audio": _PCM_100MS})
+        ws.respond({"event": "finish", "reason": "stop"})
+
+
+def _answers_start_with(frame: dict, *, then_closes: bool = False):
+    def script(ws: FishSocket, event: str) -> None:
+        if event == "start":
+            ws.respond(frame)
+            if then_closes:
+                ws.server_close()
+
+    return script
+
+
+async def _collect(stream) -> list:
+    async def collect() -> list:
+        return [ev async for ev in stream]
+
+    # a stream that never ends is the failure these tests are about
+    return await asyncio.wait_for(collect(), timeout=2)
+
+
+@contextlib.asynccontextmanager
+async def _fish(*scripts):
+    """A TTS on a fake server, with the error events it emits."""
+    from livekit.plugins.fishaudio import TTS
+
+    server = FishServer(*scripts)
+    tts = TTS(api_key="test-key", output_format="pcm", http_session=server)
+    errors = []
+    tts.on("error", errors.append)
+    try:
+        yield tts, server, errors
+    finally:
+        await tts.aclose()
+
+
+async def test_error_event_fails_the_stream():
+    """An `error` event that refuses the request fails the turn at once, with Fish's text."""
+    frame = {"event": "error", "error": "Reference not found"}
+    async with _fish(_answers_start_with(frame), _speaks) as (tts, server, errors):
+        stream = tts.stream()
+        stream.push_text("Hello there.")
+        stream.end_input()
+        with pytest.raises(APIStatusError) as exc_info:
+            await _collect(stream)
+
+        error = exc_info.value
+        assert error.message == "Fish Audio TTS reported an error: Reference not found"
+        assert error.retryable is False
+        assert error.status_code == -1
+        assert error.body == str(frame)
+        assert len(server.sockets) == 1
+        assert [(e.error, e.recoverable) for e in errors] == [(error, False)]
+
+        # the socket Fish failed is not reused by the next turn
+        stream = tts.stream()
+        stream.push_text("Hello again.")
+        stream.end_input()
+        assert await _collect(stream)
+        assert len(server.sockets) == 2
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Invalid sample rate 12345 for format audio/pcm. "
+        "Supported sample rates: 8000, 16000, 24000, 32000, 44100",
+        "Reference Audio is not valid, please check your reference audio",
+        "reference_id must be 1..=128 chars of [A-Za-z0-9_-]",
+    ],
+    ids=["invalid option", "invalid reference audio", "malformed voice id"],
+)
+async def test_refused_request_is_not_retried(text):
+    """Fish refuses the same request again, so a refusal is not retried."""
+    refusal = _answers_start_with({"event": "error", "error": text})
+    async with _fish(refusal, _speaks) as (tts, server, _):
+        stream = tts.stream()
+        stream.push_text("Hello there.")
+        stream.end_input()
+        with pytest.raises(APIStatusError) as exc_info:
+            await _collect(stream)
+
+        assert exc_info.value.message == f"Fish Audio TTS reported an error: {text}"
+        assert exc_info.value.retryable is False
+        assert len(server.sockets) == 1
+
+
+async def test_error_event_fails_a_stream_that_is_still_receiving_text():
+    """The turn fails on the `error` event even though more text could still be pushed."""
+    refusal = _answers_start_with({"event": "error", "error": "Reference not found"})
+    async with _fish(refusal) as (tts, server, errors):
+        stream = tts.stream()
+        stream.push_text("Hello there.")
+        with pytest.raises(APIStatusError) as exc_info:
+            await _collect(stream)
+
+        assert exc_info.value.message == "Fish Audio TTS reported an error: Reference not found"
+        assert len(server.sockets) == 1
+        assert [e.recoverable for e in errors] == [False]
+
+
+async def test_error_event_after_audio_fails_the_stream():
+    """An `error` event that follows audio still fails the turn."""
+
+    def speaks_then_fails(ws: FishSocket, event: str) -> None:
+        if event == "text":
+            ws.respond({"event": "audio", "audio": _PCM_100MS})
+            ws.respond({"event": "error", "error": "Failed to decode message"})
+
+    async with _fish(speaks_then_fails) as (tts, server, errors):
+        stream = tts.stream()
+        stream.push_text("Hello there.")
+        stream.end_input()
+        with pytest.raises(APIStatusError) as exc_info:
+            await _collect(stream)
+
+        message = "Fish Audio TTS reported an error: Failed to decode message"
+        assert exc_info.value.message == message
+        assert len(server.sockets) == 1
+        assert [e.recoverable for e in errors] == [False]
+
+
+@pytest.mark.parametrize(
+    ("frame", "then_closes", "message"),
+    [
+        # the concurrency refusal of Fish's spec; the server closes the socket after it
+        (
+            {"event": "error", "error": "Concurrency limit exceeded", "max_concurrency": 8},
+            True,
+            "Fish Audio TTS reported an error: Concurrency limit exceeded",
+        ),
+        (
+            {"event": "error", "error": "Failed to decode message"},
+            False,
+            "Fish Audio TTS reported an error: Failed to decode message",
+        ),
+        ({"event": "error"}, False, "Fish Audio TTS reported an error"),
+        ({"event": "error", "error": {"code": 1}}, False, "Fish Audio TTS reported an error"),
+    ],
+    ids=["concurrency refusal", "other text", "no text", "text is not a string"],
+)
+async def test_other_error_events_are_retried(frame, then_closes, message):
+    """An `error` event that is not a refused request is retried, like a dropped connection."""
+    failure = _answers_start_with(frame, then_closes=then_closes)
+    async with _fish(failure, _speaks) as (tts, server, errors):
+        stream = tts.stream()
+        stream.push_text("Hello there.")
+        stream.end_input()
+        assert await _collect(stream)
+
+        assert len(server.sockets) == 2
+        assert [(e.error.message, e.error.retryable, e.recoverable) for e in errors] == [
+            (message, True, True)
+        ]
+
+
 def TTS_opts(**overrides):
     """Build a _TTSOptions with sensible test defaults, overriding as needed."""
     from livekit.plugins.fishaudio.tts import DEFAULT_BASE_URL, DEFAULT_MODEL, _TTSOptions
@@ -283,6 +517,7 @@ def TTS_opts(**overrides):
         "output_format": "wav",
         "sample_rate": 24000,
         "voice_id": NOT_GIVEN,
+        "language": NOT_GIVEN,
         "base_url": DEFAULT_BASE_URL,
         "api_key": "test-key",
         "latency_mode": "balanced",

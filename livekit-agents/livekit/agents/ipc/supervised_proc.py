@@ -89,6 +89,7 @@ class _ProcOpts:
     ping_timeout: float
     high_ping_threshold: float
     http_proxy: str | None
+    http_proxy_from_env: bool
 
 
 class SupervisedProc(ABC):
@@ -105,6 +106,7 @@ class SupervisedProc(ABC):
         http_proxy: str | None,
         mp_ctx: BaseContext,
         loop: asyncio.AbstractEventLoop,
+        http_proxy_from_env: bool = False,
     ) -> None:
         self._loop = loop
         self._mp_ctx = mp_ctx
@@ -117,6 +119,7 @@ class SupervisedProc(ABC):
             ping_timeout=ping_timeout,
             high_ping_threshold=high_ping_threshold,
             http_proxy=http_proxy,
+            http_proxy_from_env=http_proxy_from_env,
         )
 
         self._exitcode: int | None = None
@@ -268,6 +271,7 @@ class SupervisedProc(ABC):
                 ping_timeout=self._opts.ping_timeout,
                 high_ping_threshold=self._opts.high_ping_threshold,
                 http_proxy=self._opts.http_proxy or "",
+                http_proxy_from_env=self._opts.http_proxy_from_env,
             ),
         )
 

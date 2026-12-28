@@ -8,12 +8,16 @@ Environment variables used:
 
 from livekit.agents import Plugin
 
+from . import realtime
 from .log import logger
 from .models import (
+    ConverseLanguages,
     LatencyMode,
     MP3Bitrate,
     OpusBitrate,
     OutputFormat,
+    RealtimeClock,
+    RealtimeModels,
     STTModels,
     TTSModels,
     TurnDetectionMode,
@@ -33,6 +37,10 @@ __all__ = [
     "LatencyMode",
     "MP3Bitrate",
     "OpusBitrate",
+    "ConverseLanguages",
+    "realtime",
+    "RealtimeModels",
+    "RealtimeClock",
     "__version__",
 ]
 

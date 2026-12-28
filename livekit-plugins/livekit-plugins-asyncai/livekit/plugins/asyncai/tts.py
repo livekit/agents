@@ -227,6 +227,10 @@ class TTS(tts.TTS):
     ) -> tts.ChunkedStream:
         raise NotImplementedError("AsyncAI TTS supports streaming only; use tts.stream().")
 
+    @property
+    def _supports_synthesize(self) -> bool:
+        return False
+
     async def aclose(self) -> None:
         for stream in list(self._streams):
             await stream.aclose()

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from types import SimpleNamespace
+
 import pytest
 from botocore.exceptions import ClientError
 
@@ -202,3 +205,120 @@ async def test_bedrock_400_fails_fast_throttling_and_5xx_retried(
     if attempts == 1:
         assert isinstance(exc_info.value, APIStatusError)
         assert exc_info.value.status_code == 400
+
+
+async def test_bedrock_client_connects_within_the_conn_options_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # botocore waits 60 s to connect and retries on its own by default; a voice agent
+    # should give up within conn_options.timeout and leave retrying to the stream.
+    configs: list = []
+
+    class _Client:
+        async def __aenter__(self) -> _Client:
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+        async def converse_stream(self, **kwargs: object) -> dict:
+            raise ClientError(
+                {
+                    "Error": {"Code": "ValidationException"},
+                    "ResponseMetadata": {"HTTPStatusCode": 400},
+                },
+                "ConverseStream",
+            )
+
+    def _create_client(*args: object, **kwargs: object) -> _Client:
+        configs.append(kwargs["config"])
+        return _Client()
+
+    instance = BedrockLLM(model="us.openai.gpt-6-sol")
+    monkeypatch.setattr(instance._session, "create_client", _create_client)
+    chat_ctx = ChatContext()
+    chat_ctx.add_message(role="user", content="hi")
+    stream = instance.chat(
+        chat_ctx=chat_ctx, conn_options=APIConnectOptions(timeout=7.0, retry_interval=0)
+    )
+
+    with pytest.raises(APIError):
+        await stream.collect()
+
+    config = configs[0]
+    assert config.connect_timeout == 7.0
+    assert config.retries["total_max_attempts"] == 1
+
+
+class _Bedrock:
+    """Fake `create_client` that counts the clients it opens and closes."""
+
+    def __init__(self) -> None:
+        self.opened = 0
+        self.closed = 0
+
+    def __call__(self, *args: object, **kwargs: object) -> _Bedrock:
+        return self
+
+    async def __aenter__(self) -> _Bedrock:
+        self.opened += 1
+        await asyncio.sleep(0)
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.closed += 1
+
+    async def converse_stream(self, **kwargs: object) -> dict:
+        class _Stream:
+            def __aiter__(self) -> _Stream:
+                return self
+
+            async def __anext__(self) -> dict:
+                raise StopAsyncIteration
+
+            def close(self) -> None:
+                pass
+
+        return {"ResponseMetadata": {"RequestId": "r", "HTTPStatusCode": 200}, "stream": _Stream()}
+
+
+async def test_turns_reuse_one_client_until_job_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    bedrock, callbacks = _Bedrock(), []
+    job = SimpleNamespace(add_shutdown_callback=callbacks.append)
+    monkeypatch.setattr("livekit.plugins.aws.llm.get_job_context", lambda required: job)
+    instance = BedrockLLM()
+    monkeypatch.setattr(instance._session, "create_client", bedrock)
+
+    for _ in range(2):
+        await instance.chat(chat_ctx=ChatContext()).collect()
+    assert (bedrock.opened, bedrock.closed) == (1, 0)
+
+    await callbacks[0]()
+    assert bedrock.closed == 1
+    # a later job opens a new client
+    await instance.chat(chat_ctx=ChatContext()).collect()
+    assert bedrock.opened == 2
+
+
+async def test_concurrent_first_turns_open_one_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    bedrock = _Bedrock()
+    instance = BedrockLLM()
+    monkeypatch.setattr(instance._session, "create_client", bedrock)
+
+    await asyncio.gather(*(instance.chat(chat_ctx=ChatContext()).collect() for _ in range(3)))
+    await instance.aclose()
+    assert (bedrock.opened, bedrock.closed) == (1, 1)
+
+
+def test_each_event_loop_gets_its_own_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    # threaded jobs share a model but each run their own event loop
+    bedrock = _Bedrock()
+    instance = BedrockLLM()
+    monkeypatch.setattr(instance._session, "create_client", bedrock)
+
+    async def turn() -> None:
+        await instance.chat(chat_ctx=ChatContext()).collect()
+
+    asyncio.run(turn())
+    asyncio.run(turn())
+    assert bedrock.opened == 2

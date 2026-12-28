@@ -181,6 +181,38 @@ def _record_attempts(monkeypatch):
     return attempts
 
 
+@pytest.mark.parametrize(
+    "enable_diarization,is_final,words,segment",
+    [
+        (True, True, ["S1", "S1", "S2"], "S1"),
+        (True, False, [None, None, None], None),
+        (False, True, [None, None, None], None),
+    ],
+    ids=["final", "interim", "disabled"],
+)
+def test_stt_speaker_id_on_words(enable_diarization, is_final, words, segment):
+    response = _response(
+        "one two three",
+        final=is_final,
+        words=[
+            SimpleNamespace(word="one", start_time=0, end_time=100, speaker_tag=1),
+            SimpleNamespace(word="two", start_time=100, end_time=200, speaker_tag=1),
+            SimpleNamespace(word="three", start_time=200, end_time=300, speaker_tag=2),
+        ],
+    )
+    event = nvidia_stt._response_to_speech_event(
+        response,
+        language=LanguageCode("en-US"),
+        request_id="test",
+        event_type=nvidia_stt.stt.SpeechEventType.FINAL_TRANSCRIPT,
+        enable_diarization=enable_diarization,
+        is_final=is_final,
+    )
+    speech = event.alternatives[0]
+    assert speech.speaker_id == segment
+    assert [w.speaker_id for w in speech.words] == words
+
+
 @pytest.mark.parametrize("retry", [False, True], ids=["flush", "retry"])
 @pytest.mark.parametrize("final", [False, True], ids=["interim", "final"])
 async def test_stt_rpc_timestamps_and_replay(monkeypatch, retry, final):

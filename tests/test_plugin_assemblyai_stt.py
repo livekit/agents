@@ -241,6 +241,34 @@ async def test_u3_pro_deprecated_rewrites_to_stt_3_7_realtime_agent():
     assert "assemblyai-stt-3-7-realtime-agent" in mock_logger.warning.call_args.args[0]
 
 
+@pytest.mark.parametrize(
+    "model",
+    ["universal-streaming-english", "universal-streaming-multilingual", "universal-3-5-pro"],
+)
+async def test_retiring_models_warn_but_keep_working(model):
+    from livekit.plugins.assemblyai import STT
+
+    with patch("livekit.plugins.assemblyai.stt.logger") as mock_logger:
+        stt = STT(api_key="test-key", model=model)
+
+    assert stt._opts.speech_model == model
+    mock_logger.warning.assert_called_once()
+    extra = mock_logger.warning.call_args.kwargs["extra"]
+    assert extra["speech_model"] == model
+    assert extra["retirement_date"] == "2027-02-01"
+    assert extra["replacement_model"] == "assemblyai-stt-3-7-realtime-agent"
+
+
+async def test_default_model_does_not_warn():
+    from livekit.plugins.assemblyai import STT
+
+    with patch("livekit.plugins.assemblyai.stt.logger") as mock_logger:
+        stt = STT(api_key="test-key")
+
+    assert stt._opts.speech_model == "assemblyai-stt-3-7-realtime-agent"
+    mock_logger.warning.assert_not_called()
+
+
 async def test_continuous_partials_update():
     """Test continuous_partials can be updated dynamically via update_options."""
     from livekit.plugins.assemblyai import STT
@@ -1646,7 +1674,7 @@ async def test_carryover_default_does_not_warn(caplog):
     from livekit.plugins.assemblyai import STT
 
     with caplog.at_level(logging.WARNING):
-        stt = STT(api_key="test-key", model="universal-3-5-pro")
+        stt = STT(api_key="test-key", model="universal-3-6-pro")
 
     assert stt.capabilities.chat_context is True
     assert "deprecated" not in caplog.text
@@ -1743,7 +1771,7 @@ def _drain_events(stream):
 
 
 def _turn_message(**overrides):
-    """A minimal server Turn message with a single word (so an interim fires)."""
+    """A minimal server Turn message with a single timed word."""
     msg = {
         "type": "Turn",
         "words": [{"text": "hello", "start": 0, "end": 480, "confidence": 0.9}],
@@ -1752,6 +1780,30 @@ def _turn_message(**overrides):
     }
     msg.update(overrides)
     return msg
+
+
+@pytest.mark.parametrize(
+    ("turn_is_formatted", "expected_types"),
+    [
+        (True, [SpeechEventType.FINAL_TRANSCRIPT, SpeechEventType.END_OF_SPEECH]),
+        (False, [SpeechEventType.INTERIM_TRANSCRIPT]),
+    ],
+)
+async def test_turn_end_skips_interim_only_when_final_is_emitted(turn_is_formatted, expected_types):
+    from livekit.plugins.assemblyai import STT
+
+    stream = _make_stream_for_unit_test(STT(api_key="test-key", format_turns=True))
+    stream._process_stream_event(
+        _turn_message(
+            end_of_turn=True,
+            turn_is_formatted=turn_is_formatted,
+            transcript="Hello.",
+        )
+    )
+
+    events = _drain_events(stream)
+    assert [event.type for event in events] == expected_types
+    assert events[0].alternatives[0].end_time == pytest.approx(0.48)
 
 
 @pytest.mark.parametrize("offset", [0.0, 8.5])

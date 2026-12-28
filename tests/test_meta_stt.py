@@ -395,24 +395,19 @@ async def test_flush_sends_tail_without_ending_and_audio_can_continue() -> None:
     await provider.aclose()
 
 
-async def test_rejects_stereo_after_input_is_consumed_without_retry() -> None:
+async def test_sends_stereo_input_as_mono_wire_audio() -> None:
     websocket = _websocket()
-    session = _FakeSession([websocket, _websocket()])
-    provider = meta.STT(api_key="test-key", http_session=cast(aiohttp.ClientSession, session))
-    stream = provider.stream(
-        conn_options=APIConnectOptions(max_retry=1, retry_interval=0.0, timeout=1.0)
+    provider = meta.STT(
+        api_key="test-key", http_session=cast(aiohttp.ClientSession, _FakeSession([websocket]))
     )
+    stream = provider.stream(conn_options=_TEST_OPTIONS)
     stream.push_frame(_frame(b"\0" * 7680, num_channels=2))
     stream.end_input()
+    async for _ in stream:
+        pass
 
-    with pytest.raises(APIError, match="mono audio") as exc_info:
-        async for _ in stream:
-            pass
-
-    assert exc_info.value.retryable is False
-    assert len(session.connect_calls) == 1
+    assert sum(map(len, websocket.sent_bytes)) == 3840
     await stream.aclose()
-    await provider.aclose()
 
 
 async def test_absolute_pacing_accounts_for_send_time(monkeypatch: pytest.MonkeyPatch) -> None:

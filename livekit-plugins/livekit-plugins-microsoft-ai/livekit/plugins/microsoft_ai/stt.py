@@ -257,8 +257,6 @@ class SpeechStream(stt.RecognizeStream):
     def push_frame(self, frame: rtc.AudioFrame) -> None:
         self._check_input_not_ended()
         self._check_not_closed()
-        if frame.num_channels != NUM_CHANNELS:
-            raise ValueError("Microsoft AI STT requires mono audio")
         if frame.samples_per_channel <= 0 or frame.sample_rate <= 0:
             raise ValueError("Microsoft AI STT requires nonempty audio frames")
         buffered = self._input_duration - self._processed_samples / SAMPLE_RATE

@@ -1349,6 +1349,48 @@ class _BlockingAudioSource(_QueuedAudioSource):
 
 
 @pytest.mark.asyncio
+async def test_audio_output_survives_an_interruption_before_the_track_is_subscribed() -> None:
+    """Speech interrupted while it waits for the subscription must not mute later speech."""
+    frame = rtc.AudioFrame(bytes(2400 * 2), 24000, 1, 2400)  # 100ms
+
+    subscribed = asyncio.Event()
+    publication = SimpleNamespace(sid="TR_audio", wait_for_subscription=subscribed.wait)
+    room = _FakeRoom()
+    room.local_participant.publish_track = AsyncMock(return_value=publication)
+
+    with (
+        patch("livekit.rtc.AudioSource", _FakeAudioSource),
+        patch("livekit.rtc.LocalAudioTrack.create_audio_track"),
+    ):
+        output = _ParticipantAudioOutput(
+            room,
+            sample_rate=24000,
+            num_channels=1,
+            track_publish_options=rtc.TrackPublishOptions(),
+        )
+        start_task = asyncio.create_task(output.start())
+
+        try:
+            interrupted = asyncio.create_task(output.capture_frame(frame))
+            await asyncio.sleep(0)
+            assert not interrupted.done()
+            await utils.aio.cancel_and_wait(interrupted)
+            assert interrupted.cancelled()
+            assert not output.subscribed.done()
+
+            subscribed.set()
+            await start_task
+            assert output.subscribed.done() and not output.subscribed.cancelled()
+
+            await output.capture_frame(frame)
+            await asyncio.sleep(0)
+            assert len(output._audio_source.captured) == 2  # 100ms as two 50ms frames
+        finally:
+            await utils.aio.cancel_and_wait(start_task)
+            await output.aclose()
+
+
+@pytest.mark.asyncio
 async def test_audio_output_playback_started_fires_once_across_pause_resume() -> None:
     """A mid-segment pause/resume (false interruption) must not re-announce playback_started.
 
@@ -1772,3 +1814,29 @@ async def test_modern_stream_still_published_when_legacy_is_skipped() -> None:
 
     assert "".join(writer.chunks) == "hello"
     assert room.local_participant.publish_transcription.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pre_connect_channels, stream_channels", [(2, 1), (1, 2)])
+async def test_pre_connect_audio_takes_the_stream_channel_count(
+    pre_connect_channels: int, stream_channels: int
+) -> None:
+    """Pre-connect audio is converted to the stream's channel count, at its real duration."""
+    audio_input = _ParticipantAudioInputStream(
+        _FakeRoom(),
+        sample_rate=24000,
+        num_channels=stream_channels,
+        noise_cancellation=None,
+        auto_gain_control=False,
+        pre_connect_audio_handler=None,
+    )
+    frame = rtc.AudioFrame(
+        b"\x00\x00" * 4800 * pre_connect_channels, 48000, pre_connect_channels, 4800
+    )
+    try:
+        out = list(audio_input._resample_frames([frame]))
+    finally:
+        await audio_input.aclose()
+
+    assert {f.num_channels for f in out} == {stream_channels}
+    assert sum(f.samples_per_channel for f in out) == 2400

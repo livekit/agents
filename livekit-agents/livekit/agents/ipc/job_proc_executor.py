@@ -42,6 +42,7 @@ class ProcJobExecutor(SupervisedProc):
         http_proxy: str | None,
         mp_ctx: BaseContext,
         loop: asyncio.AbstractEventLoop,
+        http_proxy_from_env: bool = False,
         on_join_timing: Callable[[agent.JobJoinTiming], None] | None = None,
         create_job_token: Callable[[str, str], Awaitable[agent.CreateJobTokenResponse]]
         | None = None,
@@ -57,6 +58,7 @@ class ProcJobExecutor(SupervisedProc):
             mp_ctx=mp_ctx,
             loop=loop,
             http_proxy=http_proxy,
+            http_proxy_from_env=http_proxy_from_env,
         )
 
         self._user_args: Any | None = None

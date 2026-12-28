@@ -7,9 +7,12 @@ import dataclasses
 import time
 from collections.abc import AsyncIterator
 
+import numpy as np
 import pytest
 
+from livekit import rtc
 from livekit.agents import APIConnectionError, APIStatusError
+from livekit.agents.metrics import ModelUsageCollector, STTMetrics, STTModelUsage
 from livekit.agents.stt import (
     STT,
     RecognitionUsage,
@@ -19,8 +22,14 @@ from livekit.agents.stt import (
     SpeechEventType,
     StreamAdapter,
     STTCapabilities,
+    STTError,
 )
-from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
+from livekit.agents.types import (
+    DEFAULT_API_CONNECT_OPTIONS,
+    NOT_GIVEN,
+    APIConnectOptions,
+    NotGivenOr,
+)
 from livekit.agents.utils.audio import AudioBuffer, silence_frame
 
 from .fake_stt import FakeSTT, FakeUserSpeech
@@ -518,3 +527,177 @@ async def test_local_events_do_not_reset_retry_budget(event_type: SpeechEventTyp
         assert stream._num_retries == 2
     finally:
         await stream.aclose()
+
+
+class _IdleStream(RecognizeStream):
+    """Leaves pushed audio queued in ``_input_ch`` for the test to read."""
+
+    async def _run(self) -> None:
+        await asyncio.Event().wait()
+
+
+def _queued_frames(stream: RecognizeStream) -> list[rtc.AudioFrame]:
+    frames = []
+    while not stream._input_ch.empty():
+        item = stream._input_ch.recv_nowait()
+        if isinstance(item, rtc.AudioFrame):
+            frames.append(item)
+    return frames
+
+
+async def test_resampler_keeps_the_declared_channels() -> None:
+    """A stream that reads two channels gets both, resampled at their real duration."""
+    stream = _IdleStream(
+        stt=_DummySTT(),
+        conn_options=DEFAULT_API_CONNECT_OPTIONS,
+        sample_rate=16000,
+        num_channels=2,
+    )
+    try:
+        stereo = np.tile(np.array([1000, -3000], dtype=np.int16), 2400)
+        stream.push_frame(rtc.AudioFrame(stereo.tobytes(), 48000, 2, 2400))
+        stream.flush()
+
+        frames = _queued_frames(stream)
+        assert {f.num_channels for f in frames} == {2}
+        assert sum(f.samples_per_channel for f in frames) == 800
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.parametrize("input_rate", [16000, 48000])
+async def test_mono_stream_mixes_stereo_input_to_mono(input_rate: int) -> None:
+    """Stereo pushed into a mono stream reaches it as mono, at its real duration."""
+    stream = _IdleStream(
+        stt=_DummySTT(), conn_options=DEFAULT_API_CONNECT_OPTIONS, sample_rate=16000
+    )
+    try:
+        n = input_rate // 20
+        stereo = np.tile(np.array([1000, -3000], dtype=np.int16), n)
+        stream.push_frame(rtc.AudioFrame(stereo.tobytes(), input_rate, 2, n))
+        stream.flush()
+
+        frames = _queued_frames(stream)
+        assert {f.num_channels for f in frames} == {1}
+        assert sum(f.samples_per_channel for f in frames) == 800
+    finally:
+        await stream.aclose()
+
+
+async def test_resampler_follows_a_channel_count_update() -> None:
+    """A stream whose channel count changes mid-stream resamples the new frames intact."""
+    stream = _IdleStream(
+        stt=_DummySTT(), conn_options=DEFAULT_API_CONNECT_OPTIONS, sample_rate=16000
+    )
+    try:
+        stereo = np.tile(np.array([1000, -3000], dtype=np.int16), 2400)
+        stream.push_frame(rtc.AudioFrame(stereo.tobytes(), 48000, 2, 2400))
+        stream.flush()
+        _queued_frames(stream)
+
+        stream._num_channels = 2  # as an options update does, e.g. Gladia's `channels`
+        stream.push_frame(rtc.AudioFrame(stereo.tobytes(), 48000, 2, 2400))
+        stream.flush()
+
+        frames = _queued_frames(stream)
+        assert {f.num_channels for f in frames} == {2}
+        assert sum(f.samples_per_channel for f in frames) == 800
+    finally:
+        await stream.aclose()
+
+
+class _BatchSTT(STT):
+    def __init__(self) -> None:
+        super().__init__(capabilities=STTCapabilities(streaming=False, interim_results=False))
+
+    @property
+    def model(self) -> str:
+        return "whisper-1"
+
+    @property
+    def provider(self) -> str:
+        return "openai"
+
+    async def _recognize_impl(
+        self,
+        buffer: AudioBuffer,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+    ) -> SpeechEvent:
+        return SpeechEvent(
+            type=SpeechEventType.FINAL_TRANSCRIPT,
+            request_id="req-1",
+            alternatives=[SpeechData(language="en", text="hello")],
+        )
+
+
+async def test_stream_adapter_recognize_reports_metrics_once() -> None:
+    batch_stt = _BatchSTT()
+    adapter = StreamAdapter(stt=batch_stt, vad=FakeVAD())
+    received_metrics: list[STTMetrics] = []
+    collector = ModelUsageCollector()
+    adapter.on("metrics_collected", received_metrics.append)
+    adapter.on("metrics_collected", collector.collect)
+    frame = silence_frame(duration=1.0, sample_rate=16_000)
+
+    try:
+        event = await adapter.recognize(frame, conn_options=APIConnectOptions(max_retry=0))
+        assert event.alternatives[0].text == "hello"
+        assert len(received_metrics) == 1
+        assert received_metrics[0].label == batch_stt.label
+
+        usage = collector.flatten()
+        assert len(usage) == 1
+        assert isinstance(usage[0], STTModelUsage)
+        assert usage[0].provider == "openai"
+        assert usage[0].model == "whisper-1"
+        assert usage[0].audio_duration == pytest.approx(frame.duration)
+    finally:
+        await adapter.aclose()
+        await batch_stt.aclose()
+
+
+async def test_stream_adapter_recognize_does_not_multiply_retries() -> None:
+    batch_stt = _AlwaysFailingSTT(APIConnectionError("boom"))
+    adapter = StreamAdapter(stt=batch_stt, vad=FakeVAD())
+    errors: list[STTError] = []
+    adapter.on("error", errors.append)
+    frame = silence_frame(duration=0.1, sample_rate=16_000)
+
+    try:
+        with pytest.raises(APIConnectionError) as exc_info:
+            await adapter.recognize(
+                frame,
+                conn_options=APIConnectOptions(max_retry=2, retry_interval=0.0),
+            )
+        assert "failed to recognize speech after 3 attempts" in str(exc_info.value)
+        # max_retry + 1 attempts, not (max_retry + 1) ** 2
+        assert batch_stt.attempts == 3
+        assert [e.recoverable for e in errors] == [True, True, False]
+        assert all(e.label == adapter.label for e in errors)
+    finally:
+        await adapter.aclose()
+        await batch_stt.aclose()
+
+
+async def test_stream_adapter_recognize_non_retryable_error() -> None:
+    batch_stt = _AlwaysFailingSTT(APIStatusError("Unauthorized", status_code=401))
+    adapter = StreamAdapter(stt=batch_stt, vad=FakeVAD())
+    errors: list[STTError] = []
+    adapter.on("error", errors.append)
+    frame = silence_frame(duration=0.1, sample_rate=16_000)
+
+    try:
+        with pytest.raises(APIStatusError) as exc_info:
+            await adapter.recognize(
+                frame,
+                conn_options=APIConnectOptions(max_retry=2, retry_interval=0.0),
+            )
+        assert exc_info.value.status_code == 401
+        assert batch_stt.attempts == 1
+        assert [e.recoverable for e in errors] == [False]
+        assert errors[0].label == adapter.label
+    finally:
+        await adapter.aclose()
+        await batch_stt.aclose()

@@ -51,7 +51,7 @@ import time
 from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import aiohttp
 from pydantic import BaseModel
@@ -70,6 +70,10 @@ from livekit.agents.types import (
     NotGivenOr,
 )
 from livekit.agents.utils import is_given
+
+if TYPE_CHECKING:
+    # the engine's event types; openai is a dependency of livekit-agents
+    from openai.types.realtime import ResponseDoneEvent
 
 from ..log import logger
 from ..stt import _tracking_id
@@ -299,6 +303,8 @@ class RealtimeSession(_engine.RealtimeSession):
         # function results sent but not yet acknowledged (not in chat_ctx), by call_id
         self._zoom_unacked_outputs: dict[str, llm.FunctionCallOutput] = {}
         self._zoom_warned: set[str] = set()
+        # what the caller heard of each interrupted message, which response.done mustn't overwrite
+        self._zoom_truncated: dict[str, str] = {}
 
         super().__init__(realtime_model)
         self._bstream = utils.audio.AudioByteStream(
@@ -352,8 +358,13 @@ class RealtimeSession(_engine.RealtimeSession):
             self._opts.voice = voice
             changed = True
         if is_given(tool_choice):
-            # the framework sets "auto" for a tool reply and None after it; both are "auto"
-            # for Zoom, so only a change in the effective value is sent
+            if tool_choice is None:
+                # AgentActivity's own tool choice starts as None, so after overriding it for a
+                # tool reply it restores None: that means the model's configured choice, not
+                # Zoom's default
+                tool_choice = self._zoom_model._opts.tool_choice
+            # the framework sets "auto" for a tool reply and restores the previous choice after;
+            # when both are "auto" for Zoom, nothing is sent
             if _effective_tool_choice(tool_choice) != _effective_tool_choice(
                 self._opts.tool_choice
             ):
@@ -444,9 +455,16 @@ class RealtimeSession(_engine.RealtimeSession):
                 }
             )
         if is_given(audio_transcript):
+            # stored now, so a reconnection before response.done carries it over
             remote = self._remote_chat_ctx.get(message_id)
             if remote and isinstance(remote.item, llm.ChatMessage):
                 remote.item.content = [audio_transcript] if audio_transcript else []
+            gen = self._current_generation
+            if isinstance(gen, _engine._ResponseGeneration) and message_id in gen.messages:
+                # The response is still running (Zoom ends a cancelled one with response.done),
+                # and the engine appends the generated transcript then: have it append what was
+                # heard instead.
+                self._zoom_truncated[message_id] = audio_transcript
 
     async def aclose(self) -> None:
         self._closing = True
@@ -798,6 +816,7 @@ class RealtimeSession(_engine.RealtimeSession):
         self._zoom_reply_timers.clear()
         self._zoom_active_response = None
         self._zoom_active_cancelled = False
+        self._zoom_truncated.clear()
         # Events queued for the old connection refer to its responses and items (cancels,
         # truncations, function results, which the instructions now carry) and would be
         # refused by the new session. Keep only the caller's audio.
@@ -841,6 +860,33 @@ class RealtimeSession(_engine.RealtimeSession):
             self._zoom_active_response = None
             self._zoom_active_cancelled = False
             self._zoom_pump_replies()
+
+    def _handle_response_done(self, event: ResponseDoneEvent) -> None:
+        # The engine appends each message's generated transcript here; for a message truncate()
+        # already stored what was heard of, it appends that instead.
+        heard: dict[str, str] = {}
+        gen = self._current_generation
+        response_id = event.response.id if event.response else None
+        # the engine ignores a response.done for a response other than the current one
+        if isinstance(gen, _engine._ResponseGeneration) and (
+            not response_id or response_id == gen.response_id
+        ):
+            for message_id, message in gen.messages.items():
+                if (text := self._zoom_truncated.get(message_id)) is not None:
+                    heard[message_id] = text
+                    message.audio_transcript = text
+                    self._zoom_set_content(message_id, [])
+            self._zoom_truncated.clear()
+        super()._handle_response_done(event)
+        for message_id, text in heard.items():
+            if not text:
+                # nothing was heard: keep the message empty, not [""]
+                self._zoom_set_content(message_id, [])
+
+    def _zoom_set_content(self, message_id: str, content: list[llm.ChatContent]) -> None:
+        remote = self._remote_chat_ctx.get(message_id)
+        if remote and isinstance(remote.item, llm.ChatMessage):
+            remote.item.content = content
 
     def _zoom_fix_item_added(self, event: dict[str, Any]) -> None:
         # The first item of a connection has no previous_item_id, which the engine reads as

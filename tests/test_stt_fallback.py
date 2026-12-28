@@ -8,17 +8,25 @@ import pytest
 
 from livekit import rtc
 from livekit.agents import APIConnectionError, APIError, APIStatusError, utils
+from livekit.agents.metrics import ModelUsageCollector, STTMetrics, STTModelUsage
 from livekit.agents.stt import (
     STT,
     AvailabilityChangedEvent,
     FallbackAdapter,
     RecognizeStream,
+    SpeechData,
     SpeechEvent,
+    SpeechEventType,
     STTCapabilities,
 )
-from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
+from livekit.agents.types import (
+    DEFAULT_API_CONNECT_OPTIONS,
+    NOT_GIVEN,
+    APIConnectOptions,
+    NotGivenOr,
+)
 from livekit.agents.utils.aio.channel import ChanEmpty
-from livekit.agents.utils.audio import AudioBuffer
+from livekit.agents.utils.audio import AudioBuffer, silence_frame
 
 from .fake_stt import FakeRecognizeStream, FakeSTT
 from .fake_vad import FakeVAD
@@ -613,3 +621,119 @@ async def test_prewarm_reaches_only_the_primary(primary_streams: bool) -> None:
         await fallback_adapter.aclose()
 
     assert (primary.prewarm_count, secondary.prewarm_count) == (1, 0)
+
+
+class _StereoStream(RecognizeStream):
+    """Reads two channels and records the frames it receives."""
+
+    def __init__(self, *, stt: STT, conn_options: APIConnectOptions) -> None:
+        super().__init__(stt=stt, conn_options=conn_options, num_channels=2)
+        self.frames: list[rtc.AudioFrame] = []
+
+    async def _run(self) -> None:
+        async for data in self._input_ch:
+            if isinstance(data, rtc.AudioFrame):
+                self.frames.append(data)
+
+
+class _StereoSTT(STT):
+    def __init__(self) -> None:
+        super().__init__(capabilities=STTCapabilities(streaming=True, interim_results=False))
+        self.streams: list[_StereoStream] = []
+
+    async def _recognize_impl(self, buffer: AudioBuffer, *, language, conn_options) -> Any:
+        raise NotImplementedError
+
+    def stream(self, *, language=None, conn_options=DEFAULT_API_CONNECT_OPTIONS) -> _StereoStream:
+        self.streams.append(_StereoStream(stt=self, conn_options=conn_options))
+        return self.streams[-1]
+
+
+async def test_fallback_forwards_stereo_to_a_stereo_stream() -> None:
+    """The fallback stream passes stereo through, so a 2-channel child receives stereo."""
+    child = _StereoSTT()
+    stream = FallbackAdapter([child]).stream()
+    try:
+        stream.push_frame(rtc.AudioFrame(b"\x00\x00" * 1600, 16000, 2, 800))
+        await asyncio.sleep(0.1)
+
+        assert [f.num_channels for f in child.streams[0].frames] == [2]
+    finally:
+        await stream.aclose()
+
+
+async def test_fallback_recognize_with_non_streaming_stt_reports_metrics_once_and_honors_retry_budget() -> (
+    None
+):
+    class _CountingBatchSTT(STT):
+        def __init__(self, *, error: Exception | None = None) -> None:
+            super().__init__(capabilities=STTCapabilities(streaming=False, interim_results=False))
+            self._error = error
+            self.attempts = 0
+
+        @property
+        def model(self) -> str:
+            return "whisper-1"
+
+        @property
+        def provider(self) -> str:
+            return "openai"
+
+        async def _recognize_impl(
+            self,
+            buffer: AudioBuffer,
+            *,
+            language: NotGivenOr[str] = NOT_GIVEN,
+            conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        ) -> SpeechEvent:
+            self.attempts += 1
+            if self._error is not None:
+                raise self._error
+            return SpeechEvent(
+                type=SpeechEventType.FINAL_TRANSCRIPT,
+                request_id="req-1",
+                alternatives=[SpeechData(language="en", text="hello")],
+            )
+
+    frame = silence_frame(duration=1.0, sample_rate=16_000)
+
+    non_streaming_stt = _CountingBatchSTT()
+    fallback = FallbackAdapter(
+        [non_streaming_stt],
+        vad=FakeVAD(),
+        max_retry_per_stt=1,
+        retry_interval=0.0,
+    )
+    received_metrics: list[STTMetrics] = []
+    collector = ModelUsageCollector()
+    fallback.on("metrics_collected", received_metrics.append)
+    fallback.on("metrics_collected", collector.collect)
+    try:
+        event = await fallback.recognize(frame)
+        assert event.alternatives[0].text == "hello"
+        assert non_streaming_stt.attempts == 1
+        assert len(received_metrics) == 1
+        assert received_metrics[0].label == non_streaming_stt.label
+
+        usage = collector.flatten()
+        assert len(usage) == 1
+        assert isinstance(usage[0], STTModelUsage)
+        assert usage[0].audio_duration == pytest.approx(frame.duration)
+    finally:
+        await fallback.aclose()
+        await non_streaming_stt.aclose()
+
+    failing_batch_stt = _CountingBatchSTT(error=APIConnectionError("boom"))
+    failing_fallback = FallbackAdapter(
+        [failing_batch_stt],
+        vad=FakeVAD(),
+        max_retry_per_stt=1,
+        retry_interval=0.0,
+    )
+    try:
+        with pytest.raises(APIConnectionError):
+            await failing_fallback.recognize(frame)
+        assert failing_batch_stt.attempts == 2
+    finally:
+        await failing_fallback.aclose()
+        await failing_batch_stt.aclose()

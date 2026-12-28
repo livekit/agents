@@ -357,7 +357,9 @@ class FallbackRecognizeStream(RecognizeStream):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions,
     ):
-        super().__init__(stt=stt, conn_options=conn_options, sample_rate=NOT_GIVEN)
+        super().__init__(
+            stt=stt, conn_options=conn_options, sample_rate=NOT_GIVEN, num_channels=None
+        )
         self._language = language
         self._fallback_adapter = stt
         self._recovering_streams: list[RecognizeStream] = []
