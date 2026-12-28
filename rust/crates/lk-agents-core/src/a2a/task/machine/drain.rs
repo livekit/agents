@@ -11,9 +11,9 @@ use crate::a2a::Message;
 
 impl TaskMachine {
     /// The rows of the next turn, from the head of the inbox, in arrival order: the drain cursor
-    /// only moves forward. One endpoint's rows share a turn. A live owner serves a live-channel
-    /// row alone, its own task and result source, and a burst of other channels' rows as one
-    /// merged turn, as `batch` would; any other run merges every row.
+    /// only moves forward. One endpoint's rows share a turn while they name the same task, or none:
+    /// a turn answers one task. A live owner serves a live-channel row alone, its own task and
+    /// result source, and a burst of other channels' rows as one merged turn, as `batch` would.
     pub(super) fn next_drain(
         &mut self,
         routed: Vec<lk_agents_abi::storage::thread::RoutedInbox>,
@@ -24,9 +24,11 @@ impl TaskMachine {
                 == Policy::Live
         };
         let head_live = self.policy == Policy::Live && routed.first().is_some_and(|e| live(&e.row));
+        let named = routed.first().and_then(|entry| entry.row.message.task_id.clone());
         let mut rows = Vec::new();
         for entry in routed {
             if entry.endpoint != self.drain_endpoint
+                || entry.row.message.task_id != named
                 || (head_live && !rows.is_empty())
                 || (self.policy == Policy::Live && !head_live && live(&entry.row))
             {

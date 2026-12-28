@@ -524,6 +524,40 @@ async def test_a_correction_waits_for_a_turn_longer_than_the_wait_timeout(
         assert calls == [task, task]
 
 
+async def test_a_batched_correction_keeps_its_task_when_another_message_follows(
+    a2a_door: Door,
+) -> None:
+    """A `batch` turn answers one task: a later message without a task is the next turn's."""
+    release = asyncio.Event()
+    turns: list[tuple[str, str]] = []
+
+    async def desk(ctx: A2ASessionContext) -> str:
+        turns.append((ctx.task_id, ctx.message.text_content or ""))
+        if len(turns) == 1:
+            await release.wait()
+        return f"Done: {turns[-1][1]}"
+
+    async with (
+        a2a_door(desk, inbox="batch") as door,
+        streaming(door, send("Book Friday", "start")) as first,
+    ):
+        await until(lambda: turns and first.events, "the booking did not start")
+        task, thread = first.task["id"], first.task["contextId"]
+        change = send("Actually Saturday", "change", context_id=thread, task_id=task)
+        async with streaming(door, change) as second:
+            await until(lambda: second.events, "the correction was not admitted")
+            async with streaming(door, send("Any parking?", "side", context_id=thread)) as side:
+                await until(lambda: side.events, "the question was not admitted")
+                release.set()
+                await asyncio.wait_for(asyncio.gather(first.reader, side.reader), timeout=5)
+                assert first.answer() == ["Done: Actually Saturday"]
+                assert side.answer() == ["Done: Any parking?"]
+                assert turns[1:] == [
+                    (task, "Actually Saturday"),
+                    (side.task["id"], "Any parking?"),
+                ]
+
+
 async def test_a_follow_up_reaches_a_managed_agent_whose_tool_asked_as_a_new_message(
     a2a_door: Door,
 ) -> None:

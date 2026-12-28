@@ -1,3 +1,4 @@
+use lk_agents_abi::a2a::metadata::VERBATIM_KEY;
 use lk_agents_abi::storage::context::{AppStatement, ContextScope, ContextScopeWrite};
 use lk_agents_abi::storage::journal::JournalEvent;
 pub use lk_agents_abi::storage::thread::TaskOrder;
@@ -550,6 +551,7 @@ fn add_fenced_rows(
             payload: SqlValue::json(&e.payload),
         });
     }
+    let verbatim_path = format!("$.metadata.\"{VERBATIM_KEY}\"");
     for t in &c.tasks {
         b.add(UpsertTask {
             partition_key,
@@ -561,6 +563,7 @@ fn add_fenced_rows(
             status: t.status.as_str(),
             data: SqlValue::json(&t.data),
             internal: SqlValue::opt_json(t.internal.as_ref()),
+            verbatim_path: &verbatim_path,
         });
     }
     if terminal {

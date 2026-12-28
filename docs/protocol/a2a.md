@@ -182,9 +182,9 @@ with the next turn's outcome on the one task. Under `live`, a turn that ends whi
 the task runs is not the outcome: its reply is a `working` status message, and the reply to a
 follow-up names that message in `livekit/replyTo`. Under `live`, a follow-up whose handler has
 not yet called `agent.run` when the running turn ends is too late: that turn's answer
-completes the task. A message with `taskId` on a terminal task is
-rejected; create new work in the same context, optionally using `referenceTaskIds`, rather
-than reopening it.
+completes the task. A new message with `taskId` on a terminal task is rejected, while a
+resend gets the saved result; create new work in the same context, optionally using
+`referenceTaskIds`, rather than reopening it.
 
 ## Metadata keys
 

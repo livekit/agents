@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use lk_agents_abi::a2a::metadata::VERBATIM_KEY;
+
 use crate::testing::{Faulty, TempDatabase, WriteFault, background};
 use crate::thread::db::ReceiveInput;
 use crate::thread::run::TaskPatch;
@@ -292,6 +294,52 @@ async fn a_question_or_failure_written_while_a_follow_up_waits_stays_working() {
         assert!(row.data.status_message.is_none(), "{status:?}");
         assert!(row.internal.and_then(|internal| internal.ask).is_none(), "{status:?}");
     }
+}
+
+/// The exact wording of a question or a held-back answer never describes the outcome after it.
+#[tokio::test(start_paused = true)]
+async fn exact_wording_goes_with_the_outcome_it_belongs_to() {
+    let db = database();
+    let thread = handle(&db).await;
+    let partition = thread.partition(PARTITION_KEY);
+    let owner = Holder::new("request");
+    let outcome = |text: &str, exact: bool| TaskPatch {
+        status_message: Some(
+            serde_json::from_value(serde_json::json!({
+                "messageId": "m", "role": "ROLE_AGENT", "parts": [{"text": text}]
+            }))
+            .unwrap(),
+        ),
+        metadata: exact.then(|| [(VERBATIM_KEY.to_owned(), text.into())].into_iter().collect()),
+        artifacts: Some(Vec::new()),
+        ..Default::default()
+    };
+
+    let mut run = partition.open(RunOptions::new("ask", "book"), &owner).await.unwrap();
+    let question = outcome("Which day?", true);
+    run.tasks().write("book", TaskState::InputRequired, question).await.unwrap();
+    run.commit(CommitOptions::default()).await.unwrap();
+    let mut run = partition.open(RunOptions::new("answer", "book"), &owner).await.unwrap();
+    run.tasks().write("book", TaskState::Completed, outcome("Booked.", false)).await.unwrap();
+    run.commit(CommitOptions::default()).await.unwrap();
+    assert!(partition.task("book").await.unwrap().unwrap().data.metadata.is_empty());
+
+    let mut run = partition.open(RunOptions::new("first", "trip"), &owner).await.unwrap();
+    let mut receipt = crate::thread::tests::submitted("change");
+    receipt.data.history.push(
+        serde_json::from_value(serde_json::json!({
+            "messageId": "m_change", "role": "ROLE_USER", "taskId": "trip",
+            "parts": [{"text": "Actually Saturday"}]
+        }))
+        .unwrap(),
+    );
+    assert!(partition.submit(&receipt).await.unwrap());
+    let overtaken = outcome("Booked for Friday.", true);
+    run.tasks().write("trip", TaskState::Completed, overtaken).await.unwrap();
+    run.commit(CommitOptions::default()).await.unwrap();
+    let held = partition.task("trip").await.unwrap().unwrap();
+    assert_eq!(held.status, TaskState::Working);
+    assert!(held.data.metadata.is_empty());
 }
 
 /// Catches: an inbox receive whose acknowledgment was lost sent again. Applied or not, it is
