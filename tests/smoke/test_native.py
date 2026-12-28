@@ -215,9 +215,13 @@ async def test_only_a_model_whose_sessions_run_in_python_opens_one() -> None:
 
 
 async def test_a_duplex_model_receives_its_configuration_as_one_unit() -> None:
-    """A duplex model is configured once with the agent's instructions, then replies."""
+    """A duplex model passed directly to VoiceSession is adapted, skips the pipeline turn
+    detector, is configured once with the agent's instructions, and replies."""
     model = FakeDuplex()
-    async with VoiceSession(llm=llm.DuplexRealtimeAdapter(model), vad=None) as session:
+    async with VoiceSession(llm=model, vad=None) as session:
+        assert isinstance(session.llm, llm.DuplexRealtimeAdapter)
+        assert session.llm.duplex_model is model
+        assert session._turn_detector is None
         await session.start(Agent(instructions="You are duplex."))
 
         await session.generate_reply()

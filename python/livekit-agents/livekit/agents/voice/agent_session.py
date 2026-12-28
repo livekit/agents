@@ -139,7 +139,7 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
         *,
         stt: NotGivenOr[stt.STT | str] = NOT_GIVEN,
         vad: NotGivenOr[VAD | None] = NOT_GIVEN,
-        llm: NotGivenOr[llm.LLM | llm.RealtimeModel | str] = NOT_GIVEN,
+        llm: NotGivenOr[llm.LLM | llm.RealtimeModel | llm.DuplexModel | str] = NOT_GIVEN,
         tts: NotGivenOr[tts.TTS | str] = NOT_GIVEN,
         tools: NotGivenOr[list[Tool | Toolset]] = NOT_GIVEN,
         context: Context_T | BoundContext[Context_T] | None = None,

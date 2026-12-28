@@ -37,6 +37,8 @@ from ..job import get_job_context
 from ..llm import (
     LLM,
     ChatContext,
+    DuplexModel,
+    DuplexRealtimeAdapter,
     RealtimeModel,
     function_tool,
 )
@@ -100,7 +102,7 @@ def initialize(
     *,
     stt: NotGivenOr[stt.STT | str] = NOT_GIVEN,
     vad: NotGivenOr[VAD | None] = NOT_GIVEN,
-    llm: NotGivenOr[llm.LLM | llm.RealtimeModel | str] = NOT_GIVEN,
+    llm: NotGivenOr[llm.LLM | llm.RealtimeModel | llm.DuplexModel | str] = NOT_GIVEN,
     tts: NotGivenOr[tts.TTS | str] = NOT_GIVEN,
     tools: NotGivenOr[list[llm.Tool | llm.Toolset]] = NOT_GIVEN,
     context: Context_T | BoundContext[Context_T] | None = None,
@@ -115,7 +117,10 @@ def initialize(
     session._stt_context = stt_context_options if is_given(stt_context_options) else None
 
     stt_model = inference.STT.from_model_string(stt) if isinstance(stt, str) else stt or None
-    session._llm = llm_from_model_string(llm) if isinstance(llm, str) else llm or None
+    llm_model = llm_from_model_string(llm) if isinstance(llm, str) else llm or None
+    session._llm = (
+        DuplexRealtimeAdapter(llm_model) if isinstance(llm_model, DuplexModel) else llm_model
+    )
     tts_model = inference.TTS.from_model_string(tts) if isinstance(tts, str) else tts or None
     session._tools = tools if is_given(tools) else []
     turn_handling = options.get("turn_handling") or {}
