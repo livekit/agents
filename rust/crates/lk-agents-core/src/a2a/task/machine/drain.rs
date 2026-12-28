@@ -11,9 +11,10 @@ use crate::a2a::Message;
 
 impl TaskMachine {
     /// The rows of the next turn, from the head of the inbox, in arrival order: the drain cursor
-    /// only moves forward. One endpoint's rows share a turn while they name the same task, or none:
-    /// a turn answers one task. A live owner serves a live-channel row alone, its own task and
-    /// result source, and a burst of other channels' rows as one merged turn, as `batch` would.
+    /// only moves forward. One endpoint's rows share a turn when they all name the same task, or
+    /// when none names a task: a turn answers one task. A live owner serves a live-channel row
+    /// alone, its own task and result source, and a burst of other channels' rows as one merged
+    /// turn, as `batch` would.
     pub(super) fn next_drain(
         &mut self,
         routed: Vec<lk_agents_abi::storage::thread::RoutedInbox>,

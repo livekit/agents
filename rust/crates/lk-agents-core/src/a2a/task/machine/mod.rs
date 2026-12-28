@@ -621,7 +621,7 @@ impl TaskMachine {
                     channel: Some(self.message.channel.clone()),
                     access,
                     pickup,
-                    // two confirmations may fail before the row counts as a dead waiter's
+                    // one confirmation may fail before the row counts as a dead waiter's
                     confirm_every: (access == Access::Exclusive(WhenHeld::Wait))
                         .then_some(LEASE_WAIT_TIMEOUT / 3),
                 }
