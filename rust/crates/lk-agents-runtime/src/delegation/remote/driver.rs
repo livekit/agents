@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 pub(super) struct Driver {
     sender: mpsc::Sender<Command>,
     call_id: String,
-    configuration: super::configuration::Configuration,
+    pub configuration: super::configuration::Configuration,
     enqueues: Background,
     cancellations: Mutex<
         BTreeMap<lk_agents_abi::delegation::remote::RemoteTaskRef, Weak<dyn RemoteCancellation>>,

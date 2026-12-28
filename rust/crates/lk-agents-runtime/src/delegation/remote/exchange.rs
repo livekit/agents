@@ -295,6 +295,39 @@ impl Delegation {
         self.interaction.reconciled_lost(a2a::StreamResponse::Task(task))?.ok_or(error).map(Some)
     }
 
+    /// The outcome of a saved task that ended unseen, when that is why the peer refused a message
+    /// to it. The read is saved, and each message that waits for the task returns to its own call.
+    pub(super) async fn refused_as_ended(&mut self, error: &ClientError) -> Option<RemoteEvent> {
+        let state = self.interaction.0.lock().policy.snapshot();
+        let (task_id, context_id) = (state.pending_task_id?, state.context_id?);
+        let owner = self.request.owner.clone()?;
+        let refused = matches!(error, ClientError::Rpc { code, .. }
+            if lk_agents_core::delegation::remote::definitely_refused(*code));
+        if !refused {
+            return None;
+        }
+        let event = self.reconcile_task().await.ok()?;
+        let task = lk_agents_abi::delegation::remote::RemoteTaskRef { task_id, context_id };
+        let observed = lk_agents_abi::session::SessionRecovery::Observation(task);
+        let saved = owner.recover(&state.id.remote_id, &state.id.endpoint, &observed).await;
+        if !matches!(saved, Ok(Some(RemoteRecovery::Observed(_)))) {
+            return None;
+        }
+        self.end_commands().await;
+        Some(event)
+    }
+
+    /// Ends this driver: no message that waits for it, or comes later, was taken.
+    pub(super) async fn end_commands(&mut self) {
+        self.commands.close();
+        while let Some(command) = self.commands.recv().await {
+            command.done.not_taken(AgentClientError::InvalidInput(
+                "the remote task observer ended before this command ran".into(),
+            ));
+        }
+        self.driver.close().await;
+    }
+
     async fn reconcile_task(&mut self) -> Result<RemoteEvent, AgentClientError> {
         let state = self.interaction.0.lock().policy.snapshot();
         let task = lk_agents_core::a2a::rpc::TaskRef {

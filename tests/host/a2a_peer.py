@@ -28,6 +28,8 @@ class Peer:
         self.question: str | None = None
         self.direct_reply: Json | None = None
         self.task_snapshot: Json | None = None
+        self.snapshot_gate: asyncio.Event | None = None
+        """An optional boundary holding each answer with the ``task_snapshot``."""
         self.new_task_id = "remote-task"
         """Task returned for unaddressed work; a continuation keeps its addressed ID."""
         self.events: Callable[[Json], Sequence[Json | asyncio.Event]] | None = None
@@ -119,6 +121,8 @@ class Peer:
             await self._respond(writer, "application/json", _envelope(rpc, result))
             return
         if rpc["method"] == "GetTask" and self.task_snapshot is not None:
+            if self.snapshot_gate is not None:
+                await self.snapshot_gate.wait()
             await self._respond(writer, "application/json", _envelope(rpc, self.task_snapshot))
             return
         if rpc["method"] not in ("SendStreamingMessage", "SendMessage"):

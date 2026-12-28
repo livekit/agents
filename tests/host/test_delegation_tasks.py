@@ -984,9 +984,15 @@ async def test_a_working_task_corrections_call_is_the_only_result_owner(
 
 
 @contextlib.asynccontextmanager
-async def travel_desk(peer: Peer, action: str, task_id: str) -> AsyncIterator[VoiceSession]:
+async def travel_desk(
+    peer: Peer,
+    action: str,
+    task_id: str,
+    judging: Hang | None = None,
+    store: ContextStore | None = None,
+) -> AsyncIterator[VoiceSession]:
     """A desk that hands each of the person's messages to the travel agent once. The routing
-    model answers `action` for the ones after the first."""
+    model answers `action` for the ones after the first, once `judging` is released."""
 
     def frontend(history: ChatContext) -> str | FunctionToolCall:
         latest = latest_human(history)
@@ -995,9 +1001,14 @@ async def travel_desk(peer: Peer, action: str, task_id: str) -> AsyncIterator[Vo
             return "I'm on it."
         return tool_call("travel", request=latest)
 
-    routing = FakeLLM(lambda history: call_route(routing_input(history), action, task_id))
+    def route(history: ChatContext) -> Any:
+        verdict = call_route(routing_input(history), action, task_id)
+        return [judging, verdict] if judging else verdict
+
     async with VoiceSession(
-        vad=None, delegation=DelegationOptions(routing_model=routing)
+        context=(store or ContextStore()).bind(),
+        vad=None,
+        delegation=DelegationOptions(routing_model=FakeLLM(route)),
     ) as session:
         await session.start(
             Agent(
@@ -1188,6 +1199,32 @@ async def test_a_result_held_by_the_changes_step_is_recorded_when_the_session_cl
         assert call_outputs(held.session)[0].output == "Booked for Saturday"
 
 
+async def test_a_repeat_whose_work_ended_while_the_model_judged_sends_nothing(peer: Peer) -> None:
+    """The result is on the call that did the work; sending the repeat could book twice."""
+    release, judging = asyncio.Event(), Hang()
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        [ended] = travel_task(message, "friday", "Booked for Friday", completed=True)
+        working = {"task": {**ended["task"], "status": {"state": "TASK_STATE_WORKING"}}}
+        return [working, release, ended]
+
+    peer.events = events
+    async with travel_desk(peer, "skip", "friday", judging) as session:
+        repeat = asyncio.ensure_future(session.generate_reply(user_input="Is it booked?"))
+        await judging.started.wait()
+        release.set()
+        await until(
+            lambda: "Booked for Friday" in call_outputs(session)[0].output,
+            "the result never arrived",
+        )
+        judging.release()
+        await repeat
+        await until(lambda: len(call_outputs(session)) == 2, "the repeat never ended")
+        covered = call_outputs(session)[1]
+        assert not covered.is_error and "already tracked" in covered.output
+        assert peer.methods == ["SendStreamingMessage"]
+
+
 async def test_a_follow_up_refused_because_its_task_just_ended_is_new_work(peer: Peer) -> None:
     """The refused words go out once more, as new work, and both calls read their own result."""
     peer.hold = True
@@ -1208,9 +1245,68 @@ async def test_a_follow_up_refused_because_its_task_just_ended_is_new_work(peer:
         assert sent["contextId"] == "remote-context"
 
 
-async def test_two_follow_ups_queued_as_their_task_ends_are_both_new_work(peer: Peer) -> None:
+async def test_a_repeat_of_the_answer_that_ended_its_task_sends_nothing(peer: Peer) -> None:
+    """The same turn calls again with the answer's words; sending them could pay twice."""
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any]]:
+        if "taskId" in message:
+            return travel_task(message, "payment", "Paid", completed=True)
+        return travel_task(message, "payment", "Which card?")
+
+    def route(history: ChatContext) -> FunctionToolCall:
+        proposal = routing_input(history)
+        if "proposed_call" not in proposal:
+            return tool_call("route_input_response", candidates=[0], unclear=False)
+        repeated = len(peer.messages) == 2
+        return call_route(proposal, "skip" if repeated else "respond", "payment")
+
+    peer.events = events
+    model = FakeLLM(
+        [
+            tool_call("travel", request="Pay the hotel"),
+            "Which card?",
+            tool_call("travel", request="The Visa"),
+            tool_call("travel", request="The Visa", call_id="repeat"),
+            "Done.",
+        ]
+    )
+    remote = RemoteAgent(peer.url, name="travel")
+    agent = Agent(name="desk", instructions="Help.", tools=[remote.as_tool()], llm=model)
+    store = ContextStore()
+    session = TextSession(agent=agent, delegation=DelegationOptions(routing_model=FakeLLM(route)))
+    await session.run("Pay the hotel", context=store.bind())
+    result = await session.run("The Visa", context=store.bind())
+    outputs = [i for i in result.new_messages() if i.type == "function_call_output"]
+    assert outputs[-1].call_id == "repeat" and "already tracked" in outputs[-1].output
+    assert len(peer.messages) == 2, "the answer was sent twice"
+
+
+async def test_a_repeat_after_a_call_back_reads_how_its_unseen_work_ended(peer: Peer) -> None:
     peer.hold = True
+    store = ContextStore()
+    async with travel_desk(peer, "skip", "remote-task", store=store):
+        pass
     peer.refuses = lambda message: "taskId" in message
+    first = {"contextId": "remote-context"}
+    [ended] = travel_task(first, "remote-task", "Booked for Friday", completed=True)
+    peer.task_snapshot = ended["task"]
+    async with travel_desk(peer, "skip", "remote-task", store=store) as session:
+        await session.generate_reply(user_input="Is it booked?")
+        await until(
+            lambda: call_outputs(session)[-1].output == "Booked for Friday",
+            "the repeat never read the outcome",
+        )
+        assert len(peer.messages) == 2, "a repeat must not become new work"
+
+
+@contextlib.asynccontextmanager
+async def two_follow_ups_desk(
+    peer: Peer, *, called_back: bool, routing_model: FakeLLM | None = None
+) -> AsyncIterator[VoiceSession]:
+    """A desk whose "Two more" sends two messages to one task, which has ended by then: after a
+    call back nobody watches it. The backend refuses them and books new work under its words."""
+    peer.hold = True
+    peer.refuses = lambda message: message.get("taskId") == "remote-task"
 
     def frontend(history: ChatContext) -> Any:
         calls = [item for item in history.items if item.type == "function_call"]
@@ -1223,35 +1319,93 @@ async def test_two_follow_ups_queued_as_their_task_ends_are_both_new_work(peer: 
             ]
         return "Okay."
 
-    async with VoiceSession(vad=None, delegation=DelegationOptions(routing_model=None)) as session:
-        remote = RemoteAgent(peer.url, name="travel")
-        await session.start(
-            Agent(
-                name="desk",
-                instructions="Help.",
-                tools=[remote.as_tool()],
-                llm=FakeLLM(frontend),
+    @contextlib.asynccontextmanager
+    async def call() -> AsyncIterator[VoiceSession]:
+        async with VoiceSession(
+            context=store.bind(),
+            vad=None,
+            delegation=DelegationOptions(routing_model=routing_model),
+        ) as session:
+            remote = RemoteAgent(peer.url, name="travel")
+            await session.start(
+                Agent(
+                    name="desk",
+                    instructions="Help.",
+                    tools=[remote.as_tool()],
+                    llm=FakeLLM(frontend),
+                )
             )
+            yield session
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any]]:
+        words = message["parts"][0]["text"]
+        return travel_task(message, words, f"{words} is booked", completed=True)
+
+    store = ContextStore()
+    async with contextlib.AsyncExitStack() as calls:
+        first = await calls.enter_async_context(call())
+        await first.generate_reply(user_input="Book Friday")
+        await until(lambda: len(call_outputs(first)) == 1, "the task never started")
+        if called_back:
+            await calls.aclose()
+        [ended] = travel_task(
+            {"contextId": "remote-context"}, "remote-task", "Booked for Friday", completed=True
         )
-        await session.generate_reply(user_input="Book Friday")
-        await until(lambda: len(call_outputs(session)) == 1, "the task never started")
-        first = {"contextId": "remote-context"}
-        [ended] = travel_task(first, "remote-task", "Booked for Friday", completed=True)
         peer.task_snapshot = ended["task"]
-
-        def events(message: dict[str, Any]) -> list[dict[str, Any]]:
-            words = message["parts"][0]["text"]
-            return travel_task(message, words, f"{words} is booked", completed=True)
-
         peer.events = events
+        yield await calls.enter_async_context(call()) if called_back else first
+
+
+async def both_are_new_work(session: VoiceSession) -> None:
+    def booked() -> bool:
+        outputs = {output.call_id: output.output for output in call_outputs(session)}
+        return all(outputs.get(w) == f"{w} is booked" for w in ("A hotel", "A taxi"))
+
+    await until(booked, "a follow-up was lost")
+
+
+@pytest.mark.parametrize("called_back", [False, True], ids=["watched", "called-back"])
+async def test_two_follow_ups_queued_as_their_task_ends_are_both_new_work(
+    peer: Peer, called_back: bool
+) -> None:
+    async with two_follow_ups_desk(peer, called_back=called_back) as session:
         await session.generate_reply(user_input="Two more")
-        await until(
-            lambda: (
-                {"A hotel is booked", "A taxi is booked"}
-                <= {output.output for output in call_outputs(session)}
-            ),
-            "a queued follow-up was lost",
-        )
+        await both_are_new_work(session)
+
+
+async def test_a_follow_up_that_arrives_while_another_reads_the_end_is_its_own_work(
+    peer: Peer,
+) -> None:
+    """It was admitted for the ended task, so it must not reach the other one's new task."""
+    judging = Hang()
+
+    def route(history: ChatContext) -> Any:
+        proposal = routing_input(history)
+        verdict = call_route(proposal, "continue", "remote-task")
+        return [judging, verdict] if "A taxi" in str(proposal["proposed_call"]) else verdict
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        words = message["parts"][0]["text"]
+        [done] = travel_task(message, words, f"{words} is booked", completed=True)
+        working = {"task": {**done["task"], "status": {"state": "TASK_STATE_WORKING"}}}
+        return [working, both_sent, done]
+
+    both_sent = asyncio.Event()
+    peer.snapshot_gate = asyncio.Event()
+    async with two_follow_ups_desk(peer, called_back=True, routing_model=FakeLLM(route)) as session:
+        peer.events = events
+        turn = asyncio.ensure_future(session.generate_reply(user_input="Two more"))
+        await judging.started.wait()
+        await until(lambda: "GetTask" in peer.methods, "the end was never read")
+        judging.release()
+        # nothing outside shows that the second message is queued
+        await asyncio.sleep(0.2)
+        peer.snapshot_gate.set()
+        await turn
+        await until(lambda: len(peer.messages) == 4, "a follow-up was never sent")
+        assert not any("taskId" in message for message in peer.messages[2:])
+        both_sent.set()
+        await both_are_new_work(session)
 
 
 async def test_a_follow_up_that_hit_an_internal_error_is_not_sent_again(peer: Peer) -> None:
@@ -1349,6 +1503,64 @@ async def test_a_call_that_names_no_open_task_is_new_work_in_its_conversation(
         if routed:
             assert proposals[-1]["selected_task"] is None
             assert [c["task_id"] for c in proposals[-1]["candidates"]] == [received[1][1]]
+
+
+@pytest.mark.parametrize("action", ["continue", "respond"], ids=["new-words", "an-answer"])
+async def test_a_saved_task_that_ended_at_the_desk_unseen_is_learned_from_its_refusal(
+    a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]], action: str
+) -> None:
+    """New words become new work; an answer to the ended task's question reads that it ended."""
+    received: list[tuple[str, str]] = []
+
+    async def payments(ctx: agents_a2a.A2ASessionContext) -> str | InputRequired:
+        received.append((ctx.message.text_content or "", ctx.task_id))
+        return InputRequired("Which card?") if len(received) == 1 else "Charged."
+
+    def route(history: ChatContext) -> FunctionToolCall:
+        proposal = routing_input(history)
+        if "proposed_call" not in proposal:
+            candidates = [0] if action == "respond" else []
+            return tool_call("route_input_response", candidates=candidates, unclear=False)
+        return call_route(proposal, action, received[0][1])
+
+    model = FakeLLM(
+        [
+            tool_call("payments", request="Charge $200"),
+            "Which card?",
+            tool_call("payments", request="The Visa"),
+            "Done.",
+        ]
+    )
+    async with a2a_door(payments) as door:
+        url = str(door.base_url).rstrip("/")
+        remote = RemoteAgent(url, name="payments", token="t")
+        agent = Agent(name="desk", instructions="Help.", tools=[remote.as_tool()], llm=model)
+        store = ContextStore()
+        session = TextSession(
+            agent=agent, delegation=DelegationOptions(routing_model=FakeLLM(route))
+        )
+        await session.run("Charge $200", context=store.bind())
+        [first] = [
+            task
+            for r in (await store.load_session()).remote_agents.values()
+            for task in r.tasks.values()
+        ]
+        cancel = {"id": first.task.id, "contextId": first.task.context_id}
+        cancelled = await door.post(
+            "/v1", json={"jsonrpc": "2.0", "id": 1, "method": "tasks/cancel", "params": cancel}
+        )
+        assert "result" in cancelled.json(), cancelled.text
+
+        result = await session.run("The Visa", context=store.bind())
+        [output] = [i for i in result.new_messages() if i.type == "function_call_output"]
+        if action == "respond":
+            assert output.is_error and "the task has ended" in output.output
+            assert len(received) == 1
+        else:
+            assert output.output == "Charged." and received[1][0] == "The Visa"
+            assert received[1][1] != first.task.id
+        [saved] = (await store.load_session()).remote_agents.values()
+        assert saved.tasks[first.task.id].task.status.state == pb.TASK_STATE_CANCELED
 
 
 async def test_a_forwarded_voice_answer_is_not_reasked_when_the_agent_returns(peer: Peer) -> None:

@@ -10,6 +10,7 @@ use lk_agents_abi::a2a::remote::{
     RemoteTaskDriver,
 };
 use lk_agents_abi::delegation::remote::{A2ARequest, RemoteRecovery};
+use lk_agents_abi::delegation::routing::{CallAdmission, CallRoute, CallRoutingRequest};
 use lk_agents_abi::errors::{HostError, ProviderError};
 use lk_agents_abi::invoke::{CallContext, Cancellation as _};
 use lk_agents_abi::llm::tool_executor::ToolOutcome;
@@ -339,6 +340,8 @@ impl RemoteInteraction {
             commands,
             response_claim: None,
             not_open: None,
+            repeats: false,
+            routed: None,
         };
         // The process's task: a dropped `run` leaves it to the host, which stops it in the same
         // turn (`cancelled()`), and `settled()` waits for its cleanup.
@@ -366,7 +369,13 @@ struct Delegation {
     response_claim: Option<Arc<RemoteResponseClaim>>,
     /// The ID this call named, when it names no open task and the call became new work.
     not_open: Option<String>,
+    /// The routing model found that existing work covers this call: it never starts new work.
+    repeats: bool,
+    /// What admitted this call to an existing task, to admit it again when that task has ended.
+    routed: Option<Routed>,
 }
+
+type Routed = (CallRoutingRequest, Option<Result<CallRoute, ProviderError>>);
 
 enum Prepared {
     /// Nothing is left to run; the call reads this fact.
@@ -446,7 +455,7 @@ impl Delegation {
                 Default::default(),
             ),
         };
-        use lk_agents_abi::delegation::routing::CallAdmission;
+        self.repeats = matches!(verdict, Some(Ok(CallRoute::Skip(_))));
         let candidate: Arc<dyn RemoteTaskDriver> = self.driver.clone();
         let mut admitted = owner
             .admit_call(&routing, verdict.clone(), usage, Arc::downgrade(&candidate))
@@ -488,7 +497,8 @@ impl Delegation {
             }
             // admitted again, a message that its ended task never took is new work; an answer is not
             let candidate = Arc::downgrade(&candidate);
-            let again = owner.admit_call(&routing, verdict, Default::default(), candidate).await;
+            let again =
+                owner.admit_call(&routing, verdict.clone(), Default::default(), candidate).await;
             if again.map_err(input_error)?.admission != CallAdmission::New {
                 return Err(failure.error);
             }
@@ -496,6 +506,8 @@ impl Delegation {
         }
         if task.is_none() {
             self.not_open = task_id;
+        } else {
+            self.routed = Some((routing, verdict));
         }
         self.response_claim = admitted.response_claim;
         let mut state = self.interaction.0.lock();
@@ -525,13 +537,7 @@ impl Delegation {
                 }
             }
         };
-        self.commands.close();
-        while let Some(command) = self.commands.recv().await {
-            command.done.not_taken(AgentClientError::InvalidInput(
-                "the remote task observer ended before this command ran".into(),
-            ));
-        }
-        self.driver.close().await;
+        self.end_commands().await;
         if let Some(reply) = reply
             && close_observation(reply).await.is_err()
         {
@@ -667,19 +673,60 @@ impl Delegation {
                     }
                     None => None,
                 };
-                let message = self.interaction.message(
-                    arguments,
-                    structured,
-                    self.client.offers_extension(),
-                    &self.request.history,
-                    self.request.shared.clone(),
-                    default_context,
-                )?;
-                let input = self.interaction.0.lock().policy.snapshot().input_request;
                 let driver = self.driver.clone();
-                let sent = match self.send(message, None, input).await {
-                    Ok(reply) => self.claim_reply(reply, Some(driver.call_id())).await,
-                    Err(error) => Err(error.into()),
+                let sent = loop {
+                    let message = self.interaction.message(
+                        arguments.clone(),
+                        structured,
+                        self.client.offers_extension(),
+                        &self.request.history,
+                        self.request.shared.clone(),
+                        default_context.clone(),
+                    )?;
+                    let input = self.interaction.0.lock().policy.snapshot().input_request;
+                    let answers = input.is_some();
+                    match self.send(message, None, input).await {
+                        Ok(reply) => break self.claim_reply(reply, Some(driver.call_id())).await,
+                        Err(error) => {
+                            let Some(mut ended) = self.refused_as_ended(&error).await else {
+                                break Err(error.into());
+                            };
+                            if answers {
+                                break Err(AgentClientError::InvalidInput(
+                                    lk_agents_core::session::remote::TASK_ENDED.into(),
+                                ));
+                            }
+                            if self.repeats {
+                                if !matches!(ended, RemoteEvent::Outcome { .. }) {
+                                    return Ok(settled(facts::TRACKED));
+                                }
+                                self.progress(&mut ended).await?;
+                                return Ok(ended);
+                            }
+                            // the saved task had ended unseen: the same words are new work, on a
+                            // driver of their own that no message to the ended task can reach
+                            (self.driver, self.commands) = driver::Driver::channel(
+                                &self.background,
+                                self.driver.call_id().into(),
+                                self.driver.configuration.clone(),
+                            );
+                            if let (Some(owner), Some((routing, verdict))) =
+                                (&self.request.owner, self.routed.take())
+                            {
+                                let candidate: Arc<dyn RemoteTaskDriver> = self.driver.clone();
+                                let candidate = Arc::downgrade(&candidate);
+                                owner
+                                    .admit_call(&routing, verdict, Default::default(), candidate)
+                                    .await
+                                    .map_err(input_error)?;
+                            }
+                            let mut state = self.interaction.0.lock();
+                            state.policy =
+                                Policy::new(state.policy.snapshot().id).map_err(protocol)?;
+                            let named = self.request.arguments.get("task_id");
+                            self.not_open = named.and_then(Value::as_str).map(str::to_owned);
+                        }
+                    }
                 };
                 drop(self.response_claim.take());
                 match sent {

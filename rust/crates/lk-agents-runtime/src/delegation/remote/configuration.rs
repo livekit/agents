@@ -4,13 +4,13 @@ use lk_agents_abi::a2a::client::AgentClientError;
 
 // Intentionally neither Debug nor serializable: a custom bearer or worker secret never
 // reaches a snapshot, generated host record, diagnostic or endpoint-only credential registry.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Configuration {
     endpoint: String,
     credential: Credential,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Credential {
     Anonymous,
     Custom(String),
