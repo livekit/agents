@@ -199,8 +199,22 @@ class MCPServer(ABC):
         if not self._cache_dirty and self._raw_tools is not None:
             return self._raw_tools
 
-        result = await self._client.list_tools()
-        self._raw_tools = result.tools
+        tools: list[mcp.types.Tool] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        while True:
+            params = mcp.types.PaginatedRequestParams(cursor=cursor) if cursor else None
+            result = await self._client.list_tools(params=params)
+            tools.extend(result.tools)
+            cursor = result.next_cursor
+            if not cursor:
+                break
+            if cursor in seen_cursors:
+                logger.warning("MCP server repeated tool list cursor %r, stopping", cursor)
+                break
+            seen_cursors.add(cursor)
+
+        self._raw_tools = tools
         self._cache_dirty = False
         return self._raw_tools
 
