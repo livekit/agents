@@ -133,17 +133,23 @@ class AdaptiveNoiseGate:
         self._stretch_sum = 0.0
         self._stretch_duration = 0.0
         self._open = False
+        self._open_floor = 0.0
         self._quiet = 0.0
 
     def deactivate(self) -> None:
         self._open = False
+        self._open_floor = 0.0
         self._quiet = 0.0
 
     def update(self, frame: rtc.AudioFrame) -> bool:
         samples = np.frombuffer(frame.data, dtype=np.int16).astype(np.float32)
         rms = float(np.sqrt(np.mean(np.square(samples)))) / 32768.0 if samples.size else 0.0
 
-        if self._history:
+        if self._open:
+            # an open burst keeps the floor it opened on: the silence stretch it opened from was
+            # cleared, and a speech frame's own level would otherwise read as silence and close it
+            floor = self._open_floor
+        elif self._history:
             floor = min(level for level, _ in self._history)
         elif self._stretch_duration:
             floor = self._stretch_sum / self._stretch_duration
@@ -154,6 +160,7 @@ class AdaptiveNoiseGate:
         if not self._open:
             if rms > floor * self._activation_ratio:
                 self._open = True
+                self._open_floor = floor
                 self._quiet = 0.0
                 self._stretch_sum = self._stretch_duration = 0.0
             else:
