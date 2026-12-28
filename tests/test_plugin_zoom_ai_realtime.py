@@ -1341,6 +1341,19 @@ async def test_reconnect_carries_over_an_unacknowledged_function_result(
     await session.update_chat_ctx(chat_ctx)
     await asyncio.sleep(0.05)
     assert not conn2.of_type("conversation.item.create")
+
+    # on a later reconnection it still follows its call
+    await user_turn(conn2, item_id="user_2", transcript="When will it arrive?")
+    await wait_for(lambda: len(session.chat_ctx.items) == 3)
+    await conn2.ws.close()
+    conn3 = await fake.conn(2)
+    await wait_for(lambda: conn3.of_type("session.update"))
+    instructions = conn3.of_type("session.update")[0]["session"]["think"]["instructions"]
+    assert instructions.rstrip().endswith(
+        'assistant called get_order_status({"order_id":"123"})\n'
+        "get_order_status returned: shipped\n"
+        "user: When will it arrive?"
+    )
     await session.aclose()
 
 

@@ -552,10 +552,11 @@ class RealtimeSession(_engine.RealtimeSession):
         # and sent first on a reconnection.
         if self._zoom_conversation_started:
             # The new server session knows nothing: carry the conversation over, with the
-            # function results the old one never acknowledged, which chat_ctx lacks.
-            self._zoom_history = _render_history(
-                [*self.chat_ctx.items, *self._zoom_unacked_outputs.values()]
-            )
+            # function results the old one never acknowledged, which chat_ctx lacks, in the
+            # order they were created.
+            chat_ctx = self.chat_ctx
+            chat_ctx.insert(list(self._zoom_unacked_outputs.values()))
+            self._zoom_history = _render_history(chat_ctx.items)
         return self._zoom_session_update(first=True)
 
     def _create_tools_update_event(self, tools: list[llm.Tool]) -> dict[str, Any]:
