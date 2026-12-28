@@ -36,7 +36,7 @@ pub(super) enum Step {
 pub(super) struct Turning {
     batch: Vec<Message>,
     /// One received task per message, in order.
-    task_ids: Vec<String>,
+    pub(super) task_ids: Vec<String>,
     /// A batch inbox's drain, under the runner's kept lease.
     pub(super) drain: bool,
     /// Unix seconds: after everything the run loaded.
@@ -192,6 +192,14 @@ impl TaskMachine {
                 return self.settle_turn(canceled, now);
             }
             (Step::Settle, Completion::Done) => {
+                let turn = self.turning();
+                let (answer_task, message) =
+                    (turn.answer_task.clone(), turn.task_ids.last().cloned());
+                if answer_task == self.accepted_task() {
+                    // a managed turn that reports twice is still one turn
+                    self.overtaken |= self.last_turn.is_some() && self.last_turn != message;
+                    self.last_turn = message;
+                }
                 if self.policy == Policy::Live {
                     return Ok(Some(self.commit_live_turn()));
                 }

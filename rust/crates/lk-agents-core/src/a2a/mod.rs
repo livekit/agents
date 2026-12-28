@@ -296,6 +296,8 @@ pub struct TurnResult {
     /// The task that carries the reply: this one, or the later one it was merged into.
     pub answered_by: String,
     pub run_id: Option<String>,
+    /// More than one turn worked on the task: text an earlier one streamed is not its outcome.
+    pub overtaken: bool,
 }
 
 #[cfg(test)]

@@ -307,3 +307,18 @@ fn a_drain_with_nothing_to_run_keeps_the_open_live_turn() {
         Some(Operation::LiveWait { .. })
     ));
 }
+
+/// Two reports of one turn are one turn; a later message's turn on the task overtakes it.
+#[test]
+fn only_another_messages_turn_overtakes_a_tasks_turn() {
+    let mut machine = machine();
+    let source = admit(&mut machine, "task_A");
+    let turn = machine.live.turns[&source].clone();
+    let mut later = turn.clone();
+    later.task_ids = vec!["task_C".into()];
+    for (turn, overtaken) in [(turn.clone(), false), (turn, false), (later, true)] {
+        machine.turn = Some(turn);
+        machine.turn_step(Step::Settle, Completion::Done, Duration::ZERO).unwrap();
+        assert_eq!(machine.overtaken, overtaken);
+    }
+}

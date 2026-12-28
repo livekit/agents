@@ -211,7 +211,7 @@ pub fn deliver(request_id: JsonRpcId, event: DoorFrame, room: usize) -> Delivery
 /// What one request's response stream says, decided from the turn: the task announced once, its
 /// progress and answer tokens while they belong to that task, then the answer artifact (closing
 /// the streamed one when the tokens already were the answer, else replacing it) and the final
-/// status.
+/// status. An outcome with no answer clears the text of an overtaken turn.
 #[derive(Debug)]
 pub struct Publication {
     /// The announced task; `None` until announced.
@@ -315,6 +315,9 @@ impl Publication {
                     metadata: None,
                 })
             });
+        } else if result.overtaken && !self.text.is_empty() {
+            let cleared = Some(String::new());
+            events.push(artifact(&row.task_id, context, &self.artifact_id, cleared, false, true));
         }
         events.push(final_status(row, context));
         events
