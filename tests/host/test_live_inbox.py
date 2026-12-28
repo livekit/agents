@@ -10,6 +10,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 
 import httpx
+import pytest
 
 from livekit.agents import Agent, APIStatusError, InputRequired, RunContext
 from livekit.agents._generated.a2a_metadata import KIND, MERGED_INTO
@@ -246,6 +247,63 @@ async def test_only_an_explicit_task_id_continues_a_task_on_a_live_endpoint(
     assert answered["artifacts"][0]["parts"][0]["text"] == "The double it is."
     for task in (asked, unaddressed, answered):
         assert MERGED_INTO not in json.dumps(task)
+
+
+@pytest.mark.parametrize("inbox", ["queue", "batch"])
+async def test_a_delegating_callers_request_leaves_another_callers_task_waiting(
+    a2a_door: Door, inbox: str
+) -> None:
+    """Two desks ask for a card in one conversation, and each task ends with its own answer."""
+    requests: dict[str, str] = {}
+
+    async def payments(ctx: A2ASessionContext) -> str | InputRequired:
+        text = ctx.message.text_content or ""
+        if ctx.task_id not in requests:
+            requests[ctx.task_id] = text
+            return InputRequired("Which card?")
+        return f"{requests[ctx.task_id]}: paid with {text}"
+
+    async with a2a_door(payments, inbox=inbox) as door:
+        body = send("Flight", "m-flight", kind="delegation")
+        flight = (await door.post("/v1", json=body)).json()["result"]["task"]
+        thread = flight["contextId"]
+        body = send("Hotel", "m-hotel", context_id=thread, kind="delegation")
+        hotel = (await door.post("/v1", json=body)).json()["result"]["task"]
+        assert hotel["id"] != flight["id"]
+        for task in (flight, hotel):
+            saved = await get_task(door, task["id"], thread)
+            assert saved["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"  # type: ignore[index]
+
+        for task, card in ((flight, "Visa"), (hotel, "Amex")):
+            answer = send(
+                card, f"m-{card}", context_id=thread, task_id=task["id"], kind="delegation"
+            )
+            assert "result" in (await door.post("/v1", json=answer)).json()
+            # a batch request returns its own receipt, so the result is read from the task
+            saved = await get_task(door, task["id"], thread)
+            text = saved["artifacts"][0]["parts"][0]["text"]  # type: ignore[index]
+            assert text == f"{requests[task['id']]}: paid with {card}"
+
+
+@pytest.mark.parametrize("inbox", ["queue", "batch"])
+async def test_a_direct_message_without_a_task_id_answers_the_waiting_question(
+    a2a_door: Door, inbox: str
+) -> None:
+    """The waiting task ends pointing at the direct message's own task."""
+
+    async def payments(ctx: A2ASessionContext) -> str | InputRequired:
+        text = ctx.message.text_content
+        return InputRequired("Which card?") if text == "Flight" else f"Paid with {text}"
+
+    async with a2a_door(payments, inbox=inbox) as door:
+        asked = (await door.post("/v1", json=send("Flight", "m-ask"))).json()["result"]["task"]
+        thread = asked["contextId"]
+        reply = send("Visa", "m-reply", context_id=thread)
+        paid = (await door.post("/v1", json=reply)).json()["result"]["task"]
+        assert paid["artifacts"][0]["parts"][0]["text"] == "Paid with Visa"
+        saved = await get_task(door, asked["id"], thread)
+        assert saved["status"]["state"] == "TASK_STATE_COMPLETED"  # type: ignore[index]
+        assert saved["metadata"][MERGED_INTO] == paid["id"]  # type: ignore[index]
 
 
 async def test_a_per_channel_map_runs_delegation_live_and_batches_direct_messages(

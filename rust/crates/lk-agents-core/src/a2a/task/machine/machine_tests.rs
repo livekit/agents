@@ -600,6 +600,35 @@ fn a_reply_to_a_merged_question_answers_the_one_waiting_now() {
     };
 }
 
+/// A delegating caller routes its own messages: one without a task id is new work, and the
+/// waiting question is not read.
+#[test]
+fn a_delegating_callers_unaddressed_message_leaves_the_waiting_task_waiting() {
+    let mut m = machine(Policy::Queue);
+    m.message.channel = crate::a2a::DELEGATION_CHANNEL.into();
+    m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
+    m.pending = Some(1);
+    let Operation::Handle(handle) = step(&mut m, Completion::Done) else {
+        panic!("the message opens its own handler")
+    };
+    assert_eq!(handle.task_id, "receipt");
+}
+
+/// A delegating caller's message naming a task that stopped waiting runs under its own task and
+/// answers no other question.
+#[test]
+fn a_delegating_callers_message_naming_an_ended_task_answers_no_other_question() {
+    let mut m = continuing(Policy::Queue, Some("ended"));
+    m.message.channel = crate::a2a::DELEGATION_CHANNEL.into();
+    m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
+    m.pending = Some(1);
+    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(Some("ended".into())));
+    let Operation::Handle(handle) = step(&mut m, Completion::Task(None)) else {
+        panic!("the message opens its own handler")
+    };
+    assert_eq!(handle.task_id, "receipt");
+}
+
 /// A2A_SEED=181 350 616 (commit_is_what_the_run_staged, Concurrent): overlapping concurrent turns
 /// both claimed one pending question with no lease to make the claim exclusive; the second's
 /// terminal write was dropped and its client answered the first's outcome. A concurrent turn
@@ -678,6 +707,43 @@ fn a_receipt_answered_working_is_answered() {
     let effects = at(&mut m, Duration::ZERO, Ok(Completion::Task(Some(row))));
     let [A2aTaskEffect::Finished(Ok(answer))] = effects.as_slice() else { panic!("{effects:?}") };
     assert_eq!(answer.task.as_ref().map(|t| t.status), Some(TaskState::Working));
+}
+
+/// A delegating caller's answer naming a task and its next request without one drain as two
+/// turns: the first continues the named task.
+#[test]
+fn a_delegating_callers_answer_drains_apart_from_its_next_request() {
+    use lk_agents_abi::storage::thread::RoutedInbox;
+    let mut m = machine(Policy::Batch);
+    m.phase = Phase::Inbox;
+    m.pending = Some(1);
+    let row = |id: i64, target: Option<&str>| {
+        let mut message = m.message.to_a2a();
+        message.task_id = target.map(str::to_owned);
+        message.metadata = Some(
+            [(
+                lk_agents_abi::a2a::metadata::KIND_KEY.to_owned(),
+                crate::a2a::DELEGATION_CHANNEL.into(),
+            )]
+            .into(),
+        );
+        let row = InboxRow {
+            id,
+            partition_key: "partition_key".into(),
+            task_id: format!("task-{id}"),
+            message_id: format!("message-{id}"),
+            message,
+            received_at_ms: 0,
+        };
+        RoutedInbox { row, endpoint: None }
+    };
+    let rows = vec![row(1, Some("asked")), row(2, None)];
+    assert!(matches!(step(&mut m, Completion::Inbox(rows)), Operation::Open { .. }));
+    let mut op = step(&mut m, opened(false, false));
+    while let Operation::Pickup(_) = op {
+        op = step(&mut m, Completion::Picked(Some(TaskState::Submitted)));
+    }
+    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(Some("asked".into())));
 }
 
 #[test]
