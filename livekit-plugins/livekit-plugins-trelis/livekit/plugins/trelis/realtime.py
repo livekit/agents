@@ -44,6 +44,7 @@ OPEN_TIMEOUT_S = 120.0  # Some languages start their speech server on demand.
 START_TIMEOUT_S = 30.0
 RETRY_DELAYS_S = (0.5, 1.0)
 PING_AFTER_S = 60.0  # The server hangs up after 180 s without a message.
+LIVENESS_TIMEOUT_S = 90.0  # Idle probe fires at 1/3; any inbound message or pong resets it.
 REPLY_TIMEOUT_S = 10.0
 END_TIMEOUT_S = 3.0
 TOOL_GAP_S = 0.6
@@ -434,6 +435,8 @@ class RealtimeSession(llm.RealtimeSession[Any]):
             self._model.build_ws_url(),
             additional_headers={"Authorization": f"Bearer {self._model._api_key}"},
             open_timeout=OPEN_TIMEOUT_S,
+            ping_interval=None,
+            ping_timeout=None,
             max_size=None,
         )
         try:
@@ -463,15 +466,73 @@ class RealtimeSession(llm.RealtimeSession[Any]):
                 await websocket.send(message if isinstance(message, bytes) else json.dumps(message))
 
     async def _receive_loop(self, websocket: ClientConnection) -> None:
-        async for message in websocket:
-            event = json.loads(message)
-            if event["type"] == "done":
-                logger.debug(
-                    "call ended",
-                    extra={"connected_seconds": event.get("connected_seconds")},
+        loop = asyncio.get_running_loop()
+        liveness_timeout = LIVENESS_TIMEOUT_S
+        ping_interval = liveness_timeout / 3
+        last_received = loop.time()
+        ping_sent = False
+        recv_task: asyncio.Task[str | bytes] = asyncio.create_task(websocket.recv())
+        pong_waiter: asyncio.Future[Any] | None = None
+        try:
+            while True:
+                deadline = last_received + (liveness_timeout if ping_sent else ping_interval)
+                tasks: list[asyncio.Future[Any]] = [recv_task]
+                if pong_waiter is not None:
+                    tasks.append(pong_waiter)
+                done, _ = await asyncio.wait(
+                    tasks,
+                    timeout=max(0.0, deadline - loop.time()),
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
-                break
-            self._handle_event(event)
+                if recv_task in done:
+                    try:
+                        message = recv_task.result()
+                    except ConnectionClosed:
+                        break
+                    last_received = loop.time()
+                    ping_sent = False
+                    if pong_waiter is not None:
+                        pong_waiter.cancel()
+                        await asyncio.gather(pong_waiter, return_exceptions=True)
+                        pong_waiter = None
+                    event = json.loads(message)
+                    if event["type"] == "done":
+                        logger.debug(
+                            "call ended",
+                            extra={"connected_seconds": event.get("connected_seconds")},
+                        )
+                        break
+                    self._handle_event(event)
+                    recv_task = asyncio.create_task(websocket.recv())
+                    continue
+
+                if pong_waiter is not None and pong_waiter in done:
+                    try:
+                        pong_waiter.result()
+                    except ConnectionClosed:
+                        break
+                    last_received = loop.time()
+                    ping_sent = False
+                    pong_waiter = None
+                    continue
+
+                if loop.time() - last_received >= liveness_timeout:
+                    raise TrelisVoiceAgentError(
+                        f"No messages received from the voice agent for {liveness_timeout:g} seconds."
+                    )
+                ping_sent = True
+                try:
+                    pong_waiter = asyncio.ensure_future(await websocket.ping())
+                except ConnectionClosed:
+                    break
+        finally:
+            pending: list[asyncio.Future[Any]] = [
+                task for task in (recv_task, pong_waiter) if task is not None and not task.done()
+            ]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
         if not self._closing:
             raise TrelisVoiceAgentError("The server ended the call.")
 

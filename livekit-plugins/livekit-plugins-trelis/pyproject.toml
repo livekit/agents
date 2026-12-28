@@ -35,7 +35,7 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
 ]
 dependencies = [
-    "livekit-agents>=1.9.6",
+    "livekit-agents>=1.9.7",
     "httpx>=0.27.0",
     "websockets>=13.0",
 ]

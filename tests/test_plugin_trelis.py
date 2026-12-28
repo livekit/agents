@@ -981,3 +981,69 @@ def test_realtime_long_history_keeps_its_latest_part() -> None:
     assert len(prompt) == realtime.MAX_PROMPT_CHARS
     assert prompt.startswith("Be brief.")
     assert prompt.endswith("the latest words")
+
+
+async def test_realtime_messages_keep_connection_alive_without_pongs(
+    server: _FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(realtime, "LIVENESS_TIMEOUT_S", 0.18)
+    connect_kwargs: list[dict[str, Any]] = []
+    real_connect = realtime.connect
+    ping_calls = 0
+
+    async def patched_connect(*args: Any, **kwargs: Any) -> Any:
+        connect_kwargs.append(dict(kwargs))
+        ws = await real_connect(*args, **kwargs)
+
+        async def ignored_ping(*_pargs: Any, **_pkwargs: Any) -> asyncio.Future[float]:
+            nonlocal ping_calls
+            ping_calls += 1
+            return asyncio.get_running_loop().create_future()
+
+        monkeypatch.setattr(ws, "ping", ignored_ping)
+        return ws
+
+    monkeypatch.setattr(realtime, "connect", patched_connect)
+
+    async with _running(server) as call:
+        await _until(lambda: server.socket)
+        # No pong ever resolves. Each server message arrives after the idle probe (0.06 s)
+        # but before LIVENESS_TIMEOUT_S (0.18 s), keeping the call alive past the original deadline.
+        for word in ("one", "two", "three"):
+            await asyncio.sleep(0.09)
+            await server.send("user.text.delta", delta=word)
+        assert call.errors == []
+
+    assert connect_kwargs
+    assert connect_kwargs[0].get("ping_interval") is None
+    assert connect_kwargs[0].get("ping_timeout") is None
+    assert ping_calls >= 2
+
+
+async def test_realtime_silent_dead_connection_times_out(
+    server: _FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(realtime, "LIVENESS_TIMEOUT_S", 0.12)
+    real_connect = realtime.connect
+    ping_calls = 0
+
+    async def patched_connect(*args: Any, **kwargs: Any) -> Any:
+        ws = await real_connect(*args, **kwargs)
+
+        async def ignored_ping(*_pargs: Any, **_pkwargs: Any) -> asyncio.Future[float]:
+            nonlocal ping_calls
+            ping_calls += 1
+            return asyncio.get_running_loop().create_future()
+
+        monkeypatch.setattr(ws, "ping", ignored_ping)
+        return ws
+
+    monkeypatch.setattr(realtime, "connect", patched_connect)
+
+    async with _running(server) as call:
+        await _until(lambda: server.socket)
+        await _until(lambda: call.errors)
+
+    assert ping_calls >= 1
+    assert [error.recoverable for error in call.errors] == [False]
+    assert "No messages received" in str(call.errors[0].error)
