@@ -325,6 +325,35 @@ async def test_a_follow_up_gets_its_reply_when_the_task_ends_right_after(
             assert stream.answer() == ["Booked reservation R1."]
 
 
+@pytest.mark.parametrize(
+    ("change", "state", "end"),
+    [
+        ("Which room?", "TASK_STATE_INPUT_REQUIRED", "TASK_STATE_COMPLETED"),
+        ("Cancel it.\nCancel all.", "TASK_STATE_FAILED", "TASK_STATE_FAILED"),
+    ],
+)
+async def test_a_follow_ups_question_or_failure_beside_a_held_tool_is_sent_once(
+    a2a_door: Door, change: str, state: str, end: str
+) -> None:
+    """It is the state the follow-up and its resend end with, and never progress too."""
+    service = BookingService()
+    async with (
+        a2a_door(handler_for(front_desk(service)), inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(service.acknowledged.is_set, "the booking's first turn did not reply")
+        task, thread = booking.task["id"], booking.task["contextId"]
+        follow_up = send(change, "m-change", context_id=thread, task_id=task)
+        for _ in range(2):
+            async with streaming(door, follow_up) as stream:
+                await asyncio.wait_for(stream.reader, timeout=5)
+            assert (stream.progress(), stream.final()["status"]["state"]) == ([], state)  # type: ignore[index]
+        service.gate.set()
+        await asyncio.wait_for(booking.reader, timeout=5)
+    assert booking.progress() == ["Checking the booking service."]
+    assert booking.final()["status"]["state"] == end  # type: ignore[index]
+
+
 async def test_an_answer_that_starts_a_held_tool_streams_its_reply_once(a2a_door: Door) -> None:
     """A follow-up whose own request runs the turn already streamed the reply as answer text."""
     service = BookingService()

@@ -332,7 +332,9 @@ impl TaskMachine {
             // the live owner still holds the task, so its requests keep waiting
             for transition in &mut settled.transitions {
                 transition.patch.answered = false;
-                if let Some(reply) = &transition.patch.status_message
+                // a question or a failure is the task's state, which its requests read by itself
+                if transition.status == TaskState::Working
+                    && let Some(reply) = &transition.patch.status_message
                     && turn.task_ids != [turn.answer_task.clone()]
                 {
                     // the status message is the task's; each follow-up's request reads its own
