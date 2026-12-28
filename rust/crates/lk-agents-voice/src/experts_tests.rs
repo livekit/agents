@@ -300,6 +300,32 @@ fn duplicate_events_are_never_presented_twice_nor_resolve_the_call_twice() {
 }
 
 #[test]
+fn an_ended_task_is_shown_once_its_result_is_on_the_record_and_said_if_exact() {
+    for verbatim in [false, true] {
+        let tools = [refunds()];
+        let mut experts = opened();
+        experts.recorded("call_1");
+        assert_eq!(experts.ended_task("call_1", floor(&tools)), None, "it still runs");
+        let text = "Refunded".into();
+        experts.outcome(
+            "call_1",
+            ToolOutcome::Value { text, reply_required: true, verbatim, more: None },
+        );
+        assert_eq!(experts.ended_task("call_1", floor(&tools)), None, "its output is not written");
+        experts.pending_output("call_1", "working");
+        if verbatim {
+            assert_eq!(experts.ended_task("call_1", floor(&tools)), None, "it is not said yet");
+            assert_eq!(
+                experts.next(floor(&tools)),
+                Some(Presentation::Verbatim("Refunded".into()))
+            );
+        }
+        assert_eq!(experts.ended_task("call_1", floor(&tools)), Some((1, &tools[0])));
+        assert_eq!(experts.ended_task("call_1", floor(&[])), None, "this agent has no such tool");
+    }
+}
+
+#[test]
 fn a_settled_or_superseded_question_cannot_receive_a_late_answer() {
     let tools = [refunds()];
     let mut experts = opened();

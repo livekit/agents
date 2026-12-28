@@ -401,6 +401,7 @@ request) so "the export" maps to an ID:
 | A text run's question output | `waiting for the person's answer to: <question>`, then `Asked by remote task <id>: ... pass task_id "<id>"` |
 | Questions asked in a call | Each question's JSON carries its `task_id`; the prompt says IDs are never spoken |
 | The end of each pipeline voice request while a task is open | The task's request and status, its open question, and its `task_id` once it has asked one; see below |
+| The end of a pipeline voice request after the last task ended | That task's request, status (`ended` or `failed`) and result; see below |
 | The remote tool's `task_id` and `cancel_<tool name>`'s `task_id` | Described as the ID exactly as the remote tool's results gave it |
 
 IDs are for tool calls only. Presentation prompts that carry them tell the model never to say
@@ -420,6 +421,11 @@ The status shows only what the reply's context shows, so text that an applicatio
 reply stays hidden. It asks the model to send the person's message on only while that can still
 be needed: a remote task is open, the reply can call its tool, routing has not decided where the
 message goes, and no call in the reply has sent it.
+
+After the last task ends, a reply to the person that can call its tool gets the task that ended
+last, with its result. That result replaced an output that can be far back in the history, and a
+model that does not see it here tells the person that the work still runs. The status also says
+that nobody has what the person said since then. A verbatim result is shown only once it was said.
 
 Beside the remote tool, `.as_tool()` offers a sibling `cancel_<tool name>` tool for the person's
 "stop that" requests:

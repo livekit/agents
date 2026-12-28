@@ -140,6 +140,9 @@ struct Delegation {
     #[serde(default)]
     running: Option<String>,
     settled: bool,
+    /// Its place among the delegations that ended with an outcome, from 1.
+    #[serde(default)]
+    ended: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,6 +265,7 @@ impl Experts {
             recorded: false,
             running: None,
             settled: false,
+            ended: None,
         };
         self.delegations.insert(output_id.to_owned(), delegation);
         true
@@ -339,6 +343,18 @@ impl Experts {
             task_id: task_id.map(|(_, task, _)| task.task_id.as_str()),
             question: asked.or_else(queued),
         })
+    }
+
+    /// The active agent's tool for the work behind this output, and when it ended among the
+    /// others. `None` until its result is on the record, and said if it is verbatim.
+    pub(crate) fn ended_task<'a>(
+        &self,
+        output_id: &str,
+        floor: Floor<'a>,
+    ) -> Option<(u64, &'a ExpertTool)> {
+        let d = self.delegations.get(output_id)?;
+        let waits = self.queue.iter().any(|q| q.output_id == output_id);
+        d.ended.filter(|_| !waits).zip(floor.installed(&d.tool))
     }
 
     /// The remote task that asked this question, as its native occurrence names it.
@@ -434,10 +450,12 @@ impl Experts {
 
     /// The delegation ended with `outcome`, which resolves its originating call once recorded.
     pub fn outcome(&mut self, output_id: &str, outcome: ToolOutcome) -> bool {
+        let ended = self.delegations.values().filter_map(|d| d.ended).max().unwrap_or_default() + 1;
         let Some(d) = self.delegations.get_mut(output_id).filter(|d| !d.settled) else {
             return false;
         };
         d.settled = true;
+        d.ended = Some(ended);
         d.running = None;
         d.waiting = None;
         self.answered.remove(output_id);

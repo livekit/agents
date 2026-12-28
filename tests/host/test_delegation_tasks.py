@@ -1217,6 +1217,107 @@ async def test_a_request_names_no_tool_to_call_when_none_can_take_the_message(pe
     assert asked["Is it done?"] == (2, False)
 
 
+# Catches: a request that says nothing of ended work. Its result replaced an output far back in
+# the history, so the model tells the person that the work still runs and sends nothing.
+async def test_with_no_task_open_a_request_shows_the_one_that_ended_last(peer: Peer) -> None:
+    peer.question = "Which date?"
+    release = asyncio.Event()
+    hotel = Agent(
+        name="hotel",
+        instructions="Book.",
+        output_type=str,
+        llm=FakeLLM([tool_call("book"), "Room 4 is booked."]),
+    )
+
+    @hotel.tool
+    async def book(ctx: RunContext) -> str:
+        """Book the room."""
+        await release.wait()
+        return "Booked."
+
+    status: dict[str, list[dict[str, Any]]] = {}
+
+    def desk(history: ChatContext) -> str | FunctionToolCall | list[Any]:
+        if question := asked_question(history):
+            return question
+        calls = [item for item in history.items if item.type == "function_call"]
+        if not calls:
+            return [
+                tool_call("hotel", request="Find a room"),
+                tool_call("travel", request="Book a flight"),
+            ]
+        human = latest_human(history) or ""
+        if human == "Friday" and len(calls) == 2:
+            return tool_call("travel", request="Friday", task_id="remote-task")
+        last = history.items[-1]
+        if "New results arrived" in (last.text_content or "" if last.type == "message" else ""):
+            assert "No work is running now" not in str(last), "this reply already has the result"
+            return "Here is the result."
+        status[human] = task_status(history)
+        return "Okay."
+
+    tools = [hotel.as_tool(parameters=_Trip), RemoteAgent(peer.url, name="travel").as_tool()]
+    async with VoiceSession(
+        context=ContextStore().bind(), vad=None, delegation=DelegationOptions(routing_model=None)
+    ) as session:
+        await session.start(Agent(name="desk", instructions="", tools=tools, llm=FakeLLM(desk)))
+        await session.generate_reply(user_input="Book both")
+        await until(lambda: said(session, "Which date?"), "the question was not asked")
+        await session.wait_for_idle()
+        peer.fail = "No seats on Friday"
+        await session.generate_reply(user_input="Friday")
+        await until(lambda: said(session, "Here is the result."), "the failure was not told")
+        await session.wait_for_idle()
+        await session.generate_reply(user_input="And the hotel?")
+        await session.wait_for_idle()
+        release.set()
+        results = "Here is the result."
+        await until(lambda: assistant_replies(session).count(results) == 2, "the room was not told")
+        await session.wait_for_idle()
+        await session.generate_reply(user_input="Is it done?")
+        assert "Status of the work you delegated" not in str(session.history.items)
+
+    room = {"tool": "hotel", "request": "Find a room"}
+    assert status["And the hotel?"] == [{**room, "status": "running"}]
+    # The hotel's call came first, but its work ended last.
+    assert status["Is it done?"] == [{**room, "status": "ended", "result": "Room 4 is booked."}]
+
+
+async def test_a_failed_task_is_shown_as_failed(peer: Peer) -> None:
+    peer.question = "Which date?"
+    status: dict[str, list[dict[str, Any]]] = {}
+
+    def desk(history: ChatContext) -> str | FunctionToolCall:
+        if question := asked_question(history):
+            return question
+        calls = [item for item in history.items if item.type == "function_call"]
+        human = latest_human(history) or ""
+        if not calls:
+            return tool_call("travel", request="Book a flight")
+        if human == "Friday" and len(calls) == 1:
+            return tool_call("travel", request="Friday", task_id="remote-task")
+        status[human] = task_status(history)
+        return "Okay."
+
+    async with VoiceSession(
+        context=ContextStore().bind(), vad=None, delegation=DelegationOptions(routing_model=None)
+    ) as session:
+        travel = RemoteAgent(peer.url, name="travel").as_tool()
+        await session.start(Agent(name="desk", instructions="", tools=[travel], llm=FakeLLM(desk)))
+        await session.generate_reply(user_input="Book a flight")
+        await until(lambda: said(session, "Which date?"), "the question was not asked")
+        await session.wait_for_idle()
+        peer.fail = "No seats on Friday"
+        await session.generate_reply(user_input="Friday")
+        await until(lambda: "No seats" in str(session.history.items), "the task did not fail")
+        await session.wait_for_idle()
+        await session.generate_reply(user_input="Any news?")
+
+    [shown] = status["Any news?"]
+    assert (shown["tool"], shown["status"]) == ("travel", "failed")
+    assert "No seats on Friday" in shown["result"]
+
+
 async def test_the_task_status_shows_only_what_the_edited_context_shows(peer: Peer) -> None:
     """An application that hides a name from this reply's context hides it from its status."""
     peer.question = "Shall I book it for Ada?"
@@ -1970,11 +2071,10 @@ async def test_a_question_stays_on_its_call_until_the_task_says_something_newer(
             return "A room is 90 dollars"
         said = latest_human(history) or ""
         calls = [item for item in history.items if item.type == "function_call"]
-        outputs = [item.output for item in history.items if item.type == "function_call_output"]
         if not calls:
             return tool_call("travel", request=said)
         if said.startswith("Go on"):
-            read[said] = task_status(history) or outputs[0]
+            read[said] = task_status(history)
             return "Okay."
         if len(calls) == ["Book a room", "With breakfast", "Two nights"].index(said):
             return tool_call("travel", request=said, task_id="hotel")
@@ -2004,7 +2104,7 @@ async def test_a_question_stays_on_its_call_until_the_task_says_something_newer(
     first, second, last = read["Go on 1"], read["Go on 2"], read["Go on 3"]
     assert [(task["task_id"], task["question"]) for task in first] == [("hotel", questions[0])]
     assert [(task["task_id"], task["question"]) for task in second] == [("hotel", questions[1])]
-    assert last == "Booked"
+    assert [(task["status"], task["result"]) for task in last] == [("ended", "Booked")]
 
 
 def unrouted_questions(history: ChatContext) -> list[dict[str, str]]:
