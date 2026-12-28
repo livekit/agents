@@ -303,7 +303,7 @@ impl Inner {
         let _ = self.entry.set(span.cx().clone());
         // The call's entry: every task of the job logs its thread and job.
         let job_id = span.cx().job().map(|job| job.0.as_str());
-        let scope = lk_agents_net::task::LogScope::new(span.cx().thread(), job_id);
+        let scope = lk_agents_net::task::LogScope::of(span.cx()).with_job(job_id);
         lk_agents_net::task::in_log_scope(scope, self.run_job(span)).await
     }
 

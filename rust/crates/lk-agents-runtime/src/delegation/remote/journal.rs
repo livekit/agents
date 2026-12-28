@@ -1,10 +1,11 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lk_agents_abi::BoxFuture;
 use lk_agents_abi::a2a_protocol as a2a;
 use lk_agents_abi::delegation::remote::*;
 use lk_agents_abi::session::{SessionCommands, ToolCallRef};
-use lk_agents_core::a2a::client::{ClientError, Request};
+use lk_agents_core::a2a::client::{ClientError, Request, append_artifact};
 use lk_agents_net::a2a_client::observer::RequestObserver;
 use parking_lot::Mutex;
 
@@ -17,6 +18,10 @@ pub struct Journal {
     origin: Option<ToolCallRef>,
     input_request: Option<InputRequestRef>,
     observed_input: Mutex<Option<InputRequestRef>>,
+    /// An event of this exchange is saved, so recovery knows which task to read.
+    task_saved: AtomicBool,
+    /// Streamed answer chunks received since the last checkpoint, merged into one update.
+    chunks: Mutex<Option<a2a::TaskArtifactUpdateEvent>>,
     control_scope: Option<RemoteControlScope>,
 }
 
@@ -37,6 +42,8 @@ impl Journal {
             origin,
             input_request,
             observed_input: Mutex::new(None),
+            task_saved: AtomicBool::new(false),
+            chunks: Mutex::new(None),
             control_scope: None,
         }
     }
@@ -49,6 +56,35 @@ impl Journal {
     /// Only this exchange's acknowledged observation can be attached to its presentation.
     pub fn observed_input(&self) -> Option<InputRequestRef> {
         self.observed_input.lock().clone()
+    }
+
+    /// A partial answer proves no outcome, so its chunks wait for the next checkpoint: one write
+    /// per chunk would hold the result back for as long as the answer is long.
+    async fn hold(&self, chunk: a2a::TaskArtifactUpdateEvent) -> Result<(), ClientError> {
+        let other = {
+            let mut held = self.chunks.lock();
+            match held.as_mut() {
+                Some(held) if continues(held, &chunk) => {
+                    append_artifact(&mut held.artifact, chunk.artifact);
+                    None
+                }
+                _ => held.replace(chunk),
+            }
+        };
+        self.record_chunks(other).await
+    }
+
+    async fn record_chunks(
+        &self,
+        chunks: Option<a2a::TaskArtifactUpdateEvent>,
+    ) -> Result<(), ClientError> {
+        let Some(chunks) = chunks else { return Ok(()) };
+        self.apply(RemoteInput::Response {
+            request_id: self.request_id.clone(),
+            response: Box::new(A2AResponse::Stream(a2a::StreamResponse::ArtifactUpdate(chunks))),
+        })
+        .await
+        .map(|_| ())
     }
 
     async fn apply(&self, input: RemoteInput) -> Result<Option<InputRequestRef>, ClientError> {
@@ -127,6 +163,17 @@ impl RequestObserver for Journal {
         response: a2a::StreamResponse,
     ) -> BoxFuture<'a, Result<a2a::StreamResponse, ClientError>> {
         Box::pin(async move {
+            if request.streaming
+                && self.task_saved.load(Ordering::Acquire)
+                && let a2a::StreamResponse::ArtifactUpdate(chunk) = &response
+                && chunk.last_chunk != Some(true)
+            {
+                self.hold(chunk.clone()).await?;
+                *self.observed_input.lock() = None;
+                return Ok(response);
+            }
+            let held = self.chunks.lock().take();
+            self.record_chunks(held).await?;
             let raw = response.clone();
             let response = if request.task_response {
                 match response {
@@ -172,6 +219,7 @@ impl RequestObserver for Journal {
                 a2a::StreamResponse::Message(_) => None,
             };
             let Some(target) = target else { return Ok(raw) };
+            self.task_saved.store(true, Ordering::Release);
             let accepted = self
                 .owner
                 .recover(
@@ -202,6 +250,8 @@ impl RequestObserver for Journal {
 
     fn ended(&self, error: Option<ClientError>) -> BoxFuture<'_, Result<(), ClientError>> {
         Box::pin(async move {
+            let held = self.chunks.lock().take();
+            let recorded = self.record_chunks(held).await;
             let input = match error {
                 Some(ClientError::Rpc { code, message, data }) => RemoteInput::Error {
                     request_id: self.request_id.clone(),
@@ -221,7 +271,17 @@ impl RequestObserver for Journal {
                 },
                 None => RemoteInput::Ended { request_id: self.request_id.clone() },
             };
-            self.apply(input).await.map(|_| ())
+            self.apply(input).await?;
+            recorded
         })
     }
+}
+
+/// `next` only adds parts to the artifact that `held` carries.
+fn continues(held: &a2a::TaskArtifactUpdateEvent, next: &a2a::TaskArtifactUpdateEvent) -> bool {
+    next.append == Some(true)
+        && next.metadata.is_none()
+        && held.task_id == next.task_id
+        && held.context_id == next.context_id
+        && held.artifact.artifact_id == next.artifact.artifact_id
 }

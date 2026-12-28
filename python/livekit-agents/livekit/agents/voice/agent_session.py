@@ -380,8 +380,7 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
         if (span := self._native.span) is not None:
             self._root_span_context = _context(span)
             otel_context.attach(self._root_span_context)
-        # so is the thread its storage resolved, for the entrypoint's own spans and log lines
-        _activate(None, host.storage.thread_id)
+        _activate(None, host.storage.thread_id, self._native.channel)
 
     async def __aenter__(self) -> VoiceSession[Context_T]:
         return self

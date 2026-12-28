@@ -5,13 +5,16 @@
 //! Audio frames use the data plane; provider observations use the session's ordered queue.
 //! Provider utterance normalization belongs to STT, conversational timing to recognition.
 
-use crate::agent_session::effects::{AudioOp, StreamKind, VoiceEffect};
+use crate::agent_session::effects::{AudioOp, StreamKind, Timer, VoiceEffect};
 use crate::agent_session::{IoKind, VoiceDriver};
 use crate::audio::{AudioChannel, ChannelEnd, on_leg_ended};
 use crate::data_plane::AudioInputRouterCommand;
 use crate::trace::{CoreStep, InputKind, InputStep, OutputKind, Step, TurnStep};
 use lk_agents_abi::resources::ResourceId;
 use lk_agents_abi::{ChatMessage, Maybe, Role, Ts};
+
+/// Before a recogniser that gave up is opened again.
+const STT_REOPEN_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
 pub(crate) struct AgentInput {
     /// Mirrors what the data plane holds.
@@ -75,6 +78,7 @@ impl AgentInput {
     #[must_use = "the open request identity must be sent to the runtime"]
     fn request_open(
         &mut self,
+        now: Ts,
         leg: StreamKind,
         resource: lk_agents_abi::resources::ResourceId,
         span: Option<lk_agents_abi::telemetry::record::SpanContext>,
@@ -82,7 +86,15 @@ impl AgentInput {
         self.next_open += 1;
         let open = self.next_open;
         let effect = match leg {
-            StreamKind::Stt => VoiceEffect::OpenSttStream { open, stt: resource, span },
+            StreamKind::Stt => VoiceEffect::OpenSttStream {
+                open,
+                stt: resource,
+                span,
+                start_offset: self
+                    .first_input_at
+                    .map(|at| now.saturating_duration_since(at))
+                    .unwrap_or_default(),
+            },
             StreamKind::Vad => VoiceEffect::OpenVadStream { open, vad: resource },
         };
         (open, effect)
@@ -133,12 +145,15 @@ impl VoiceDriver {
         let mut intent =
             InputProviders { stt: self.session.stt.is_some(), vad: self.session.vad.is_some() };
         if let Maybe::Given(stt) = stt {
+            // whoever sets the recogniser owns its next open
+            self.clear_deadline_if_set(Timer::SttReopen);
             match stt {
                 Some(stt) => {
                     let same_stt =
                         self.session.stt.as_ref().is_some_and(|old| old.instance == stt.instance);
                     let activity = self.activity_span();
-                    let (open, effect) = self.input.request_open(StreamKind::Stt, stt.id, activity);
+                    let (open, effect) =
+                        self.input.request_open(self.step.now, StreamKind::Stt, stt.id, activity);
                     self.record_effect(effect);
                     self.session.stt = Some(stt);
                     self.input.stt_open_same = same_stt;
@@ -156,7 +171,8 @@ impl VoiceDriver {
         if let Maybe::Given(vad) = vad {
             match vad {
                 Some(vad) => {
-                    let (open, effect) = self.input.request_open(StreamKind::Vad, vad.id, None);
+                    let (open, effect) =
+                        self.input.request_open(self.step.now, StreamKind::Vad, vad.id, None);
                     self.record_effect(effect);
                     self.session.vad = Some(vad);
                     self.input.vad_metrics = VadMetricsFold::default();
@@ -192,11 +208,17 @@ impl VoiceDriver {
         };
         let live = open == wanted && open != 0 && !self.session.closing_past_edge();
         match (outcome, live) {
-            (Err(_), _) => {
+            (Err(error), _) => {
                 self.record_trace(CoreStep::PortFailure(match leg {
                     StreamKind::Stt => "the new agent's STT could not be opened",
                     StreamKind::Vad => "the new agent's VAD could not be opened",
                 }));
+                if live
+                    && leg == StreamKind::Stt
+                    && !self.input.sinks.contains_key(&AudioChannel::Stt)
+                {
+                    self.stt_gave_up(now, error);
+                }
             }
             (Ok(sink), false) => {
                 self.record_trace(InputStep::LegOpenDiscarded { leg: leg.leg() });
@@ -277,7 +299,26 @@ impl VoiceDriver {
         if let Some(error) = error
             && leg == lk_agents_abi::voice::events::Leg::Stt
         {
-            self.report_error(now, crate::events::ErrorSource::Stt, false, error, None);
+            if recogniser_gone {
+                self.stt_gave_up(now, error);
+            } else {
+                self.report_error(now, crate::events::ErrorSource::Stt, false, error, None);
+            }
+        }
+    }
+
+    /// No stream listens any more: another opens after a delay, unless the errors since the last
+    /// transcript exceed `max_unrecoverable_errors` and close the session.
+    fn stt_gave_up(&mut self, now: Ts, error: lk_agents_abi::errors::ProviderError) {
+        self.report_error(now, crate::events::ErrorSource::Stt, false, error, None);
+        if self.session.closing.is_none() {
+            self.set_deadline(Timer::SttReopen, now.saturating_add(STT_REOPEN_DELAY));
+        }
+    }
+
+    pub(crate) fn reopen_failed_stt(&mut self) {
+        if !self.input.sinks.contains_key(&AudioChannel::Stt) && self.session.closing.is_none() {
+            self.reopen_stt();
         }
     }
 
@@ -437,3 +478,7 @@ pub(crate) struct InputProviders {
     pub(crate) stt: bool,
     pub(crate) vad: bool,
 }
+
+#[cfg(test)]
+#[path = "io_tests.rs"]
+mod tests;
