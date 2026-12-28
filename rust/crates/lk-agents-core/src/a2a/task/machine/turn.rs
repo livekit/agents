@@ -1,7 +1,7 @@
 use super::PARTITION_POLL_PAUSE;
 use std::time::Duration;
 
-use lk_agents_abi::storage::thread::{ItemRow, TaskRow};
+use lk_agents_abi::storage::thread::{ItemRow, TaskPatch, TaskRow};
 use lk_agents_abi::storage::{Ask, StorageError, TaskState};
 
 use super::{
@@ -9,8 +9,8 @@ use super::{
     RunStep, Stage, TASKS_IN_CONTEXT, TaskMachine,
 };
 use crate::a2a::{
-    HandlerOutput, Message, Policy, Settle, Stop, TurnIds, answer_pending, batch_to_chat_message,
-    settle,
+    HandlerOutput, Message, Policy, Settle, Stop, TaskTransition, TurnIds, answer_pending,
+    batch_to_chat_message, merged_into, settle,
 };
 
 // Every storage read and the handler's stream are separate steps, so other requests and clients
@@ -105,16 +105,19 @@ impl TaskMachine {
             {
                 return self.managed_turn(*report, now);
             }
-            // under live a message continues only the task it names, never another question
-            (Step::Pending { named: true }, Completion::Task(None))
-                if self.policy == Policy::Live =>
-            {
-                self.prepare(None)
-            }
-            // the named question was answered meanwhile: the message answers the one waiting now
+            // the named task ended after the message was admitted: its requests end with it
             (Step::Pending { named: true }, Completion::Task(None)) => {
-                self.phase = Phase::Turn(Step::Pending { named: false });
-                Operation::ReadPending(None)
+                let turn = self.turning();
+                let named = turn.batch.last().and_then(|m| m.task_id.as_deref());
+                let metadata = Some(merged_into(named.expect("a named continuation")));
+                let ended = |task_id: &String| TaskTransition {
+                    task_id: task_id.clone(),
+                    status: TaskState::Completed,
+                    patch: TaskPatch { metadata: metadata.clone(), ..TaskPatch::default() },
+                };
+                let transitions = turn.task_ids.iter().map(ended).collect();
+                self.phase = Phase::Turn(Step::Settle);
+                Operation::Stage(Box::new(Stage { transitions, ..Stage::default() }))
             }
             (Step::Pending { .. }, Completion::Task(pending)) => self.prepare(pending.as_ref()),
             (Step::Prepare, Completion::Done) => self.open_handler(),

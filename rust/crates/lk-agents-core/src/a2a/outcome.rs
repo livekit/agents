@@ -76,9 +76,9 @@ pub struct PendingAnswer {
 
 /// Correlate an incoming message with transport tasks. The conversation owner recognizes a
 /// human response; transport admission never turns arbitrary input into a tool result.
-/// Continuing an open task (`taskId`) makes it the answer, working again with the message
-/// appended to its history, and merges the row the message came in under into it; otherwise the
-/// waiting task completes merged into this one.
+/// Continuing an open task (`taskId`, or the task it was merged into) makes it the answer,
+/// working again with the message appended to its history, and merges the row the message came in
+/// under into it; otherwise the waiting task completes merged into this one.
 pub fn answer_pending(
     pending: Option<&TaskRow>,
     last: &Message,
@@ -94,7 +94,7 @@ pub fn answer_pending(
     if ask.is_none() && pending.status != TaskState::Working {
         return out;
     }
-    if last.task_id.as_deref() == Some(pending.task_id.as_str()) {
+    if last.task_id.is_some() {
         out.answer_task = pending.task_id.clone();
         out.continued = ask.cloned();
         out.transitions.push(TaskTransition {

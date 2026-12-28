@@ -638,20 +638,23 @@ impl TaskMachine {
         }
     }
 
+    /// The task this message names, when its request is announced and answered under that id.
+    fn target(&self) -> Option<&String> {
+        self.message
+            .task_id
+            .as_ref()
+            .filter(|_| matches!(self.policy, Policy::Queue | Policy::Batch | Policy::Live))
+    }
+
     /// A resend can find its completed receipt before it observes the actual answer.
     fn continuation(&self, row: &TaskRow) -> Option<String> {
-        let target = self.message.task_id.as_deref()?;
-        (matches!(self.policy, Policy::Queue | Policy::Batch | Policy::Live)
-            && row.task_id == self.task_id
-            && row.data.metadata.get(MERGED_INTO_KEY).and_then(Value::as_str) == Some(target))
-        .then(|| target.to_owned())
+        let target = self.target()?;
+        (row.task_id != *target && row.data.metadata.contains_key(MERGED_INTO_KEY))
+            .then(|| target.clone())
     }
 
     fn accepted_task(&self) -> String {
-        match (&self.message.task_id, self.policy) {
-            (Some(target), Policy::Queue | Policy::Batch | Policy::Live) => target.clone(),
-            _ => self.task_id.clone(),
-        }
+        self.target().unwrap_or(&self.task_id).clone()
     }
 
     fn observe(&mut self) -> Operation {
@@ -899,7 +902,11 @@ impl TaskMachine {
             }
             (path, RunStep::Recover, Completion::Done) => self.on_recovered(path, now),
             (Path::Main, RunStep::Target, Completion::Task(target)) => {
-                if target.is_some_and(|row| !row.terminal()) {
+                // a merged task is as open as the task that answers it, which the turn reads
+                let open = |row: TaskRow| {
+                    !row.terminal() || row.data.metadata.contains_key(MERGED_INTO_KEY)
+                };
+                if target.is_some_and(open) {
                     if self.wait_timeout < PARTITION_POLL_PAUSE {
                         // a wait too short to pause in would try the partition again at once
                         return Ok(self.open_after_pause(now));
@@ -922,6 +929,12 @@ impl TaskMachine {
                     self.answer = None;
                     self.overtaken = true;
                     return Ok(self.poll(now));
+                }
+                if self.target().is_some_and(|target| *target != self.answering()) {
+                    // the turn answered another task, or none: the named task says which
+                    self.run_id = Some(run_id);
+                    self.answer = None;
+                    return Ok(Some(self.observe()));
                 }
                 return Err(self.on_committed(task, run_id));
             }
@@ -984,9 +997,9 @@ impl TaskMachine {
         }
     }
 
-    /// This message's turn committed: the answer is its reply.
+    /// This message's turn committed: the answer is its reply, or its own row when nothing ran.
     fn on_committed(&mut self, task: Option<TaskRow>, run_id: String) -> Finish {
-        let (task_id, output) = self.answer.take().unwrap_or_default();
+        let (task_id, output) = self.answer.take().unwrap_or((self.task_id.clone(), None));
         Finish::Answer(Box::new(Answer {
             output,
             answered_by: Some(task_id.clone()),

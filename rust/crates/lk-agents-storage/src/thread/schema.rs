@@ -341,14 +341,23 @@ SELECT status FROM tasks WHERE partition_key = :partition_key AND task_id = :tas
 
 statement! {
     /// A queued or claimed continuation still owns its target across the lease handoff.
-    FailOrphan<'a> { partition_key: &'a str, task_id: &'a str, status_message: SqlValue } => r#"
+    FailOrphan<'a> {
+        partition_key: &'a str,
+        task_id: &'a str,
+        status_message: SqlValue,
+        merged_path: &'a str,
+    } => r#"
 UPDATE tasks
 SET status = 'failed', data = jsonb_set(data, '$.status_message', jsonb(:status_message)),
   updated_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
 WHERE partition_key = :partition_key AND task_id = :task_id AND status = 'working'
   AND NOT EXISTS (SELECT 1 FROM tasks receipt
     WHERE receipt.partition_key = :partition_key AND receipt.status IN ('submitted', 'working')
-      AND json_extract(receipt.data, '$.history[0].taskId') = :task_id)
+      AND (json_extract(receipt.data, '$.history[0].taskId') = :task_id OR EXISTS (
+        SELECT 1 FROM tasks merged
+        WHERE merged.partition_key = :partition_key
+          AND merged.task_id = json_extract(receipt.data, '$.history[0].taskId')
+          AND json_extract(merged.data, :merged_path) = :task_id)))
 "#
 }
 
@@ -519,6 +528,7 @@ statement! {
     /// Check for a submitted follow-up in this same transaction. Either it wins
     /// and the next turn supplies the outcome, or completion wins and admission
     /// refuses a late follow-up. Never publish the superseded answer, question or failure.
+    /// A follow-up to a task merged into this one is this one's.
     UpsertTask<'a> {
         partition_key: &'a str,
         version: i64,
@@ -530,6 +540,7 @@ statement! {
         data: SqlValue,
         internal: SqlValue,
         verbatim_path: &'a str,
+        merged_path: &'a str,
     } => r#"
 INSERT INTO tasks
   (task_id, partition_key, name, message_id, status, data, internal, updated_at_ms)
@@ -543,7 +554,11 @@ FROM partitions, (
     OR :status IN ('failed', 'input-required') THEN EXISTS (
     SELECT 1 FROM tasks receipt
     WHERE receipt.partition_key = :partition_key AND receipt.status = 'submitted'
-      AND json_extract(receipt.data, '$.history[0].taskId') = :task_id
+      AND (json_extract(receipt.data, '$.history[0].taskId') = :task_id OR EXISTS (
+        SELECT 1 FROM tasks merged
+        WHERE merged.partition_key = :partition_key
+          AND merged.task_id = json_extract(receipt.data, '$.history[0].taskId')
+          AND json_extract(merged.data, :merged_path) = :task_id))
   ) ELSE 0 END AS pending
 )
 WHERE partition_key = :partition_key AND version = :version AND lease_token = :token

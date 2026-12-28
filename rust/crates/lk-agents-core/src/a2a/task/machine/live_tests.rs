@@ -192,29 +192,6 @@ fn an_explicit_task_id_still_reads_the_question_it_continues() {
 }
 
 #[test]
-fn a_task_id_that_names_no_waiting_question_answers_no_other_question() {
-    let mut machine = machine();
-    let mut wire = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text("Friday.")]);
-    wire.message_id = "named".into();
-    wire.task_id = Some("task_done".into());
-    machine.start_turn(
-        vec![Message::from_a2a(&wire, 0.0, None).unwrap()],
-        vec!["task_received".into()],
-        Path::Main,
-        Duration::ZERO,
-    );
-
-    let next = machine
-        .turn_step(Step::Pending { named: true }, Completion::Task(None), Duration::ZERO)
-        .unwrap();
-
-    let Some(Operation::Handle(handle)) = next else {
-        panic!("the message opens its own handler, got {next:?}")
-    };
-    assert_eq!(handle.task_id, "task_received");
-}
-
-#[test]
 fn a_live_continuation_is_announced_as_the_task_it_names() {
     let mut wire = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text("High.")]);
     wire.message_id = "answer".into();

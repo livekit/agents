@@ -399,6 +399,79 @@ async def test_two_changes_in_one_batch_turn_end_on_their_task(a2a_door: Door) -
     assert sorted(turns[1].splitlines()) == ["Actually Saturday", "Seven people"]
 
 
+@pytest.mark.parametrize("asked", [False, True], ids=["batch", "question"])
+async def test_a_correction_of_a_merged_task_changes_the_task_that_answers_it(
+    a2a_door: Door, asked: bool
+) -> None:
+    """A task answered under another task's id stands for that task, in a batch or a reply."""
+    release = asyncio.Event()
+    turns: list[tuple[str, str]] = []
+
+    async def book(ctx: A2ASessionContext) -> object:
+        turns.append((ctx.task_id, ctx.message.text_content or ""))
+        if asked and len(turns) == 1:
+            return InputRequired("Which day?")
+        if len(turns) == 1 + asked:
+            await release.wait()
+        return f"Done: {turns[-1][1]}"
+
+    inbox, debounce = ("queue", 0.0) if asked else ("batch", 0.2)
+    async with (
+        a2a_door(book, inbox=inbox, debounce=timedelta(seconds=debounce)) as door,
+        streaming(door, send("Book a table", "start")) as first,
+    ):
+        await until(lambda: first.reader.done() if asked else first.events, "not admitted")
+        merged, thread = first.task["id"], first.task["contextId"]
+        async with streaming(door, send("Friday, seven people", "more", context_id=thread)) as more:
+            await until(lambda: len(turns) == 1 + asked and more.events, "no shared turn")
+            owner = more.task["id"]
+            body = send("Actually Saturday", "change", context_id=thread, task_id=merged)
+            async with streaming(door, body) as change:
+                await until(lambda: change.events, "the correction was not admitted")
+                release.set()
+                streams = (first, more, change)
+                await asyncio.wait_for(asyncio.gather(*(s.reader for s in streams)), timeout=5)
+            again = (await door.post("/v1", json=body)).json()["result"]["task"]
+    assert turns[-1] == (owner, "Actually Saturday")
+    assert more.final()["taskId"] == owner and more.answer() == ["Done: Actually Saturday"]
+    assert change.task["id"] == change.final()["taskId"] == again["id"] == merged
+    assert change.final()["metadata"][MERGED_INTO] == owner
+    assert again["metadata"][MERGED_INTO] == owner
+
+
+@pytest.mark.parametrize("inbox", ["queue", "live", "batch"])
+async def test_a_correction_of_a_task_canceled_meanwhile_does_not_run(
+    a2a_door: Door, inbox: str
+) -> None:
+    """The correction's request ends with the canceled task, not with work of its own."""
+    release = asyncio.Event()
+    turns: list[str] = []
+
+    async def book(ctx: A2ASessionContext) -> str:
+        turns.append(ctx.message.text_content or "")
+        await release.wait()
+        return "Friday"
+
+    async with (
+        a2a_door(book, inbox=inbox) as door,
+        streaming(door, send("Book Friday", "start")) as first,
+    ):
+        await until(lambda: turns and first.events, "the booking did not start")
+        task, thread = first.task["id"], first.task["contextId"]
+        change = send("Actually Saturday", "change", context_id=thread, task_id=task)
+        async with streaming(door, change) as second:
+            await until(lambda: second.events, "the correction was not admitted")
+            params = {"id": task, "contextId": thread}
+            cancel = {"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": params}
+            assert "result" in (await door.post("/v1", json=cancel)).json()
+            release.set()
+            await asyncio.wait_for(asyncio.gather(first.reader, second.reader), timeout=5)
+    for stream in (first, second):
+        assert stream.task["id"] == stream.final()["taskId"] == task
+        assert stream.final()["status"]["state"] == "TASK_STATE_CANCELED"
+    assert turns == ["Book Friday"]
+
+
 @pytest.mark.parametrize("inbox", ["queue", "live", "batch"])
 async def test_a_corrected_answer_replaces_the_text_already_streamed(
     a2a_door: Door, inbox: str

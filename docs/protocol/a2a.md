@@ -181,7 +181,10 @@ return. See [response routing](../text-session.md#responses-to-requests-for-inpu
 
 Under the `queue` and `batch` request policies, a message to a working task is that task's next
 turn: the running turn's answer, question or failure is not the task's outcome, and both
-requests end with the next turn's outcome on the one task. A new message with
+requests end with the next turn's outcome on the one task. When the running turn answers the
+named task under another one (`livekit/mergedInto`), the message continues that other task, and
+its request ends on the task it named, which refers there. A message whose task ends before its
+turn does not run: its request ends with that task. A new message with
 `taskId` on a terminal task is rejected, while a resend gets the saved result; create new
 work in the same context, optionally using `referenceTaskIds`, rather than reopening it. While
 a message on `queue` waits for its turn, the server confirms its `submitted` task from time to
