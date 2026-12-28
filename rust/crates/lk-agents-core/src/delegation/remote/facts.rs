@@ -57,6 +57,12 @@ pub fn running(task_id: Option<&str>, request: &str) -> String {
     }
 }
 
+/// The fact on a task's first call once the task ended with its outcome on a later call: nothing
+/// is left to continue or cancel.
+pub fn ended(request: &str) -> String {
+    format!("The request ({request:?}) has ended; its outcome, if any, is a later item.")
+}
+
 /// Appended to a remote question's recorded output: the task that asked it.
 pub fn asked_by(task_id: &str) -> String {
     format!(

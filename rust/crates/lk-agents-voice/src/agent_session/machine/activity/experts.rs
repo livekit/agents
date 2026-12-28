@@ -10,13 +10,12 @@ use crate::generation::ReplySource;
 use crate::tool_executor::{CallId, HostedTool, Pending, ToolOutcome, answer};
 use crate::trace::InterruptCause;
 use lk_agents_abi::llm::tool_executor::ASK_IN_OWN_WORDS;
-use lk_agents_abi::{ChatItem, ChatMessage, Ts};
-use lk_agents_core::delegation::remote::facts::IDS_ARE_NOT_SPOKEN;
+use lk_agents_abi::{ChatItem, ChatMessage, FunctionCall, Ts};
+use lk_agents_core::delegation::remote::facts::{self, IDS_ARE_NOT_SPOKEN};
 use lk_agents_core::markup::ChatMessageExt;
 use serde_json::json;
 
-// A detached call of a configured remote tool is a delegation: its updates are the expert's
-// progress and questions, and its end resolves the originating call in place.
+// a detached remote tool call is a delegation: its outcome goes on the task's newest call
 
 // Spoken like a helpful assistant running several errands: short, conversational, no lists
 // or status recitals, and no claim the data does not make.
@@ -51,6 +50,19 @@ impl VoiceDriver {
         if let Some(tool) = self.activity.expert_tools().into_iter().find(|t| t.name == name) {
             self.session.experts.open(&output_id, tool);
         }
+    }
+
+    /// The task that `first_call_id` started took the message of the call `call_id`.
+    pub(crate) fn call_forwarded(&mut self, call_id: &str, first_call_id: &str) {
+        let running = |id: &str| self.activity.tools.running.iter().find(|r| r.call.id == id);
+        // an outcome never waits for the output of a call this session does not run
+        let (Some(newest), Some(first)) = (running(call_id), running(first_call_id)) else {
+            return;
+        };
+        let (newest, first) = (newest.output_id.clone(), first.clone());
+        // the peer can take both calls of one step before the first is heard to detach
+        self.open_expert(first.speech, first.run_call, &first.call.call_id);
+        self.session.experts.forwarded(&first.output_id, newest);
     }
 
     /// A delegated call's update is its expert's event: `false` when the call is not one.
@@ -154,7 +166,7 @@ impl VoiceDriver {
             {
                 let mut output = output.clone();
                 output.output = text;
-                self.replace_expert_output(output);
+                self.replace_expert_outputs(vec![output]);
             }
         }
         if !consumed.is_empty() {
@@ -284,34 +296,39 @@ impl VoiceDriver {
 
     /// The originating call a presentation is about, so the person can tell similar ones apart.
     fn expert_request(&self, output_id: &str) -> serde_json::Value {
-        self.session
-            .chat_ctx
-            .items()
-            .find_map(|item| match item {
-                ChatItem::FunctionCall(call) if call.output_id() == output_id => {
-                    Some(json!({"tool": call.name, "arguments": call.arguments}))
-                }
-                _ => None,
-            })
+        self.call_of(output_id)
+            .map(|call| json!({"tool": call.name, "arguments": call.arguments}))
             .unwrap_or_default()
     }
 
-    fn replace_expert_output(&mut self, output: lk_agents_abi::FunctionCallOutput) {
-        if let Some(turn) = &mut self.activity.pending_turn
-            && let Some(entry) = self.session.chat_ctx.entry(&output.id)
-            && let ChatItem::FunctionCallOutput(previous) = &entry.item
-        {
-            turn.previous_outputs
-                .entry(output.id.clone())
-                .or_insert_with(|| previous.output.clone());
-        }
-        self.replace_items([ChatItem::FunctionCallOutput(output)]);
+    /// The recorded call whose output is `output_id`.
+    fn call_of(&self, output_id: &str) -> Option<&FunctionCall> {
+        self.session.chat_ctx.items().find_map(|item| match item {
+            ChatItem::FunctionCall(call) if call.output_id() == output_id => Some(call),
+            _ => None,
+        })
     }
 
-    /// Writes the delegation's question or result on its call, and queues a result for the
-    /// deferred reply.
+    fn replace_expert_outputs(&mut self, outputs: Vec<lk_agents_abi::FunctionCallOutput>) {
+        if let Some(turn) = &mut self.activity.pending_turn {
+            for output in &outputs {
+                if let Some(entry) = self.session.chat_ctx.entry(&output.id)
+                    && let ChatItem::FunctionCallOutput(previous) = &entry.item
+                {
+                    turn.previous_outputs
+                        .entry(output.id.clone())
+                        .or_insert_with(|| previous.output.clone());
+                }
+            }
+        }
+        self.replace_items(outputs.into_iter().map(ChatItem::FunctionCallOutput));
+    }
+
+    /// Writes the delegation's question on its first call, or its outcome on the newest call whose
+    /// message the task took, and queues a result for the deferred reply.
     pub(super) fn record_expert_output(&mut self, output_id: &str) {
-        let Some(entry) = self.session.chat_ctx.entry(output_id) else { return };
+        let written_on = self.session.experts.written_on(output_id).0.to_owned();
+        let Some(entry) = self.session.chat_ctx.entry(&written_on) else { return };
         let ChatItem::FunctionCallOutput(output) = &entry.item else { return };
         let Some(outcome) = self.session.experts.pending_output(output_id, &output.output) else {
             return;
@@ -320,27 +337,32 @@ impl VoiceDriver {
             let mut output = output.clone();
             output.output =
                 format!("{}{question}", lk_agents_abi::llm::tool_executor::WAITING_PREFIX);
-            self.replace_expert_output(output);
+            self.replace_expert_outputs(vec![output]);
             return;
         }
-        let Some(call) = self.session.chat_ctx.items().find_map(|item| match item {
-            ChatItem::FunctionCall(call) if call.output_id() == output_id => Some(call.clone()),
-            _ => None,
-        }) else {
-            return;
-        };
+        let Some(first) = self.call_of(output_id).cloned() else { return };
+        let Some(call) = self.call_of(&written_on).cloned() else { return };
         let verbatim = lk_agents_core::tool_outcome::verbatim(&outcome).is_some();
-        let mut execution = answer(&call, outcome.into(), self.step.wall());
+        let execution = answer(&call, outcome.into(), self.step.wall());
         let status = execution.end.unwrap_or(ToolEndStatus::Done);
-        self.agent_turn_tool_ended(&call.call_id);
+        self.agent_turn_tool_ended(&first.call_id);
         self.publish_event(SessionEvent::ToolExecutionUpdated(ToolLifecycle::Ended {
-            id: format!("{}_final", call.id),
-            call_id: call.call_id.clone(),
+            id: format!("{}_final", first.id),
+            call_id: first.call_id.clone(),
             message: Some(execution.output.output.clone()),
             status,
         }));
-        execution.output.id = output_id.to_owned();
-        self.replace_expert_output(execution.output.clone());
+        let mut outputs = vec![execution.output.clone()];
+        if written_on != output_id
+            && let Some(entry) = self.session.chat_ctx.entry(output_id)
+            && let ChatItem::FunctionCallOutput(output) = &entry.item
+        {
+            let arguments = serde_json::from_str(&first.arguments).unwrap_or_default();
+            let mut output = output.clone();
+            output.output = facts::ended(&facts::request_summary(&arguments));
+            outputs.insert(0, output);
+        }
+        self.replace_expert_outputs(outputs);
 
         let Some(running) = self.activity.tools.ended.remove(output_id) else { return };
         // a verbatim result is said from the queue instead

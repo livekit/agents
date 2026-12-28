@@ -115,6 +115,15 @@ struct Delegation {
     #[serde(default)]
     running: Option<String>,
     settled: bool,
+    /// The newest later call whose message the task took: the outcome is its output.
+    #[serde(default)]
+    newest: Option<Newest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Newest {
+    output_id: String,
+    recorded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,22 +224,52 @@ impl Experts {
             recorded: false,
             running: None,
             settled: false,
+            newest: None,
         };
         self.delegations.insert(output_id.to_owned(), delegation);
         true
     }
 
-    /// The originating call's pending output was committed to the record.
-    pub fn recorded(&mut self, output_id: &str) -> bool {
-        let Some(d) = self.delegations.get_mut(output_id) else { return false };
-        !std::mem::replace(&mut d.recorded, true)
+    /// The task of `output_id` took a later call's message, whose output is `newest`. An ended
+    /// task keeps its outcome where it is.
+    pub fn forwarded(&mut self, output_id: &str, newest: String) {
+        if let Some(d) = self.delegations.get_mut(output_id).filter(|d| !d.settled) {
+            d.newest = Some(Newest { output_id: newest, recorded: false });
+        }
+    }
+
+    /// A call's own output was committed to the record: the delegation whose question or outcome
+    /// may have waited for it.
+    pub fn recorded(&mut self, output_id: &str) -> Option<String> {
+        if let Some(d) = self.delegations.get_mut(output_id) {
+            return (!std::mem::replace(&mut d.recorded, true)).then(|| output_id.to_owned());
+        }
+        self.delegations.iter_mut().find_map(|(id, d)| {
+            let newest = d.newest.as_mut().filter(|newest| newest.output_id == output_id)?;
+            newest.recorded = true;
+            d.settled.then(|| id.clone())
+        })
+    }
+
+    /// The output a delegation's event is written on, and whether it can be written: an outcome on
+    /// the newest call whose message the task took, once the first call's output is on the record
+    /// too, a question on the first call.
+    pub(crate) fn written_on<'a>(&'a self, output_id: &'a str) -> (&'a str, bool) {
+        let Some(d) = self.delegations.get(output_id) else { return (output_id, false) };
+        match d.newest.as_ref().filter(|_| d.settled) {
+            Some(newest) => (&newest.output_id, d.recorded && newest.recorded),
+            None => (output_id, d.recorded),
+        }
     }
 
     /// Either the event or the original call can arrive first. Project the latest
     /// observation once both exist, independently of when it can be spoken. A result leaves the
     /// queue here, unless its verbatim text still waits to be said.
     pub(crate) fn pending_output(&mut self, output_id: &str, output: &str) -> Option<ToolOutcome> {
-        let d = self.delegations.get_mut(output_id).filter(|d| d.recorded)?;
+        if !self.written_on(output_id).1 {
+            return None;
+        }
+        let d = self.delegations.get_mut(output_id)?;
         if d.settled {
             let (at, outcome) =
                 self.queue.iter().enumerate().find_map(|(at, q)| match &q.event {
@@ -361,7 +400,7 @@ impl Experts {
         true
     }
 
-    /// The delegation ended with `outcome`, which resolves its originating call once recorded.
+    /// The delegation ended with `outcome`, written once the outputs it changes are recorded.
     pub fn outcome(&mut self, output_id: &str, outcome: ToolOutcome) -> bool {
         let Some(d) = self.delegations.get_mut(output_id).filter(|d| !d.settled) else {
             return false;
@@ -482,7 +521,7 @@ impl Experts {
                 && match &q.event {
                     ExpertInboxEvent::Exact { .. } => self.delegations[&q.output_id].recorded,
                     ExpertInboxEvent::Outcome(outcome) => {
-                        self.delegations[&q.output_id].recorded && verbatim(outcome).is_some()
+                        self.written_on(&q.output_id).1 && verbatim(outcome).is_some()
                     }
                     ExpertInboxEvent::Question { passed, .. } => {
                         self.due(*passed)
