@@ -476,6 +476,12 @@ class RecognizeStream(ABC):
     def report(self, report: Transcript | SpeechStarted | SpeechEnded) -> None:
         """What the provider heard: the speech events it makes reach the reader."""
         if isinstance(report, Transcript):
+            # no speech ends before its stream listens: the provider gave no time, only the offset
+            if report.end_time <= self._start_time_offset:
+                timed = report.start_time > self._start_time_offset
+                report = replace(
+                    report, start_time=report.start_time if timed else 0.0, end_time=0.0
+                )
             events = self._core_speech.transcript(report)
         elif isinstance(report, SpeechStarted):
             events = self._core_speech.started(report.speech_start_time)

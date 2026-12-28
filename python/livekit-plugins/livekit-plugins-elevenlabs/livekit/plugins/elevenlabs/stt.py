@@ -589,7 +589,7 @@ class SpeechStream(stt.WebSocketStream[_Message, _AudioChunk]):
         self._language = language
         self._last_partial_text = ""
         self._pending_commits = 0
-        self._uncommitted_audio = False
+        self._uncommitted_samples = 0
         self.frame_ms = opts.audio_chunk_duration_ms
         # scribe_v2_realtime takes an empty chunk as its keepalive, not a ping
         self.keepalive = Keepalive(every=10.0, frame=self._chunk(""))
@@ -655,7 +655,7 @@ class SpeechStream(stt.WebSocketStream[_Message, _AudioChunk]):
         """Establish WebSocket connection to ElevenLabs Scribe v2 API"""
         self._last_partial_text = ""
         self._pending_commits = 0
-        self._uncommitted_audio = False
+        self._uncommitted_samples = 0
         commit_strategy = "vad" if self._server_vad is not None else "manual"
         params = [
             f"model_id={self._opts.model_id}",
@@ -720,14 +720,17 @@ class SpeechStream(stt.WebSocketStream[_Message, _AudioChunk]):
     def encode(self, item: rtc.AudioFrame | stt.Flush | stt.EndOfAudio) -> _AudioChunk | None:
         match item:
             case rtc.AudioFrame():
-                self._uncommitted_audio |= bool(item.data)
+                self._uncommitted_samples += item.samples_per_channel
                 return self._chunk(base64.b64encode(item.data).decode("utf-8"))
             case stt.Flush():
-                if not self._uncommitted_audio:
+                if not self._uncommitted_samples:
                     return None
-                self._uncommitted_audio = False
+                # Scribe ends the session on a commit of less than 0.3 s of audio: silence fills it
+                missing = max(0, self._opts.sample_rate * 3 // 10 - self._uncommitted_samples)
+                self._uncommitted_samples = 0
                 self._pending_commits += 1
-                return self._chunk("", commit=True)
+                padding = base64.b64encode(bytes(missing * 2)).decode("utf-8")
+                return self._chunk(padding, commit=True)
             case stt.EndOfAudio():
                 return None
             case _:

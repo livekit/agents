@@ -44,6 +44,7 @@ class Meaning(TypedDict, total=False):
     approves: Task | Sequence[Task]
     changes: Task | Sequence[Task]
     cancels: Task | Sequence[Task]
+    asks_about: Task
     reply: str
     unclear: bool
 
@@ -62,6 +63,7 @@ def _utterance(text: str, meaning: Meaning) -> Utterance:
         approves=approves,
         changes=tasks(meaning.get("changes", ())),
         cancels=tasks(meaning.get("cancels", ())),
+        asks_about=meaning.get("asks_about"),
         reply=meaning.get("reply"),
         unclear=meaning.get("unclear", False),
     )

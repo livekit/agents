@@ -59,7 +59,7 @@ impl AgentRunner for Runner {
     }
 
     fn run(&self, request: RunRequest) -> Result<Updates, Invalid> {
-        self.start(request, None, None)
+        self.start(request, None, &telemetry::Cx::NONE)
     }
 
     fn run_stream(
@@ -69,13 +69,14 @@ impl AgentRunner for Runner {
         resources: Arc<Self::Resources>,
         cx: telemetry::Cx,
     ) -> Result<(), Invalid> {
-        // The run's entry: its thread is decided here, and its log scope mirrors it.
-        let thread = resources.run_thread(&cx);
-        let scope = crate::net::task::LogScope::new(thread.as_deref(), None);
+        // The run's entry: its thread and channel are decided here, and its log scope mirrors
+        // them.
+        let run = resources.run_cx(&cx);
+        let scope = crate::net::task::LogScope::of(&run);
         crate::net::task::starting_in_log_scope(scope, || {
             stream.bind(resources, || {
                 let invocation = request.invocation_id.clone();
-                let updates = self.start(request, Some(stream.output()), thread.as_deref())?;
+                let updates = self.start(request, Some(stream.output()), &run)?;
                 let usage = updates.run.usage();
                 Ok(Box::new(crate::run_stream::input::Direct {
                     source: Box::new(updates),
@@ -134,7 +135,7 @@ impl Runner {
         &self,
         request: RunRequest,
         fallback: Option<super::output::Target>,
-        thread: Option<&str>,
+        run: &telemetry::Cx,
     ) -> Result<Updates, Invalid> {
         let target = request.output.clone().map(super::output::Target::Handler).or(fallback);
         let ChatItem::Message(mut message) = request.message else {
@@ -160,7 +161,7 @@ impl Runner {
         };
         let parent = request.parent.and_then(telemetry::SpanContext::valid);
         let span = telemetry::start(
-            &self.tracer.root().continuing(parent).with_thread(thread),
+            &self.tracer.root().continuing(parent).in_request(run),
             telemetry::AgentRun {
                 operation: telemetry::GenAiOperation::InvokeAgent,
                 agent_name: self.definition.name.clone(),

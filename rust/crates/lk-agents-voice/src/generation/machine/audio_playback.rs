@@ -289,6 +289,10 @@ impl AudioPlayback {
         self.playout.flushed(now)
     }
 
+    pub fn set_paused(&mut self, paused: bool, now: Ts) -> Option<PlayoutStep> {
+        self.playout.set_paused(paused, now)
+    }
+
     pub fn take_started(&mut self) -> Option<f64> {
         self.playout.take_started()
     }
@@ -299,6 +303,10 @@ impl AudioPlayback {
 
     pub fn played_audio(&self) -> Duration {
         self.playout.played
+    }
+
+    pub fn pushed_audio(&self) -> Duration {
+        self.playout.pushed_len
     }
 
     pub fn segment_key(&self) -> Option<PlaybackSegment> {
@@ -317,8 +325,9 @@ impl AudioPlayback {
         self.playout.started
     }
 
+    /// When a missing finish is taken as lost: never before a flush, nor while paused.
     pub fn finish_deadline(&self) -> Option<Ts> {
-        self.playout.finish_due
+        self.playout.finish_due.filter(|_| self.playout.paused_since.is_none())
     }
 }
 

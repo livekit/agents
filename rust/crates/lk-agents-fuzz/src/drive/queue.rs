@@ -179,7 +179,7 @@ fn label(event: &VoiceRuntimeEvent) -> &'static str {
             VoiceEvent::LocalInputRetained { .. } => "LocalInputRetained",
             VoiceEvent::LocalInputDelivered(_) => "LocalInputDelivered",
             VoiceEvent::LocalInputCandidates(_) => "LocalInputCandidates",
-            VoiceEvent::RemoteResponseQueued { .. } => "RemoteResponseQueued",
+            VoiceEvent::RemoteInputRetired { .. } => "RemoteInputRetired",
         },
     }
 }

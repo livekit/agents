@@ -448,6 +448,8 @@ impl IdMint {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionView {
     pub launch_holds: std::collections::BTreeSet<SpeechId>,
+    /// The speech whose output the session holds paused.
+    pub paused: Option<SpeechId>,
     pub config: DriverConfig,
     pub agent: String,
     pub agent_scope: u64,
