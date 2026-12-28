@@ -560,7 +560,9 @@ class SpeechStream(stt.RecognizeStream):
         # a segment was completed after the input ended and no words are pending
         drained = asyncio.Event()
         tracker = _SegmentTracker()
-        state: dict[str, Any] = {"closing": False, "room_id": ""}
+        # closing: we end the session, so losing the room or connection is not a failure
+        # accepting: transcripts still count; also while leave.room awaits its acknowledgement
+        state: dict[str, Any] = {"closing": False, "accepting": True, "room_id": ""}
 
         def end(exc: Exception | None) -> None:
             if ended.done():
@@ -584,9 +586,9 @@ class SpeechStream(stt.RecognizeStream):
             end(_room_error(data))
 
         async def on_transcript(data: Any) -> None:
-            # once leaving, pending words have been reported final: a late transcript of
-            # the same words would duplicate them
-            if state["closing"] or not isinstance(data, dict):
+            # once the room is left, pending words have been reported final: a later
+            # transcript of the same words would duplicate them
+            if not state["accepting"] or not isinstance(data, dict):
                 return
             raw = data.get("originalText")
             try:
@@ -624,13 +626,14 @@ class SpeechStream(stt.RecognizeStream):
             )
         except asyncio.TimeoutError as e:
             state["closing"] = True
-            await self._leave(sio, "")
+            await self._disconnect(sio)
             raise APITimeoutError("Klassifier live transcription connect timed out") from e
         except socketio.exceptions.ConnectionError as e:
             state["closing"] = True
-            await self._leave(sio, "")
+            await self._disconnect(sio)
             raise _connect_error(e) from e
 
+        leaving = False
         try:
             state["room_id"] = room_id = f"solo_{sio.get_sid()}"
             await sio.emit(
@@ -688,18 +691,23 @@ class SpeechStream(stt.RecognizeStream):
                 reconnect=self._reconnect_event,
                 require_completion=False,
             )
-            # from here on transcripts are ignored (on_transcript), so the pending words
-            # reported final below cannot arrive again while leave.room is acknowledged
-            state["closing"] = True
+            # the final of the words in progress may still arrive, and may add words, while
+            # leave.room is acknowledged: only what is pending after that is promoted
+            state["closing"] = leaving = True
+            await self._leave_room(sio, room_id)
+            state["accepting"] = False
             self._finish_pending(tracker, opts.language, room_id)
             return reconnect
         finally:
             state["closing"] = True
+            state["accepting"] = False
             if not ended.done():
                 ended.cancel()
             elif not ended.cancelled():
                 ended.exception()  # retrieved: a late failure is not an unhandled error
-            await self._leave(sio, state["room_id"])
+            if not leaving:
+                await self._leave_room(sio, state["room_id"])
+            await self._disconnect(sio)
 
     async def _connect(self, sio: socketio.AsyncClient, url: str) -> None:
         """Connect; fail as soon as the transport drops during the namespace handshake.
@@ -765,7 +773,7 @@ class SpeechStream(stt.RecognizeStream):
             raise APIConnectionError("Klassifier live transcription connection lost") from e
         self._usage += frame.duration
 
-    async def _leave(self, sio: socketio.AsyncClient, room_id: str) -> None:
+    async def _leave_room(self, sio: socketio.AsyncClient, room_id: str) -> None:
         # The acknowledgement of leave.room also confirms that the audio before it arrived.
         timeout = min(2.0, self._conn_options.final_response_timeout)
         try:
@@ -773,6 +781,8 @@ class SpeechStream(stt.RecognizeStream):
                 await sio.call("leave.room", {"roomId": room_id}, timeout=timeout)
         except Exception as e:  # leaving is best effort
             logger.debug("Klassifier leave.room failed", exc_info=e)
+
+    async def _disconnect(self, sio: socketio.AsyncClient) -> None:
         try:
             await asyncio.wait_for(sio.disconnect(), 2.0)
         except Exception as e:

@@ -199,6 +199,8 @@ class FakeSocket:
 
     instances: list[FakeSocket] = []
     script: str = "ok"
+    # "late_final": the final that arrives while leave.room is acknowledged; None: none does
+    late_text: str | None = None
 
     def __init__(self, **kwargs):
         self.handlers = {}
@@ -245,9 +247,12 @@ class FakeSocket:
             self.pcm_chunks += 1
             if FakeSocket.script == "garbled" and self.pcm_chunks == 2:
                 self._fire("solo.transcript", {"originalText": '{"segments": [SECRET-WORDS'})
-            elif FakeSocket.script == "late_final" and self.pcm_chunks == 2:
+            elif (
+                FakeSocket.script in ("late_final", "dropped_while_leaving")
+                and self.pcm_chunks == 2
+            ):
                 self._transcript(
-                    [{"start": 0.0, "end": 0.4, "text": "Pending words", "completed": False}]
+                    [{"start": 0.0, "end": 0.4, "text": "Set a timer", "completed": False}]
                 )
             elif FakeSocket.script == "ok":
                 self._script_ok()
@@ -273,13 +278,19 @@ class FakeSocket:
     async def call(self, event, data=None, timeout=60):
         # leave.room asks for the server's acknowledgement
         self.emitted.append((event, data))
-        if event == "leave.room" and FakeSocket.script == "late_final":
-            # the provider's final for the pending words arrives while the ack is awaited
+        if event != "leave.room":
+            return
+        if FakeSocket.script == "late_final" and FakeSocket.late_text is not None:
+            await asyncio.sleep(0.01)  # the acknowledgement is still awaited
             await self.handlers["solo.transcript"](
                 self._payload(
-                    [{"start": 0.0, "end": 0.4, "text": "Pending words", "completed": True}]
+                    [{"start": 0.0, "end": 0.9, "text": FakeSocket.late_text, "completed": True}]
                 )
             )
+        elif FakeSocket.script == "dropped_while_leaving":
+            self.connected = False
+            await self.handlers["disconnect"]("transport error")
+            raise klassifier_stt.socketio.exceptions.TimeoutError()
 
     async def disconnect(self):
         self.connected = False
@@ -289,6 +300,7 @@ class FakeSocket:
 def fake_socket(monkeypatch):
     FakeSocket.instances = []
     FakeSocket.script = "ok"
+    FakeSocket.late_text = None
     monkeypatch.setattr(klassifier_stt.socketio, "AsyncClient", FakeSocket)
     return FakeSocket
 
@@ -393,18 +405,42 @@ async def test_unparsable_transcript_is_logged_without_its_text(fake_socket, cap
         assert "SECRET-WORDS" not in repr(vars(record))
 
 
-async def test_pending_words_are_final_once_when_leaving(fake_socket):
-    # regression: a provider final arriving while leave.room is acknowledged repeated the
-    # words _finish_pending had already reported final
+@pytest.mark.parametrize(
+    ("late_text", "expected"),
+    [
+        pytest.param("Set a timer", "Set a timer", id="identical"),
+        pytest.param(
+            "Set a timer for ten minutes", "Set a timer for ten minutes", id="with more words"
+        ),
+        pytest.param(None, "Set a timer", id="no final"),
+    ],
+)
+async def test_final_while_leaving_replaces_the_pending_words(fake_socket, late_text, expected):
+    # regression: a provider final arriving while leave.room is acknowledged was dropped (its
+    # additional words were lost), or repeated the words already promoted to final
     fake_socket.script = "late_final"
+    fake_socket.late_text = late_text
     stt = klassifier.STT(api_key="secret", final_timeout=0.1)
     events = await _run_stream(stt.stream(conn_options=NO_RETRY), frames=4)
     assert _speech(events) == [
         (EV.START_OF_SPEECH, None),
-        (EV.INTERIM_TRANSCRIPT, "Pending words"),
-        (EV.FINAL_TRANSCRIPT, "Pending words"),
+        (EV.INTERIM_TRANSCRIPT, "Set a timer"),
+        (EV.FINAL_TRANSCRIPT, expected),
         (EV.END_OF_SPEECH, None),
     ]
+
+
+async def test_connection_dropped_while_leaving_is_not_a_failure(fake_socket):
+    fake_socket.script = "dropped_while_leaving"
+    stt = klassifier.STT(api_key="secret", final_timeout=0.1)
+    events = await _run_stream(stt.stream(conn_options=NO_RETRY), frames=4)
+    assert _speech(events)[-2:] == [
+        (EV.FINAL_TRANSCRIPT, "Set a timer"),
+        (EV.END_OF_SPEECH, None),
+    ]
+    assert len(fake_socket.instances) == 1
+    leaves = [e for e in fake_socket.instances[0].emitted if e[0] == "leave.room"]
+    assert len(leaves) == 1
 
 
 async def test_update_options_reconnect_restarts_the_provider_clock(fake_socket):

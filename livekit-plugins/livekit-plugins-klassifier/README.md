@@ -34,8 +34,6 @@ session = AgentSession(
 )
 ```
 
-A complete agent is in [examples/voice_agent.py](examples/voice_agent.py).
-
 ### STT
 
 ```python
