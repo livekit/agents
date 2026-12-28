@@ -362,13 +362,13 @@ async def test_flush_commits_the_turn_when_no_audio_is_left_to_send() -> None:
     """A flush with no buffered audio still commits the turn. https://github.com/livekit/agents/pull/6598"""
 
     def push(stream: SpeechStream) -> None:
-        stream.push_frame(silence(50))  # exactly one 50 ms chunk, nothing left to flush
+        stream.push_frame(silence(300))  # exactly six 50 ms chunks, nothing left to flush
         stream.flush()
 
-    packets = await stream_packets(push, 2)
+    packets = await stream_packets(push, 7)
 
     assert [(p["commit"], p["audio_base_64"] == "") for p in packets] == [
-        (False, False),
+        *[(False, False)] * 6,
         (True, True),
     ]
 
@@ -377,13 +377,13 @@ async def test_flush_commits_after_the_buffered_audio() -> None:
     """The tail of a turn reaches the server before its commit. https://github.com/livekit/agents/pull/6598"""
 
     def push(stream: SpeechStream) -> None:
-        stream.push_frame(silence(30))
+        stream.push_frame(silence(330))
         stream.flush()
 
-    packets = await stream_packets(push, 2)
+    packets = await stream_packets(push, 8)
 
     assert [(p["commit"], p["audio_base_64"] == "") for p in packets] == [
-        (False, False),
+        *[(False, False)] * 7,
         (True, True),
     ]
 
@@ -497,10 +497,6 @@ async def test_realtime_sends_the_configured_rate(rate: STTRealtimeSampleRates) 
     assert sum(len(base64.b64decode(p["audio_base_64"])) for p in packets) == rate
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="https://github.com/livekit/agents/pull/7992 reproduces: short Scribe commits are not padded to 300ms",
-)
 async def test_short_scribe_commit_keeps_connection() -> None:
     """A short commit is padded so Scribe can return its final transcript. https://github.com/livekit/agents/pull/7992"""
 

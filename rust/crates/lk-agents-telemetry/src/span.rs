@@ -94,6 +94,8 @@ pub struct Trace {
     anchor: (Ts, SystemTime),
     job: Option<JobKey>,
     conversation_id: Option<String>,
+    thread: Option<String>,
+    channel: Option<String>,
     open: BTreeMap<u64, Open>,
     opened: u64,
     swept: u32,
@@ -117,11 +119,25 @@ impl Trace {
             anchor: (at, wall),
             job,
             conversation_id,
+            thread: None,
+            channel: None,
             open: BTreeMap::new(),
             opened: 0,
             swept: 0,
             records: Vec::new(),
         }
+    }
+
+    /// The same trace, every span carrying `lk.thread_id`: the session's resolved thread.
+    pub fn with_thread(mut self, thread: Option<String>) -> Self {
+        self.thread = thread;
+        self
+    }
+
+    /// The same trace, every span carrying `lk.channel`.
+    pub fn with_channel(mut self, channel: Option<String>) -> Self {
+        self.channel = channel;
+        self
     }
 
     /// The step's instant, once at the machine's step entry. No other call takes a time.
@@ -416,6 +432,8 @@ impl Trace {
         }
         let every = EverySpan {
             conversation_id: self.conversation_id.clone(),
+            thread_id: self.thread.clone(),
+            channel: self.channel.clone(),
             error_type,
             cancelled: (!ended).then_some(true),
         };

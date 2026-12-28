@@ -309,8 +309,8 @@ impl VoiceDriver {
         self.apply_recognition_effects(eff);
     }
 
-    /// A fresh stream from the session's recogniser, for the next turn.
-    fn reopen_stt(&mut self) {
+    /// A fresh stream from the session's recogniser.
+    pub(crate) fn reopen_stt(&mut self) {
         if let Some(stt) = self.session.stt.clone() {
             self.reopen_legs(Maybe::Given(Some(stt)), Maybe::NotGiven);
         }

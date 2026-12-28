@@ -59,7 +59,15 @@ struct Hydration {
     bindings: Vec<Arc<dyn BindingCleanup>>,
 }
 
+fn text_channel(channel: Option<&str>) -> &str {
+    channel.unwrap_or(crate::telemetry::CHAT_CHANNEL)
+}
+
 impl Inner {
+    fn resolved_thread(&self) -> Option<&str> {
+        self.opened.get()?.activation.as_ref()?.resolved_thread()
+    }
+
     async fn acquire(&self) -> Outcome {
         let inputs = self.inputs.lock().take().ok_or(ResourceError::Closed)?;
         let mut acquired = Opened::default();
@@ -141,12 +149,22 @@ impl Inner {
     }
 
     async fn run(self: Arc<Self>, started: Settle, closed: Settle) {
-        let mut started = Some(started);
-        let mut result = if self.closing.is_cancelled() {
+        let result = if self.closing.is_cancelled() {
             Err(ResourceError::Cancelled)
         } else {
             self.acquire().await
         };
+        // Toolsets open before run_stream. Use the channel inherited from the opening call.
+        let caller = crate::net::task::log_scope().unwrap_or_default();
+        let scope = crate::net::task::LogScope {
+            channel: Some(Arc::from(text_channel(caller.channel.as_deref()))),
+            ..crate::net::task::LogScope::new(self.resolved_thread(), None)
+        };
+        crate::net::task::in_log_scope(scope, self.serve(result, started, closed)).await
+    }
+
+    async fn serve(&self, mut result: Outcome, started: Settle, closed: Settle) {
+        let mut started = Some(started);
         if result.is_ok() {
             if self.closing.is_cancelled() {
                 result = Err(ResourceError::Cancelled);
@@ -241,6 +259,19 @@ impl Drop for OpeningWait {
 
 async fn wait(reply: &Reply) -> Outcome {
     reply.wait().await.unwrap_or(Err(ResourceError::Closed))
+}
+
+impl RunResources {
+    /// The thread and channel of a run on these resources that `caller` starts, and nothing
+    /// else of the caller. The thread is the one their storage resolved, else the caller's: a
+    /// run on a store bound to another thread reports that thread, and a thread handle with no
+    /// opened partition resolves none. The channel is the caller's; a run no request started
+    /// is on the chat channel.
+    pub(crate) fn run_cx(&self, caller: &crate::telemetry::Cx) -> crate::telemetry::Cx {
+        crate::telemetry::Cx::NONE
+            .with_thread(self.0.resolved_thread().or(caller.thread()))
+            .with_channel(Some(text_channel(caller.channel())))
+    }
 }
 
 impl lk_agents_abi::agent::resources::RunResources for RunResources {

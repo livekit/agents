@@ -469,7 +469,8 @@ impl Driver {
             }),
             SessionEffect::Run { invocation_id, effect } => {
                 if let Some(work) = self.work.get_mut(&invocation_id)
-                    && let Some(RunUpdate::IncompleteCleanup(pending)) = work.execute(effect).await
+                    && let Some(RunUpdate::IncompleteCleanup(pending)) =
+                        work.execute_scoped(effect).await
                 {
                     self.updates.send(TextSessionUpdate::IncompleteCleanup(pending)).await;
                 }
@@ -529,13 +530,12 @@ impl Driver {
         if let Some(origin) = &origin {
             self.invocation_requests.insert(invocation_id.clone(), origin.request_id.clone());
         }
-        let agent = origin
-            .as_ref()
-            .and_then(|origin| self.live_requests.get(&origin.request_id))
+        let live = origin.as_ref().and_then(|origin| self.live_requests.get(&origin.request_id));
+        let agent = live
             .and_then(|request| request.agents.get(&agent_name))
             .unwrap_or(&self.agents[&agent_name]);
         let span = telemetry::start(
-            &self.cx,
+            live.map_or(&self.cx, |request| &request.cx),
             telemetry::AgentRun {
                 operation: telemetry::GenAiOperation::InvokeAgent,
                 agent_name: agent_name.clone(),

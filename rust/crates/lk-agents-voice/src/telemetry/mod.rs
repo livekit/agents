@@ -59,6 +59,10 @@ pub struct SessionTelemetry {
     /// `gen_ai.conversation.id`: the call's thread, else the job's room session id; `None` (outside
     /// a job) records the session's own id.
     pub conversation: Option<String>,
+    /// `lk.thread_id`: the call's resolved thread.
+    pub thread: Option<String>,
+    /// `lk.channel`: the call's channel.
+    pub channel: Option<String>,
     /// The job's ids, which `agent_session` repeats from `job_entrypoint`.
     pub job_ids: JobIds,
     /// Span and trace ids; `None` seeds them from the session id (tests, the DST).

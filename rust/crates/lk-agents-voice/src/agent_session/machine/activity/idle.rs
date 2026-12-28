@@ -1,6 +1,7 @@
 use super::AgentActivity;
 use crate::agent_session::machine::activity::scheduling::{SpeechId, Status};
 use crate::agent_session::{IdleRefused, IdleWaiter, RequestId, VoiceDriver};
+use crate::tool_executor::ToolReply;
 use crate::trace::{SpeechStep, TurnStep};
 use lk_agents_abi::Ts;
 
@@ -27,7 +28,9 @@ impl VoiceDriver {
         self.try_present_experts(now);
         self.pump_fillers(now);
         self.settle_turn_limit(now);
-        if !self.session.idle.has_waiters() || !self.is_idle() {
+        // idle is not reached while the deferred reply's instructions render
+        let rendering = matches!(self.activity.tools.reply, Some(ToolReply::Rendering { .. }));
+        if !self.session.idle.has_waiters() || !self.is_idle() || rendering {
             return;
         }
         // Idle reached during a close grants nothing, or a hold would outlive the session.
