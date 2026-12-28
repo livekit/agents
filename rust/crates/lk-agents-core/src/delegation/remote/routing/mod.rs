@@ -161,7 +161,7 @@ pub fn request(
                 remote.filter(|remote| remote.tasks.contains_key(task_id)).ok_or_else(|| {
                     invalid(
                         "the task belongs to another remote agent in this conversation; use that \
-                         agent's tool to continue it, or omit task_id to start new work here",
+                         agent's tool for it, or omit task_id to start new work here",
                     )
                 })?;
             crate::session::remote::task(remote, task_id)
@@ -269,7 +269,14 @@ pub fn admit(
                         InputRequestState::Responding | InputRequestState::Responded
                     ) && input.human_response_id.as_deref() == Some(offered.id.as_str())
                 })
-                .ok_or_else(|| invalid("the offered input occurrence changed or was consumed"))?;
+                .ok_or_else(|| {
+                    // the end of a task closes the questions that no answer reached
+                    invalid(if ended(remote, &task.task_id) {
+                        crate::session::remote::TASK_ENDED
+                    } else {
+                        "the offered input occurrence changed or was consumed"
+                    })
+                })?;
             let current = state.chat_history.iter().find(|message| {
                 message.id == offered.id && message.role == lk_agents_abi::Role::User
             });

@@ -434,6 +434,15 @@ fn skipping_an_ended_candidate_sends_nothing() {
 }
 
 #[test]
+fn an_answer_whose_task_ends_before_it_is_sent_reads_that_the_task_ended() {
+    let (mut state, reference) = reserved();
+    let judged = routing(&state, "Saturday");
+    observe(&mut state, status("TASK_STATE_COMPLETED"));
+    let refused = admit(&state, &judged, Some(Ok(CallRoute::Respond(reference)))).unwrap_err();
+    assert!(refused.to_string().contains(crate::session::remote::TASK_ENDED), "{refused}");
+}
+
+#[test]
 fn an_id_no_remote_has_saved_names_nothing_while_another_remotes_task_is_refused() {
     let (mut state, _) = running();
     let named = |state: &SessionSnapshot, id: &str| {

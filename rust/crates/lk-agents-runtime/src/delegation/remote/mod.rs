@@ -448,11 +448,11 @@ impl Delegation {
         };
         use lk_agents_abi::delegation::routing::CallAdmission;
         let candidate: Arc<dyn RemoteTaskDriver> = self.driver.clone();
-        let admitted = owner
-            .admit_call(&routing, verdict, usage, Arc::downgrade(&candidate))
+        let mut admitted = owner
+            .admit_call(&routing, verdict.clone(), usage, Arc::downgrade(&candidate))
             .await
             .map_err(input_error)?;
-        let (task, selected, structured) = match admitted.admission {
+        let (mut task, mut selected, structured) = match admitted.admission {
             CallAdmission::New => (None, None, self.request.structured),
             CallAdmission::Continue(task) => (Some(task), None, self.request.structured),
             CallAdmission::Respond { request, message } => {
@@ -472,15 +472,27 @@ impl Delegation {
         if let Some(driver) = admitted.driver
             && !Arc::ptr_eq(&driver, &candidate)
         {
-            driver
-                .input(
-                    self.driver.call_id(),
-                    DelegationInput { arguments, structured, input_request: selected },
-                    admitted.response_claim,
-                    self.request.origin.clone(),
-                )
-                .await?;
-            return Ok(Some(Prepared::Settled(facts::FORWARDED)));
+            let input = DelegationInput {
+                arguments: arguments.clone(),
+                structured,
+                input_request: selected.take(),
+            };
+            let origin = self.request.origin.clone();
+            let claim = admitted.response_claim.take();
+            let sent = driver.input(self.driver.call_id(), input, claim, origin);
+            let Err(failure) = sent.await else {
+                return Ok(Some(Prepared::Settled(facts::FORWARDED)));
+            };
+            if !failure.not_taken {
+                return Err(failure.error);
+            }
+            // admitted again, a message that its ended task never took is new work; an answer is not
+            let candidate = Arc::downgrade(&candidate);
+            let again = owner.admit_call(&routing, verdict, Default::default(), candidate).await;
+            if again.map_err(input_error)?.admission != CallAdmission::New {
+                return Err(failure.error);
+            }
+            task = None;
         }
         if task.is_none() {
             self.not_open = task_id;
@@ -515,9 +527,9 @@ impl Delegation {
         };
         self.commands.close();
         while let Some(command) = self.commands.recv().await {
-            command.done.resolve(Err(AgentClientError::InvalidInput(
+            command.done.not_taken(AgentClientError::InvalidInput(
                 "the remote task observer ended before this command ran".into(),
-            )));
+            ));
         }
         self.driver.close().await;
         if let Some(reply) = reply

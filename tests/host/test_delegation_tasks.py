@@ -1188,25 +1188,88 @@ async def test_a_result_held_by_the_changes_step_is_recorded_when_the_session_cl
         assert call_outputs(held.session)[0].output == "Booked for Saturday"
 
 
-async def test_a_follow_up_refused_because_its_task_just_ended_says_so(
-    peer: Peer,
-) -> None:
-    """The refused follow-up is sent once, and the original call reads the task's result."""
+async def test_a_follow_up_refused_because_its_task_just_ended_is_new_work(peer: Peer) -> None:
+    """The refused words go out once more, as new work, and both calls read their own result."""
     peer.hold = True
     peer.refuses = lambda message: "taskId" in message
     async with travel_desk(peer, "continue", "remote-task") as session:
         first = {"contextId": "remote-context"}
         [ended] = travel_task(first, "remote-task", "Booked for Friday", completed=True)
         peer.task_snapshot = ended["task"]
+        peer.events = lambda message: travel_task(message, "second", "Moved", completed=True)
         await session.generate_reply(user_input="Actually Saturday")
-        await until(lambda: len(call_outputs(session)) == 2, "the refused call never ended")
+        await until(
+            lambda: ["Booked for Friday", "Moved"] == [o.output for o in call_outputs(session)],
+            "the refused words were not new work",
+        )
+        assert peer.methods == [*["SendStreamingMessage"] * 2, "GetTask", "SendStreamingMessage"]
+        refused, sent = peer.messages[1:]
+        assert "taskId" not in sent and sent["parts"][0] == refused["parts"][0]
+        assert sent["contextId"] == "remote-context"
+
+
+async def test_two_follow_ups_queued_as_their_task_ends_are_both_new_work(peer: Peer) -> None:
+    peer.hold = True
+    peer.refuses = lambda message: "taskId" in message
+
+    def frontend(history: ChatContext) -> Any:
+        calls = [item for item in history.items if item.type == "function_call"]
+        if not calls:
+            return tool_call("travel", request="Book Friday")
+        if len(calls) == 1 and latest_human(history) == "Two more":
+            return [
+                tool_call("travel", request=words, task_id="remote-task", call_id=words)
+                for words in ("A hotel", "A taxi")
+            ]
+        return "Okay."
+
+    async with VoiceSession(vad=None, delegation=DelegationOptions(routing_model=None)) as session:
+        remote = RemoteAgent(peer.url, name="travel")
+        await session.start(
+            Agent(
+                name="desk",
+                instructions="Help.",
+                tools=[remote.as_tool()],
+                llm=FakeLLM(frontend),
+            )
+        )
+        await session.generate_reply(user_input="Book Friday")
+        await until(lambda: len(call_outputs(session)) == 1, "the task never started")
+        first = {"contextId": "remote-context"}
+        [ended] = travel_task(first, "remote-task", "Booked for Friday", completed=True)
+        peer.task_snapshot = ended["task"]
+
+        def events(message: dict[str, Any]) -> list[dict[str, Any]]:
+            words = message["parts"][0]["text"]
+            return travel_task(message, words, f"{words} is booked", completed=True)
+
+        peer.events = events
+        await session.generate_reply(user_input="Two more")
+        await until(
+            lambda: (
+                {"A hotel is booked", "A taxi is booked"}
+                <= {output.output for output in call_outputs(session)}
+            ),
+            "a queued follow-up was lost",
+        )
+
+
+async def test_a_follow_up_that_hit_an_internal_error_is_not_sent_again(peer: Peer) -> None:
+    """The backend may have taken the words before it failed, though the task has ended."""
+    peer.hold = True
+    peer.refuses = lambda message: "taskId" in message
+    peer.refusal_code = -32603
+    async with travel_desk(peer, "continue", "remote-task") as session:
+        first = {"contextId": "remote-context"}
+        [ended] = travel_task(first, "remote-task", "Booked for Friday", completed=True)
+        peer.task_snapshot = ended["task"]
+        await session.generate_reply(user_input="Actually Saturday")
         await until(
             lambda: "Booked for Friday" in call_outputs(session)[0].output,
             "the result never arrived",
         )
-        refusal = call_outputs(session)[1]
-        assert refusal.is_error
-        assert "the task has ended; start new work without task_id" in refusal.output
+        await until(lambda: len(call_outputs(session)) == 2, "the failed call never ended")
+        assert call_outputs(session)[1].is_error
         assert peer.methods == ["SendStreamingMessage", "SendStreamingMessage", "GetTask"]
 
 

@@ -85,8 +85,14 @@ async fn ending_the_native_driver_settles_every_queued_message_wait() {
     assert!(poll(first.as_mut()).is_pending());
     assert!(poll(second.as_mut()).is_pending());
     drop(commands);
-    assert!(matches!(poll(first.as_mut()), Poll::Ready(Err(AgentClientError::InvalidInput(_)))));
-    assert!(matches!(poll(second.as_mut()), Poll::Ready(Err(AgentClientError::InvalidInput(_)))));
+    assert!(matches!(
+        poll(first.as_mut()),
+        Poll::Ready(Err(RemoteInputFailure { error: AgentClientError::InvalidInput(_), .. }))
+    ));
+    assert!(matches!(
+        poll(second.as_mut()),
+        Poll::Ready(Err(RemoteInputFailure { error: AgentClientError::InvalidInput(_), .. }))
+    ));
 }
 
 #[tokio::test]
@@ -107,7 +113,23 @@ async fn losing_an_in_flight_message_resolves_its_waiter() {
     assert!(poll(wait.as_mut()).is_pending());
     let command = commands.try_recv().unwrap();
     drop(command);
-    assert!(matches!(poll(wait.as_mut()), Poll::Ready(Err(AgentClientError::InvalidInput(_)))));
+    assert!(matches!(
+        poll(wait.as_mut()),
+        Poll::Ready(Err(RemoteInputFailure { error: AgentClientError::InvalidInput(_), .. }))
+    ));
+}
+
+#[tokio::test]
+async fn only_a_message_that_never_left_the_queue_is_known_as_not_taken() {
+    let (driver, mut commands) = channel();
+    let send = || driver.input("change", input(), None, None);
+    let mut in_flight = pin!(send());
+    assert!(poll(in_flight.as_mut()).is_pending());
+    drop(commands.try_recv().unwrap());
+    let lost = poll(in_flight.as_mut());
+    assert!(matches!(lost, Poll::Ready(Err(RemoteInputFailure { not_taken: false, .. }))));
+    drop(commands);
+    assert!(matches!(send().await, Err(RemoteInputFailure { not_taken: true, .. })));
 }
 
 #[tokio::test]

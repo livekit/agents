@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use lk_agents_abi::a2a::client::AgentClientError;
-use lk_agents_abi::a2a::remote::{DelegationInput, RemoteResponseClaim, RemoteTaskDriver};
+use lk_agents_abi::a2a::remote::{
+    DelegationInput, RemoteInputFailure, RemoteResponseClaim, RemoteTaskDriver,
+};
 use lk_agents_abi::agent::VoiceAgent as _;
 use lk_agents_abi::delegation::DelegationOptions;
 use lk_agents_abi::delegation::remote::{InputRequest, RemoteAgentState, RemoteTaskState};
@@ -58,7 +60,7 @@ impl RemoteTaskDriver for AdmissionCandidate {
         _input: DelegationInput,
         _response_claim: Option<Arc<RemoteResponseClaim>>,
         _origin: Option<lk_agents_abi::session::ToolCallRef>,
-    ) -> BoxFuture<'a, Result<(), AgentClientError>> {
+    ) -> BoxFuture<'a, Result<(), RemoteInputFailure>> {
         Box::pin(async { panic!("the native receipt test drives its original journal directly") })
     }
 

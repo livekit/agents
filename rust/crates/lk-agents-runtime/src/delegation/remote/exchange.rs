@@ -150,8 +150,9 @@ impl Delegation {
                 unreachable!("task controls are handled before messages")
             }
         };
-        // only an answered refusal proves that the peer did not take the message
-        let refused = matches!(sent, Err(ClientError::Rpc { .. }));
+        // only a refusal that A2A defines proves that the peer did not take the message
+        let refused = matches!(&sent, Err(ClientError::Rpc { code, .. })
+            if lk_agents_core::delegation::remote::definitely_refused(*code));
         let sent = match sent {
             Ok(reply) => self.claim_reply(reply, command.call_id.as_deref()).await,
             Err(error) => Err(error.into()),
@@ -167,8 +168,8 @@ impl Delegation {
                 command.done.resolve(Ok(()));
                 Ok(Some(settled(facts::FORWARDED)))
             }
-            Err(mut error) => {
-                if !self.commands.is_empty() {
+            Err(error) => {
+                if !refused && !self.commands.is_empty() {
                     // A failed input does not discard a different, already-admitted message.
                     command.done.resolve(Err(error));
                     return Ok(None);
@@ -187,11 +188,15 @@ impl Delegation {
                 }
                 if refused && matches!(event, Ok(RemoteEvent::Outcome { .. })) {
                     // the peer refused a message to a task that has just ended
-                    error = AgentClientError::InvalidInput(
+                    command.done.not_taken(AgentClientError::InvalidInput(
                         lk_agents_core::session::remote::TASK_ENDED.into(),
-                    );
+                    ));
+                } else {
+                    command.done.resolve(Err(error));
+                    if !self.commands.is_empty() {
+                        return Ok(None);
+                    }
                 }
-                command.done.resolve(Err(error));
                 event.map(Some)
             }
         }
