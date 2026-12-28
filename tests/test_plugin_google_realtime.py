@@ -19,6 +19,9 @@ import pytest
 from google.auth.credentials import AnonymousCredentials
 from google.genai import types
 from pydantic import BaseModel, Field
+from websockets.datastructures import Headers
+from websockets.exceptions import InvalidStatus
+from websockets.http11 import Response
 
 from livekit import rtc
 from livekit.agents import APIConnectOptions, llm, utils
@@ -1887,6 +1890,88 @@ async def test_connect_exposes_and_logs_the_gemini_session_id(
 
     connected = [r for r in caplog.records if r.getMessage() == "connected to Gemini Realtime API"]
     assert [r.session_id for r in connected] == ["gemini-session-1"]
+
+
+def _refused(status: int) -> InvalidStatus:
+    return InvalidStatus(Response(status, "x", Headers()))
+
+
+@asynccontextmanager
+async def _session_with_failing_connects(
+    monkeypatch: pytest.MonkeyPatch, outcomes: list[Exception | None]
+) -> AsyncIterator[tuple[RealtimeSession, list[llm.RealtimeModelError]]]:
+    """Each connect takes the next of `outcomes`: raise it, or open when it is None."""
+    from google.genai.live import AsyncLive
+
+    remaining = iter(outcomes)
+
+    @asynccontextmanager
+    async def _connect(self: AsyncLive, **kwargs: object) -> AsyncIterator[_FakeLiveSession]:
+        if (error := next(remaining)) is not None:
+            raise error
+        yield _FakeLiveSession()
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    monkeypatch.setattr(AsyncLive, "connect", _connect)
+    session = RealtimeModel(conn_options=APIConnectOptions(max_retry=2, retry_interval=0)).session()
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    try:
+        yield session, errors
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.parametrize("error", [_refused(503), ConnectionResetError(), TimeoutError()])
+async def test_a_reconnect_that_fails_in_transit_is_retried(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    async with _session_with_failing_connects(monkeypatch, [None, error, None]) as (
+        session,
+        errors,
+    ):
+        await asyncio.sleep(0.1)
+        first = session._active_session
+        assert first is not None
+
+        session._handle_go_away(types.LiveServerGoAway())
+        await asyncio.sleep(1)
+
+        assert [e.recoverable for e in errors] == [True]
+        assert session._active_session not in (None, first)
+
+
+async def test_a_reconnect_that_keeps_failing_stops_at_the_retry_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _session_with_failing_connects(monkeypatch, [None, *[_refused(503)] * 3]) as (
+        session,
+        errors,
+    ):
+        await asyncio.sleep(0.1)
+        session._handle_go_away(types.LiveServerGoAway())
+        await asyncio.sleep(1)
+
+        assert [e.recoverable for e in errors] == [True, True, False]
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        pytest.param([None, _refused(401)], id="reconnect_refused_for_its_setup"),
+        pytest.param([None, ValueError("invalid tool")], id="reconnect_with_a_bad_config"),
+        pytest.param([_refused(503)], id="first_connect"),
+    ],
+)
+async def test_a_refused_reconnect_or_failed_first_connect_is_final(
+    monkeypatch: pytest.MonkeyPatch, outcomes: list[Exception | None]
+) -> None:
+    async with _session_with_failing_connects(monkeypatch, outcomes) as (session, errors):
+        await asyncio.sleep(0.1)
+        session._handle_go_away(types.LiveServerGoAway())
+        await asyncio.sleep(1)
+
+        assert [e.recoverable for e in errors] == [False]
 
 
 async def test_fresh_session_replays_chat_ctx(monkeypatch: pytest.MonkeyPatch) -> None:

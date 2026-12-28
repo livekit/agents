@@ -33,7 +33,12 @@ from livekit.agents.utils import audio as audio_utils, images, is_given, resolve
 from livekit.plugins.google.realtime.api_proto import ClientEvents, LiveAPIModels, Voice
 
 from ..log import logger
-from ..utils import create_function_response, create_tools_config, get_tool_results_for_realtime
+from ..utils import (
+    _is_setup_error,
+    create_function_response,
+    create_tools_config,
+    get_tool_results_for_realtime,
+)
 from ..version import __version__
 from ._avatar_stream import (
     AvatarStreamDecoder,
@@ -2005,9 +2010,11 @@ class RealtimeSession(llm.RealtimeSession):
                             message="Gemini Live session context exhausted (1007)"
                         ) from e
 
-                    # we shouldn't retry when it's not connected, usually this means incorrect
-                    # parameters or setup
-                    if not session or max_retries == 0:
+                    # a first connect that fails usually means incorrect parameters or setup, so
+                    # it isn't retried. a reconnect is, unless it's the setup that was refused
+                    if (
+                        not session and (not self._has_connected or _is_setup_error(e))
+                    ) or max_retries == 0:
                         self._emit_error(e, recoverable=False)
                         error_msg = "Failed to connect to Gemini Live"
                         if hint:
