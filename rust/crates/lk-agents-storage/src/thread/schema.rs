@@ -333,9 +333,14 @@ SELECT status FROM tasks WHERE partition_key = :partition_key AND task_id = :tas
 
 statement! {
     /// A queued or claimed continuation still owns its target across the lease handoff.
-    FailOrphan<'a> { partition_key: &'a str, task_id: &'a str, status_message: SqlValue } => r#"
+    FailOrphan<'a> {
+        partition_key: &'a str,
+        task_id: &'a str,
+        status: &'a str,
+        status_message: SqlValue,
+    } => r#"
 UPDATE tasks
-SET status = 'failed', data = jsonb_set(data, '$.status_message', jsonb(:status_message)),
+SET status = :status, data = jsonb_set(data, '$.status_message', jsonb(:status_message)),
   updated_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
 WHERE partition_key = :partition_key AND task_id = :task_id AND status = 'working'
   AND NOT EXISTS (SELECT 1 FROM tasks receipt

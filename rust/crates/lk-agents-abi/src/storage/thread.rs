@@ -211,6 +211,9 @@ pub enum TaskReason {
     /// A remote task canceled because its caller exited or its exchange failed.
     #[host(rename = "caller-canceled")]
     CallerCanceled,
+    /// A message whose `taskId` names a task that ended before the message's turn.
+    #[host(rename = "ended-task")]
+    EndedTask,
 }
 
 /// The channel of the append-only run that writes a task's `submitted` row before the lease.

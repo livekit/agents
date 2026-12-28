@@ -183,10 +183,12 @@ pub enum VoiceEffect {
     DiscardOpenedInput(ResourceId),
     /// Sent to the data plane through the queue.
     UpdateAudioInputRouting(crate::data_plane::AudioInputRouterCommand),
-    /// The body running under `call_id` is cancelled; the driver has told its end.
+    /// The body running under `call_id` is cancelled; the driver has told its end. `forced`: the
+    /// session is closing, so the body stops where it waits.
     CancelTool {
         call_id: String,
         hosted: crate::tool_executor::HostedTool,
+        forced: bool,
     },
     /// The person's reply, forwarded to the delegated call's body for its expert.
     AnswerExpert {

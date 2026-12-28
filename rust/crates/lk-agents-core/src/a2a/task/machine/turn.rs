@@ -1,16 +1,16 @@
 use super::PARTITION_POLL_PAUSE;
 use std::time::Duration;
 
-use lk_agents_abi::storage::thread::{ItemRow, TaskRow};
+use lk_agents_abi::storage::thread::{ItemRow, RunOutcome, TaskPatch, TaskReason, TaskRow};
 use lk_agents_abi::storage::{Ask, StorageError, TaskState};
 
 use super::{
-    Completion, Finish, Handle, HandlerEvent, LeaseAfterCommit, Operation, Path, Phase, RunEnd,
-    RunStep, Stage, TASKS_IN_CONTEXT, TaskMachine,
+    CancelWatch, Completion, Finish, Handle, HandlerEvent, LeaseAfterCommit, Operation, Path,
+    Phase, RunEnd, RunStep, Stage, TASKS_IN_CONTEXT, TaskMachine,
 };
 use crate::a2a::{
-    HandlerOutput, Message, Policy, Settle, Stop, TurnIds, answer_pending, batch_to_chat_message,
-    settle,
+    HandlerOutput, Message, Policy, Settle, Stop, TaskTransition, TurnIds, answer_pending,
+    batch_to_chat_message, failed_message, settle,
 };
 
 // Every storage read and the handler's stream are separate steps, so other requests and clients
@@ -18,14 +18,19 @@ use crate::a2a::{
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Step {
-    /// Reading the pending question; `named` while it is the one the message continues.
+    /// Reading the pending question, or the task the message names.
     Pending {
         named: bool,
     },
+    /// A batch's last message was refused; the rest is its turn.
+    Refused,
     Prepare,
     Handle,
     Next,
+    /// Reading whether the client canceled, while the handler waits for the verdict.
     Checkpoint,
+    /// Cancelling the handler of a task the client canceled.
+    Cancel,
     /// Reading the answer row after the turn stopped.
     AnswerRow,
     Settle,
@@ -52,10 +57,10 @@ pub(super) struct Turning {
 }
 
 impl TaskMachine {
-    /// Starts the turn over `batch`. A `concurrent` run answers no pending question: it holds no
-    /// lease to claim one and may only append to the history. Under `live` only an explicit
-    /// `taskId` continues a task: an unaddressed message is new work with its own task, and a
-    /// waiting question stays pending.
+    /// Starts the turn over `batch`. A `concurrent` run answers no pending question and continues
+    /// no task: it holds no lease to claim one and may only append to the history. Under `live`
+    /// only an explicit `taskId` continues a task: an unaddressed message is new work with its own
+    /// task, and a waiting question stays pending.
     pub(super) fn start_turn(
         &mut self,
         batch: Vec<Message>,
@@ -82,7 +87,7 @@ impl TaskMachine {
             stop: None,
             output: None,
         });
-        if self.policy == Policy::Concurrent || (self.policy == Policy::Live && named.is_none()) {
+        if named.is_none() && matches!(self.policy, Policy::Concurrent | Policy::Live) {
             return self.prepare(None);
         }
         self.phase = Phase::Turn(Step::Pending { named: named.is_some() });
@@ -105,25 +110,26 @@ impl TaskMachine {
             {
                 return self.managed_turn(*report, now);
             }
-            // under live a message continues only the task it names, never another question
-            (Step::Pending { named: true }, Completion::Task(None))
-                if self.policy == Policy::Live =>
+            // a message continues only the task it names: one that ended takes no follow-up
+            (Step::Pending { named: true }, Completion::Task(named))
+                if named.as_ref().is_none_or(TaskRow::terminal) =>
             {
-                self.prepare(None)
+                self.refuse()
             }
-            // the named question was answered meanwhile: the message answers the one waiting now
-            (Step::Pending { named: true }, Completion::Task(None)) => {
-                self.phase = Phase::Turn(Step::Pending { named: false });
-                Operation::ReadPending(None)
+            (Step::Refused, Completion::Done) => {
+                let turn = self.turn.take().expect("a turn is running");
+                self.start_turn(turn.batch, turn.task_ids, Path::Drain, now)
             }
-            (Step::Pending { .. }, Completion::Task(pending)) => self.prepare(pending.as_ref()),
+            (Step::Pending { .. }, Completion::Task(pending)) => {
+                self.prepare(pending.as_ref().filter(|_| self.policy != Policy::Concurrent))
+            }
             (Step::Prepare, Completion::Done) => self.open_handler(),
             (Step::Handle, Completion::Done) => {
                 self.phase = Phase::Turn(Step::Next);
                 if self.policy == Policy::Live {
                     Operation::NextAll { should_yield: None, pause: PARTITION_POLL_PAUSE }
                 } else {
-                    Operation::Next(None)
+                    Operation::Next { should_yield: None, watch: Some(self.cancel_watch()) }
                 }
             }
             (Step::Next, Completion::Inbox(rows)) if self.policy == Policy::Live => {
@@ -135,32 +141,33 @@ impl TaskMachine {
             (Step::Next, Completion::Event(HandlerEvent::LiveOutput { request_id, output })) => {
                 return self.live_output(request_id, output, now);
             }
+            (Step::Next, Completion::Event(HandlerEvent::Canceled)) => {
+                let turn = self.turning();
+                turn.stop = Some(Stop::ClientCanceled);
+                let message = turn.user_message.as_ref().expect("the handler was opened");
+                let source = message.id.clone();
+                self.phase = Phase::Turn(Step::Cancel);
+                Operation::CancelSource(source)
+            }
             (Step::Next, Completion::Event(HandlerEvent::Checkpoint)) => {
                 if self.turning().stop.is_some() {
-                    Operation::Next(Some(true))
+                    Operation::Next { should_yield: Some(true), watch: None }
                 } else {
-                    let turn = self.turning();
-                    let answer = turn.answer_task.clone();
-                    let receipt = turn.task_ids.last().filter(|t| **t != answer).cloned();
-                    let tasks = std::iter::once(answer).chain(receipt).collect();
                     self.phase = Phase::Turn(Step::Checkpoint);
-                    Operation::Checkpoint(tasks)
+                    Operation::Checkpoint(self.cancel_watch().task_ids)
                 }
             }
             (Step::Checkpoint, Completion::Checkpoint { statuses }) => {
                 let canceled = statuses.contains(&Some(TaskState::Canceled));
-                let turn = self.turning();
-                turn.stop = canceled.then_some(Stop::ClientCanceled);
-                let should_yield = turn.stop.is_some();
+                self.turning().stop = canceled.then_some(Stop::ClientCanceled);
                 self.phase = Phase::Turn(Step::Next);
-                if self.policy == Policy::Live {
-                    Operation::NextAll {
-                        should_yield: Some(should_yield),
-                        pause: PARTITION_POLL_PAUSE,
-                    }
-                } else {
-                    Operation::Next(Some(should_yield))
-                }
+                let watch = (!canceled).then(|| self.cancel_watch());
+                Operation::Next { should_yield: Some(canceled), watch }
+            }
+            // the turn keeps its lease until the cancelled handler returned
+            (Step::Cancel, Completion::Done) => {
+                self.phase = Phase::Turn(Step::Next);
+                Operation::Next { should_yield: None, watch: None }
             }
             (Step::Next, Completion::Event(HandlerEvent::Output(mut output))) => {
                 if self.policy == Policy::Live && self.live.managed {
@@ -214,6 +221,45 @@ impl TaskMachine {
             }
         };
         Ok(Some(operation))
+    }
+
+    /// The turn's own tasks, the one it answers and the one its message came in under.
+    fn cancel_watch(&mut self) -> CancelWatch {
+        let turn = self.turning();
+        let answer = turn.answer_task.clone();
+        let receipt = turn.task_ids.last().filter(|t| **t != answer).cloned();
+        let task_ids = std::iter::once(answer).chain(receipt).collect();
+        CancelWatch { task_ids, pause: PARTITION_POLL_PAUSE }
+    }
+
+    /// Rejects the last message, whose task ended while it waited: it never reaches the handler.
+    fn refuse(&mut self) -> Operation {
+        let status_message = self.mint("msg");
+        let turn = self.turning();
+        let last = turn.batch.pop().expect("a turn has a message");
+        let task_id = turn.task_ids.pop().expect("a turn has a task");
+        let done = turn.batch.is_empty();
+        let status_message = failed_message(&task_id, TaskReason::EndedTask, status_message);
+        let rejected = TaskTransition {
+            status: TaskState::Rejected,
+            patch: TaskPatch {
+                message_id: Some(last.message_id.clone()),
+                history: Some(vec![last.to_a2a()]),
+                status_message: Some(status_message),
+                ..TaskPatch::default()
+            },
+            task_id,
+        };
+        let end = done.then(|| RunEnd {
+            outcome: RunOutcome::Rejected,
+            reason: Some(TaskReason::EndedTask.as_str().into()),
+            state: None,
+            scope_writes: Vec::new(),
+            app_writes: Vec::new(),
+            usage: Default::default(),
+        });
+        self.phase = Phase::Turn(if done { Step::Settle } else { Step::Refused });
+        Operation::Stage(Box::new(Stage { transitions: vec![rejected], end, ..Stage::default() }))
     }
 
     /// Stage transport task correlation. Human response admission belongs to the owner.

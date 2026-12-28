@@ -514,9 +514,10 @@ async def test_an_exception_in_the_stream_block_stays_primary_over_cleanup_error
     @agent.tool
     async def wait(ctx: RunContext) -> str:
         """Wait for the application."""
-        entered.set()
         try:
-            await asyncio.Future[None]()
+            async with ctx.allow_cancellation():
+                entered.set()
+                await asyncio.Future[None]()
         finally:
             cancelled.set()
         return "unreachable"

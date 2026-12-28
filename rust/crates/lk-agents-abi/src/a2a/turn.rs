@@ -108,9 +108,18 @@ pub trait HandlerPort: std::any::Any + Send + Sync {
         None
     }
 
+    /// Set once the turn closes without its answer: its work stops where it waits.
+    fn closing(&self) -> Option<std::sync::Arc<dyn crate::invoke::Cancellation>> {
+        None
+    }
+
+    /// Hands a live endpoint the driver of its managed session.
     fn retain_session(&self, _task: crate::OwnedTask) -> Result<(), StorageError> {
         Err(StorageError::Invalid("this handler has no live task owner".into()))
     }
+
+    /// Hands the turn a run its handler started: a canceled turn ends once the run has.
+    fn retain_run(&self, _run: crate::OwnedTask) {}
 
     /// One weak owner shared by managed handlers under this partition lease. It is not
     /// serialized, resolved from a task ID, or replaced by a second runner.
@@ -207,9 +216,10 @@ pub trait HandlerTurn: Send + Sync + Sized + 'static {
 /// The handler a turn runs on the host.
 #[crate::host(proxy(host = "livekit.agents.storage.session._TurnHost", owns))]
 pub trait TurnHost: Send + Sync {
-    /// Run the handler on `ctx` to its output, reporting through `turn`. Cancelled when the turn
-    /// closes it (a lost lease, a failed step); the turn then waits for its cleanup, within the
-    /// host teardown bound.
+    /// Run the handler on `ctx` to its output, reporting through `turn`. Cancelled when the client
+    /// cancels its task, and then awaited to its end with every run it started; cancelled when the
+    /// turn closes it (a lost lease, a failed step), and then awaited within the host teardown
+    /// bound.
     #[host(await, name = "_core_handle")]
     fn handle<'a>(
         &'a self,

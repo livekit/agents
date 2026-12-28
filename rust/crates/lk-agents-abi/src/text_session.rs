@@ -429,7 +429,7 @@ pub trait LocalInteraction: Send + Sync + Sized + 'static {
     #[host(call)]
     fn cancelled(&self);
 
-    /// After `cancelled()`: the child's settlement, bounded by the teardown limit.
+    /// After `cancelled()`: the child's settlement, once every tool it runs returned.
     #[host(await)]
     async fn settled(&self);
 

@@ -1,7 +1,7 @@
 use super::*;
 use lk_agents_abi::a2a::turn::HandlerPort;
 use lk_agents_abi::agent::run::SayOutcome;
-use lk_agents_abi::{BoxFuture, ChatMessage};
+use lk_agents_abi::{BoxFuture, ChatMessage, SpawnerExt as _};
 use lk_agents_net::task::ScopedTask;
 
 #[derive(Clone)]
@@ -17,6 +17,13 @@ pub(crate) enum Target {
 impl Target {
     pub(super) fn is_stream(&self) -> bool {
         matches!(self, Self::Stream(_))
+    }
+    /// The closing of the endpoint turn the run belongs to.
+    pub(super) fn closing(&self) -> Option<Arc<dyn lk_agents_abi::invoke::Cancellation>> {
+        match self {
+            Self::Handler(port) => port.closing(),
+            Self::Delegate { .. } | Self::Stream(_) => None,
+        }
     }
     /// Registers receipt ownership synchronously before the following text event can be read.
     fn prepare(&self, message: ChatMessage) -> BoxFuture<'static, SayOutcome> {
@@ -35,6 +42,22 @@ impl Target {
                 })
             }
         }
+    }
+    /// Keeps a run's work with the endpoint turn whose handler started it: a tool that ignores
+    /// its cancel outlives the handler's call. A live endpoint retains only its session.
+    pub(crate) fn retain(
+        &self,
+        driving: Arc<TaskSet>,
+        spawner: &Arc<dyn Spawner>,
+        clock: Arc<dyn Clock>,
+    ) {
+        let Self::Handler(port) = self else { return };
+        if port.inbox_policy() == lk_agents_abi::a2a::options::Policy::Live {
+            return;
+        }
+        port.retain_run(spawner.spawn(async move {
+            driving.wait_empty(&*clock, None).await;
+        }));
     }
     pub(crate) async fn progress(&self, text: String, silent: bool) {
         if let Self::Handler(port) = self {
@@ -90,8 +113,11 @@ impl Execution {
         };
         receipt.finish(Ok(outcome));
     }
-    /// Both the host invoker and exact subwork report death to their existing driver.
+    /// Both the host invoker and exact subwork report death to their existing driver. A closing
+    /// turn cuts the callbacks that were only asked to stop.
     pub(crate) async fn settled(&mut self) -> Option<AgentRunEvent> {
+        let closing = self.output.as_ref().and_then(Target::closing);
+        let closing = closing.filter(|_| !self.asked.is_empty());
         tokio::select! {
             biased;
             (output, outcome) = delivered(&self.tool_outputs) => {
@@ -99,6 +125,17 @@ impl Execution {
                 let Pending::Delivering { receipt, task, .. } = pending else { unreachable!("selected delivering output") };
                 self.tool_outputs.insert(output, Pending::Delivered { receipt, _task: task });
                 Some(AgentRunEvent::ToolOutputDelivered { output, outcome })
+            }
+            () = async {
+                match &closing {
+                    Some(closing) => closing.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                for work in std::mem::take(&mut self.asked) {
+                    self.cancel(work);
+                }
+                None
             }
             _ = self.invoker.settled() => None,
         }

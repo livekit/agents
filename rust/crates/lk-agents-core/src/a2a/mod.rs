@@ -33,8 +33,8 @@ pub use lk_agents_abi::a2a::options::{Policy, TurnOptions};
 pub use lk_agents_abi::a2a::turn::{PendingCall, TurnEvent, TurnHost};
 use lk_agents_abi::storage::journal::ToolExecution;
 
-// A turn yields at a checkpoint once a client canceled
-// its task.
+// A turn stops once a client canceled its task: at a checkpoint it yields, else its handler is
+// cancelled.
 
 /// One incoming A2A message, as the handler sees it in `ctx.messages`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -199,9 +199,9 @@ pub fn host_error(e: ProviderError) -> StorageError {
     }
 }
 
-/// A live handler's explicit cancellation ends only its admitted source. Storage/lease failures
+/// A handler cancelled for its client ends only its own turn, interrupted. Storage/lease failures
 /// still leave through the typed owner-failure path.
-pub fn live_handler_error(error: ProviderError) -> Result<HandlerOutput, StorageError> {
+pub fn canceled_handler_error(error: ProviderError) -> Result<HandlerOutput, StorageError> {
     match host_error(error) {
         StorageError::Cancelled(_) => Ok(HandlerOutput { interrupted: true, ..Default::default() }),
         error => Err(error),

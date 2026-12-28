@@ -8,6 +8,7 @@ use lk_agents_abi::errors::HostError;
 use lk_agents_abi::session::{SessionCommands, SessionRecovery};
 use lk_agents_abi::storage::context::ContextActivation as _;
 use lk_agents_abi::storage::session::{PersistedSessionState as _, SessionBinding as _};
+use lk_agents_abi::text_session::TextSessionError;
 use lk_agents_abi::{BoxFuture, Closed};
 use lk_agents_core::a2a::client::ClientError;
 use lk_agents_core::delegation::remote::journal::recovery;
@@ -489,6 +490,30 @@ async fn owner(
         })
         .unwrap();
     (runner, updates, binding, view)
+}
+
+/// A result whose last save fails is not reported: the session ends with the storage error.
+#[tokio::test(start_paused = true)]
+async fn a_result_that_cannot_be_saved_ends_its_session_with_the_storage_error() {
+    let clock: Arc<dyn Clock> = Arc::new(lk_agents_runtime::net::clock::SimClock::new());
+    let env = super::environment(clock.clone(), Vec::new());
+    let store = ContextStore::new(Vec::new(), None, false).unwrap();
+    let (runner, mut updates, binding, _) = owner(&env, store).await;
+    let end = loop {
+        let next = lk_agents_abi::timeout(&*clock, Duration::from_secs(60), updates.next()).await;
+        match next.expect("the session ends").unwrap().expect("an end is reported first") {
+            TextSessionUpdate::InvocationSettled(invocation_id) => {
+                // the result is out; the save before the session's end is refused
+                binding.close();
+                let messages = BTreeMap::new();
+                runner.release(TextSessionDelivery { invocation_id, messages }).unwrap();
+            }
+            end @ (TextSessionUpdate::Finished(_) | TextSessionUpdate::Failed { .. }) => break end,
+            _ => {}
+        }
+    };
+    let TextSessionUpdate::Failed { error, .. } = end else { panic!("a lost result was reported") };
+    assert!(matches!(error, TextSessionError::Storage(_)), "{error}");
 }
 
 fn origin() -> lk_agents_abi::session::ToolCallRef {

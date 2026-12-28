@@ -4,20 +4,23 @@ pub mod door;
 pub mod handler;
 mod live;
 
+use crate::agent_run::wait;
 use crate::persistence::snapshot::SessionRun as Run;
 use crate::telemetry;
 use handler::{Handler, Read};
 use lk_agents_abi::a2a::metadata::REASON_KEY;
 use lk_agents_abi::a2a::turn::Turn as TurnContract;
+use lk_agents_abi::invoke::Cancellation as _;
+use lk_agents_abi::storage::TaskState;
 use lk_agents_abi::storage::thread::{TaskReason, TaskWrite};
-use lk_agents_abi::{Clock, HOST_TEARDOWN_TIMEOUT, Spawner};
+use lk_agents_abi::{Clock, HOST_TEARDOWN_TIMEOUT, Spawner, SpawnerExt as _};
 use lk_agents_core::a2a::task::{
-    A2aTaskEffect, A2aTaskEvent, Access, Completion, Handle, HandlerEvent, Operation, PartitionRun,
-    RunEnd, Stage, TaskMachine,
+    A2aTaskEffect, A2aTaskEvent, Access, CancelWatch, Completion, Handle, HandlerEvent, Operation,
+    PartitionRun, RunEnd, Stage, TaskMachine,
 };
 use lk_agents_core::a2a::{
     HandlerOutput, Message, Policy, TurnContext, TurnHost, TurnOptions, TurnResult,
-    caller_history_of, host_error, resolve_policy,
+    caller_history_of, canceled_handler_error, host_error, resolve_policy,
 };
 use lk_agents_net::env::{ProcessEnv, ProcessError};
 use lk_agents_net::task::{Leave, TaskSet};
@@ -329,6 +332,7 @@ impl Turn {
                 Some(A2aTaskEffect::Execute { id, operation }) => {
                     let result = self.execute(&mut call, &machine, operation).await;
                     if result.is_err() {
+                        call.managed.cut();
                         self.close_handler(&mut call).await;
                     }
                     effects = machine.handle(
@@ -423,8 +427,8 @@ impl Turn {
                 Completion::Picked(call.partition_key.pickup(&task_id).await?)
             }
             Operation::ReadWorking => Completion::Tasks(call.run()?.tasks().working().await?),
-            Operation::FailOrphans { reason, failed } => {
-                self.fail_orphans(&call.partition_key, reason, failed).await?
+            Operation::FailOrphans { reason, status, failed } => {
+                self.fail_orphans(&call.partition_key, reason, status, failed).await?
             }
             Operation::ReadPending(named) => {
                 Completion::Task(call.run()?.tasks().continuation(named.as_deref()).await?)
@@ -434,9 +438,9 @@ impl Turn {
             Operation::NextAll { should_yield, pause } => {
                 self.next_all(call, should_yield, pause).await?
             }
-            Operation::Next(should_yield) => {
-                let event = self.next_event(call, should_yield).await?;
-                if !matches!(event, HandlerEvent::Checkpoint | HandlerEvent::Managed(_)) {
+            Operation::Next { should_yield, watch } => {
+                let event = self.next_event(call, should_yield, watch).await?;
+                if matches!(event, HandlerEvent::Output(_)) {
                     self.close_handler(call).await;
                 }
                 Completion::Event(event)
@@ -546,12 +550,18 @@ impl Turn {
     async fn fail_orphans(
         &self,
         partition_key: &Partition,
-        reason: lk_agents_abi::storage::thread::TaskReason,
+        reason: TaskReason,
+        status: TaskState,
         failed: Vec<(String, a2a::Message)>,
     ) -> Result<Completion, StorageError> {
+        // a refused follow-up is an ordinary answer
+        let level = match status {
+            TaskState::Rejected => log::Level::Info,
+            _ => log::Level::Warn,
+        };
         for (task_id, message) in failed {
-            if partition_key.fail_orphan(&task_id, &message).await? {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(), taskId = task_id.as_str(); "the task fails {reason}");
+            if partition_key.fail_orphan(&task_id, status, &message).await? {
+                log::log!(target: lk_agents_abi::LOG_TARGET, level, partition_key = self.partition_key.as_str(), taskId = task_id.as_str(); "the task ends {}: {reason}", status.as_str());
             }
         }
         Ok(Completion::Done)
@@ -636,47 +646,62 @@ impl Turn {
         Ok(Completion::Done)
     }
 
-    /// Answers the handler's last checkpoint, then reads its next checkpoint or its output; a
-    /// lost lease ends the read with `LeaseLost`.
+    /// Answers the handler's last checkpoint, then publishes its progress until its next checkpoint
+    /// or output, or until `watch` reads that the client canceled; the lease is checked before the
+    /// answer and after every report, and a lost one ends the read with `LeaseLost`.
     async fn next_event(
         &self,
         call: &mut Call,
         should_yield: Option<bool>,
+        watch: Option<CancelWatch>,
     ) -> Result<HandlerEvent, StorageError> {
-        let lease = call.run.as_ref().and_then(|run| run.lease()).cloned();
-        let handler = call
-            .handler_id
+        let Call { run, handlers, handler_id, partition_key, spawner, .. } = call;
+        let lease = run.as_ref().and_then(|run| run.lease()).cloned();
+        let lease = lease.as_ref();
+        let handler = handler_id
             .as_ref()
-            .and_then(|id| call.handlers.get_mut(id))
+            .and_then(|id| handlers.get_mut(id))
             .ok_or_else(|| StorageError::Invalid("no A2A handler is open".into()))?;
-        self.read_handler_event(handler, &mut call.run, lease.as_ref(), should_yield).await
-    }
-
-    /// Answers the checkpoint, then publishes the handler's progress until its next checkpoint
-    /// or output; the lease is checked before the answer and after every report.
-    async fn read_handler_event(
-        &self,
-        handler: &mut Handler,
-        run: &mut Option<Run>,
-        lease: Option<&Lease>,
-        should_yield: Option<bool>,
-    ) -> Result<HandlerEvent, StorageError> {
         if let Some(lease) = lease {
             lease.check()?;
         }
         if let Some(should_yield) = should_yield {
             handler.answer(should_yield);
         }
+        let lost = || async {
+            match lease {
+                Some(lease) => lease.lost().await,
+                None => std::future::pending().await,
+            }
+        };
+        // its own task: a read must not stand still, holding storage, while a report is saved
+        let (found, canceled) = lk_agents_net::signal::once();
+        let _watching = watch.map(|CancelWatch { task_ids, pause }| {
+            let (clock, partition) = (self.clock.clone(), partition_key.clone());
+            spawner.spawn(async move {
+                loop {
+                    clock.wait_until(clock.now().saturating_add(pause)).await;
+                    for task_id in &task_ids {
+                        match partition.checkpoint(task_id).await {
+                            Ok(Some(TaskState::Canceled)) => return found.resolve(()),
+                            Ok(_) => {}
+                            // the lease decides whether an outage ends the turn
+                            Err(error) => {
+                                log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = partition.name(); "could not read whether the client canceled the running task: {error}")
+                            }
+                        }
+                    }
+                }
+            })
+        });
         loop {
             // Race only the retained handler read. Once a checkpoint write starts, retain
             // its retry identity and await its outcome instead of dropping it on lease loss.
-            let read = match lease {
-                Some(lease) => tokio::select! {
-                    biased;
-                    read = handler.next() => read,
-                    error = lease.lost() => return Err(error),
-                },
-                None => handler.next().await,
+            let read = tokio::select! {
+                biased;
+                read = handler.next() => read,
+                error = lost() => return Err(error),
+                Ok(()) = canceled.wait() => return Ok(HandlerEvent::Canceled),
             };
             if let Some(lease) = lease {
                 lease.check()?;
@@ -720,7 +745,22 @@ impl Turn {
                     }
                 }
                 Some(Read::Output(output)) => {
-                    return self.handler_output((*output).map_err(host_error)?);
+                    let cancelled = handler.cancel.is_cancelled();
+                    if cancelled {
+                        // the work the handler left running, whose reports nobody reads now
+                        handler.drop_reports();
+                        tokio::select! {
+                            biased;
+                            _ = handler.runs.wait_empty(&*self.clock, None) => {}
+                            error = lost() => return Err(error),
+                        }
+                    }
+                    return match *output {
+                        Err(error) if cancelled => {
+                            Ok(HandlerEvent::Output(Box::new(canceled_handler_error(error)?)))
+                        }
+                        output => self.handler_output(output.map_err(host_error)?),
+                    };
                 }
                 None => {
                     return Err(StorageError::Invalid("the handler already returned".into()));
@@ -886,7 +926,7 @@ mod lease_tests {
             submitted: None,
             spawner: spawner().unwrap(),
         };
-        let result = turn.next_event(&mut call, Some(false)).await;
+        let result = turn.next_event(&mut call, Some(false), None).await;
         assert!(matches!(result, Err(StorageError::LeaseLost(_))));
         assert_eq!(
             probe.0.load(Ordering::Relaxed),

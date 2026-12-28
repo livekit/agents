@@ -2195,6 +2195,9 @@ impl crate::py_errors::HostException for ::lk_agents_abi::storage::StorageError 
                 "TooLarge",
                 ::std::string::ToString::to_string(self),
             ),
+            Self::EndedTask => {
+                ::pyo3::exceptions::PyValueError::new_err(::std::string::ToString::to_string(self))
+            }
             Self::Cancelled(..) => crate::py_errors::host_exception(
                 "asyncio",
                 "CancelledError",

@@ -350,9 +350,10 @@ pub trait AgentCallbacks: Send + Sync {
     }
 
     /// Cancels the callback in flight for `invocation` (its tool call, when it has one). Its
-    /// awaited call still settles, with the cancellation as its outcome.
+    /// awaited call still settles, with the cancellation as its outcome. `forced`: its owner is
+    /// closing and reads no result, so the host stops the callback where it waits.
     #[host(notify)]
-    fn cancel(&self, #[host(context)] invocation: &Invocation);
+    fn cancel(&self, #[host(context)] invocation: &Invocation, forced: bool);
 
     /// The person's reply to the question the expert of `invocation`'s delegated call asked,
     /// forwarded to the call's body by its voice session.

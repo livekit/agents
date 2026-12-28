@@ -169,7 +169,8 @@ pub(crate) struct ToolBodies(Arc<Mutex<BTreeMap<(String, u64), ToolBody>>>);
 struct ToolBody {
     call_id: String,
     first_progress: Option<oneshot::Sender<lk_agents_abi::llm::tool_executor::ToolReport>>,
-    cancel_requested: bool,
+    /// The cancel sent to the host, and whether it was forced.
+    cancel_requested: Option<bool>,
 }
 
 impl ToolBodies {
@@ -184,7 +185,7 @@ impl ToolBodies {
         let previous = self
             .0
             .lock()
-            .insert(key, ToolBody { call_id, first_progress: Some(tx), cancel_requested: false });
+            .insert(key, ToolBody { call_id, first_progress: Some(tx), cancel_requested: None });
         drop(previous);
         rx
     }
@@ -196,15 +197,24 @@ impl ToolBodies {
     }
 
     /// Claim, then invoke the host after this method releases the lock. Preparation/read-back
-    /// callbacks do not have a body entry and retain their existing cancellation path.
+    /// callbacks do not have a body entry and retain their existing cancellation path. A forced
+    /// cancel is claimed once more after one that only asked.
     #[must_use]
-    pub(crate) fn claim_cancellation(&self, invocation: &lk_agents_abi::agent::Invocation) -> bool {
+    pub(crate) fn claim_cancellation(
+        &self,
+        invocation: &lk_agents_abi::agent::Invocation,
+        forced: bool,
+    ) -> bool {
         let mut bodies = self.0.lock();
         let Some(body) = bodies.get_mut(&(invocation.invocation_id.clone(), invocation.operation))
         else {
             return true;
         };
-        !std::mem::replace(&mut body.cancel_requested, true)
+        let claimed = body.cancel_requested < Some(forced);
+        if claimed {
+            body.cancel_requested = Some(forced);
+        }
+        claimed
     }
 
     /// Observational: a cancelled body must finish cleanup without starting a fresh host
@@ -216,7 +226,7 @@ impl ToolBodies {
         self.0
             .lock()
             .get(&(invocation.invocation_id.clone(), invocation.operation))
-            .is_some_and(|body| body.cancel_requested)
+            .is_some_and(|body| body.cancel_requested.is_some())
     }
 
     /// The first report releases only its captured body's waiter. Every later/missing-body

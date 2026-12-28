@@ -439,11 +439,12 @@ async def test_a_snapshot_taken_while_a_tool_runs_resumes_with_the_tool_settled_
     )
 
     @agent.tool
-    async def charge() -> str:
+    async def charge(ctx: RunContext) -> str:
         """Charge the card."""
         runs.append(None)
-        entered.set()
-        await asyncio.Future()
+        async with ctx.allow_cancellation():
+            entered.set()
+            await asyncio.Future()
         return "unreachable"
 
     async with TextSession(agent=agent).run_stream("start", context=store.bind(app)):

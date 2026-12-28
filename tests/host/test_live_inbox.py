@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
+from pathlib import Path
 
 import httpx
 import pytest
@@ -121,13 +124,18 @@ class Stream:
     def __init__(self, door: httpx.AsyncClient, body: dict[str, object]) -> None:
         self.door, self.body = door, body
         self.events: list[dict[str, object]] = []
+        self.error: dict[str, object] | None = None
         self.reader: asyncio.Task[None]
 
     async def read(self) -> None:
         async with self.door.stream("POST", "/v1", json=self.body) as response:
             async for line in response.aiter_lines():
                 if line.startswith("data:"):
-                    self.events.append(json.loads(line.removeprefix("data:"))["result"])
+                    frame = json.loads(line.removeprefix("data:"))
+                    if "error" in frame:
+                        self.error = frame["error"]
+                    else:
+                        self.events.append(frame["result"])
 
     @property
     def task(self) -> dict[str, object]:
@@ -163,6 +171,12 @@ async def get_task(door: httpx.AsyncClient, task_id: str, context_id: str) -> di
         "params": {"id": task_id, "contextId": context_id},
     }
     return (await door.post("/v1", json=body)).json()["result"]  # type: ignore[no-any-return]
+
+
+async def cancel_task(door: httpx.AsyncClient, task_id: str, context_id: str) -> None:
+    params = {"id": task_id, "contextId": context_id}
+    body = {"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": params}
+    assert "error" not in (await door.post("/v1", json=body)).json()
 
 
 def handler_for(agent: Agent) -> Callable[[A2ASessionContext], object]:
@@ -365,6 +379,182 @@ async def test_a_follow_up_reaches_a_managed_agent_whose_tool_asked_as_a_new_mes
                 assert stream.final()["status"]["state"] == "TASK_STATE_COMPLETED"
                 assert stream.answer() == ["Booked for Saturday."]
     assert read[-1] == "message: Actually Saturday"
+
+
+@pytest.mark.parametrize("inbox", ["queue", "live"])
+async def test_a_follow_up_is_refused_when_its_task_is_canceled(a2a_door: Door, inbox: str) -> None:
+    """A follow-up that waited for a canceled task never runs; each send hears the refusal an
+    ended task gives."""
+    started = asyncio.Event()
+    calls: list[str] = []
+
+    async def book(ctx: A2ASessionContext) -> None:
+        calls.append(ctx.message.text_content or "")
+        started.set()
+        await asyncio.Future[None]()
+
+    async with (
+        a2a_door(book, inbox=inbox) as door,
+        streaming(door, send("Book Friday", "start")) as first,
+    ):
+        await until(lambda: started.is_set() and first.events, "the booking did not start")
+        task, thread = first.task["id"], first.task["contextId"]
+
+        def follow_up(message_id: str) -> dict[str, object]:
+            return send("Actually Saturday", message_id, context_id=thread, task_id=task)
+
+        blocking = asyncio.create_task(door.post("/v1", json=follow_up("blocking")))
+        async with streaming(door, follow_up("streaming")) as second:
+            await until(lambda: second.events, "the follow-up was not admitted")
+            listing: dict[str, object] = {"jsonrpc": "2.0", "id": 4, "method": "tasks/list"}
+            listing["params"] = {"contextId": thread}
+            async with asyncio.timeout(10):  # until the blocking send was admitted too
+                while (await door.post("/v1", json=listing)).json()["result"]["totalSize"] < 3:
+                    await asyncio.sleep(0.01)
+            await cancel_task(door, task, thread)
+            answered = (await asyncio.wait_for(blocking, timeout=10)).json()
+            await asyncio.wait_for(second.reader, timeout=10)
+        late = (await door.post("/v1", json=follow_up("late"))).json()
+
+    assert calls == ["Book Friday"]
+    assert second.task["id"] == task
+    assert late["error"]["message"] == "a follow-up to a terminal task must start a new task"
+    assert answered["error"] == second.error == late["error"]
+
+
+async def test_a_follow_up_is_refused_while_its_canceled_turn_still_works(a2a_door: Door) -> None:
+    """On `queue`, a follow-up that waits for the partition of a canceled task is refused before
+    the canceled turn lets the partition go."""
+    started, release = asyncio.Event(), asyncio.Event()
+    calls: list[str] = []
+
+    async def book(ctx: A2ASessionContext) -> None:
+        calls.append(ctx.message.text_content or "")
+        started.set()
+        try:
+            await asyncio.Future[None]()
+        finally:
+            await release.wait()
+
+    async with (
+        a2a_door(book, inbox="queue", wait_timeout=timedelta(seconds=0.2)) as door,
+        streaming(door, send("Book Friday", "start")) as first,
+    ):
+        await until(lambda: started.is_set() and first.events, "the booking did not start")
+        task, thread = first.task["id"], first.task["contextId"]
+        change = send("Actually Saturday", "change", context_id=thread, task_id=task)
+        async with streaming(door, change) as second:
+            await until(lambda: second.events, "the follow-up was not admitted")
+            await asyncio.sleep(1)  # past its wait: it still waits for the open task
+            assert not second.reader.done()
+            await cancel_task(door, task, thread)
+            await asyncio.wait_for(second.reader, timeout=10)
+        late = (await door.post("/v1", json=change | {"id": 9})).json()
+        release.set()
+
+    assert calls == ["Book Friday"]
+    assert second.error is not None and second.error == late["error"]
+    assert second.error["message"] == "a follow-up to a terminal task must start a new task"
+
+
+STEAL_LEASE = """
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("UPDATE partitions SET lease_holder = 'other', lease_token = 'taken'")
+"""
+
+
+def steal_lease(tmp_path: Path) -> None:
+    """Gives the only thread's lease to another worker."""
+    (thread,) = (tmp_path / "storage").rglob("AT_*.sqlite")
+    # its own process: a second SQLite in this one drops the file locks of the first
+    subprocess.run([sys.executable, "-c", STEAL_LEASE, thread], check=True)
+
+
+@pytest.mark.parametrize("asked", [False, True])
+@pytest.mark.parametrize("inbox", ["queue", "live"])
+async def test_a_lost_turn_stops_a_tool_outside_a_block(
+    a2a_door: Door, tmp_path: Path, inbox: str, asked: bool
+) -> None:
+    """A turn whose lease another worker took stops its tool where it waits, also after a cancel
+    that only asked it to."""
+    started, heard, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    agent = Agent(name="booking", instructions="Help.", llm=FakeLLM([tool_call("book")]))
+
+    @agent.tool
+    async def book(ctx: RunContext) -> str:
+        """Book a table."""
+
+        async def listen() -> None:
+            try:
+                async with ctx.allow_cancellation():
+                    await asyncio.Future[None]()
+            finally:
+                heard.set()
+
+        listener = asyncio.create_task(listen())
+        started.set()
+        try:
+            await asyncio.wait([listener])
+            await asyncio.Future[None]()
+        finally:
+            stopped.set()
+        return "unreachable"
+
+    async with (
+        a2a_door(handler_for(agent), inbox=inbox) as door,
+        streaming(door, send("Book Friday", "start")) as stream,
+    ):
+        await until(lambda: started.is_set() and stream.events, "the tool did not start")
+        if asked:
+            await cancel_task(door, stream.task["id"], stream.task["contextId"])
+            await asyncio.wait_for(heard.wait(), timeout=10)
+            assert not stopped.is_set()
+        steal_lease(tmp_path)
+        await asyncio.wait_for(stopped.wait(), timeout=10)
+
+
+async def test_a_lost_turn_leaves_a_canceled_tools_cleanup_running(
+    a2a_door: Door, tmp_path: Path
+) -> None:
+    """A tool that a cancel already stopped ends its cleanup when its turn is lost too."""
+    cleaning, release, cleaned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    lost = asyncio.Event()
+    model = FakeLLM([[tool_call("find", call_id="c1"), tool_call("pay", call_id="c2")]])
+    agent = Agent(name="booking", instructions="Help.", llm=model)
+
+    @agent.tool
+    async def find(ctx: RunContext) -> str:
+        """Find a table."""
+        try:
+            async with ctx.allow_cancellation():
+                await asyncio.Future[None]()
+        finally:
+            cleaning.set()
+            await release.wait()
+            cleaned.set()
+        return "unreachable"
+
+    @agent.tool
+    async def pay(ctx: RunContext) -> str:
+        """Pay for it."""
+        try:
+            await asyncio.Future[None]()
+        finally:
+            lost.set()
+        return "unreachable"
+
+    async with (
+        a2a_door(handler_for(agent), inbox="queue") as door,
+        streaming(door, send("Book Friday", "start")) as stream,
+    ):
+        await until(lambda: model.requests and stream.events, "the tools did not start")
+        await cancel_task(door, stream.task["id"], stream.task["contextId"])
+        await asyncio.wait_for(cleaning.wait(), timeout=10)
+        steal_lease(tmp_path)
+        await asyncio.wait_for(lost.wait(), timeout=10)
+        release.set()
+        await asyncio.wait_for(cleaned.wait(), timeout=10)
 
 
 async def test_only_an_explicit_task_id_continues_a_task_on_a_live_endpoint(

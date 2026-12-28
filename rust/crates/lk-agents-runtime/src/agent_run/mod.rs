@@ -55,7 +55,7 @@ pub struct ActiveRun {
     accepted: Accepted,
     /// The driver's owner: dropping the handle cancels the run through `cancel`, and the driver
     /// ends after its cleanup.
-    _driver: Arc<TaskSet>,
+    pub(crate) driving: Arc<TaskSet>,
 }
 
 pub(crate) mod output;
@@ -145,9 +145,13 @@ pub(crate) fn start_with_output(
         published: 0,
         finished: false,
     };
-    driver.work.output = output;
+    let clock = driver.work.setup.clock.clone();
+    driver.work.output = output.clone();
     driving.spawn(&**spawner, "agent run", driver.drive(events, cancel.clone()));
-    let handle = ActiveRun { cancel, progress, usage, accepted, _driver: driving };
+    if let Some(target) = &output {
+        target.retain(driving.clone(), spawner, clock);
+    }
+    let handle = ActiveRun { cancel, progress, usage, accepted, driving };
     Ok((handle, update_rx))
 }
 

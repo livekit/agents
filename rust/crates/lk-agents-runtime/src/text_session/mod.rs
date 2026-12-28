@@ -111,10 +111,29 @@ impl Driver {
             while let Some(effect) = effects.pop_front() {
                 if let SessionEffect::Checkpoint(state) = effect {
                     if let Err(error) = self.publish_snapshot(*state).await {
+                        let ended = effects.drain(..).find_map(|effect| match effect {
+                            SessionEffect::Finished {
+                                invocation_id,
+                                result,
+                                input_requirements,
+                            } => Some((invocation_id, result, input_requirements)),
+                            _ => None,
+                        });
                         effects = self
                             .session
-                            .handle(SessionEvent::PersistenceFailed(error), self.clock.now())
+                            .handle(
+                                SessionEvent::PersistenceFailed(error.clone()),
+                                self.clock.now(),
+                            )
                             .into();
+                        // the ended session answers this failure with nothing, so its end is kept here
+                        if let Some((invocation_id, result, input_requirements)) = ended {
+                            effects.push_back(SessionEffect::Finished {
+                                invocation_id,
+                                result: result.and(Err(TextSessionError::Storage(error))),
+                                input_requirements,
+                            });
+                        }
                     }
                 } else {
                     effects.extend(self.execute(effect).await);
@@ -182,7 +201,7 @@ impl Driver {
                 event = input::routed(&self.routing), if !paused => DriverEvent::Routed(Box::new(event)),
                 event = live::committed(&self.live_commit), if !paused => DriverEvent::Committed(Box::new(event)),
                 settled = settle_work(&mut self.work), if !paused => DriverEvent::Core(settled.map(|(invocation_id, event)| Box::new(SessionEvent::Run { invocation_id, event }))),
-                _ = self.routing_background.tasks.wait_empty(&*clock, None), if self.finished && !paused => DriverEvent::Core(None),
+                _ = self.routing_background.tasks.wait_empty(&*clock, None), if self.finished && !paused && !self.routing_background.tasks.is_empty() => DriverEvent::Core(None),
             };
             let event = match ready {
                 DriverEvent::Owner(command) => {

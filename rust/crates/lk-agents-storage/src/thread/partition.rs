@@ -109,22 +109,28 @@ impl Partition {
         self.thread.resend(StorageWrite::Pickup).send(pickup).await
     }
 
-    /// A `working` row whose holder died ends `failed` with the given status message. Keyed by
-    /// the message: after a lost acknowledgment a row failed with it is this write's.
+    /// A `working` row that nobody runs ends as `status` with the given status message. Keyed by
+    /// the message: after a lost acknowledgment a row ended with it is this write's.
     pub async fn fail_orphan(
         &self,
         task_id: &str,
+        status: TaskState,
         status_message: &a2a::Message,
     ) -> Result<bool, StorageError> {
         let fail = || async move {
             let message = SqlValue::json(status_message);
-            let fail = FailOrphan { partition_key: &self.name, task_id, status_message: message };
+            let fail = FailOrphan {
+                partition_key: &self.name,
+                task_id,
+                status: status.as_str(),
+                status_message: message,
+            };
             Ok(self.thread.exec(fail).await? > 0)
         };
         let failed_by_it = || async move {
             let row = self.task(task_id).await?;
             let failed = row.is_some_and(|row| {
-                row.status == TaskState::Failed
+                row.status == status
                     && row.data.status_message.as_ref().map(|m| &m.message_id)
                         == Some(&status_message.message_id)
             });
@@ -233,8 +239,8 @@ impl Partition {
     }
 
     /// `tasks/cancel`: a row not yet terminal goes `canceled` with `metadata` merged in; a
-    /// running turn yields at its next checkpoint. The row after, unchanged when it was already
-    /// terminal; `None` when the task is not the partition's.
+    /// running turn reads it at its next checkpoint or poll and stops. The row after, unchanged
+    /// when it was already terminal; `None` when the task is not the partition's.
     pub async fn cancel_task(
         &self,
         task_id: &str,

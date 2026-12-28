@@ -335,7 +335,8 @@ pub fn admit(
 }
 
 /// A method's failure on a storage error: a `reject` partition's refusal names the running task,
-/// a caller error is invalid params, anything else internal.
+/// a follow-up to an ended task is unsupported, any other caller error is invalid params,
+/// anything else internal.
 pub fn storage_failure(id: JsonRpcId, error: &StorageError) -> DoorFrame {
     let mut rpc = rpc_error(error_code::INTERNAL_ERROR, error.to_string());
     match error {
@@ -344,6 +345,7 @@ pub fn storage_failure(id: JsonRpcId, error: &StorageError) -> DoorFrame {
             rpc.data =
                 running_task_id.as_ref().map(|id| serde_json::json!({ "runningTaskId": id }));
         }
+        StorageError::EndedTask => rpc.code = error_code::UNSUPPORTED_OPERATION,
         StorageError::Invalid(_) => rpc.code = error_code::INVALID_PARAMS,
         _ => {}
     }
@@ -429,13 +431,7 @@ pub fn follow_up(
 ) -> Result<Option<String>, DoorFrame> {
     match row {
         None => Err(task_not_found(id, task)),
-        Some(row) if row.terminal() => {
-            let message = "a follow-up to a terminal task must start a new task";
-            Err(wire::frame(
-                failure(id, rpc_error(error_code::UNSUPPORTED_OPERATION, message)),
-                None,
-            ))
-        }
+        Some(row) if row.terminal() => Err(storage_failure(id, &StorageError::EndedTask)),
         Some(row) => Ok((row.partition_key == partition_key
             && row.status == TaskState::InputRequired
             && row.internal.as_ref().is_some_and(|internal| internal.ask.is_some()))

@@ -248,7 +248,8 @@ const ALREADY_CANCELLED: &str = "That task was already cancelled.";
 const ALREADY_FINISHED: &str = "That task already finished, so there is nothing to cancel.";
 const ALREADY_ENDED: &str =
     "That task already ended without finishing, so there is nothing to cancel.";
-const CANCELLED: &str = "The task is cancelled; it has stopped.";
+const CANCELLED: &str = "The task is cancelled. Work that cannot be stopped may still finish; \
+                         its result will not arrive.";
 const REFUSED: &str = "That task could not be cancelled.";
 const UNCONFIRMED: &str =
     "Cancelling the task was requested, but it is not confirmed yet whether it stopped.";

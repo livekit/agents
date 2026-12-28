@@ -486,12 +486,43 @@ def agent_host():
             self.seen["candidate"] = candidate
             return models.ValidatedOutputRetry(reason="not a number")
 
-        def cancel(self, invocation):
-            self.seen["cancel"] = (var.get(), invocation.operation)
+        def cancel(self, invocation, forced):
+            self.seen["cancel"] = (var.get(), invocation.operation, forced)
             self.cancelled.set()
 
     host = Host()
     return SimpleNamespace(var=var, loop=loop, capture=capture, host=host)
+
+
+def booking_host():
+    """The callbacks of a real agent with one tool, and what that tool booked."""
+    import contextvars
+
+    from livekit.agents import Agent
+    from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS
+    from livekit.agents.voice import agent_run
+
+    booked = []
+    agent = Agent(name="booking", instructions="Help.")
+
+    @agent.tool
+    async def book() -> str:
+        """Book a table."""
+        booked.append("table")
+        return "booked"
+
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+
+    def capture():
+        run = agent_run._TextRun(
+            agent, history=[], context=None, hooks=None, conn_options=DEFAULT_API_CONNECT_OPTIONS
+        )
+        agent_run._BindingContextVar.set(run)
+        return (loop, contextvars.copy_context())
+
+    context = contextvars.copy_context().run(capture)
+    return SimpleNamespace(host=agent_run.AgentCallbacks(agent), context=context, booked=booked)
 
 
 def _span_tuple(span):

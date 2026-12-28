@@ -161,7 +161,8 @@ struct FakeHost {
     seen: Mutex<Vec<(&'static str, Invocation)>>,
     /// The span each callback ran under.
     under: Mutex<Vec<(&'static str, Option<lk_agents_abi::telemetry::record::SpanContext>)>>,
-    cancelled: Mutex<Vec<u64>>,
+    /// Every operation cancelled, and whether its cancel was forced.
+    cancelled: Mutex<Vec<(u64, bool)>>,
     cancel: Notify,
     /// The run's progress port, once started.
     progress: Mutex<Option<Progress>>,
@@ -325,8 +326,8 @@ impl AgentCallbacks for FakeHost {
         })
     }
 
-    fn cancel(&self, invocation: &Invocation) {
-        self.cancelled.lock().push(invocation.operation);
+    fn cancel(&self, invocation: &Invocation, forced: bool) {
+        self.cancelled.lock().push((invocation.operation, forced));
         self.cancel.notify_waiters();
     }
 }
@@ -371,6 +372,17 @@ impl lk_agents_abi::telemetry::record::RecordSink for Spans {
 }
 
 fn setup(
+    replies: Vec<Reply>,
+    body: Body,
+    output: OutputSpec,
+    registry: Arc<dyn RefRegistry>,
+) -> Setup {
+    setup_in(None, replies, body, output, registry)
+}
+
+/// The run of a handler, in the endpoint turn `turn`.
+fn setup_in(
+    turn: Option<output::Target>,
     replies: Vec<Reply>,
     body: Body,
     output: OutputSpec,
@@ -426,7 +438,8 @@ fn setup(
         entry,
     };
     let spawner: Arc<dyn Spawner> = Arc::new(lk_agents_net::task::TokioSpawner::current());
-    let (handle, updates) = start(&spawner, agent, input, setup, run_span(&spans), 4).unwrap();
+    let (handle, updates) =
+        start_with_output(&spawner, agent, input, setup, run_span(&spans), 4, turn).unwrap();
     *host.progress.lock() = Some(handle.progress());
     Setup { handle, updates, host, closed, spans }
 }
@@ -629,7 +642,69 @@ async fn cancel_reaches_the_running_tool_through_the_host_and_waits_for_it() {
     assert!(matches!(finished(&updates), Err(RunError::Cancelled)));
     assert!(!updates.iter().any(|u| matches!(u, RunUpdate::IncompleteCleanup(_))));
     let run_operation = s.host.seen.lock().iter().find(|(c, _)| *c == "run").unwrap().1.operation;
-    assert_eq!(*s.host.cancelled.lock(), [run_operation]);
+    assert_eq!(*s.host.cancelled.lock(), [(run_operation, false)]);
+}
+
+/// A handler's turn that closes when its token is cancelled.
+#[derive(Default)]
+struct ClosingTurn(Arc<lk_agents_net::task::Cancellation>);
+
+impl lk_agents_abi::a2a::turn::HandlerPort for ClosingTurn {
+    fn closing(&self) -> Option<Arc<dyn lk_agents_abi::invoke::Cancellation>> {
+        Some(self.0.clone())
+    }
+    fn checkpoint(&self) -> lk_agents_abi::BoxFuture<'_, bool> {
+        Box::pin(async { false })
+    }
+    fn save_session(
+        &self,
+        state: Value,
+        _: Vec<lk_agents_abi::ChatItem>,
+    ) -> lk_agents_abi::BoxFuture<'_, Result<Value, lk_agents_abi::storage::StorageError>> {
+        Box::pin(async { Ok(state) })
+    }
+    fn progress(&self, _: String) -> lk_agents_abi::BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn token(&self, _: String) -> lk_agents_abi::BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+// Catches: a lost endpoint turn whose run only asks its tool to stop, or an earlier ask
+// swallowing the turn's own cancel.
+#[tokio::test(start_paused = true)]
+async fn a_closing_turn_forces_its_runs_tool_cancel() {
+    for asked_first in [false, true] {
+        let turn = ClosingTurn::default();
+        let closing = turn.0.clone();
+        let s = setup_in(
+            Some(output::Target::Handler(Arc::new(turn))),
+            vec![Reply::Call("find_slot", json!({"day": "Monday"}))],
+            Body::Stuck,
+            OutputSpec::Text { validated: false },
+            Arc::new(Registry::default()),
+        );
+        let cancelled = || s.host.cancelled.lock().iter().map(|(_, f)| *f).collect::<Vec<_>>();
+        while !s.host.seen.lock().iter().any(|(c, _)| *c == "run") {
+            tokio::task::yield_now().await;
+        }
+        if asked_first {
+            s.handle.cancel();
+            while cancelled().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        }
+        lk_agents_net::task::Cancellation::cancel(&closing);
+        s.handle.cancel();
+        let forced = async {
+            while cancelled().last() != Some(&true) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), forced).await.expect("the tool runs on");
+        assert_eq!(cancelled().len(), 1 + usize::from(asked_first));
+    }
 }
 
 // Catches: a body that never settles holding the run forever, or the deadline

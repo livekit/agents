@@ -247,7 +247,7 @@ async fn a_target_that_ended_before_admission_leaves_no_receipt() {
     assert!(!partition.submit(&receipt).await.unwrap());
     let input =
         ReceiveInput { task_id: "change", message: &message, data: &receipt.data, internal: None };
-    assert!(matches!(partition.receive(&owner, input).await, Err(StorageError::Invalid(_))));
+    assert!(matches!(partition.receive(&owner, input).await, Err(StorageError::EndedTask)));
     assert!(partition.task("change").await.unwrap().is_none());
     assert!(partition.inbox(false).await.unwrap().is_empty());
 }
@@ -338,7 +338,10 @@ async fn partition_writes_whose_answer_was_lost_answer_as_applied() {
 
     let failed = crate::thread::run::agent_message(Vec::new(), "AST_1", "msg_failed".into());
     faulty.fail_next_write("SET status = 'failed'", WriteFault::LoseAckAfter);
-    assert!(partition_key.fail_orphan("AST_1", &failed).await.unwrap(), "failed by this write");
+    assert!(
+        partition_key.fail_orphan("AST_1", TaskState::Failed, &failed).await.unwrap(),
+        "failed by this write"
+    );
 
     let held = partition_key.open(RunOptions::new("r1", ""), &owner).await.unwrap();
 

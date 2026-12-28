@@ -16,7 +16,10 @@ CARD = "Which card should I charge?"
 FLIGHT_BOOKED = "Your flight to Lisbon is booked."
 HOTEL_BOOKED = "Your hotel in Lisbon is booked."
 FLIGHT_CHARGE = "Charge 240 euros for the Lisbon flight"
-CANCELLED = "The task is cancelled; it has stopped."
+CANCELLED = (
+    "The task is cancelled. Work that cannot be stopped may still finish; "
+    "its result will not arrive."
+)
 TRIP = "Book a flight and a hotel in Lisbon"
 GROUPED = pytest.mark.choice(
     "Q1: the frontend can merge related questions into one prompt; asking them one at a time is "

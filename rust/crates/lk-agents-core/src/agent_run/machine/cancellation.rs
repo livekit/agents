@@ -179,7 +179,9 @@ impl AgentRun {
         else {
             unreachable!()
         };
-        fx.push(AgentRunEffect::IncompleteCleanup { pending: owed.describe() });
+        let pending = owed.describe();
+        let tools_only = pending.len() == owed.calls.len();
+        fx.push(AgentRunEffect::IncompleteCleanup { pending, tools_only });
         // Its cleanup is still outstanding: the usage stays unsettled.
         fx.push(AgentRunEffect::Finished {
             result: Box::new(Err(error)),

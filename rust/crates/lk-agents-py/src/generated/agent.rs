@@ -1511,12 +1511,13 @@ impl ::lk_agents_abi::agent::AgentCallbacks for AgentCallbacksProxy {
         })
     }
 
-    fn cancel(&self, invocation: &::lk_agents_abi::agent::Invocation) {
+    fn cancel(&self, invocation: &::lk_agents_abi::agent::Invocation, forced: bool) {
         if self.host.gone() {
             return;
         }
         let host = ::std::clone::Clone::clone(&self.host);
         let invocation_arg = ::std::clone::Clone::clone(invocation);
+        let forced_arg = forced;
         ::lk_agents_runtime::host::notify(
             &self.notifier,
             "AgentCallbacks.cancel",
@@ -1524,8 +1525,10 @@ impl ::lk_agents_abi::agent::AgentCallbacks for AgentCallbacksProxy {
             &[],
             false,
             ::std::boxed::Box::new(move |py| {
-                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 1] =
-                    [crate::generated::records::agent_run::invocation_to_py(py, invocation_arg)?];
+                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 2] = [
+                    crate::generated::records::agent_run::invocation_to_py(py, invocation_arg)?,
+                    ::pyo3::IntoPyObjectExt::into_bound_py_any(forced_arg, py)?,
+                ];
                 Ok((
                     host.bind(py)?.getattr("cancel")?,
                     ::pyo3::types::PyTuple::new(py, args)?,

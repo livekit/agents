@@ -192,7 +192,7 @@ fn an_explicit_task_id_still_reads_the_question_it_continues() {
 }
 
 #[test]
-fn a_task_id_that_names_no_waiting_question_answers_no_other_question() {
+fn a_task_id_that_names_no_open_task_is_refused() {
     let mut machine = machine();
     let mut wire = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text("Friday.")]);
     wire.message_id = "named".into();
@@ -208,10 +208,11 @@ fn a_task_id_that_names_no_waiting_question_answers_no_other_question() {
         .turn_step(Step::Pending { named: true }, Completion::Task(None), Duration::ZERO)
         .unwrap();
 
-    let Some(Operation::Handle(handle)) = next else {
-        panic!("the message opens its own handler, got {next:?}")
+    let Some(Operation::Stage(staged)) = next else {
+        panic!("the message is refused, got {next:?}")
     };
-    assert_eq!(handle.task_id, "task_received");
+    assert_eq!(staged.transitions[0].task_id, "task_received");
+    assert_eq!(staged.transitions[0].status, TaskState::Rejected);
 }
 
 #[test]

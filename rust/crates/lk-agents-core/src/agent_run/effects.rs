@@ -122,6 +122,8 @@ pub enum AgentRunEffect {
     /// Cancelled work did not settle by its deadline; the runtime still owns it.
     IncompleteCleanup {
         pending: Vec<String>,
+        /// Only tool calls are left, which may run on after a cancel.
+        tools_only: bool,
     },
     /// The invocation settled; no later effect follows.
     Finished {

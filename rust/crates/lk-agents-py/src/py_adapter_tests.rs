@@ -324,7 +324,7 @@ mod proxies {
                 proxy.validate_output(&lk_agents_abi::telemetry::Cx::NONE, &agent, OutputCandidate::Value(serde_json::json!(3))).await;
             assert!(matches!(verdict, Ok(ValidatedOutput::Retry(r)) if r == "not a number"));
         });
-        proxy.cancel(&inv);
+        proxy.cancel(&inv, true);
         let cancelled = || {
             Python::attach(|py| {
                 let host = globals.bind(py).getattr("host").unwrap();
@@ -358,9 +358,34 @@ mod proxies {
             let class = candidate.get_type().name().unwrap().to_string();
             assert_eq!(class, "OutputCandidateValue");
             assert_eq!(candidate.getattr("value").unwrap().extract::<i64>().unwrap(), 3);
-            let (var, operation): (String, u64) =
+            let (var, operation, forced): (String, u64, bool) =
                 seen.get_item("cancel").unwrap().extract().unwrap();
-            assert_eq!((var.as_str(), operation), ("captured", 7));
+            assert_eq!((var.as_str(), operation, forced), ("captured", 7, true));
+        });
+    }
+
+    // Catches: a cancel that overtakes its tool's start being lost, so the tool runs.
+    #[test]
+    fn a_tool_cancelled_before_it_starts_does_not_start() {
+        use lk_agents_abi::llm::tool_executor::ToolOutcome;
+        crate::py_test_support::install_package(_core::register);
+        let (globals, proxy, mut inv) = Python::attach(|py| {
+            let globals = py_test_support::fixture(py, "booking_host");
+            let context = globals.getattr("context").unwrap().unbind();
+            let host = globals.getattr("host").unwrap();
+            let proxy = AgentCallbacksProxy::from_host(&host).unwrap();
+            (globals.unbind(), proxy, tool_call(&invocation(_core::py_objects::retain(context))))
+        });
+        inv.function_call.as_mut().unwrap().name = "book".into();
+        let cx = lk_agents_abi::telemetry::Cx::NONE;
+        let ended = lk_agents_runtime::process::handle().unwrap().block_on(async {
+            let prepared = proxy.prepare_tool(&cx, &inv, Default::default()).await.unwrap();
+            proxy.cancel(&inv, false);
+            proxy.run_tool(&cx, &inv, &prepared.unwrap().prepared).await.unwrap()
+        });
+        assert_eq!(ended.report.outcome, ToolOutcome::Cancelled);
+        Python::attach(|py| {
+            assert!(globals.bind(py).getattr("booked").unwrap().is_empty().unwrap());
         });
     }
 

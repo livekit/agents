@@ -254,7 +254,7 @@ impl AgentCallbacks for FakeHost {
         Box::pin(self.0.answer(Callback::Validate, inv.operation, value, Err(cancelled_error())))
     }
 
-    fn cancel(&self, invocation: &Invocation) {
+    fn cancel(&self, invocation: &Invocation, _forced: bool) {
         self.0.cancelled.send_modify(|ops| {
             ops.insert(invocation.operation);
         });

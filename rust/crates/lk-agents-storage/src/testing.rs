@@ -236,6 +236,12 @@ pub struct Faults {
     unreachable_for: parking_lot::Mutex<Option<Duration>>,
     unreachable_until: parking_lot::Mutex<Option<Ts>>,
     receipt_gate: parking_lot::Mutex<Option<WriteGate>>,
+    stalled_read: parking_lot::Mutex<Option<ReadStall>>,
+}
+
+struct ReadStall {
+    sql: &'static str,
+    asked: lk_agents_net::signal::Producer<Option<()>>,
 }
 
 struct WriteGate {
@@ -255,6 +261,7 @@ impl Default for Faults {
             unreachable_for: Default::default(),
             unreachable_until: Default::default(),
             receipt_gate: Default::default(),
+            stalled_read: Default::default(),
         }
     }
 }
@@ -283,6 +290,13 @@ impl Faults {
         let (release, released) = lk_agents_net::signal::once();
         *self.receipt_gate.lock() = Some(WriteGate { sql, committed, release: released });
         (observed, release)
+    }
+
+    /// The next matching read never answers; the cell resolves once it is asked.
+    pub fn stall_next_read(&self, sql: &'static str) -> lk_agents_net::signal::Cell<Option<()>> {
+        let (asked, observed) = lk_agents_net::signal::once();
+        *self.stalled_read.lock() = Some(ReadStall { sql, asked });
+        observed
     }
 
     /// `inner` under these faults, armed for every connection sharing them.
@@ -340,6 +354,11 @@ impl Faults {
 impl ThreadDbConnection for Faulty {
     async fn query(&self, statement: Statement) -> Result<Vec<Row>, StorageError> {
         self.reachable()?;
+        let stalled = self.stalled_read.lock().take_if(|stall| statement.sql().contains(stall.sql));
+        if let Some(ReadStall { asked, .. }) = stalled {
+            asked.resolve(());
+            std::future::pending::<()>().await;
+        }
         self.inner.query(statement).await
     }
 
