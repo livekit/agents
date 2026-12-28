@@ -707,7 +707,7 @@ impl Tasks {
         }
     }
 
-    /// An addressed working task or pending question; a merged task stands for the task it was
+    /// An addressed open task or pending question; a merged task stands for the task it was
     /// merged into. Only a question can be implicit.
     pub async fn continuation(
         &self,
@@ -723,7 +723,7 @@ impl Tasks {
                     self.find(|row| row.task_id == owner, self.partition_key.task(owner)).await?;
             }
             return Ok(named.filter(|row| {
-                row.status == TaskState::Working
+                matches!(row.status, TaskState::Submitted | TaskState::Working)
                     || (row.status == TaskState::InputRequired
                         && row.internal.as_ref().is_some_and(|internal| internal.ask.is_some()))
             }));

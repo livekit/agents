@@ -91,7 +91,7 @@ pub fn answer_pending(
     };
     let Some(pending) = pending else { return out };
     let ask = pending.internal.as_ref().and_then(|internal| internal.ask.as_ref());
-    if ask.is_none() && pending.status != TaskState::Working {
+    if ask.is_none() && !matches!(pending.status, TaskState::Submitted | TaskState::Working) {
         return out;
     }
     if last.task_id.is_some() {

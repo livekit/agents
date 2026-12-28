@@ -187,7 +187,9 @@ When the running turn answers the named task under another one (`livekit/mergedI
 continues that other task, and its request ends, once that task is answered, on the task it named,
 which refers there. The rules for an ended and for a merged task hold on `live` too; `reject`
 accepts no message while a turn runs, and when a named task ends between that check and the
-message's turn, the message does not run and its request ends under its own task. A new message with
+message's turn, the message does not run and its request ends under its own task. A message whose
+turn comes before the turn of the task it names takes that task's message along: one turn answers
+both on that task. A new message with
 `taskId` on a terminal task is rejected, while a resend gets the saved result; create new
 work in the same context, optionally using `referenceTaskIds`, rather than reopening it. While
 a message on `queue` waits for its turn, the server confirms its `submitted` task from time to

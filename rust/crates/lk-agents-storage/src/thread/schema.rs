@@ -303,11 +303,13 @@ WHERE partition_key = :partition_key AND task_id = :task_id AND status = 'submit
 
 statement! {
     /// The pickup's first half: the status of a row still runnable (`working` means a dead
-    /// holder had it; a row a turn answered `working` is no run's).
+    /// holder had it; a row a turn answered `working` is no run's). A row whose history has a
+    /// second message had its turn: a message that continues it took it along.
     SelectPickupStatus<'a> { partition_key: &'a str, task_id: &'a str } => r#"
 SELECT status FROM tasks
 WHERE partition_key = :partition_key AND task_id = :task_id AND status IN ('submitted', 'working')
   AND NOT COALESCE(json_extract(internal, '$.answered'), 0)
+  AND COALESCE(json_array_length(data, '$.history'), 0) < 2
 "#
 }
 
@@ -318,6 +320,7 @@ UPDATE tasks
 SET status = 'working', updated_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
 WHERE partition_key = :partition_key AND task_id = :task_id AND status IN ('submitted', 'working')
   AND NOT COALESCE(json_extract(internal, '$.answered'), 0)
+  AND COALESCE(json_array_length(data, '$.history'), 0) < 2
 "#
 }
 
@@ -328,6 +331,7 @@ UPDATE tasks
 SET status = 'working', updated_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
 WHERE partition_key = :partition_key AND task_id = :task_id AND status IN ('submitted', 'working')
   AND NOT COALESCE(json_extract(internal, '$.answered'), 0)
+  AND COALESCE(json_array_length(data, '$.history'), 0) < 2
   AND EXISTS (SELECT 1 FROM partitions WHERE partition_key = :partition_key AND lease_token = :token)
 "#
 }
