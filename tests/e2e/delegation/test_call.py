@@ -458,11 +458,7 @@ async def test_c1_a_change_taken_before_the_tasks_first_result_decides_how_the_t
         assert list(restaurant.tasks.values()) == [table]
 
 
-@pytest.mark.choice(
-    "C1: a change to a task running on a backend that takes one message at a time may wait, "
-    "replace the task or be refused; this scenario expects refused"
-)
-async def test_c1_a_change_refused_by_a_queue_backend_leaves_the_running_task_heard(
+async def test_c1_a_change_to_a_queue_backend_is_the_tasks_next_turn(
     delegation: Delegation,
 ) -> None:
     restaurant = delegation.backend("restaurant")
@@ -473,11 +469,13 @@ async def test_c1_a_change_refused_by_a_queue_backend_leaves_the_running_task_he
         assert await call.hear() == "Looking for a table on Friday."
 
         await call.say("Make it Saturday", changes=table)
-        # the wording is the model's; the backend's reason is what it has to work from
-        assert "the task is running" in await call.hear()
-        assert await table.received(now=True) == ["Find a table on Friday for six"]
+        # the change waits for the Friday turn, whose answer it overtakes
+        await table.queued()
         await table.finish("Your table for six on Friday is booked.")
-        assert await call.hear() == "Your table for six on Friday is booked."
+        assert await table.received() == ["Find a table on Friday for six", "Make it Saturday"]
+        await table.finish("Your table for six on Saturday is booked.")
+        assert await call.hear() == "Your table for six on Saturday is booked."
+        await table.reached("completed")
         assert list(restaurant.tasks.values()) == [table]
 
 

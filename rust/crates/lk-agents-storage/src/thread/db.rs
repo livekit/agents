@@ -345,6 +345,12 @@ pub(crate) async fn receive(
     if *rows_affected == 0 {
         let task_id =
             first_cell(out.at(existing)?.rows()).and_then(SqlValue::as_str).map(str::to_owned);
+        // An addressed task can finish between the initial lookup and the insert.
+        if task_id.is_none() && message.task_id.is_some() {
+            return Err(StorageError::Invalid(
+                "a follow-up to a terminal task must start a new task".into(),
+            ));
+        }
         return Ok(Receive::Duplicate(task_id));
     }
     Ok(Receive::Received(out.at(take)?.first_int()))

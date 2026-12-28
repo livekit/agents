@@ -267,6 +267,8 @@ INSERT OR IGNORE INTO tasks
   (task_id, partition_key, endpoint, name, message_id, status, data, internal, updated_at_ms)
 SELECT :task_id, :partition_key, :endpoint,
   :name, :message_id, 'submitted', jsonb(:data), jsonb(:internal), CAST(unixepoch('subsec') * 1000 AS INTEGER)
+WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE partition_key = :partition_key
+  AND task_id = json_extract(:data, '$.history[0].taskId') AND status IN ('completed', 'failed', 'canceled', 'rejected'))
 "#
 }
 
@@ -330,12 +332,15 @@ SELECT status FROM tasks WHERE partition_key = :partition_key AND task_id = :tas
 }
 
 statement! {
-    /// Fails a `working` row whose holder died.
+    /// A queued or claimed continuation still owns its target across the lease handoff.
     FailOrphan<'a> { partition_key: &'a str, task_id: &'a str, status_message: SqlValue } => r#"
 UPDATE tasks
 SET status = 'failed', data = jsonb_set(data, '$.status_message', jsonb(:status_message)),
   updated_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
 WHERE partition_key = :partition_key AND task_id = :task_id AND status = 'working'
+  AND NOT EXISTS (SELECT 1 FROM tasks receipt
+    WHERE receipt.partition_key = :partition_key AND receipt.status IN ('submitted', 'working')
+      AND json_extract(receipt.data, '$.history[0].taskId') = :task_id)
 "#
 }
 
@@ -361,6 +366,8 @@ INSERT OR IGNORE INTO inbox (id, partition_key, task_id, message_id, message, re
 SELECT MAX(COALESCE((SELECT MAX(id) FROM inbox), 0), COALESCE((SELECT MAX(drained_id) FROM partitions), 0)) + 1,
   :partition_key, :task_id, :message_id, jsonb(:message), CAST(unixepoch('subsec') * 1000 AS INTEGER)
 WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE partition_key = :partition_key AND message_id = :message_id)
+  AND NOT EXISTS (SELECT 1 FROM tasks WHERE partition_key = :partition_key
+    AND task_id = json_extract(:message, '$.taskId') AND status IN ('completed', 'failed', 'canceled', 'rejected'))
 "#
 }
 
@@ -501,6 +508,9 @@ WHERE partition_key = :partition_key AND NOT EXISTS (SELECT 1 FROM events WHERE 
 statement! {
     /// Inserts a task row or updates every column but its `pos`; a terminal row stays as it is,
     /// and a task id another partition holds fails the commit as [`InsertItem`] does.
+    /// Check for a submitted follow-up in this same transaction. Either it wins
+    /// and the next turn supplies the outcome, or completion wins and admission
+    /// refuses a late follow-up. Never publish the superseded answer, question or failure.
     UpsertTask<'a> {
         partition_key: &'a str,
         version: i64,
@@ -515,8 +525,18 @@ statement! {
 INSERT INTO tasks
   (task_id, partition_key, name, message_id, status, data, internal, updated_at_ms)
 SELECT :task_id, :partition_key,
-  :name, :message_id, :status, jsonb(:data), jsonb(:internal), CAST(unixepoch('subsec') * 1000 AS INTEGER)
-FROM partitions
+  :name, :message_id, CASE WHEN pending THEN 'working' ELSE :status END,
+  CASE WHEN pending THEN jsonb_remove(:data, '$.artifacts', '$.status_message') ELSE jsonb(:data) END,
+  CASE WHEN pending THEN jsonb_remove(:internal, '$.ask') ELSE jsonb(:internal) END,
+  CAST(unixepoch('subsec') * 1000 AS INTEGER)
+FROM partitions, (
+  SELECT CASE WHEN (:status = 'completed' AND json_type(:data, '$.artifacts') IS NOT NULL)
+    OR :status IN ('failed', 'input-required') THEN EXISTS (
+    SELECT 1 FROM tasks receipt
+    WHERE receipt.partition_key = :partition_key AND receipt.status = 'submitted'
+      AND json_extract(receipt.data, '$.history[0].taskId') = :task_id
+  ) ELSE 0 END AS pending
+)
 WHERE partition_key = :partition_key AND version = :version AND lease_token = :token
 ON CONFLICT(task_id) DO UPDATE SET
   status = excluded.status, name = excluded.name, message_id = excluded.message_id,
@@ -929,11 +949,18 @@ mod tests {
             (InsertItem::SQL, InsertItemUnfenced::SQL),
             (DeleteItem::SQL, DeleteItemUnfenced::SQL),
             (InsertEvent::SQL, InsertEventUnfenced::SQL),
-            (UpsertTask::SQL, UpsertTaskUnfenced::SQL),
         ] {
             assert!(fenced.contains(fence), "{fenced}");
             assert_eq!(fenced.replace(fence, run_not_ended), unfenced);
         }
+        // Only the leased projection can defer completion to a queued turn. The
+        // fence and the terminal-row guard still match the append-only write.
+        let guard =
+            |sql: &'static str| sql.split_once("\nWHERE partition_key = :partition_key").unwrap().1;
+        assert_eq!(
+            guard(UpsertTask::SQL).replace(fence, run_not_ended),
+            guard(UpsertTaskUnfenced::SQL)
+        );
         assert_eq!(
             CommitAndRelease::SQL.replace(
                 "lease_expires_at_ms = 0, lease_token = NULL",

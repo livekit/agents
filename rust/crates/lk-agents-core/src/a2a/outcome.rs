@@ -76,7 +76,7 @@ pub struct PendingAnswer {
 
 /// Correlate an incoming message with transport tasks. The conversation owner recognizes a
 /// human response; transport admission never turns arbitrary input into a tool result.
-/// Continuing the waiting task (`taskId`) makes it the answer, working again with the message
+/// Continuing an open task (`taskId`) makes it the answer, working again with the message
 /// appended to its history, and merges the row the message came in under into it; otherwise the
 /// waiting task completes merged into this one.
 pub fn answer_pending(
@@ -90,12 +90,13 @@ pub fn answer_pending(
         continued: None,
     };
     let Some(pending) = pending else { return out };
-    let Some(ask) = pending.internal.as_ref().and_then(|internal| internal.ask.as_ref()) else {
+    let ask = pending.internal.as_ref().and_then(|internal| internal.ask.as_ref());
+    if ask.is_none() && pending.status != TaskState::Working {
         return out;
-    };
+    }
     if last.task_id.as_deref() == Some(pending.task_id.as_str()) {
         out.answer_task = pending.task_id.clone();
-        out.continued = Some(ask.clone());
+        out.continued = ask.cloned();
         out.transitions.push(TaskTransition {
             task_id: received_task.to_owned(),
             status: TaskState::Completed,
@@ -114,7 +115,7 @@ pub fn answer_pending(
             status: TaskState::Working,
             patch: TaskPatch { history: Some(history), ..TaskPatch::default() },
         });
-    } else {
+    } else if ask.is_some() {
         out.transitions.push(TaskTransition {
             task_id: pending.task_id.clone(),
             status: TaskState::Completed,

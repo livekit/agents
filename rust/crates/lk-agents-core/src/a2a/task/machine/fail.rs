@@ -138,6 +138,14 @@ impl TaskMachine {
             (
                 Phase::Run { path: Path::Main, step: RunStep::Open },
                 StorageError::Rejected { .. },
+            ) if self.message.task_id.is_some() => {
+                // a follow-up waits for its turn as long as the task it continues is open
+                self.phase = Phase::Run { path: Path::Main, step: RunStep::Target };
+                Operation::ReadTask(self.message.task_id.clone().expect("a follow-up's task"))
+            }
+            (
+                Phase::Run { path: Path::Main, step: RunStep::Open },
+                StorageError::Rejected { .. },
             ) => {
                 // the partition was not released within the wait
                 let then = Phase::Answer { reason: Some(TaskReason::LeaseTimeout) };
@@ -152,6 +160,13 @@ impl TaskMachine {
             (Phase::Observe | Phase::Inbox, StorageError::Unavailable(_)) => {
                 // a durable task is watched through a transient failure, not given up on
                 return Ok(self.poll(now));
+            }
+            (
+                Phase::Run { path: Path::Main, step: RunStep::Target },
+                StorageError::Unavailable(_),
+            ) => {
+                // a follow-up keeps waiting through a transient failure to read its task
+                return Ok(self.open_after_pause(now));
             }
             (Phase::Run { step: RunStep::Open, .. }, StorageError::Rejected { .. }) => {
                 return Ok(self.poll(now));

@@ -350,3 +350,43 @@ fn owner_authored_captures_overwrite_model_metadata_and_survive_function_call_ro
     call.extra.insert(INPUT_OFFERS_KEY.into(), json!({"request_id":"invented"}));
     assert!(captured_offers(&call).is_err());
 }
+
+/// The flight search while it still runs.
+fn running() -> (SessionSnapshot, CallRoutingRequest) {
+    let (mut state, _) = reserved();
+    observe(&mut state, status("TASK_STATE_WORKING"));
+    let request = routing(&state, "Find a flight to Rome");
+    (state, request)
+}
+
+fn status(state: &str) -> serde_json::Value {
+    json!({"task":{"id":"flight", "contextId":"trip", "status":{"state":state}}})
+}
+
+fn skip(request: &CallRoutingRequest) -> Result<CallRoute, lk_agents_abi::errors::Invalid> {
+    parse(r#"{"action":"skip", "candidate":0, "response":null}"#, request)
+}
+
+#[test]
+fn a_skip_is_admitted_even_when_its_task_ends_while_the_model_judges() {
+    let (mut state, request) = running();
+    let task = request.candidates[0].task.clone();
+    let route = skip(&request).unwrap();
+    assert_eq!(route, CallRoute::Skip(task.clone()));
+
+    for ended in [false, true] {
+        if ended {
+            observe(&mut state, status("TASK_STATE_COMPLETED"));
+        }
+        let admission = admit(&state, &request, Some(Ok(route.clone()))).unwrap();
+        assert_eq!(admission, CallAdmission::Skip(task.clone()));
+    }
+}
+
+#[test]
+fn a_skip_of_a_task_that_waits_for_input_continues_it() {
+    let (state, _) = reserved();
+    let request = routing(&state, "Saturday");
+    let task = request.candidates[0].task.clone();
+    assert_eq!(skip(&request).unwrap(), CallRoute::Continue(task));
+}

@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use crate::testing::{Faulty, TempDatabase, WriteFault, background};
 use crate::thread::db::ReceiveInput;
+use crate::thread::run::TaskPatch;
 use crate::thread::schema::TaskData;
 use crate::thread::tests::PARTITION_KEY;
 use crate::thread::{LeaseTiming, SchemaCell};
@@ -222,6 +223,75 @@ async fn another_holders_dropped_acquire_leaves_the_owners_lease() {
     assert!(tokio::time::timeout(Duration::from_millis(300), waiting).await.is_err());
     tokio::time::sleep(Duration::from_millis(200)).await;
     held.commit(CommitOptions::default()).await.expect("the owner kept its lease");
+}
+
+/// The initial target lookup can race the previous turn's commit. Neither admission
+/// path may leave a receipt for a handler that can no longer continue the task.
+#[tokio::test(start_paused = true)]
+async fn a_target_that_ended_before_admission_leaves_no_receipt() {
+    let db = database();
+    let thread = handle(&db).await;
+    let partition = thread.partition(PARTITION_KEY);
+    let owner = Holder::new("request");
+    let mut run = partition.open(RunOptions::new("first", "book"), &owner).await.unwrap();
+    run.tasks().write("book", TaskState::Completed, Default::default()).await.unwrap();
+    run.commit(CommitOptions::default()).await.unwrap();
+
+    let message: a2a::Message = serde_json::from_value(serde_json::json!({
+        "messageId": "m_change", "role": "ROLE_USER", "taskId": "book",
+        "parts": [{"text": "Actually Saturday"}]
+    }))
+    .unwrap();
+    let mut receipt = crate::thread::tests::submitted("change");
+    receipt.data.history.push(message.clone());
+    assert!(!partition.submit(&receipt).await.unwrap());
+    let input =
+        ReceiveInput { task_id: "change", message: &message, data: &receipt.data, internal: None };
+    assert!(matches!(partition.receive(&owner, input).await, Err(StorageError::Invalid(_))));
+    assert!(partition.task("change").await.unwrap().is_none());
+    assert!(partition.inbox(false).await.unwrap().is_empty());
+}
+
+/// A question or a failure committed while a follow-up waits is that follow-up's to replace.
+#[tokio::test(start_paused = true)]
+async fn a_question_or_failure_written_while_a_follow_up_waits_stays_working() {
+    for status in [TaskState::InputRequired, TaskState::Failed] {
+        let db = database();
+        let thread = handle(&db).await;
+        let partition = thread.partition(PARTITION_KEY);
+        let owner = Holder::new("request");
+        let mut run = partition.open(RunOptions::new("first", "book"), &owner).await.unwrap();
+        let mut receipt = crate::thread::tests::submitted("change");
+        receipt.data.history.push(
+            serde_json::from_value(serde_json::json!({
+                "messageId": "m_change", "role": "ROLE_USER", "taskId": "book",
+                "parts": [{"text": "Actually Saturday"}]
+            }))
+            .unwrap(),
+        );
+        assert!(partition.submit(&receipt).await.unwrap());
+
+        let status_message = serde_json::from_value(serde_json::json!({
+            "messageId": "m_outcome", "role": "ROLE_AGENT", "parts": [{"text": "Window or aisle?"}]
+        }))
+        .unwrap();
+        let ask = lk_agents_abi::storage::Ask {
+            question: "Window or aisle?".into(),
+            ..Default::default()
+        };
+        let patch = TaskPatch {
+            status_message: Some(status_message),
+            ask: Some(ask),
+            ..Default::default()
+        };
+        run.tasks().write("book", status, patch).await.unwrap();
+        run.commit(CommitOptions::default()).await.unwrap();
+
+        let row = partition.task("book").await.unwrap().unwrap();
+        assert_eq!(row.status, TaskState::Working, "{status:?}");
+        assert!(row.data.status_message.is_none(), "{status:?}");
+        assert!(row.internal.and_then(|internal| internal.ask).is_none(), "{status:?}");
+    }
 }
 
 /// Catches: an inbox receive whose acknowledgment was lost sent again. Applied or not, it is
