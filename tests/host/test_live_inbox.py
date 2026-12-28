@@ -343,6 +343,67 @@ async def test_an_unbound_run_in_a_live_handler_is_not_a_hidden_live_owner(a2a_d
     assert service.effects == [booking.task["id"]]
 
 
+async def test_a_live_turn_that_works_past_the_inbox_poll_completes(a2a_door: Door) -> None:
+    """A tool that works past the owner's inbox poll without reporting completes its task."""
+    agent = Agent(
+        name="desk",
+        instructions="Help.",
+        llm=FakeLLM([tool_call("search"), "Your room is booked."]),
+    )
+
+    @agent.tool
+    async def search(ctx: RunContext) -> str:
+        """Search for a room."""
+        await asyncio.sleep(1.5)
+        return "Room 12"
+
+    async with a2a_door(handler_for(agent), inbox="live") as door:
+        response = await door.post("/v1", json=send("Book a room.", "m-book"))
+
+    task = response.json()["result"]["task"]
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert task["artifacts"][0]["parts"][0]["text"] == "Your room is booked."
+
+
+async def test_a_request_canceled_before_its_turn_leaves_the_running_live_task_alone(
+    a2a_door: Door,
+) -> None:
+    """A request canceled before the owner picks it up leaves a running turn's result delivered."""
+    hold = Hang()
+    agent = Agent(
+        name="desk",
+        instructions="Help.",
+        llm=FakeLLM({"Reserve a room.": tool_call("reserve"), "Room 12": "Your room is booked."}),
+    )
+
+    @agent.tool
+    async def reserve(ctx: RunContext) -> str:
+        """Reserve the room."""
+        await hold.wait()
+        return "Room 12"
+
+    async with (
+        a2a_door(handler_for(agent), inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(hold.started.is_set, "the booking tool did not start")
+        thread = booking.task["contextId"]
+        async with streaming(door, send("Book a taxi.", "m-taxi", context_id=thread)) as taxi:
+            await until(lambda: taxi.events, "the taxi request was not admitted")
+            cancel = {"id": taxi.task["id"], "contextId": thread}
+            await door.post(
+                "/v1", json={"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": cancel}
+            )
+            await asyncio.sleep(1.2)
+            hold.release()
+            await until(lambda: booking.reader.done(), "the booking task did not settle", 5)
+        taxi_task = await get_task(door, taxi.task["id"], thread)
+
+    assert booking.final()["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert booking.answer() == ["Your room is booked."]
+    assert taxi_task["status"]["state"] == "TASK_STATE_CANCELED"
+
+
 async def test_a_live_turns_model_failure_fails_the_task_with_the_providers_error(
     a2a_door: Door,
 ) -> None:

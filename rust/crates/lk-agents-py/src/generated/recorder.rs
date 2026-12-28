@@ -74,7 +74,7 @@ impl SessionRecorder {
     ) -> PyResult<SessionRecorder> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
-        let out = py.detach(|| <SessionRecorderImpl as ::lk_agents_abi::recorder::SessionRecorder>::new(&env, path, sample_rate, t0, bitrate)).map_err(|e: ::lk_agents_abi::recorder::RecordingFailure| <::lk_agents_abi::recorder::RecordingFailure as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <SessionRecorderImpl as ::lk_agents_abi::recorder::SessionRecorder>::new(&env, path, sample_rate, t0, bitrate)).map_err(|e: ::lk_agents_abi::recorder::RecordingFailure| <::lk_agents_abi::recorder::RecordingFailure as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(SessionRecorder(::std::sync::Arc::new(out)))
     }
 
@@ -92,7 +92,7 @@ impl SessionRecorder {
     #[getter]
     fn bytes_written(&self, py: Python<'_>) -> PyResult<u64> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <SessionRecorderImpl as ::lk_agents_abi::recorder::SessionRecorder>::bytes_written(
                 &self.0,
             )
@@ -103,7 +103,7 @@ impl SessionRecorder {
     #[getter]
     fn started_at(&self, py: Python<'_>) -> PyResult<SessionRecorderStartedAtOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <SessionRecorderImpl as ::lk_agents_abi::recorder::SessionRecorder>::started_at(&self.0)
         });
         ::pyo3::PyResult::Ok(out)

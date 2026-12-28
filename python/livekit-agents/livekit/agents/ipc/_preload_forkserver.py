@@ -4,6 +4,7 @@ import gc
 import os
 import threading
 
+from .. import _core
 from . import _FORKSERVER_PRELOAD_MODULES, load_preload_modules
 
 load_preload_modules(
@@ -46,4 +47,14 @@ if threading.active_count() > 1 or len(_threads) > 1:
         f"Python threads {[t.name for t in threading.enumerate()]}, OS threads {_threads}"
     )
 
+# Unpickling the job can construct native storage before job_main runs.
+_forkserver_pid = os.getpid()
+
+
+def _init_child() -> None:
+    if os.getppid() == _forkserver_pid:
+        _core.init(_core.Role.Job)
+
+
+os.register_at_fork(after_in_child=_init_child)
 gc.freeze()

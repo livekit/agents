@@ -45,6 +45,7 @@ pub enum CliArgs {
     },
     Console {
         connect_addr: String,
+        endpoint: Option<String>,
         record: bool,
     },
 }
