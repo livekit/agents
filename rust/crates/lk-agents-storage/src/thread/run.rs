@@ -5,6 +5,7 @@ use crate::thread::db::{Commit, Committed, EventWrite, Fenced, Resolution};
 use crate::thread::schema::*;
 use crate::{LeaseAfterCommit, PartitionAccess, StorageError, TaskPickup, TaskWrite, WhenHeld};
 use livekit_protocol::agent::chat_context::ChatItem;
+use lk_agents_abi::a2a::metadata::VERBATIM_KEY;
 use lk_agents_abi::storage::context::{AppStatement, ContextScope, ContextScopeWrite};
 use lk_agents_abi::storage::journal::{JournalEvent, RunEnded, RunStarted};
 use lk_agents_abi::usage::Usage;
@@ -741,14 +742,15 @@ impl Tasks {
 
     /// Insert or update one row; what the patch leaves `None` keeps the existing row's value. A
     /// stored row that is already terminal (a client canceled it mid-turn) stays as it is, as the
-    /// commit would leave it; rewriting this run's own terminal write is refused.
+    /// commit would leave it; rewriting this run's own terminal write is refused. A new outcome
+    /// drops the exact wording of the one before it.
     pub async fn write(
         &mut self,
         task_id: &str,
         status: TaskState,
         patch: TaskPatch,
     ) -> Result<(), StorageError> {
-        let base = match self.writes.iter().find(|w| w.task_id == task_id) {
+        let mut base = match self.writes.iter().find(|w| w.task_id == task_id) {
             Some(w) => Some(w.clone()),
             None => {
                 match self.find(|r| r.task_id == task_id, self.partition_key.task(task_id)).await? {
@@ -757,6 +759,11 @@ impl Tasks {
                 }
             }
         };
+        if let Some(base) = &mut base
+            && (patch.status_message.is_some() || patch.artifacts.is_some())
+        {
+            base.data.metadata.remove(VERBATIM_KEY);
+        }
         let write = merge_write(task_id, base.as_ref(), status, patch)?;
         match self.writes.iter().position(|w| w.task_id == task_id) {
             Some(i) => self.writes[i] = write,

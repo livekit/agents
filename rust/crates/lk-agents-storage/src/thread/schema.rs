@@ -521,12 +521,13 @@ statement! {
         status: &'a str,
         data: SqlValue,
         internal: SqlValue,
+        verbatim_path: &'a str,
     } => r#"
 INSERT INTO tasks
   (task_id, partition_key, name, message_id, status, data, internal, updated_at_ms)
 SELECT :task_id, :partition_key,
   :name, :message_id, CASE WHEN pending THEN 'working' ELSE :status END,
-  CASE WHEN pending THEN jsonb_remove(:data, '$.artifacts', '$.status_message') ELSE jsonb(:data) END,
+  CASE WHEN pending THEN jsonb_remove(:data, '$.artifacts', '$.status_message', :verbatim_path) ELSE jsonb(:data) END,
   CASE WHEN pending THEN jsonb_remove(:internal, '$.ask') ELSE jsonb(:internal) END,
   CAST(unixepoch('subsec') * 1000 AS INTEGER)
 FROM partitions, (
