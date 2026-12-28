@@ -416,6 +416,37 @@ impl Authored {
         self.amd(run, created)
     }
 
+    /// Run 1 detaches while `turn` is in its customer hook, settling it with `category`, and the
+    /// session makes `speech` its reply in the instant the hook returns.
+    pub fn settled_in_hook(
+        self,
+        turn: u64,
+        category: crate::input::AmdVerdict,
+        speech: u64,
+    ) -> Self {
+        use lk_agents_voice::agent_session::{HookId, HookKind};
+        use lk_agents_voice::amd::{AmdObservation, AmdRunId};
+        use lk_agents_voice::audio_recognition::TurnId;
+        use lk_agents_voice::trace::{HandoffStep, HookEnd, SpeechStep};
+        let (hook, kind) = (HookId(turn), HookKind::OnUserTurnCompleted);
+        let turn = Some(TurnId(turn));
+        self.journal(Step::Handoff(HandoffStep::HookIssued {
+            hook,
+            kind,
+            agent: None,
+            speech: None,
+            turn,
+        }))
+        .sent(Input::AmdDetach { category, forbid: false })
+        .amd(1, AmdObservation::Detached { run: AmdRunId(1) })
+        .journal(Step::Handoff(HandoffStep::HookFinished {
+            hook,
+            kind,
+            how: HookEnd::Returned { edits: 0 },
+        }))
+        .journal_at_once(Step::Speech(SpeechStep::ReplyCreated { speech: SpeechId(speech) }))
+    }
+
     /// The person heard `ms` of a realtime generation's audio.
     pub fn heard(mut self, generation: u32, ms: u64) -> Self {
         let at = self.next();

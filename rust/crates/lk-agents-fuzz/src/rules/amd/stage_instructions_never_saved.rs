@@ -23,13 +23,14 @@ impl Rule for StageInstructionsNeverSaved {
         id: "stage_instructions_never_saved",
         guarantee: "A staged reply's requests carry AMD's stage instructions, and no recorded or \
                     saved item ever does.",
-        examples: &[staged_and_unsaved, realtime_staged],
+        examples: &[staged_and_unsaved, realtime_staged, realtime_another_reply_after_detach],
         counterexamples: &[
             staged_but_lost,
             staged_and_saved,
             realtime_staged_but_lost,
             realtime_staged_but_rewritten,
             realtime_plain_reply_staged,
+            realtime_settled_reply_staged,
             realtime_stage_in_the_session_instructions,
         ],
         probe: Some(a_screener),
@@ -41,8 +42,12 @@ impl Rule for StageInstructionsNeverSaved {
         for turn in amd.gated_turns() {
             if let Some(deciding) = amd.deciding(&turn) {
                 let stage = amd.decision(&deciding).instructions;
+                let replies = amd.rt_reply_speeches(&turn);
                 for response in amd.rt_responses_answering(&turn) {
-                    if response.at <= deciding.at() {
+                    // Once the run detached, another reply can be asked in the turn's window.
+                    let another = response.speech.is_some_and(|s| !replies.contains(&s))
+                        && amd.detached_before(turn.run, response.at);
+                    if response.at <= deciding.at() || another {
                         continue;
                     }
                     check.expect_with(Subject::Session, response.instructions == stage, || {
@@ -128,6 +133,26 @@ fn realtime_plain_reply_staged() -> Recording {
         .sent(Input::AmdDecide { turn: Ref::new(0), verdict: AmdVerdict::Allow })
         .rt_response("rt_1", Some(STAGE))
         .done()
+}
+
+fn settled() -> Authored {
+    Authored::new()
+        .sent(Input::AmdAttach {})
+        .user_turn(Some(1), 1, "hello this is Sam")
+        .settled_in_hook(1, AmdVerdict::Allow, 10)
+}
+
+/// A background tool's result is told once AMD detached, before the next turn: its instructions
+/// are not the turn's.
+fn realtime_another_reply_after_detach() -> Recording {
+    settled()
+        .rt_request("rt_1", 10, None)
+        .rt_request("rt_2", 11, Some("New results arrived from background tool calls"))
+        .done()
+}
+
+fn realtime_settled_reply_staged() -> Recording {
+    settled().rt_request("rt_1", 10, Some(STAGE)).done()
 }
 
 fn realtime_stage_in_the_session_instructions() -> Recording {

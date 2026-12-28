@@ -391,7 +391,9 @@ impl<'a> AmdView<'a> {
         })
     }
 
-    /// The speeches the session reported to `turn`'s run as replies to it (`ReplyCreated`).
+    /// The speeches that reply to `turn`: those the session reported to its run
+    /// (`ReplyCreated`), and the reply to a turn the detach settled in its hook, which no run is
+    /// left to hear of.
     pub fn rt_reply_speeches(&self, turn: &GatedTurn) -> Vec<u64> {
         (self.observed(turn.run).into_iter())
             .filter_map(|(_, o)| match o {
@@ -400,7 +402,30 @@ impl<'a> AmdView<'a> {
                 }
                 _ => None,
             })
+            .chain(self.settled_reply(turn))
             .collect()
+    }
+
+    /// The reply to a turn its run's detach allowed while it was in its customer hook: the first
+    /// one made in the instant the hook returned.
+    fn settled_reply(&self, turn: &GatedTurn) -> Option<u64> {
+        use lk_agents_voice::trace::SpeechStep;
+        let (answer, at) = self.applied(turn)?;
+        if !answer.allows() || !self.detached_before(turn.run, at) {
+            return None;
+        }
+        (self.0.journal().iter()).filter(|(made, _)| *made > at && made.at_ms == at.at_ms).find_map(
+            |(_, step)| match step {
+                Step::Speech(SpeechStep::ReplyCreated { speech }) => Some(speech.0),
+                _ => None,
+            },
+        )
+    }
+
+    /// Whether run `run` had detached by `at`: from then on, more than the gate's replies may ask
+    /// the model.
+    pub fn detached_before(&self, run: u64, at: Observed) -> bool {
+        self.attachments().into_iter().any(|a| a.run == run && a.until() < at)
     }
 
     /// The response requests the session dispatched for `turn`'s replies: each reply speech the

@@ -43,6 +43,7 @@ impl Rule for GateSettles {
             allowed_and_the_model_spoke_late,
             allowed_and_the_late_words_heard,
             realtime_denied_and_transcribed,
+            realtime_settled_in_its_hook_and_heard,
         ],
         counterexamples: &[
             never_reported,
@@ -52,6 +53,7 @@ impl Rule for GateSettles {
             denied_but_answered,
             allowed_and_the_late_words_never_heard,
             realtime_denied_and_lost_without_transcription,
+            realtime_settled_in_its_hook_and_never_heard,
         ],
         probe: Some(a_denied_turn),
     };
@@ -440,6 +442,20 @@ fn realtime_denied_and_transcribed() -> Recording {
 /// evidence that the words were kept.
 fn realtime_denied_and_lost_without_transcription() -> Recording {
     realtime_denied(false).done()
+}
+
+/// The detach allows a realtime turn still in its hook: its reply is made as the hook returns,
+/// with no run left to report it to.
+fn realtime_settled_in_its_hook() -> Authored {
+    turn().settled_in_hook(1, AmdVerdict::Allow, 10).rt_request("rt_1", 10, None)
+}
+
+fn realtime_settled_in_its_hook_and_heard() -> Recording {
+    realtime_settled_in_its_hook().pushed(10).later(20_000).done()
+}
+
+fn realtime_settled_in_its_hook_and_never_heard() -> Recording {
+    realtime_settled_in_its_hook().later(20_000).done()
 }
 
 /// Denied, and answered anyway.
