@@ -120,7 +120,7 @@ Timer/external-event waits are execution scheduling facts, not additional A2A st
 | `GetTask`, `tasks/get` | an actual task, with `historyLength`; Message-only exchanges have none |
 | `ListTasks`, `tasks/list` | tracked work for `contextId`, filtered by status and paged by `pageSize` / `pageToken` |
 | `CancelTask`, `tasks/cancel` | explicit cancellation through the execution owner; terminal tasks are not cancelable |
-| `SubscribeToTask`, `tasks/resubscribe` | with durable streams, the task as it stands (or its events after a cursor), then live events until its terminal status or a question; otherwise unsupported |
+| `SubscribeToTask`, `tasks/resubscribe` | with durable streams, the task's events after a cursor, then live ones until its terminal status or a question; otherwise unsupported |
 
 Task methods currently need LiveKit's additional `contextId` beside `id`. A stock client
 that sends only an ID gets `TaskNotFoundError`. This addressing restriction remains separate
@@ -149,13 +149,11 @@ With durable streams (`LIVEKIT_AGENT_DURABLE_STREAMS=1`), each event of a task i
 task's stream before it is sent, and its SSE `id:` is its cursor. Cloud storage keeps the stream
 on agentstore; local storage keeps it in the directory's `streams.sqlite`, which deleting the
 thread clears.
-`SubscribeToTask` with `id` and `contextId` begins, as A2A asks, with the task as it stands: its
-stream up to now folded into one `Task` (latest status, artifacts as its events built them, the
-history its first event gave), whose `id:` is the cursor of the last event folded. It then
-follows the task until its terminal status, or until it waits on a question with nothing after
-it. With an `offset` (or `Last-Event-ID`), a LiveKit addition, it replays the events after that
-cursor instead, then follows the same way; `offset` `-1` replays from the first. Unlike A2A,
-a terminal task is answered rather than refused: its `Task` as it ended. A question
+`SubscribeToTask` with `id`, `contextId` and `offset` (or `Last-Event-ID`) replays the events
+after that cursor, then follows the task until its terminal status, or until it waits on a
+question with nothing after it; `offset` `-1` replays from the first event. Without a cursor it
+begins, as A2A asks, with the task as it stands, at the cursor of its last event. A terminal
+task gets its `Task` rather than `UnsupportedOperationError`. A question
 leaves the stream open, so after the answer a replay goes on with the answer's turn. A resent
 message is answered from its task and adds nothing to the stream, and of two answers to one
 question only the first to write keeps its events there; the other's are sent without an `id:`
