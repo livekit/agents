@@ -611,16 +611,20 @@ impl Inner {
             return Ok((true, None));
         };
         let mut now = folded.unwrap_or_else(|| wire::task(&row, &task.context_id, Some(0), true));
-        let stored = wire::task(&row, &task.context_id, Some(0), false).status;
+        let stored = wire::task(&row, &task.context_id, Some(0), true);
         let asked = row.data.status_message.as_ref().map(|message| &message.message_id);
         if ended && *last != Last::Terminal {
-            now.status = stored;
+            // Its output too, when the stream lacks it: one closed at a gap ends before it.
+            if stored.artifacts.as_ref().is_some_and(|artifacts| !artifacts.is_empty()) {
+                now.artifacts = stored.artifacts;
+            }
+            now.status = stored.status;
             *last = Last::Terminal;
         } else if row.status == TaskState::InputRequired
             && matches!(&*last, Last::Question(question) if question.as_ref() != asked)
         {
             *last = Last::Question(asked.cloned());
-            now.status = stored;
+            now.status = stored.status;
         }
         let event = a2a::StreamResponse::Task(now);
         sender.send(Ok(wire::success(id.clone(), event, tail.as_deref()))).await;

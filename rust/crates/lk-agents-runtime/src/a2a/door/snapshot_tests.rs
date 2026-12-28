@@ -131,8 +131,7 @@ host!(StreamingHost, |_ctx, turn| {
 /// it, then every later event once: what it follows on with is what came after that read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subscription_to_a_streaming_task_follows_on_from_the_task_it_begins_with() {
-    let store = Backend::streaming_store().await;
-    let door = door(&store, Arc::new(StreamingHost));
+    let (store, door, clock) = frozen(Arc::new(StreamingHost)).await;
     let response = door.dispatch(body("SendStreamingMessage", json!({"message": {"messageId": "go", "role": "ROLE_USER", "parts": [{"text": "go"}]}})), principal(true), None, None, None, None, None).await;
     let task = frame_of(&response.next().await.unwrap().unwrap()).1["task"].clone();
     // Its caller reads on, so the turn keeps writing.
@@ -155,11 +154,17 @@ async fn a_subscription_to_a_streaming_task_follows_on_from_the_task_it_begins_w
                 None,
             )
             .await;
-        let first = tokio::time::timeout(Duration::from_secs(5), subscription.next())
-            .await
-            .expect("the subscription begins while the task streams")
-            .unwrap()
-            .unwrap();
+        // The stream grows as it is read: the clock moves along, so the read-on ends at an empty
+        // read or at `SNAPSHOT_WAIT`, whichever comes first, without real time passing.
+        let first = subscription.next();
+        tokio::pin!(first);
+        let first = loop {
+            tokio::select! {
+                biased;
+                first = &mut first => break first.unwrap().unwrap(),
+                () = tokio::task::yield_now() => clock.advance(Duration::from_millis(100)),
+            }
+        };
         let (cursor, first) = frame_of(&first);
         assert!(first.get("task").is_some(), "{first}");
         STREAMING_GATE.add_permits(1);
@@ -268,6 +273,35 @@ async fn a_long_running_task_begins_with_all_of_its_stream() {
     LONG_GATE.add_permits(1);
     while response.next().await.unwrap().is_some() {}
     while subscription.next().await.unwrap().is_some() {}
+    door.aclose().await;
+    store.close().await;
+}
+
+/// A task finished past a gap in its stream begins with its stored status and output: the
+/// stream, closed at the gap, has neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_finished_past_a_gap_begins_with_its_stored_output() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(AskingHost));
+    let sent = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    let task = sent[0].1["task"].clone();
+    let (id, context) = (task["id"].as_str().unwrap(), task["contextId"].as_str().unwrap());
+    // As a publisher whose append failed closes it.
+    let streams = store.namespace.task_streams().await.unwrap().unwrap();
+    streams.writer(id, context, shortuuid("prd_")).append(&[], true).await.unwrap();
+    frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "answer", "contextId": context, "taskId": id, "role": "ROLE_USER", "parts": [{"text": "Ada"}]}})).await;
+    let [(_, got)] = &frames(&door, "GetTask", json!({"id": id, "contextId": context})).await[..]
+    else {
+        panic!("one task");
+    };
+    assert!(!got["artifacts"].as_array().unwrap().is_empty(), "{got}");
+
+    let replay = frames(&door, "SubscribeToTask", json!({"id": id, "contextId": context})).await;
+    assert_eq!(replay.len(), 1, "{replay:?}");
+    let (cursor, first) = &replay[0];
+    assert_eq!(cursor, &sent.last().unwrap().0);
+    assert_eq!(first["task"]["status"]["state"], "TASK_STATE_COMPLETED");
+    assert_eq!(first["task"]["artifacts"], got["artifacts"]);
     door.aclose().await;
     store.close().await;
 }
