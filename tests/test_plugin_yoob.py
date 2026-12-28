@@ -30,6 +30,9 @@ from livekit.agents import (
 
 pytestmark = pytest.mark.unit
 
+# Tests that need an answer from the local test server before a deadline run on the real clock, with
+# short waits: on macOS the loopback reply can arrive a poll later, after virtual time has jumped past it.
+
 _READY = {"type": "ready", "id": "s1", "sample_rate": 16000}
 
 
@@ -249,7 +252,6 @@ async def test_no_ready_message_is_a_timeout():
         await asyncio.wait_for(_stt_stream(ws_stt, frames=[_frame()], timeout=0.5), 10)
 
 
-@pytest.mark.virtual_time
 async def test_a_stream_that_stalls_after_stop_times_out_for_good():
     # The audio is spent: after "stop", final_response_timeout bounds the wait instead of a hang.
     async def ws_stt(request: web.Request) -> web.WebSocketResponse:
@@ -526,16 +528,14 @@ async def test_a_render_that_stalls_after_the_last_text_times_out():
         )
 
 
-@pytest.mark.virtual_time
 async def test_a_slow_writer_does_not_time_out_while_text_is_still_coming():
     # Gaps in the LLM's text longer than the timeout are normal before the last text is sent.
     events = await asyncio.wait_for(
-        _tts_stream(_tts_server(), ["Hello ", "there."], pause=1.2, timeout=0.5), 10
+        _tts_stream(_tts_server(), ["Hello ", "there."], pause=0.7, timeout=0.5), 10
     )
     assert sum(len(ev.frame.data) for ev in events) > 0
 
 
-@pytest.mark.virtual_time
 async def test_the_render_deadline_starts_when_the_last_text_is_sent():
     # The writer pauses almost the whole timeout before its last text; the render then needs less than
     # the timeout. The deadline must count from the end message, not from a read started in the pause.
@@ -786,7 +786,6 @@ async def test_a_retry_never_passes_off_part_of_a_recording_as_all_of_it():
     assert stt.SpeechEventType.FINAL_TRANSCRIPT not in _kinds(events)
 
 
-@pytest.mark.virtual_time
 async def test_a_connection_that_fails_before_reading_audio_is_retried():
     # Nothing was read from the input yet, so the retry sends the whole recording.
     connections = 0
@@ -1005,7 +1004,6 @@ async def test_server_errors_are_retried() -> None:
         await runner.cleanup()
 
 
-@pytest.mark.virtual_time
 async def test_slow_api_gives_up_before_the_devices_rpc_does(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1043,7 +1041,6 @@ async def test_slow_api_gives_up_before_the_devices_rpc_does(
         await runner.cleanup()
 
 
-@pytest.mark.virtual_time
 async def test_server_errors_stop_retrying_when_the_budget_runs_out(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

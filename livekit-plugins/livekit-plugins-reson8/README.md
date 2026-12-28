@@ -122,9 +122,9 @@ When Reson8 ends a turn. `None` leaves the model's default.
 ### `AudioOptions`
 
 Describes the audio sent to Reson8; it does not convert it. Streaming input is
-resampled to `sample_rate`, but nothing remixes channels or transcodes samples,
-so a pushed frame whose channel count disagrees with `num_channels` raises
-rather than being relabelled.
+resampled to `sample_rate` and, when `num_channels` is 1, mixed to mono; any
+other pushed frame whose channel count disagrees with `num_channels` is
+rejected.
 
 | Field | Default | |
 |---|---|---|
