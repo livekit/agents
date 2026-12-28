@@ -159,11 +159,25 @@ impl Delegation {
                 // A send may have committed before losing its acknowledgement, or the task may
                 // have ended while the old stream closed. Read it before the sender hears of
                 // the failure, and never send to it again.
+                let asked = self.interaction.0.lock().policy.snapshot().input_request;
                 let event = self.reconcile_task().await;
                 // An answer belongs to the task that asked. A follow-up keeps its own error.
                 let ended = answers && matches!(event, Ok(RemoteEvent::Outcome { .. }));
                 let error = if ended { AgentClientError::Ended(Box::new(error)) } else { error };
                 command.done.resolve(Err(error));
+                // The task still waits on the question the session already has: so does its call.
+                if self.request.live
+                    && matches!(event, Ok(RemoteEvent::InputRequired { .. }))
+                    && self.journal.as_ref().is_some_and(|read| read.observed_input().is_none())
+                {
+                    self.interaction
+                        .0
+                        .lock()
+                        .policy
+                        .retain_input_request(asked)
+                        .map_err(protocol)?;
+                    return Ok(None);
+                }
                 event.map(Some)
             }
         }

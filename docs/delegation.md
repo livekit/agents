@@ -296,9 +296,12 @@ a call before routing finishes. The session acknowledges a call to the same remo
 without sending it again. Other remotes remain available. The restriction expires
 on the next turn. Text sessions still route each proposed call.
 
+A final transcript that corrects the answer before it is sent changes the words the task gets.
+
 If the session cannot deliver the answer, the model gets it back as a failed call of that
-remote's tool, with the caller's words and the `task_id`, and tells the caller. A task that
-ended first reports its own outcome instead. The session never sends the answer again by itself.
+remote's tool, with the caller's words and the `task_id`, and tells the caller. The task still
+waits for an answer, and its own call stays open. A task that ended first reports its own outcome
+instead. The session never sends the answer again by itself.
 
 `DelegationOptions(routing_model=None)` explicitly disables automatic routing. An explicit
 `task_id` then continues known work; omitting it starts new work. Unknown, foreign and terminal

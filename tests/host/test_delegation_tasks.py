@@ -1373,6 +1373,8 @@ async def test_an_answer_that_cannot_be_delivered_is_a_failed_tool_call(
 
     async with two_waiting_tasks(peer, questions, route, desk) as (session, _, _):
         peer.lose_follow_ups = failure
+        [still_waiting] = travel_task({}, "flight", "Which day?")
+        peer.task_snapshot = still_waiting["task"]
         await session.generate_reply(user_input="Friday")
         failed = {"request": "Friday", "task_id": "flight"}
         await until(
@@ -1387,12 +1389,18 @@ async def test_an_answer_that_cannot_be_delivered_is_a_failed_tool_call(
             if i.type == "function_call_output" and i.call_id == call.call_id
         ]
         assert output.is_error and "Do not say it was passed on" in output.output
+        errors = [i for i in session.history.items if getattr(i, "is_error", False)]
+        assert errors == [output], "the waiting task's own call failed with the answer"
         assert len(peer.messages) == 2, "an uncertain answer is never sent again by itself"
 
         peer.lose_follow_ups = None
         await session.generate_reply(user_input="Please try again.")
         await until(lambda: len(peer.messages) == 3, "the model could not send it again")
         assert peer.messages[-1]["taskId"] == "flight"
+        await until(
+            lambda: any("flight done" in text for text in outputs(session.history.items)),
+            "the task's result did not reach its call",
+        )
 
 
 async def test_a_call_routed_as_an_answer_without_a_held_answer_still_reaches_its_task(
