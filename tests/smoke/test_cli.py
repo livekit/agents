@@ -49,6 +49,36 @@ if __name__ == "__main__":
     cli.run_app(server)
 """
 
+DELEGATING_AGENT_MODULE = """
+from pathlib import Path
+from livekit.agents import Agent, AgentServer, VoiceSession, cli
+from livekit.agents.a2a import AgentClient
+from livekit.agents.storage import SQLiteStorage
+from tests.fakes import FakeTTS
+
+server = AgentServer(agent_name="desk", storage=SQLiteStorage(directory=Path(__file__).parent))
+
+@server.a2a_session(endpoint="backend", description="Check availability")
+async def backend(ctx):
+    return "Monday at two."
+
+@server.rtc_session()
+async def entrypoint(ctx):
+    session = VoiceSession(tts=FakeTTS(streaming=False))
+    await session.start(Agent(instructions="Help with bookings."))
+    client = AgentClient(backend.delegation_url())
+    try:
+        updates = [update async for update in await client.send("Any openings?")]
+        await session.say(updates[-1].text)
+    finally:
+        await client.aclose()
+        await session.aclose()
+        ctx.shutdown()
+
+if __name__ == "__main__":
+    cli.run_app(server)
+"""
+
 NO_EVENT_LOOP = """
 import asyncio
 
@@ -116,6 +146,20 @@ async def test_console_command_runs_a_call_and_exits(
 
     assert status == 0
     assert console.assistant_texts() == ["Hello from the console."]
+
+
+async def test_console_voice_job_can_call_an_endpoint_on_its_worker(
+    console: ConsolePeer,
+    agent_module: Callable[[str], Path],
+    no_livekit_credentials: None,
+    agent_env: dict[str, str],
+) -> None:
+    agent = agent_module(DELEGATING_AGENT_MODULE)
+
+    status = await run_console(agent, console, agent_env)
+
+    assert status == 0
+    assert console.assistant_texts() == ["Monday at two."]
 
 
 async def test_console_runs_where_the_main_thread_has_no_event_loop(

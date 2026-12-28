@@ -160,12 +160,11 @@ async fn wait(reply: &Reply) -> Outcome {
     reply.wait().await.unwrap_or_else(|_| Err(cancelled()))
 }
 
-/// What a toolset hook is called under: no span, and the thread its owner's task logs in. A
-/// lifetime is shared by its acquirers and has no `Cx` of its own, so this one site reads the
-/// thread back from the log scope, which the owner's entry built from its `Cx`.
+/// A lifetime is shared by its acquirers. Its hooks run under the owner's thread and
+/// channel, without retaining any acquirer's span.
 fn hook_cx() -> telemetry::Cx {
-    let thread = lk_agents_net::task::log_scope().and_then(|scope| scope.thread);
-    telemetry::Cx::NONE.with_thread(thread.as_deref())
+    let scope = lk_agents_net::task::log_scope().unwrap_or_default();
+    telemetry::Cx::NONE.with_thread(scope.thread.as_deref()).with_channel(scope.channel.as_deref())
 }
 
 impl Inner {
@@ -263,11 +262,10 @@ impl Inner {
         let work_cancel = cancel.clone();
         let task = spawner.spawn_settled(
             async move {
-                let thread = hook_cx();
+                let cx = hook_cx();
                 let outcome = match operation {
-                    // Under no span, in the thread their owner logs in.
-                    Operation::Setup => work_hooks.setup(&thread, work_cancel).await,
-                    Operation::Close => work_hooks.close(&thread).await,
+                    Operation::Setup => work_hooks.setup(&cx, work_cancel).await,
+                    Operation::Close => work_hooks.close(&cx).await,
                 };
                 *work_result.lock() = Some(outcome);
             },

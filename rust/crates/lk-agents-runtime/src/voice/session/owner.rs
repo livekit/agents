@@ -662,6 +662,10 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
         Some(self.0.startup.get()?.opening.session.context)
     }
 
+    fn channel(&self) -> Option<String> {
+        self.0.startup.get()?.trace.channel().map(str::to_owned)
+    }
+
     fn storage(&self) -> Option<Arc<SessionStorage>> {
         self.0.startup.get().map(|startup| startup.storage.clone())
     }
