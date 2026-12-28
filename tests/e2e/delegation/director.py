@@ -268,6 +268,7 @@ class Utterance:
     approves: tuple[Task, ...] = ()  # answered with a yes to their read-back
     changes: tuple[Task, ...] = ()
     cancels: tuple[Task, ...] = ()
+    asks_about: Task | None = None  # answered with what the request shows of the task
     reply: str | None = None
     unclear: bool = False
     # a frontend model request showed these words as the latest human message

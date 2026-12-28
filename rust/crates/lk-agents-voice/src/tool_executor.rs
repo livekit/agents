@@ -22,6 +22,8 @@ pub const MISSING_TOOL_OUTPUT: &str = "the tool executor did not report a result
 #[derive(Debug, Default)]
 pub(crate) struct Tools {
     pub(crate) running: Vec<Running>,
+    /// Ended delegations, by output id, until their result is recorded.
+    pub(crate) ended: BTreeMap<String, Running>,
     /// Update pairs batched for the next deferred reply.
     pub(crate) pending: Vec<Pending>,
     pub(crate) reply: Option<ToolReply>,
@@ -279,9 +281,12 @@ impl Running {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Pending {
-    /// The agent whose record got the pair; a different agent at delivery re-inserts it.
-    pub(crate) agent: String,
+    /// The originating call's output, which names its delegation if it is one.
+    pub(crate) output_id: String,
+    /// The recorded call the reply names, and its output.
     pub(crate) items: Vec<ChatItem>,
+    /// The record's last item when the pair was written.
+    pub(crate) tail: Option<String>,
     pub(crate) update_id: String,
     /// The call's host: the deferred reply's instructions are its templates.
     pub(crate) hosted: HostedTool,
@@ -307,16 +312,6 @@ impl Batch {
                 _ => None,
             })
             .collect()
-    }
-
-    /// The id of the last item the batch committed.
-    pub(crate) fn last_item_id(&self) -> Option<String> {
-        self.0.last().and_then(|p| p.items.last()).map(|i| i.id().to_owned())
-    }
-
-    /// The items another agent's record got, to re-insert for this request only.
-    pub(crate) fn foreign_items(&self, agent: &str) -> Vec<ChatItem> {
-        self.0.iter().filter(|p| p.agent != agent).flat_map(|p| p.items.iter().cloned()).collect()
     }
 }
 

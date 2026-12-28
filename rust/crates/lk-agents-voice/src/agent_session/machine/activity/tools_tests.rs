@@ -326,11 +326,7 @@ fn an_experts_question_keeps_the_exact_body_live_for_answer_progress_and_outcome
         ToolUpdate::Final { report: ToolOutcome::Nothing.into() },
     );
     assert!(driver.activity.tools.running.is_empty());
-    assert!(matches!(
-        driver.session.experts.next(floor()),
-        Some(Presentation::Outcomes(resolved))
-            if matches!(resolved.as_slice(), [r] if r.outcome == ToolOutcome::Nothing)
-    ));
+    assert_eq!(driver.session.experts.next(floor()), None, "a silent end is not told");
 }
 
 #[test]
@@ -501,4 +497,42 @@ fn a_detached_result_past_the_close_edge_is_told_ended() {
         .collect();
     assert_eq!(ended, [("reused".to_owned(), ToolEndStatus::Done, Some("shipped".to_owned()))]);
     assert!(driver.activity.tools.running.is_empty(), "the told call no longer runs");
+}
+
+/// Neither form of waiting for idle is answered before the reply to a finished tool starts.
+#[test]
+fn idle_is_not_reached_before_a_result_is_told() {
+    use crate::agent_session::SpeechCommand;
+    use crate::agent_session::effects::VoiceEffect;
+    let now = crate::agent_session::Now { at: Ts::ZERO, wall: std::time::UNIX_EPOCH };
+    for wait in [
+        SpeechCommand::WaitForIdle { hold: None, call: None },
+        SpeechCommand::WaitForIdleAndHold { call: None },
+    ] {
+        let mut driver = crate::agent_session::tests::driver();
+        let mut tool = running("local", 1);
+        tool.updates = 1;
+        driver.activity.tools.running.push(tool);
+        driver.on_speech(Ts::ZERO, wait);
+        let done = ToolOutcome::Value {
+            text: "Rain at noon.".into(),
+            reply_required: true,
+            verbatim: false,
+            more: None,
+        };
+        let update = ToolUpdate::Final { report: done.into() };
+        driver.on_tool_update(Ts::ZERO, "local".into(), 1, "reused".into(), update);
+        let render = driver.handle(None, now).into_iter().find_map(|effect| match effect {
+            VoiceEffect::RenderToolHandlingTemplate {
+                rendering: crate::tool_executor::Rendering::ToolReply { render },
+                ..
+            } => Some(render),
+            _ => None,
+        });
+        assert!(driver.session.idle.has_waiters(), "answered while the instructions render");
+        driver.tool_reply_rendered(Ts::ZERO, render.expect("the result is told"), None);
+        let effects = driver.handle(None, now);
+        assert!(effects.iter().any(|e| matches!(e, VoiceEffect::StartSpeech { .. })));
+        assert!(driver.session.idle.has_waiters(), "answered before the reply was said");
+    }
 }
