@@ -30,7 +30,7 @@ fn exact() -> ChatMessage {
 async fn exact_handoff_keeps_the_source_identity_and_working_state() {
     let (sender, mut receiver) = outbox(8);
     let publisher = Publisher::new(JsonRpcId::Number(1), "trip".into(), None, Some(sender));
-    publisher.accepted(&task()).await;
+    publisher.accepted(&task().task_id).await;
     receiver.recv().await.unwrap().unwrap();
     publisher.exact("task", &exact()).await.unwrap();
     let frame = receiver.recv().await.unwrap().unwrap();
@@ -55,7 +55,7 @@ async fn a_closed_or_slow_observer_cannot_produce_a_successful_exact_handoff() {
     for slow in [false, true] {
         let (sender, mut receiver) = outbox(2);
         let publisher = Publisher::new(JsonRpcId::Number(1), "trip".into(), None, Some(sender));
-        publisher.accepted(&task()).await;
+        publisher.accepted(&task().task_id).await;
         if !slow {
             receiver.close();
         }

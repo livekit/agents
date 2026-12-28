@@ -282,6 +282,67 @@ async def test_a_follow_up_to_a_live_agent_is_a_turn_beside_its_running_tool(
     assert service.started == [task]
 
 
+@pytest.mark.parametrize(
+    ("change", "reply"),
+    [
+        ("Make it two nights.", "Noted: two nights."),
+        ("When is check-in?", "Check-in is at 3pm."),
+    ],
+)
+async def test_a_follow_up_gets_its_reply_when_the_task_ends_right_after(
+    a2a_door: Door, change: str, reply: str
+) -> None:
+    """The reply comes before the outcome, on the follow-up's stream and on a resend's."""
+    service = BookingService()
+    agent = front_desk(service)
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        app = await ctx.store.load_context(Desk())
+        return await agent.run(ctx.message, context=ctx.store.bind(app))
+
+    async with (
+        a2a_door(handler, inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(lambda: booking.progress(), "the held tool's progress was not streamed")
+        task, thread = booking.task["id"], booking.task["contextId"]
+        follow_up = send(change, "m-change", context_id=thread, task_id=task)
+        async with streaming(door, follow_up) as first:
+            async with asyncio.timeout(5):
+                while reply not in json.dumps((await get_task(door, task, thread))["status"]):
+                    await asyncio.sleep(0.002)
+            service.gate.set()
+            await asyncio.wait_for(asyncio.gather(first.reader, booking.reader), timeout=5)
+        async with streaming(door, follow_up) as resend:
+            await asyncio.wait_for(resend.reader, timeout=5)
+        for stream in (first, resend):
+            assert stream.progress() == [reply]
+            assert stream.answer() == ["Booked reservation R1."]
+
+
+async def test_an_answer_that_starts_a_held_tool_streams_its_reply_once(a2a_door: Door) -> None:
+    """A follow-up whose own request runs the turn already streamed the reply as answer text."""
+    service = BookingService()
+    async with (
+        a2a_door(handler_for(front_desk(service)), inbox="live") as door,
+        streaming(door, send("Which room?", "m-ask")) as asked,
+    ):
+        await asyncio.wait_for(asked.reader, timeout=5)
+        task, thread = asked.task["id"], asked.task["contextId"]
+        answer = send("Reserve a room.", "m-answer", context_id=thread, task_id=task)
+        async with streaming(door, answer) as stream:
+            async with asyncio.timeout(5):
+                while "I'm checking availability." not in json.dumps(
+                    (await get_task(door, task, thread))["status"]
+                ):
+                    await asyncio.sleep(0.01)
+            service.gate.set()
+            await asyncio.wait_for(stream.reader, timeout=5)
+    assert "I'm checking availability." in stream.answer()
+    assert stream.progress() == ["Checking the booking service."]
+    assert stream.final()["status"]["state"] == "TASK_STATE_COMPLETED"  # type: ignore[index]
+
+
 async def test_a_delegating_call_ends_with_its_live_tasks_result_after_a_change(
     a2a_door: Door,
 ) -> None:
@@ -464,6 +525,9 @@ async def test_canceling_a_live_task_ends_the_request_that_already_got_its_reply
             for stream in (change, booking):
                 await asyncio.wait_for(stream.reader, timeout=5)
                 assert stream.final()["status"]["state"] == "TASK_STATE_CANCELED"
+        async with streaming(door, follow_up) as resend:
+            await asyncio.wait_for(resend.reader, timeout=5)
+        assert resend.progress() == change.progress(), "a cancel keeps the reply"
         # a new owner takes the next message, so the canceled one closed
         side = await door.post("/v1", json=send("When is check-in?", "m-side", context_id=thread))
         assert side.json()["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"

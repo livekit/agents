@@ -9,8 +9,7 @@ mod turn;
 use super::effects::A2aTaskEffect;
 use std::time::Duration;
 
-use lk_agents_abi::a2a::metadata::{MERGED_INTO_KEY, REPLY_TO_KEY};
-use lk_agents_abi::a2a::turn::TurnEvent;
+use lk_agents_abi::a2a::metadata::MERGED_INTO_KEY;
 use lk_agents_abi::a2a_protocol as a2a;
 use lk_agents_abi::agent::run::RunError;
 use lk_agents_abi::storage::StorageError;
@@ -87,8 +86,11 @@ pub enum Operation {
     },
     /// The receipt is durable: the response stream may announce the task.
     Accepted(String),
-    /// Sends the watched task's progress on this request's response stream.
-    Publish(TurnEvent),
+    /// Sends the reply to this message on its response stream, as progress of the watched task.
+    Reply {
+        task_id: String,
+        text: String,
+    },
     Open {
         run_id: String,
         task_id: String,
@@ -434,8 +436,8 @@ pub struct TaskMachine {
     /// When the watched `submitted` row's own waiter has surely given up the partition: its wait
     /// started at most a debounce after this machine first saw the row.
     waiter_gone_at: Option<Duration>,
-    /// The last reply to this message sent as progress of the task it continues.
-    replied: Option<String>,
+    /// How many replies to this message its response stream carried.
+    replied: usize,
     /// The receive or the drain holds the lease between runs.
     leased: bool,
     rows: Vec<InboxRow>,
@@ -486,7 +488,7 @@ impl TaskMachine {
             poll: None,
             ended: None,
             waiter_gone_at: None,
-            replied: None,
+            replied: 0,
             leased: false,
             rows: Vec::new(),
             index: 0,
@@ -1051,25 +1053,26 @@ impl TaskMachine {
             self.task_id = target;
             return Ok(Some(self.observe()));
         }
+        // a turn of this message replied while the task's other work ran
+        if let Some(task) = &row
+            && let Some(internal) = &task.internal
+            && let Some(reply) = internal
+                .replies
+                .iter()
+                .filter(|reply| reply.message_id == self.message.message_id)
+                .nth(self.replied)
+        {
+            self.replied += 1;
+            return Ok(Some(Operation::Reply {
+                task_id: task.task_id.clone(),
+                text: reply.text.clone(),
+            }));
+        }
         if let Some(ref task) = row
             && answered(task)
         {
             let answer = Answer::row(task.task_id.clone(), row, Some(TaskReason::NotWritten));
             return Err(Finish::Answer(Box::new(Answer { run_id: self.run_id.take(), ..answer })));
-        }
-        // a live turn of this message replied beside the task's running tool
-        if let Some(task) = &row
-            && let Some(reply) = &task.data.status_message
-            && self.replied.as_ref() != Some(&reply.message_id)
-            && let Some(replied_to) = reply.metadata.as_ref().and_then(|m| m.get(REPLY_TO_KEY))
-            && *replied_to == self.message.message_id
-        {
-            self.replied = Some(reply.message_id.clone());
-            return Ok(Some(Operation::Publish(TurnEvent::Progress {
-                task_id: task.task_id.clone(),
-                text: reply.parts.iter().filter_map(a2a::Part::as_text).collect(),
-                reply_required: true,
-            })));
         }
         // timed on this machine's clock, not the row's: the database's may disagree.
         // The waiter's last try may come one partition-poll pause after its wait ran out.

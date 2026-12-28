@@ -631,6 +631,7 @@ An explicit `taskId` selects existing work under the [A2A continuation contract]
 a message that names a working task is a turn of that task beside its running tool.
 While the tool runs, that turn's reply is progress of the task and its `working` status
 message; every request of the task stays open and ends with the task's one outcome.
+The reply to a follow-up reaches the request that sent it, also when the task ends right after.
 When the last handler raises after its `agent.run` returned, the task fails and `agent.run`
 raises in the task's other handlers.
 A message picked up but whose handler has not yet called `agent.run` when the running turn

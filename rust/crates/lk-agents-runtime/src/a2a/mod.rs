@@ -8,7 +8,7 @@ use crate::persistence::snapshot::SessionRun as Run;
 use crate::telemetry;
 use handler::{Handler, Read};
 use lk_agents_abi::a2a::metadata::REASON_KEY;
-use lk_agents_abi::a2a::turn::Turn as TurnContract;
+use lk_agents_abi::a2a::turn::{Turn as TurnContract, TurnEvent};
 use lk_agents_abi::storage::context::ContextScope;
 use lk_agents_abi::storage::thread::{AbandonReason, RunOutcome, TaskReason, TaskWrite};
 use lk_agents_abi::{Clock, HOST_TEARDOWN_TIMEOUT, Spawner};
@@ -425,8 +425,11 @@ impl Turn {
             Operation::Accepted(task_id) => {
                 self.announce_accepted(&call.partition_key, &task_id).await?
             }
-            Operation::Publish(event) => {
+            Operation::Reply { task_id, text } => {
                 if let Some(publisher) = &self.publisher {
+                    // a resend's stream has not announced the task yet
+                    publisher.accepted(&task_id).await;
+                    let event = TurnEvent::Progress { task_id, text, reply_required: true };
                     publisher.event(&event).await;
                 }
                 Completion::Done
@@ -561,7 +564,7 @@ impl Turn {
         let task = partition_key.task(task_id).await?.ok_or_else(|| {
             StorageError::Unavailable(Unapplied::local("an accepted task was not durable"))
         })?;
-        publisher.accepted(&task).await;
+        publisher.accepted(&task.task_id).await;
         Ok(Completion::Done)
     }
 

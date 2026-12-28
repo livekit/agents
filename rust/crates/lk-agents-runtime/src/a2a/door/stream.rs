@@ -3,7 +3,6 @@ use lk_agents_abi::a2a::door::{DoorError, DoorFrame};
 use lk_agents_abi::a2a::turn::TurnEvent;
 use lk_agents_core::a2a::TurnResult;
 use lk_agents_core::a2a::wire::{self, Delivery, Publication};
-use lk_agents_storage::thread::schema::TaskRow;
 use tokio::sync::Mutex;
 
 use lk_agents_net::clock::unix_now_ms;
@@ -57,9 +56,9 @@ impl Publisher {
         self.emit(events, &result.task.task_id).await;
     }
 
-    /// The message's task is durable, before admission waits or application work.
-    pub async fn accepted(&self, task: &TaskRow) {
-        let task_id = self.continuing.as_deref().unwrap_or(&task.task_id);
+    /// Announces the message's durable task, once.
+    pub async fn accepted(&self, task_id: &str) {
+        let task_id = self.continuing.as_deref().unwrap_or(task_id);
         let announced = self.state.lock().await.0.announce(task_id, &self.context, unix_now_ms());
         self.emit(announced.into_iter().collect(), task_id).await;
     }

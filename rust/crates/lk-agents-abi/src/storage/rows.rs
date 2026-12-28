@@ -45,7 +45,17 @@ pub struct Ask {
     pub call_id: Option<String>,
 }
 
-/// A task's pending question and handler settlement.
+/// A reply to one message of a task whose other work still runs, for that message's request.
+#[crate::host(record(module = "storage_class", emit))]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TaskReply {
+    /// The A2A `messageId` it answers.
+    pub message_id: String,
+    pub text: String,
+}
+
+/// A task's pending question, handler settlement and replies to its follow-ups.
 #[crate::host(record(module = "storage_class", emit))]
 #[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -56,6 +66,9 @@ pub struct TaskInternal {
     /// A turn answered the task `working` (its handler's `Working` outcome): no run holds it.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "std::ops::Not::not"))]
     pub answered: bool,
+    /// In the order they were made, kept after the task ends: a request reads its own late.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Vec::is_empty"))]
+    pub replies: Vec<TaskReply>,
 }
 
 /// One history item of a partition.
@@ -97,7 +110,8 @@ pub struct TaskRecord {
     /// Unix milliseconds.
     pub updated_at_ms: i64,
     pub data: TaskData,
-    /// What the framework keeps to resume the task: its pending question and handler settlement.
+    /// What the framework keeps to resume the task: its pending question, handler
+    /// settlement and replies to follow-ups.
     pub internal: Option<TaskInternal>,
 }
 

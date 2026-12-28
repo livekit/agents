@@ -4,7 +4,7 @@ use livekit_protocol::agent::ChatRole;
 use livekit_protocol::agent::chat_context::{ChatItem, chat_item};
 use serde_json::{Map, Value};
 
-use super::{Ask, StorageError, TaskInternal, TaskState};
+use super::{Ask, StorageError, TaskInternal, TaskReply, TaskState};
 
 /// Decode the persisted protobuf JSON using the same conversion as history loads.
 pub fn decode_stored_item(payload: Map<String, Value>) -> Result<crate::ChatItem, StorageError> {
@@ -321,6 +321,8 @@ pub struct TaskPatch {
     pub artifacts: Option<Vec<a2a::Artifact>>,
     /// The turn answers the row `working`: no run holds it once committed.
     pub answered: bool,
+    /// Added to the row's replies.
+    pub replies: Vec<TaskReply>,
 }
 
 /// The pending transition a task waits on.
@@ -401,7 +403,15 @@ pub fn merge_write(
         data,
         internal: {
             let answered = patch.answered;
-            (ask.is_some() || answered).then_some(TaskInternal { ask, answered })
+            let mut replies = base
+                .and_then(|b| b.internal.as_ref())
+                .map_or_else(Vec::new, |internal| internal.replies.clone());
+            replies.extend(patch.replies);
+            (ask.is_some() || answered || !replies.is_empty()).then_some(TaskInternal {
+                ask,
+                answered,
+                replies,
+            })
         },
     })
 }
@@ -651,6 +661,19 @@ mod tests {
         assert_eq!(ask(&working), None);
         let again = merge_write("AST_1", Some(&done), TaskState::Working, TaskPatch::default());
         assert!(matches!(again, Err(StorageError::Invalid(m)) if m.contains("is completed")));
+    }
+
+    /// Each reply waits for its own message's request, also after the task ended.
+    #[test]
+    fn a_reply_to_one_follow_up_never_replaces_another() {
+        let reply = |id: &str| TaskReply { message_id: id.into(), text: format!("to {id}") };
+        let mut task = None;
+        for (status, id) in [(TaskState::Working, "m2"), (TaskState::Working, "m3")] {
+            let patch = TaskPatch { replies: vec![reply(id)], ..TaskPatch::default() };
+            task = Some(merge_write("AST_1", task.as_ref(), status, patch).unwrap());
+        }
+        let ended = merge_write("AST_1", task.as_ref(), TaskState::Completed, TaskPatch::default());
+        assert_eq!(ended.unwrap().internal.unwrap().replies, [reply("m2"), reply("m3")]);
     }
 
     #[test]

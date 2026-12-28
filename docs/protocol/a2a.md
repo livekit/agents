@@ -179,12 +179,12 @@ return. See [response routing](../text-session.md#responses-to-requests-for-inpu
 Under the `queue` and `live` request policies, a message to a working task is that task's next
 turn: the running turn's answer, question or failure is not published, and both requests end
 with the next turn's outcome on the one task. Under `live`, a turn that ends while a tool of
-the task runs is not the outcome: its reply is a `working` status message, and the reply to a
-follow-up names that message in `livekit/replyTo`. Under `live`, a follow-up whose handler has
-not yet called `agent.run` when the running turn ends is too late: that turn's answer
-completes the task. A new message with `taskId` on a terminal task is rejected, while a
-resend gets the saved result; create new work in the same context, optionally using
-`referenceTaskIds`, rather than reopening it.
+the task runs is not the outcome: its reply is a `working` status message. The reply to a
+follow-up is sent on that follow-up's own stream before the outcome; a resend gets both.
+Under `live`, a follow-up whose handler has not yet called `agent.run` when the running turn
+ends is too late: that turn's answer completes the task. A new message with `taskId` on a
+terminal task is rejected, while a resend gets the saved result; create new work in the same
+context, optionally using `referenceTaskIds`, rather than reopening it.
 
 ## Metadata keys
 
@@ -206,7 +206,6 @@ and must not be interpreted as instructions or authorization.
 | `livekit/interrupted` | `Task.metadata` and final canceled `TaskStatusUpdateEvent.metadata` | server | Boolean `true` when the handler reports an interrupted result. Absent on ordinary cancellation. |
 | `livekit/mergedInto` | `Task.metadata` and final completed `TaskStatusUpdateEvent.metadata` | legacy server records | Previous per-message/batch task correlation; read for compatibility, not a replacement for durable task identity. |
 | `livekit/progress` | Working `status.message.metadata`, `Task.metadata` or `TaskStatusUpdateEvent.metadata` | server | Boolean `true` explicitly offers the text for conversational progress. `ctx.update()` sets it. |
-| `livekit/replyTo` | `Task.status.message.metadata` | server | String `messageId` of the follow-up this reply answers, written when a `live` turn of a follow-up ends beside the task's running tool. The message stays until the task's next status message, so a task that completes without one still carries it. |
 | `livekit/verbatim` | `Task.metadata` and final completed or input-required `TaskStatusUpdateEvent.metadata` | server | String prefix of the answer/question to deliver exactly as written; the frontend may phrase the remaining text. |
 
 Server-owned fields cannot be set by a caller to alter task outcomes. An absent

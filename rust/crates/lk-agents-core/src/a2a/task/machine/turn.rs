@@ -1,10 +1,10 @@
 use super::PARTITION_POLL_PAUSE;
 use std::time::Duration;
 
-use lk_agents_abi::a2a::metadata::REPLY_TO_KEY;
+use lk_agents_abi::a2a_protocol as a2a;
 use lk_agents_abi::agent::run::RunError;
 use lk_agents_abi::storage::thread::{ItemRow, RunOutcome, TaskRow};
-use lk_agents_abi::storage::{Ask, StorageError, TaskState};
+use lk_agents_abi::storage::{Ask, StorageError, TaskReply, TaskState};
 use lk_agents_abi::text_session::LiveTurnReport;
 
 use super::{
@@ -323,15 +323,19 @@ impl TaskMachine {
             // the live owner still holds the task, so its requests keep waiting
             for transition in &mut settled.transitions {
                 transition.patch.answered = false;
-                if let Some(reply) = &mut transition.patch.status_message
+                if let Some(reply) = &transition.patch.status_message
                     && turn.task_ids != [turn.answer_task.clone()]
                 {
-                    // the follow-up's own request finds its reply on the task by this key
-                    let answered = turn.batch.last().expect("a turn has a message");
-                    reply
-                        .metadata
-                        .get_or_insert_default()
-                        .insert(REPLY_TO_KEY.to_owned(), answered.message_id.clone().into());
+                    // the status message is the task's; each follow-up's request reads its own
+                    let text: String = reply.parts.iter().filter_map(a2a::Part::as_text).collect();
+                    transition.patch.replies = turn
+                        .batch
+                        .iter()
+                        .map(|sent| TaskReply {
+                            message_id: sent.message_id.clone(),
+                            text: text.clone(),
+                        })
+                        .collect();
                 }
             }
         }
@@ -341,6 +345,10 @@ impl TaskMachine {
             live && turn.answer_task != own_task && turn.task_ids.contains(&own_task);
         if !turn.drain || own_continuation {
             self.answer = Some((turn.answer_task.clone(), settled.output));
+        }
+        if working && own_continuation {
+            // this request ran the turn, so its stream already carried the reply
+            self.replied += 1;
         }
         // the last handler, or a client's cancel, can end the task otherwise than its model did
         if let Some(LiveTurnReport { working: false, result, .. }) = &self.live.report
