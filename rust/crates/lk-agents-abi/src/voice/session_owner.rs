@@ -133,6 +133,9 @@ pub trait SessionOwner: Send + Sync + Sized + 'static {
     /// session runs.
     #[host(getter)]
     fn span(&self) -> Option<crate::telemetry::record::SpanContext>;
+    /// The channel selected by the first start, shared by callers joining it.
+    #[host(getter)]
+    fn channel(&self) -> Option<String>;
     #[host(getter)]
     fn storage(&self) -> Option<Arc<Self::Storage>>;
     /// The host's agent the loop installed last, the task's while a `VoiceTask` holds the

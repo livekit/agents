@@ -975,6 +975,9 @@ class _core_SessionOwner:
         session runs.
         """
     @property
+    def channel(self) -> str | None:
+        """The channel selected by the first start, shared by callers joining it."""
+    @property
     def storage(self) -> _core_SessionStorage | None: ...
     @property
     def current_agent(self) -> object:

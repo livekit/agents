@@ -495,34 +495,48 @@ impl Playing<'_> {
         }
     }
 
-    /// A missing report is bounded from the flush by delivered audio plus the transport
-    /// allowance. Expiry reports uncertainty; it never manufactures heard audio or a leaf finish.
-    /// The turn records the progress the sink confirmed, a true lower bound of where it stopped.
+    /// A missing report is bounded from the flush by delivered audio plus the lost-finish
+    /// margin, not counting the time the session holds the output paused. Expiry reports
+    /// uncertainty; it never manufactures heard audio or a leaf finish. The turn records the
+    /// progress the sink confirmed, a true lower bound of where it stopped.
     async fn played_out_report(&mut self) -> PlaybackReceipt {
-        let out = self.out;
-        let time = self.shared.time.clone();
-        let due = self
-            .state
-            .finish_deadline()
-            .expect("accepted audio was flushed before awaiting playback");
-        let left = due.saturating_duration_since(time.now());
-        match self.watched(time.timeout(left, out.wait_for_playout())).await {
-            None => PlaybackReceipt::Interrupted,
-            Some(Ok(event)) => PlaybackReceipt::Finished(event),
-            Some(Err(_)) => {
-                let (speech, position) = (
-                    self.handle.id(),
-                    self.state.played_audio().saturating_sub(self.state.completed_audio()),
-                );
-                self.trace(PlayoutStep::FinishLost {
-                    speech,
-                    segment: self.state.segment_key().expect("captured audio has a playback key"),
-                    position,
-                });
-                self.shared.report(GenEvent::PlayedTo { speech, position });
-                PlaybackReceipt::Lost(
-                    self.state.segment_key().expect("captured audio has a playback key"),
-                )
+        let (speech, view) = (self.handle.id(), self.shared.view.clone());
+        let clock = self.shared.time.clock();
+        let mut played_out = self.out.wait_for_playout();
+        loop {
+            // an ended level (the loop is gone) pauses nothing
+            let ended = view.ended();
+            let paused = !ended && view.with(|v| v.paused == Some(speech));
+            if let Some(step) = self.state.set_paused(paused, clock.now()) {
+                self.trace(step);
+            }
+            let due = self.state.finish_deadline();
+            assert!(paused || due.is_some(), "accepted audio was flushed before awaiting playback");
+            let wait = async {
+                tokio::select! {
+                    biased;
+                    () = view.until(|v| (v.paused == Some(speech)) != paused), if !ended => None,
+                    report = lk_agents_abi::before(&*clock, due, &mut played_out) => Some(report),
+                }
+            };
+            match self.watched(wait).await {
+                None => return PlaybackReceipt::Interrupted,
+                Some(None) => {}
+                Some(Some(Ok(event))) => return PlaybackReceipt::Finished(event),
+                Some(Some(Err(_))) => {
+                    let position =
+                        self.state.played_audio().saturating_sub(self.state.completed_audio());
+                    let segment =
+                        self.state.segment_key().expect("captured audio has a playback key");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET,
+                        speech_id:% = speech,
+                        audio_handed_over_ms = self.state.pushed_audio().as_millis() as u64,
+                        audio_reported_played_ms = self.state.played_audio().as_millis() as u64;
+                        "the audio output did not report playback finished; the reply is ended");
+                    self.trace(PlayoutStep::FinishLost { speech, segment, position });
+                    self.shared.report(GenEvent::PlayedTo { speech, position });
+                    return PlaybackReceipt::Lost(segment);
+                }
             }
         }
     }
