@@ -738,11 +738,12 @@ dinner bookings. "Seven" requires clarification if either booking is plausible.
 
 #### R1. A result arrives during a human turn
 
-In voice, results do not take the floor while the person is speaking. A result is in the
-conversation once it arrives: the frontend includes it in a relevant reply or presents it
-afterward, and does not describe that work as still pending. A realtime server that only takes
-new items is the exception: it learns the result with the reply that presents it, and if the
-person asks first, it answers from the output that the call first had.
+In voice, results do not take the floor while the person is speaking, or while the reply to
+their turn still runs a tool. A result is in the conversation once it arrives: the frontend
+includes it in a relevant reply or presents it afterward, and does not describe that work as
+still pending. A realtime server that only takes new items is the exception: it learns the
+result with the reply that presents it, and if the person asks first, it answers from the output
+that the call first had.
 
 In text, the reply accounts for available results. A result that misses the reply's inclusion
 boundary remains pending for later presentation.
