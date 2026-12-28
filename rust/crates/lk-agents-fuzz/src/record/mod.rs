@@ -33,29 +33,14 @@ pub use storage::{
     BoundaryOperation, BoundaryOutcome, DurableWrite, StorageFault, StorageOperation, StorageStep,
 };
 pub mod amd;
+pub mod amd_run;
 mod tool_activity;
 mod views;
 pub use tool_activity::ToolActivity;
 
 #[cfg(test)]
-mod tests {
-    use super::Tag;
-
-    #[test]
-    fn reserved_marker_values_are_unknown_audio_without_a_producer() {
-        for chunk in 0..=Tag::MAX_CHUNK as i16 {
-            for sample in [chunk, -chunk, Tag::MIC | chunk, -(Tag::MIC | chunk)] {
-                assert_eq!(Tag::decode(sample), Tag::Unknown(sample), "sample {sample}");
-            }
-        }
-        assert_eq!(Tag::decode(i16::MIN), Tag::Unknown(i16::MIN));
-        // The first representable producer remains producer zero, including both marker sides.
-        assert_eq!(Tag::decode(Tag::synthesized(0, 0)), Tag::Synthesized { tts: 0, chunk: 0 });
-        assert_eq!(Tag::decode(Tag::generated(0, 0)), Tag::Generated { generation: 0, chunk: 0 });
-        assert_eq!(Tag::decode(Tag::fed(0, 0)), Tag::Fed { stream: 0, chunk: 0 });
-        assert_eq!(Tag::decode(Tag::mic(0, 0)), Tag::Mic { mic: 0, chunk: 0 });
-    }
-}
+#[path = "tag_tests.rs"]
+mod tag_tests;
 pub use resources::{Resource, hook_of, step_name};
 pub use views::*;
 
@@ -165,6 +150,9 @@ pub enum Kind {
     Generation,
     /// A turn the AMD gate committed: open until its run detaches, so a late answer names it.
     AmdTurn,
+    /// One request AMD's executor made of its fake models: a classification, a menu extraction
+    /// or a decision model's choice. Open until answered or abandoned.
+    AmdAsk,
 }
 
 /// The production identity behind a resource, once the run knows it.
@@ -212,6 +200,13 @@ pub enum Detail {
     AmdTurn {
         run: u64,
         turn: u64,
+    },
+    /// What AMD's executor asked one of its fake models, as the model received it.
+    AmdAsk(Box<amd_run::Asked>),
+    /// AMD's own recogniser, apart from the session's; `tagged` when its connections carry
+    /// AMD's client feature header (`X-LiveKit-Client-Feature: AMD`).
+    AmdStt {
+        tagged: bool,
     },
     Tool {
         invocation_id: String,
@@ -565,6 +560,8 @@ pub enum Answer {
     VoiceTask(
         Result<u64, lk_agents_voice::agent_session::machine::activity::voice_task::VoiceTaskEnded>,
     ),
+    /// What `AmdEnter`'s `enter` answered: the run's id, or why it refused.
+    AmdEnter(Result<u64, String>),
     /// The channel closed without an answer.
     Lost,
     /// The host stopped awaiting it: the tool body that awaited a `VoiceTask.run()` ended first.
@@ -716,6 +713,9 @@ pub struct Recording {
     journal: Vec<(Observed, Step)>,
     /// What the attached AMD runs observed, in the order the session emitted it.
     amd: Vec<amd::Seen>,
+    /// What the runs entered through AMD's executor told the host, and what their fake models
+    /// were answered.
+    amd_run: amd_run::Executed,
     handles: BTreeMap<u64, Handle>,
     driver_finished: bool,
     driver_panic: Option<String>,

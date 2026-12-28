@@ -22,8 +22,15 @@ impl Rule for GateCleansUp {
         guarantee: "After Detached, AMD observes nothing, the gate neither holds nor acts, a \
                     later turn with nothing in its way reaches its model, and replies are as \
                     interruptible as before the run attached.",
-        examples: &[clean],
-        counterexamples: &[observed_after, still_gated, interruptions_kept_forced, never_answered],
+        examples: &[clean, preemptive_adopted],
+        counterexamples: &[
+            observed_after,
+            still_gated,
+            interruptions_kept_forced,
+            never_answered,
+            adopted_in_the_trace_only,
+            adopted_for_other_words,
+        ],
         probe: Some(a_turn_after_completion),
     };
 
@@ -145,6 +152,7 @@ fn answers_later_turns(
                     | Input::UpdateModels { .. }
                     | Input::VoiceTask { .. }
                     | Input::AmdAttach { .. }
+                    | Input::AmdEnter { .. }
             )
         });
         // Customer code running at any point until the bound (an agent's `on_enter`, a
@@ -174,7 +182,7 @@ fn answers_later_turns(
         let replied = events.iter().any(|(seen, e)| {
             window(*seen)
                 && matches!(e, SessionEvent::SpeechCreated { kind: SpeechKind::TurnReply, .. })
-        });
+        }) || adopted(r, *at, due, words);
         let answered = replied
             || amd.requests().into_iter().any(|q| {
                 q.opened.at_ms <= due
@@ -190,6 +198,46 @@ fn answers_later_turns(
             )
         });
     }
+}
+
+/// Whether the turn the host heard commit at `at` adopted the preemptive generation by `due`
+/// ms: that is the reply made for it (proposal, "Preemptive generation may run while
+/// authorization is held"). The adoption is journalled in the commit's own transition, after its
+/// committed end of turn and before the host hears it. It counts only for a speech the host saw
+/// created as a preemptive generation by `due` (the host hears of it after the step), whose own
+/// requests by `due`, if it made any, answered the turn's `words`: a trace step alone is the
+/// session's report, not evidence. Its request may open after the adoption, or never, if the
+/// reply is interrupted first.
+fn adopted(r: &Recording, at: Observed, due: u64, words: &str) -> bool {
+    use lk_agents_voice::agent_session::machine::activity::scheduling::PreemptiveVerdict;
+    use lk_agents_voice::trace::TurnStep;
+    let committed =
+        |step: &Step| matches!(step, Step::Turn(TurnStep::EndOfTurn { committed: true, .. }));
+    let steps = r.journal();
+    let Some(ended) = steps.iter().rposition(|(seen, step)| *seen < at && committed(step)) else {
+        return false;
+    };
+    let amd = r.amd_view();
+    let requests = amd.requests();
+    let original = |speech: u64| {
+        let host = r.host_view();
+        let handle = host.speech(speech);
+        handle.kind() == Some(SpeechKind::Preemptive)
+            && handle.created_at().is_some_and(|created| created.at_ms <= due)
+            && (requests.iter())
+                .filter(|q| q.speech == Some(speech) && q.opened.at_ms <= due)
+                .all(|q| q.last_user().is_some_and(|m| m.text == words))
+    };
+    steps[ended + 1..]
+        .iter()
+        .take_while(|(seen, step)| seen.at_ms <= due && !committed(step))
+        .any(|(_, step)| match step {
+            Step::Turn(TurnStep::PreemptiveReconciled {
+                speech,
+                verdict: PreemptiveVerdict::Reuse,
+            }) => original(speech.0),
+            _ => false,
+        })
 }
 
 /// Whether a hook of any kind ran at some point between `from` and `to` ms.
@@ -236,6 +284,60 @@ fn still_gated() -> Recording {
         .journal(Step::Speech(SpeechStep::AuthorizationHeld(lk_agents_voice::amd::Hold::Undecided {
             turn: lk_agents_voice::audio_recognition::TurnId(1),
         })))
+        .later(3_000)
+        .done()
+}
+
+/// A turn after the detach adopts its preemptive generation, made for its words: the turn had
+/// its reply.
+fn preemptive_adopted() -> Recording {
+    use lk_agents_voice::agent_session::machine::activity::scheduling::{
+        PreemptiveVerdict, SpeechId,
+    };
+    use lk_agents_voice::trace::TurnStep;
+    attached()
+        .speech_created(7, SpeechKind::Preemptive)
+        .request(7, 1, "hello", &[], &[])
+        .user_turn(None, 1, "hello")
+        .journal(Step::Turn(TurnStep::PreemptiveReconciled {
+            speech: SpeechId(7),
+            verdict: PreemptiveVerdict::Reuse,
+        }))
+        .later(3_000)
+        .done()
+}
+
+/// The session reports an adoption, and no preemptive request ever answered the turn: its own
+/// report proves no reply.
+fn adopted_in_the_trace_only() -> Recording {
+    use lk_agents_voice::agent_session::machine::activity::scheduling::{
+        PreemptiveVerdict, SpeechId,
+    };
+    use lk_agents_voice::trace::TurnStep;
+    attached()
+        .user_turn(None, 1, "hello")
+        .journal(Step::Turn(TurnStep::PreemptiveReconciled {
+            speech: SpeechId(7),
+            verdict: PreemptiveVerdict::Reuse,
+        }))
+        .later(3_000)
+        .done()
+}
+
+/// The adopted generation was made for other words: it is no reply to this turn.
+fn adopted_for_other_words() -> Recording {
+    use lk_agents_voice::agent_session::machine::activity::scheduling::{
+        PreemptiveVerdict, SpeechId,
+    };
+    use lk_agents_voice::trace::TurnStep;
+    attached()
+        .speech_created(7, SpeechKind::Preemptive)
+        .request(7, 9, "something else", &[], &[])
+        .user_turn(None, 1, "hello")
+        .journal(Step::Turn(TurnStep::PreemptiveReconciled {
+            speech: SpeechId(7),
+            verdict: PreemptiveVerdict::Reuse,
+        }))
         .later(3_000)
         .done()
 }

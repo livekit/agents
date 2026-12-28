@@ -87,6 +87,7 @@ impl Run {
             | Input::AmdDecide { .. }
             | Input::AmdDecideAhead { .. }
             | Input::AmdDetach { .. } => self.call_amd(input),
+            Input::AmdEnter { .. } | Input::AmdClose { .. } => self.call_amd_executor(input),
             _ => unreachable!("{input:?} is not a call"),
         };
         let Some(pending) = pending else { return false };
@@ -547,6 +548,60 @@ impl Run {
             _ => unreachable!(),
         }
         Some(Pending::default())
+    }
+
+    /// AMD through the runtime's executor: `enter` with the setup's fakes, and `aclose()`.
+    fn call_amd_executor(&mut self, input: &Input) -> Option<Pending> {
+        match input {
+            Input::AmdEnter {} => {
+                let setup = self.setup.amd.clone()?;
+                let config =
+                    crate::fakes::amd::config(&setup, &self.registry, self.setup.stt_speech);
+                let (api, entered) = (self.api.clone(), self.entered.clone());
+                let reply = async move {
+                    let result = lk_agents_runtime::voice::amd::enter(&api, config).await;
+                    let mut entered = entered.lock().unwrap();
+                    match result {
+                        Ok(run) => {
+                            let id = run.id();
+                            let (events, execute) = (run.events(), Some(run.execute()));
+                            let run = Some(run);
+                            let close = None;
+                            let result = Ok(id);
+                            entered.push(super::super::Entered {
+                                result,
+                                recorded: false,
+                                run,
+                                events,
+                                execute,
+                                close,
+                            });
+                            Ok(id.0)
+                        }
+                        Err(error) => {
+                            let refused = error.to_string();
+                            entered.push(super::super::Entered {
+                                result: Err(refused.clone()),
+                                recorded: false,
+                                run: None,
+                                events: None,
+                                execute: None,
+                                close: None,
+                            });
+                            Err(refused)
+                        }
+                    }
+                };
+                Some(Pending::answer(AnswerWait::reply(reply, Answer::AmdEnter)))
+            }
+            Input::AmdClose {} => {
+                let mut entered = self.entered.lock().unwrap();
+                let last = entered.iter_mut().rev().find(|e| e.run.is_some())?;
+                last.close = Some(last.run.as_ref()?.close());
+                Some(Pending::default())
+            }
+            _ => unreachable!("{input:?} is not AMD's executor's"),
+        }
     }
 
     /// The scripted AMD answerer: its attach and its answers, keyed by its run, which is the
