@@ -710,6 +710,33 @@ async def test_a_corrected_answer_replaces_the_text_already_streamed(
         await client.aclose()
 
 
+async def test_an_overtaken_agent_turns_text_is_not_in_the_live_tasks_answer(
+    a2a_door: Door,
+) -> None:
+    """The first caller's reply holds only the answer of the turn that ended the task."""
+    service = BookingService()
+    agent = front_desk(service)
+    tasks: list[str] = []
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        tasks.append(ctx.task_id)
+        return await agent.run(ctx.message, context=ctx.store.bind())
+
+    async with a2a_door(handler, inbox="live") as door:
+        client = AgentClient(str(door.base_url).rstrip("/"), token="t")
+        first = await client.send("Is breakfast included?")
+        await until(service.pause.started.is_set, "the first turn did not start")
+        change = await client.send("When is check-in?", thread_id=first.thread_id, task_id=tasks[0])
+        await until(lambda: len(tasks) == 2, "the follow-up's handler did not start")
+        await asyncio.sleep(0.2)  # its `agent.run` queues behind the first turn
+        service.pause.release()
+        for reply in (first, change):
+            update = [update async for update in reply][-1]
+            assert update.text == "Check-in is at 3pm."
+            assert [part.text for a in update.artifacts for part in a.parts] == [update.text]
+        await client.aclose()
+
+
 async def test_a_follow_up_reaches_a_managed_agent_whose_tool_asked_as_a_new_message(
     a2a_door: Door,
 ) -> None:
