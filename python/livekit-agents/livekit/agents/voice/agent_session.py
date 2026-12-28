@@ -344,7 +344,7 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
 
         from .._generated.session_owner import SessionJobInfo
         from ..job import get_job_context
-        from ..telemetry import _context
+        from ..telemetry import _activate, _context
         from ._session_bindings import SessionHost
 
         if io is not None and is_given(room):
@@ -387,6 +387,7 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
         if (span := self._native.span) is not None:
             self._root_span_context = _context(span)
             otel_context.attach(self._root_span_context)
+        _activate(None, host.storage.thread_id, self._native.channel)
 
     async def _start_ivr_detection(self, transcript: str | None = None) -> None:
         await self._adapter._start_ivr_detection(transcript)

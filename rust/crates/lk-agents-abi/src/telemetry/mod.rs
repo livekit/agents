@@ -144,6 +144,10 @@ pub struct Cx {
     current: Option<Current>,
     job: Option<JobKey>,
     conversation: Option<Arc<str>>,
+    /// The conversation thread the work under this context belongs to, set once at its entry.
+    thread: Option<Arc<str>>,
+    /// The channel the request under this context arrived on, set once at its entry.
+    channel: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy)]
@@ -157,7 +161,14 @@ struct Current {
 impl Cx {
     /// No span: a host call made under it runs with no current span, and spans opened under it
     /// record nothing.
-    pub const NONE: Cx = Cx { recorder: None, current: None, job: None, conversation: None };
+    pub const NONE: Cx = Cx {
+        recorder: None,
+        current: None,
+        job: None,
+        conversation: None,
+        thread: None,
+        channel: None,
+    };
 
     /// A context with no current span, outside any job, recording to `recorder`.
     pub fn root(recorder: Arc<dyn Recorder>) -> Cx {
@@ -200,8 +211,43 @@ impl Cx {
         self.job.as_ref()
     }
 
+    /// `gen_ai.conversation.id`: the thread, else the fallback `with_conversation` set.
     pub fn conversation(&self) -> Option<&str> {
-        self.conversation.as_deref()
+        self.thread().or(self.conversation.as_deref())
+    }
+
+    /// The resolved conversation thread: `lk.thread_id` on this context's spans and logs.
+    pub fn thread(&self) -> Option<&str> {
+        self.thread.as_deref()
+    }
+
+    /// The same context in `thread`, which an entry (a call, a run, an A2A turn) resolved; `None`
+    /// keeps the thread the context already has.
+    pub fn with_thread(mut self, thread: Option<&str>) -> Cx {
+        if let Some(thread) = thread.filter(|id| !id.is_empty()) {
+            self.thread = Some(Arc::from(thread));
+        }
+        self
+    }
+
+    /// The channel of the request: `lk.channel` on this context's spans and logs.
+    pub fn channel(&self) -> Option<&str> {
+        self.channel.as_deref()
+    }
+
+    /// The same context on `channel`, which an entry (a call, a run, an A2A turn) decided;
+    /// `None` keeps the channel the context already has.
+    pub fn with_channel(mut self, channel: Option<&str>) -> Cx {
+        if let Some(channel) = channel.filter(|channel| !channel.is_empty()) {
+            self.channel = Some(Arc::from(channel));
+        }
+        self
+    }
+
+    /// The same context in the thread and channel of `request`, and nothing else of it: not its
+    /// span, not its job.
+    pub fn in_request(self, request: &Cx) -> Cx {
+        self.with_thread(request.thread()).with_channel(request.channel())
     }
 
     /// The same context, recording for `job`.

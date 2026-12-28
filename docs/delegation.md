@@ -327,13 +327,15 @@ request) so "the export" maps to an ID:
 | --- | --- |
 | A voice call's output while the task runs | `Remote task <id> is running ("<request>"). ... pass task_id "<id>"; never say the ID to the person.` |
 | Before the peer assigned an ID | The request was sent, but has no task ID yet, so it cannot be continued or cancelled by ID. |
+| A voice call's output while its task waits for an answer | The same question output a text run records |
 | A text run's question output | `waiting for the person's answer to: <question>`, then `Asked by remote task <id>: ... pass task_id "<id>"` |
 | Questions asked together in a call | Each question's JSON carries its `task_id`; the prompt says IDs are for tool calls only |
 | The remote tool's `task_id` and `cancel_<tool name>`'s `task_id` | Described as the ID exactly as the remote tool's results gave it |
 
 IDs are for tool calls only. Presentation prompts that carry them tell the model never to say
 them; verbatim questions, exact output and spoken results never include them. A finished
-task's result replaces its running fact: ended work cannot be targeted.
+task's result replaces its running fact when it arrives, not when it is spoken: ended work
+cannot be targeted.
 
 Beside the remote tool, `.as_tool()` offers a sibling `cancel_<tool name>` tool for the person's
 "stop that" requests:
@@ -687,9 +689,11 @@ dinner bookings. "Seven" requires clarification if either booking is plausible.
 
 #### R1. A result arrives during a human turn
 
-In voice, results do not take the floor while the person is speaking. The frontend includes
-an available result in a relevant reply or presents it afterward. It does not describe work
-as still pending when its observed result is available to that reply.
+In voice, results do not take the floor while the person is speaking. A result is in the
+conversation once it arrives: the frontend includes it in a relevant reply or presents it
+afterward, and does not describe that work as still pending. A realtime server that only takes
+new items is the exception: it learns the result with the reply that presents it, and if the
+person asks first, it answers from the output that the call first had.
 
 In text, the reply accounts for available results. A result that misses the reply's inclusion
 boundary remains pending for later presentation.

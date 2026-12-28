@@ -64,7 +64,12 @@ async fn missing_provider_open_reports_correlated_failure() {
     for leg in [StreamKind::Stt, StreamKind::Vad] {
         let gone = lk_agents_abi::resources::ResourceId(u64::MAX);
         runtime.perform_voice(vec![match leg {
-            StreamKind::Stt => VoiceEffect::OpenSttStream { open: 42, stt: gone, span: None },
+            StreamKind::Stt => VoiceEffect::OpenSttStream {
+                open: 42,
+                stt: gone,
+                span: None,
+                start_offset: Default::default(),
+            },
             StreamKind::Vad => VoiceEffect::OpenVadStream { open: 42, vad: gone },
         }]);
         assert!(
@@ -454,6 +459,7 @@ async fn a_successful_provider_open_refused_by_the_queue_keeps_its_cleanup_owner
             open: 321,
             stt: stt.id,
             span: None,
+            start_offset: Default::default(),
         },
     ]);
     tokio::time::timeout(lk_agents_abi::HOST_TEARDOWN_TIMEOUT, settled.notified())

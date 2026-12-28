@@ -319,6 +319,8 @@ fn job_exporter(url: &str) -> Exporter {
         job_id: Some("AJ_1".into()),
         room_name: Some("room".into()),
         agent_name: None,
+        thread_id: None,
+        channel: None,
     };
     exporter.open_job(key.clone(), identity);
     let recording =

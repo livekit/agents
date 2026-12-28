@@ -134,7 +134,8 @@ fn aliases_generics_reexports_and_declared_kinds_resolve() {
 }
 
 // Catches: a `-> BoxFuture<'static, T>` method started only when awaited (reordering its
-// command), or a refusal in a `Result` raising only once awaited.
+// command) or outside its entry's host context, or a refusal in a `Result` raising only once
+// awaited.
 #[test]
 fn an_eager_await_runs_at_the_call_and_awaits_its_future() {
     let decls = read(&class(
@@ -146,8 +147,10 @@ fn an_eager_await_runs_at_the_call_and_awaits_its_future() {
     assert_eq!(ready.ret.ok, Ty::Int(crate::decl::Int::U32));
     let adapter = crate::adapter::emit(&decls).unwrap();
     let text = adapter.iter().map(|o| o.text.as_str()).collect::<String>();
-    let (sent, awaited) =
-        (text.find("let call = py.detach(|| <").unwrap(), text.find("call.await").unwrap());
+    let (sent, awaited) = (
+        text.find("let call = crate::py_calls::detach_in_entry(py, || <").unwrap(),
+        text.find("call.await").unwrap(),
+    );
     assert!(sent < text.find("future_into_py").unwrap() && sent < awaited, "{text}");
     let raised = text[sent..].find(".map_err(").unwrap() + sent;
     assert!(raised < text.find("future_into_py").unwrap(), "{text}");

@@ -64,15 +64,14 @@ impl TextSessionRunner {
         let delegation = delegation
             .map(|v| crate::generated::records::delegation::delegation_options_from_py(v.as_any()))
             .transpose()?;
-        let out = py
-            .detach(|| {
-                <TextSessionRunnerImpl as ::lk_agents_abi::text_session::TextSessionRunner>::new(
-                    &env, root_agent, agents, max_depth, delegation,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::errors::Invalid| {
-                <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <TextSessionRunnerImpl as ::lk_agents_abi::text_session::TextSessionRunner>::new(
+                &env, root_agent, agents, max_depth, delegation,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         ::pyo3::PyResult::Ok(TextSessionRunner(::std::sync::Arc::new(out)))
     }
 
@@ -83,15 +82,14 @@ impl TextSessionRunner {
         let request = crate::generated::records::text_session::text_session_request_from_py(
             request.as_any(),
         )?;
-        let out = py
-            .detach(|| {
-                <TextSessionRunnerImpl as ::lk_agents_abi::text_session::TextSessionRunner>::run(
-                    &self.0, request,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::errors::Invalid| {
-                <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <TextSessionRunnerImpl as ::lk_agents_abi::text_session::TextSessionRunner>::run(
+                &self.0, request,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         ::pyo3::PyResult::Ok(TextSessionUpdates(
             ::lk_agents_runtime::net::source::SharedStream::new(
                 ::std::boxed::Box::new(out),
@@ -120,9 +118,10 @@ impl TextSessionRunner {
             .cast::<super::agent::CoreRunResources>()
             .map(|value| ::std::sync::Arc::clone(&value.get().0))
             .map_err(::pyo3::PyErr::from)?;
-        py.detach(|| {
+        let cx = crate::py_calls::entry_cx()?;
+        crate::py_calls::detached(py, || {
             <TextSessionRunnerImpl as ::lk_agents_abi::text_session::TextSessionRunner>::run_stream(
-                &self.0, request, stream, resources,
+                &self.0, request, stream, resources, cx,
             )
         })
         .map_err(|e: ::lk_agents_abi::errors::Invalid| {
@@ -135,7 +134,7 @@ impl TextSessionRunner {
     #[getter]
     fn usage<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TextSessionRunnerImpl as ::lk_agents_abi::text_session::TextSessionRunner>::usage(
                 &self.0,
             )
@@ -150,7 +149,7 @@ impl TextSessionRunner {
         let delivery = crate::generated::records::text_session::text_session_delivery_from_py(
             delivery.as_any(),
         )?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TextSessionRunnerImpl as ::lk_agents_abi::text_session::TextSessionRunner>::release(
                 &self.0, delivery,
             )
@@ -172,7 +171,7 @@ impl TextSessionRunner {
         silent: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| {
+        let call = crate::py_calls::detach_in_entry(py, || {
             <TextSessionRunnerImpl as ::lk_agents_abi::text_session::TextSessionRunner>::progress(
                 &self.0,
                 &invocation_id,
@@ -199,7 +198,19 @@ impl TextSessionRunner {
         message: ::std::string::String,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| <TextSessionRunnerImpl as ::lk_agents_abi::text_session::TextSessionRunner>::say(&self.0, &invocation_id, operation, message)).map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || {
+            <TextSessionRunnerImpl as ::lk_agents_abi::text_session::TextSessionRunner>::say(
+                &self.0,
+                &invocation_id,
+                operation,
+                message,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::ProviderError| {
+            <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         crate::py_calls::future_into_py(py, async move {
             let out = call.await;
             Python::attach(|py| {
@@ -302,19 +313,18 @@ impl CoreLocalInteraction {
             crate::generated::records::text_session::local_agent_tool_from_py(tool.as_any())?;
         let function_call =
             crate::generated::records::chat_items::chat_item_from_py(function_call.as_any())?;
-        let out = py
-            .detach(|| {
-                <CoreLocalInteractionImpl as ::lk_agents_abi::text_session::LocalInteraction>::new(
-                    &env,
-                    child,
-                    tool,
-                    function_call,
-                    depth,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::errors::Invalid| {
-                <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <CoreLocalInteractionImpl as ::lk_agents_abi::text_session::LocalInteraction>::new(
+                &env,
+                child,
+                tool,
+                function_call,
+                depth,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         ::pyo3::PyResult::Ok(CoreLocalInteraction(::std::sync::Arc::new(out)))
     }
 
@@ -364,7 +374,11 @@ impl CoreLocalInteraction {
     /// The tool call was cancelled: the running child is cancelled; `settled()` waits for it.
     fn cancelled(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <CoreLocalInteractionImpl as ::lk_agents_abi::text_session::LocalInteraction>::cancelled(&self.0));
+        crate::py_calls::detached(py, || {
+            <CoreLocalInteractionImpl as ::lk_agents_abi::text_session::LocalInteraction>::cancelled(
+                &self.0,
+            )
+        });
         Ok(())
     }
 
@@ -383,7 +397,7 @@ impl CoreLocalInteraction {
     #[getter]
     fn extra<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreLocalInteractionImpl as ::lk_agents_abi::text_session::LocalInteraction>::extra(
                 &self.0,
             )
@@ -395,7 +409,7 @@ impl CoreLocalInteraction {
     #[getter]
     fn usage<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreLocalInteractionImpl as ::lk_agents_abi::text_session::LocalInteraction>::usage(
                 &self.0,
             )
@@ -415,7 +429,7 @@ impl CoreLocalInteraction {
         silent: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| {
+        let call = crate::py_calls::detach_in_entry(py, || {
             <CoreLocalInteractionImpl as ::lk_agents_abi::text_session::LocalInteraction>::progress(
                 &self.0,
                 &invocation_id,
@@ -442,7 +456,19 @@ impl CoreLocalInteraction {
         message: ::std::string::String,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| <CoreLocalInteractionImpl as ::lk_agents_abi::text_session::LocalInteraction>::say(&self.0, &invocation_id, operation, message)).map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || {
+            <CoreLocalInteractionImpl as ::lk_agents_abi::text_session::LocalInteraction>::say(
+                &self.0,
+                &invocation_id,
+                operation,
+                message,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::ProviderError| {
+            <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         crate::py_calls::future_into_py(py, async move {
             let out = call.await;
             Python::attach(|py| {

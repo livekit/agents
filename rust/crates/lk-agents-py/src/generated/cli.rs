@@ -19,7 +19,8 @@ pub fn parse_cli<'py>(
     argv: ::std::vec::Vec<::std::string::String>,
 ) -> PyResult<Bound<'py, PyAny>> {
     crate::py_calls::check_pid()?;
-    let out = py.detach(|| <CliImpl as ::lk_agents_abi::cli::Cli>::parse_cli(argv));
+    let out =
+        crate::py_calls::detached(py, || <CliImpl as ::lk_agents_abi::cli::Cli>::parse_cli(argv));
     crate::generated::records::cli::cli_parse_result_to_py(py, out)
 }
 
@@ -29,7 +30,9 @@ pub fn parse_cli<'py>(
 pub fn host_log_level(py: Python<'_>, level: Bound<'_, PyAny>) -> PyResult<u32> {
     crate::py_calls::check_pid()?;
     let level = crate::generated::records::cli::log_level_from_py(level.as_any())?;
-    let out = py.detach(|| <CliImpl as ::lk_agents_abi::cli::Cli>::host_log_level(level));
+    let out = crate::py_calls::detached(py, || {
+        <CliImpl as ::lk_agents_abi::cli::Cli>::host_log_level(level)
+    });
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -43,8 +46,9 @@ pub fn format_log_record(
 ) -> PyResult<::std::string::String> {
     let record = crate::generated::records::cli::log_record_from_py(record.as_any())?;
     let style = crate::generated::records::cli::log_style_from_py(style.as_any())?;
-    let out =
-        py.detach(|| <CliImpl as ::lk_agents_abi::cli::Cli>::format_log_record(record, style));
+    let out = crate::py_calls::detached(py, || {
+        <CliImpl as ::lk_agents_abi::cli::Cli>::format_log_record(record, style)
+    });
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -115,23 +119,24 @@ impl Shutdown {
         drain_timeout: CliShutdownNewDrainTimeoutInput,
     ) -> PyResult<Shutdown> {
         crate::py_calls::check_pid()?;
-        let out = py
-            .detach(|| {
-                <ShutdownImpl as ::lk_agents_abi::cli::CliShutdown>::new(timeout, drain_timeout)
-            })
-            .map_err(|e: ::lk_agents_abi::cli::CliError| {
-                <::lk_agents_abi::cli::CliError as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <ShutdownImpl as ::lk_agents_abi::cli::CliShutdown>::new(timeout, drain_timeout)
+        })
+        .map_err(|e: ::lk_agents_abi::cli::CliError| {
+            <::lk_agents_abi::cli::CliError as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         ::pyo3::PyResult::Ok(Shutdown(::std::sync::Arc::new(out)))
     }
 
     /// Own process termination signals. Fails if another launcher is already listening.
     fn listen(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <ShutdownImpl as ::lk_agents_abi::cli::CliShutdown>::listen(&self.0))
-            .map_err(|e: ::lk_agents_abi::cli::CliError| {
-                <::lk_agents_abi::cli::CliError as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        crate::py_calls::detached(py, || {
+            <ShutdownImpl as ::lk_agents_abi::cli::CliShutdown>::listen(&self.0)
+        })
+        .map_err(|e: ::lk_agents_abi::cli::CliError| {
+            <::lk_agents_abi::cli::CliError as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         Ok(())
     }
 
@@ -148,22 +153,25 @@ impl Shutdown {
     /// Begin shutdown once. Repeated requests never extend the deadline.
     fn begin(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <ShutdownImpl as ::lk_agents_abi::cli::CliShutdown>::begin(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <ShutdownImpl as ::lk_agents_abi::cli::CliShutdown>::begin(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     /// Seconds left until the deadline, or the configured budget before shutdown begins.
     fn remaining(&self, py: Python<'_>) -> PyResult<f64> {
         crate::py_calls::check_pid()?;
-        let out =
-            py.detach(|| <ShutdownImpl as ::lk_agents_abi::cli::CliShutdown>::remaining(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <ShutdownImpl as ::lk_agents_abi::cli::CliShutdown>::remaining(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     /// Drain time remaining while reserving the configured cleanup budget.
     fn drain_remaining(&self, py: Python<'_>) -> PyResult<f64> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ShutdownImpl as ::lk_agents_abi::cli::CliShutdown>::drain_remaining(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -172,7 +180,9 @@ impl Shutdown {
     /// Disarm only after host cleanup and event-loop closure finish.
     fn closed(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <ShutdownImpl as ::lk_agents_abi::cli::CliShutdown>::closed(&self.0));
+        crate::py_calls::detached(py, || {
+            <ShutdownImpl as ::lk_agents_abi::cli::CliShutdown>::closed(&self.0)
+        });
         Ok(())
     }
 }
