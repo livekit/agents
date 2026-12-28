@@ -1,0 +1,25 @@
+rust/crates/lk-agents-fuzz/src/authored.rs
+  s_db4f301692d7b1::t_a13ea096a68eed 419-449
+rust/crates/lk-agents-fuzz/src/record/amd.rs
+  s_db4f301692d7b1::t_66eb17c5ef5fa3 394-396,405,409-430
+rust/crates/lk-agents-fuzz/src/rules/amd/gate_settles.rs
+  s_db4f301692d7b1::t_9f8d9cc141cb50 46,56,447-460
+rust/crates/lk-agents-fuzz/src/rules/amd/stage_instructions_never_saved.rs
+  s_db4f301692d7b1::t_7b007f68f2aac2 26,33,45,47-50,138-157
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5646f6be3011c8ca242de90910baaf8d1ba11dc4",
+  "prompts": {},
+  "sessions": {
+    "s_db4f301692d7b1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "dffb06d9-49f8-467d-8631-ab2d79685ce9",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
