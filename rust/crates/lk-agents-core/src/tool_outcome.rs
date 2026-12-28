@@ -26,7 +26,7 @@ impl lk_agents_abi::llm::tool_executor::ToolReports for ToolReports {
             ToolReturn::Failed(error) => ToolOutcome::Failed(error),
             ToolReturn::Rejected(reason) => ToolOutcome::Rejected(reason),
             ToolReturn::InputRequired(InputRequiredReturn { question, verbatim }) => {
-                ToolOutcome::InputRequired { question, verbatim }
+                ToolOutcome::InputRequired { question, verbatim, approval: false }
             }
             ToolReturn::Working(message) => ToolOutcome::Working(message),
             ToolReturn::Nothing => ToolOutcome::Nothing,
@@ -183,7 +183,11 @@ mod tests {
             verbatim: false,
             more: None,
         };
-        let ask = ToolOutcome::InputRequired { question: "Which day?".into(), verbatim: false };
+        let ask = ToolOutcome::InputRequired {
+            question: "Which day?".into(),
+            verbatim: false,
+            approval: false,
+        };
         let cases: &[(ToolOutcome, (&str, bool, bool))] = &[
             (value("12C", true), ("12C", false, true)),
             (value("sent DTMF 1", false), ("sent DTMF 1", false, false)),

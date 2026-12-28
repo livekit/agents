@@ -96,6 +96,7 @@ pub enum RemoteEvent {
         question: String,
         verbatim: Option<String>,
         verbatim_full: bool,
+        approval: bool,
         outcome: ToolOutcome,
     },
     Outcome {
@@ -156,6 +157,7 @@ pub trait DelegationHost: Send + Sync {
         #[host(context)] context: &'a crate::invoke::CallContext,
         question: String,
         verbatim: bool,
+        approval: bool,
         input_request: Option<crate::session::InputRequestRef>,
     ) -> crate::BoxFuture<'a, Result<(), crate::errors::HostError>>;
     /// A transient local interaction's question and its in-memory answer.
@@ -166,6 +168,7 @@ pub trait DelegationHost: Send + Sync {
         #[host(context)] context: &'a crate::invoke::CallContext,
         question: String,
         verbatim: bool,
+        approval: bool,
         input_request: Option<crate::session::InputRequestRef>,
     ) -> crate::BoxFuture<'a, Result<DelegationInput, crate::errors::HostError>>;
 }

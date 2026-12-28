@@ -36,6 +36,9 @@ pub const EXACT_OUTPUT_PREFIX: &str = "exact text supplied for separate framewor
 pub const ASK_IN_OWN_WORDS: &str =
     "Ask the person this, in your own words, as your whole reply, and add nothing else: ";
 
+/// How a realtime or duplex voice agent without TTS is told to read back an approval prompt.
+pub const READ_BACK_APPROVAL: &str = "Read this confirmation back to the person in your own voice, keeping every detail intact, and ask them to confirm: ";
+
 /// What a tool's run came to, as the host classified the value it returned or raised. The host
 /// only classifies; the outcome table in `lk-agents-core` decides what it means.
 #[crate::host(record(module = "tool_report", extract, emit))]
@@ -93,6 +96,11 @@ pub enum ToolOutcome {
         question: String,
         #[host(default = false)]
         verbatim: bool,
+        /// `needs_approval` read-back: exact where supported, model-voiced when a realtime or
+        /// duplex call has no TTS.
+        #[host(default = false)]
+        #[cfg_attr(feature = "serde", serde(default))]
+        approval: bool,
     },
     /// `Working(message=)`: waits on a system, nothing delivered.
     #[host(field = "message", default = None)]

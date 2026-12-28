@@ -60,6 +60,7 @@ class RemoteEventInputRequired:
     question: str
     verbatim: str | None
     verbatim_full: bool
+    approval: bool
     outcome: ToolOutcome
 
 

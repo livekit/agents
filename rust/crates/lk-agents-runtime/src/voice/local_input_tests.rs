@@ -91,6 +91,7 @@ async fn held_local_response(revise: bool) {
         lk_agents_abi::llm::tool_executor::ToolOutcome::InputRequired {
             question: "Confirm the booking?".into(),
             verbatim: true,
+            approval: true,
         }
         .into(),
         UNIX_EPOCH,

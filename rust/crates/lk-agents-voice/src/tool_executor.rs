@@ -475,7 +475,7 @@ pub enum Delivery {
     /// A verbatim result whose exact words are owned by the separate output path.
     Say(String),
     /// `InputRequired`: a question whose exact occurrence may later receive a matched response.
-    Ask { question: RunQuestion, call_id: String },
+    Ask { question: RunQuestion, call_id: String, approval: bool },
     /// A VoiceTask tool's validated `Completed(value)`: the task ends with the value, and its
     /// agent says nothing more about it.
     Complete(lk_agents_abi::HostRef),
@@ -710,9 +710,10 @@ pub fn answer(call: &FunctionCall, report: ToolReport, now: SystemTime) -> ToolE
             let raw_update = Some(raw);
             return ToolExecution { call, output, end, raw_update, delivery: None };
         }
-        ToolOutcome::InputRequired { question, verbatim } => Some(Delivery::Ask {
+        ToolOutcome::InputRequired { question, verbatim, approval } => Some(Delivery::Ask {
             question: RunQuestion { question, verbatim },
             call_id: call.id.clone(),
+            approval,
         }),
         other => lk_agents_core::tool_outcome::verbatim(&other)
             .map(|text| Delivery::Say(text.to_owned())),

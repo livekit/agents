@@ -19,6 +19,7 @@ INTERRUPTION_REASON: Final = "https://livekit.io/a2a/ext/agents/v1/interruptionR
 MERGED_INTO: Final = "https://livekit.io/a2a/ext/agents/v1/mergedInto"
 REASON: Final = "https://livekit.io/a2a/ext/agents/v1/reason"
 VERBATIM: Final = "https://livekit.io/a2a/ext/agents/v1/verbatim"
+APPROVAL: Final = "https://livekit.io/a2a/ext/agents/v1/approval"
 PROGRESS: Final = "https://livekit.io/a2a/ext/agents/v1/progress"
 """A working message explicitly offered for conversational presentation, without requiring
 extension negotiation. Unflagged working text is status, not an announcement request.

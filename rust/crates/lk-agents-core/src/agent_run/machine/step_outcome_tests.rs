@@ -269,6 +269,7 @@ fn standalone_result_retains_all_correlated_requests_after_core_is_dropped() {
     driver.run_tools(|name| ToolOutcome::InputRequired {
         question: format!("{name}?"),
         verbatim: true,
+        approval: false,
     });
     let result = driver.result().clone();
     drop(driver);
@@ -309,7 +310,11 @@ fn input_metadata_survives_a_different_terminal_outcome_in_the_same_batch() {
         if name == "stop" {
             ToolOutcome::StopResponse
         } else {
-            ToolOutcome::InputRequired { question: "Which city?".into(), verbatim: false }
+            ToolOutcome::InputRequired {
+                question: "Which city?".into(),
+                verbatim: false,
+                approval: false,
+            }
         }
     });
     let result = driver.result();
@@ -328,6 +333,7 @@ fn unbound_history_keeps_every_pending_request_as_context_without_answering_one(
     first.run_tools(|name| ToolOutcome::InputRequired {
         question: format!("{name}?"),
         verbatim: true,
+        approval: false,
     });
     let second = Driver::new(text_agent(tools), "Monday", first.result().all_messages.clone());
     let (_, history, _) = second.request();
@@ -479,7 +485,11 @@ fn a_reported_question_with_a_pending_sibling(
     driver.send(AgentRunEvent::ToolSettled {
         call: calls[0].0,
         report: lk_agents_abi::llm::tool_executor::ToolReport {
-            outcome: ToolOutcome::InputRequired { question: "Which city?".into(), verbatim: true },
+            outcome: ToolOutcome::InputRequired {
+                question: "Which city?".into(),
+                verbatim: true,
+                approval: false,
+            },
             input_request: Some(Box::new(remote_input())),
             transition: None,
         },
@@ -568,6 +578,7 @@ fn a_grouped_prompt_records_only_its_selected_sources_and_never_streams_unvalida
         driver.run_tools(|name| ToolOutcome::InputRequired {
             question: format!("What is your {name} name?"),
             verbatim: false,
+            approval: false,
         });
         let effects = driver.reply(
             "unvalidated text",
@@ -620,7 +631,11 @@ fn a_remote_question_output_names_its_task_for_the_model_but_not_the_question_as
     driver.send(AgentRunEvent::ToolSettled {
         call,
         report: lk_agents_abi::llm::tool_executor::ToolReport {
-            outcome: ToolOutcome::InputRequired { question: "Which city?".into(), verbatim: true },
+            outcome: ToolOutcome::InputRequired {
+                question: "Which city?".into(),
+                verbatim: true,
+                approval: false,
+            },
             input_request: Some(Box::new(remote_input())),
             transition: None,
         },

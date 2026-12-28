@@ -68,6 +68,7 @@ pub struct Question {
     pub request_id: String,
     pub question: String,
     pub verbatim: bool,
+    pub approval: bool,
 }
 
 /// The most questions the person hears before their next turn: five waiting questions are not
@@ -130,6 +131,8 @@ enum ExpertInboxEvent {
         request_id: String,
         question: String,
         verbatim: bool,
+        #[serde(default)]
+        approval: bool,
         /// Back in line after the person passed it, at this prompt count: it is not asked
         /// again until another prompt was asked, and only this once.
         #[serde(default)]
@@ -149,6 +152,8 @@ struct Asked {
     request_id: String,
     question: String,
     verbatim: bool,
+    #[serde(default)]
+    approval: bool,
     /// Unheard, or the active agent lost this tool or a task took the interaction. Re-offering
     /// the prompt does not invalidate its earlier native delivery or a recognized response.
     suspended: bool,
@@ -258,7 +263,7 @@ impl Experts {
         if let Some((_, task, _)) = d.requests.get(id)?.as_ref().and_then(InputRequestRef::remote) {
             text.push_str(&lk_agents_core::delegation::remote::facts::asked_by(&task.task_id));
         }
-        Some(ToolOutcome::InputRequired { question: text, verbatim: false })
+        Some(ToolOutcome::InputRequired { question: text, verbatim: false, approval: false })
     }
 
     pub(crate) fn take_running(&mut self, output_id: &str) -> Option<String> {
@@ -335,6 +340,18 @@ impl Experts {
         verbatim: bool,
         input_request: Option<InputRequestRef>,
     ) -> bool {
+        self.ask_with_approval(output_id, request_id, question, verbatim, false, input_request)
+    }
+
+    pub fn ask_with_approval(
+        &mut self,
+        output_id: &str,
+        request_id: &str,
+        question: String,
+        verbatim: bool,
+        approval: bool,
+        input_request: Option<InputRequestRef>,
+    ) -> bool {
         let Some(d) = self.delegations.get_mut(output_id).filter(|d| !d.settled) else {
             return false;
         };
@@ -348,6 +365,7 @@ impl Experts {
             request_id: request_id.into(),
             question,
             verbatim,
+            approval,
             passed: None,
         };
         let queued = Queued { output_id: output_id.into(), event };
@@ -568,6 +586,7 @@ impl Experts {
                 request_id: asked.request_id.clone(),
                 question: asked.question.clone(),
                 verbatim: asked.verbatim,
+                approval: asked.approval,
                 passed: Some(self.prompts),
             };
             self.queue.push_back(Queued { output_id: output_id.clone(), event });
@@ -589,11 +608,13 @@ impl Experts {
                     request_id: a.request_id.clone(),
                     question: a.question.clone(),
                     verbatim: a.verbatim,
+                    approval: a.approval,
                 };
                 (question, a.repeated)
             });
         let queued = self.queue.iter().filter(|q| reaches(&q.output_id)).filter_map(|q| {
-            let ExpertInboxEvent::Question { request_id, question, verbatim, passed } = &q.event
+            let ExpertInboxEvent::Question { request_id, question, verbatim, approval, passed } =
+                &q.event
             else {
                 return None;
             };
@@ -602,6 +623,7 @@ impl Experts {
                 request_id: request_id.clone(),
                 question: question.clone(),
                 verbatim: *verbatim,
+                approval: *approval,
             };
             self.due(*passed).then_some((question, passed.is_some()))
         });
@@ -643,6 +665,7 @@ impl Experts {
                 request_id: q.request_id.clone(),
                 question: q.question.clone(),
                 verbatim: q.verbatim,
+                approval: q.approval,
                 suspended: false,
                 turn: self.turns,
                 passed: false,

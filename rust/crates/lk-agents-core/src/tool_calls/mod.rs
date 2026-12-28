@@ -23,8 +23,11 @@ impl Settled {
         invocation_id: &str,
         item: &lk_agents_abi::FunctionCall,
     ) -> Option<lk_agents_abi::agent::run::RunInputRequirement> {
-        let lk_agents_abi::llm::tool_executor::ToolOutcome::InputRequired { question, verbatim } =
-            &self.outcome
+        let lk_agents_abi::llm::tool_executor::ToolOutcome::InputRequired {
+            question,
+            verbatim,
+            ..
+        } = &self.outcome
         else {
             return None;
         };

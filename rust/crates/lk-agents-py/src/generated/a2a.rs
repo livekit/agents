@@ -1376,12 +1376,14 @@ impl ::lk_agents_abi::a2a::remote::DelegationHost for DelegationHostProxy {
         context: &::lk_agents_abi::invoke::CallContext,
         question: ::std::string::String,
         verbatim: bool,
+        approval: bool,
         input_request: ::std::option::Option<::lk_agents_abi::session::InputRequestRef>,
     ) -> ::lk_agents_abi::BoxFuture<'a, ::std::result::Result<(), ::lk_agents_abi::errors::HostError>>
     {
         let host = ::std::clone::Clone::clone(&self.host);
         let question_arg = question;
         let verbatim_arg = verbatim;
+        let approval_arg = approval;
         let input_request_arg = input_request;
         let started = ::lk_agents_runtime::host::call(
             &crate::py_calls::Entry,
@@ -1390,9 +1392,10 @@ impl ::lk_agents_abi::a2a::remote::DelegationHost for DelegationHostProxy {
             &[],
             cx,
             ::std::boxed::Box::new(move |py| {
-                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 3] = [
+                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 4] = [
                     ::pyo3::IntoPyObjectExt::into_bound_py_any(question_arg, py)?,
                     ::pyo3::IntoPyObjectExt::into_bound_py_any(verbatim_arg, py)?,
+                    ::pyo3::IntoPyObjectExt::into_bound_py_any(approval_arg, py)?,
                     match input_request_arg {
                         None => py.None().into_bound(py),
                         Some(x) => {
@@ -1431,6 +1434,7 @@ impl ::lk_agents_abi::a2a::remote::DelegationHost for DelegationHostProxy {
         context: &::lk_agents_abi::invoke::CallContext,
         question: ::std::string::String,
         verbatim: bool,
+        approval: bool,
         input_request: ::std::option::Option<::lk_agents_abi::session::InputRequestRef>,
     ) -> ::lk_agents_abi::BoxFuture<
         'a,
@@ -1442,6 +1446,7 @@ impl ::lk_agents_abi::a2a::remote::DelegationHost for DelegationHostProxy {
         let host = ::std::clone::Clone::clone(&self.host);
         let question_arg = question;
         let verbatim_arg = verbatim;
+        let approval_arg = approval;
         let input_request_arg = input_request;
         let started = ::lk_agents_runtime::host::call(
             &crate::py_calls::Entry,
@@ -1450,9 +1455,10 @@ impl ::lk_agents_abi::a2a::remote::DelegationHost for DelegationHostProxy {
             &[],
             cx,
             ::std::boxed::Box::new(move |py| {
-                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 3] = [
+                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 4] = [
                     ::pyo3::IntoPyObjectExt::into_bound_py_any(question_arg, py)?,
                     ::pyo3::IntoPyObjectExt::into_bound_py_any(verbatim_arg, py)?,
+                    ::pyo3::IntoPyObjectExt::into_bound_py_any(approval_arg, py)?,
                     match input_request_arg {
                         None => py.None().into_bound(py),
                         Some(x) => {

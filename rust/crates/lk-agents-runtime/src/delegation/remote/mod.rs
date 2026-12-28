@@ -753,9 +753,13 @@ impl Delegation {
                         return Ok(forwarded());
                     }
                 }
-                RemoteEvent::InputRequired { question, verbatim_full, input_request, .. }
-                    if self.request.live =>
-                {
+                RemoteEvent::InputRequired {
+                    question,
+                    verbatim_full,
+                    approval,
+                    input_request,
+                    ..
+                } if self.request.live => {
                     if let Some(done) = reply.take() {
                         close_observation(done).await?;
                     }
@@ -766,6 +770,7 @@ impl Delegation {
                             &self.request.context,
                             question,
                             verbatim_full,
+                            approval,
                             input_request,
                         )
                         .await
@@ -1008,17 +1013,19 @@ impl State {
             DelegationUpdate::Pending => RemoteEvent::Pending,
             DelegationUpdate::Progress(text) => RemoteEvent::Progress { text },
             DelegationUpdate::Exact(text) => RemoteEvent::Exact { text },
-            DelegationUpdate::InputRequired { question, verbatim } => {
+            DelegationUpdate::InputRequired { question, verbatim, approval } => {
                 let verbatim_full = verbatim.as_deref() == Some(question.as_str());
                 let outcome = ToolOutcome::InputRequired {
                     question: question.clone(),
                     verbatim: verbatim_full,
+                    approval,
                 };
                 RemoteEvent::InputRequired {
                     input_request: self.policy.snapshot().input_request,
                     question,
                     verbatim,
                     verbatim_full,
+                    approval,
                     outcome,
                 }
             }

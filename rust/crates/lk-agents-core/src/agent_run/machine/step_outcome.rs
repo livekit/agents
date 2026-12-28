@@ -68,7 +68,7 @@ impl AgentRun {
             }
             let this = match outcome {
                 _ if accepted.is_some_and(|(call, _)| call == id) => Some(Terminal::Output),
-                ToolOutcome::InputRequired { question, verbatim } => {
+                ToolOutcome::InputRequired { question, verbatim, .. } => {
                     let requirement = input_requirement(&self.input.invocation_id, &item, settled)
                         .expect("an InputRequired outcome retains its call identity");
                     if terminal.is_none() {

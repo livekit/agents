@@ -528,6 +528,7 @@ impl lk_agents_abi::a2a::remote::DelegationHost for Presenter {
         _: &'a lk_agents_abi::invoke::CallContext,
         question: String,
         _: bool,
+        _: bool,
         input_request: Option<lk_agents_abi::session::InputRequestRef>,
     ) -> BoxFuture<'a, Result<(), HostError>> {
         Box::pin(async move {
@@ -569,6 +570,7 @@ impl lk_agents_abi::a2a::remote::DelegationHost for Presenter {
         _: &lk_agents_abi::telemetry::Cx,
         _: &'a lk_agents_abi::invoke::CallContext,
         question: String,
+        _: bool,
         _: bool,
         input_request: Option<lk_agents_abi::session::InputRequestRef>,
     ) -> BoxFuture<'a, Result<lk_agents_abi::a2a::remote::DelegationInput, HostError>> {

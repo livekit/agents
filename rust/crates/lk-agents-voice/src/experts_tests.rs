@@ -24,6 +24,7 @@ fn asked(output_id: &str, request_id: &str, question: &str) -> Presentation {
         request_id: request_id.into(),
         question: question.into(),
         verbatim: false,
+        approval: false,
     }])
 }
 
@@ -419,6 +420,7 @@ fn export_question(output_id: &str, request_id: &str, question: &str) -> Questio
         request_id: request_id.into(),
         question: question.into(),
         verbatim: false,
+        approval: false,
     }
 }
 

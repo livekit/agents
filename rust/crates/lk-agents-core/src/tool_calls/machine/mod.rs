@@ -369,11 +369,11 @@ impl ToolCalls {
         let outcome = match answer {
             Some(ReadBackAnswer::Question(question)) => {
                 approval::set_mark(&mut call.item, Approval::Asked, &canonical);
-                ToolOutcome::InputRequired { question, verbatim: true }
+                ToolOutcome::InputRequired { question, verbatim: true, approval: true }
             }
             // Something is missing before there is anything to approve: not a read-back.
             Some(ReadBackAnswer::InputRequired { question, verbatim }) => {
-                ToolOutcome::InputRequired { question, verbatim }
+                ToolOutcome::InputRequired { question, verbatim, approval: false }
             }
             None => ToolOutcome::Internal,
         };
@@ -720,7 +720,8 @@ impl ToolCalls {
                 approval::set_mark(&mut call.item, Approval::Asked, &canonical);
                 fx.push(ToolCallEffect::ReleaseArguments { prepared }.into());
                 let question = approval::read_back(&tool.spec.description, &identity);
-                let outcome = ToolOutcome::InputRequired { question, verbatim: true };
+                let outcome =
+                    ToolOutcome::InputRequired { question, verbatim: true, approval: true };
                 return settle(call, outcome, false, fx);
             }
         }

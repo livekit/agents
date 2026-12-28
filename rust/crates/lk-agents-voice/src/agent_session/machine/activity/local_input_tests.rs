@@ -93,6 +93,7 @@ fn a_side_question_does_not_consume_a_local_approval_occurrence() {
         crate::tool_executor::ToolOutcome::InputRequired {
             question: "Please confirm the booking.".into(),
             verbatim: true,
+            approval: true,
         }
         .into(),
         UNIX_EPOCH,

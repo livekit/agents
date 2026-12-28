@@ -94,6 +94,7 @@ pub enum DelegationUpdate {
     InputRequired {
         question: String,
         verbatim: Option<String>,
+        approval: bool,
     },
     Completed(ToolOutcome),
     Failed(ToolOutcome),
@@ -346,6 +347,11 @@ impl RemoteInteraction {
                     verbatim: exact
                         .filter(|s| !s.is_empty() && update.text.starts_with(s))
                         .map(str::to_owned),
+                    approval: update
+                        .metadata
+                        .get("livekit/approval")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
                 }
             }
             TaskState::Completed => {

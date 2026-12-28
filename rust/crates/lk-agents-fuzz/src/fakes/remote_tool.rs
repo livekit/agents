@@ -145,6 +145,7 @@ impl DelegationHost for Delegation {
         _context: &'a CallContext,
         question: String,
         verbatim: bool,
+        approval: bool,
         input_request: Option<InputRequestRef>,
     ) -> BoxFuture<'a, Result<(), HostError>> {
         self.registry.record_remote(RemoteStep::Presented {
@@ -152,7 +153,7 @@ impl DelegationHost for Delegation {
             text: question.clone(),
         });
         let reported = self.origin.report(ToolReport {
-            outcome: ToolOutcome::InputRequired { question, verbatim },
+            outcome: ToolOutcome::InputRequired { question, verbatim, approval },
             input_request: input_request.map(Box::new),
             transition: None,
         });
@@ -165,6 +166,7 @@ impl DelegationHost for Delegation {
         _context: &'a CallContext,
         _question: String,
         _verbatim: bool,
+        _approval: bool,
         _input_request: Option<InputRequestRef>,
     ) -> BoxFuture<'a, Result<DelegationInput, HostError>> {
         Box::pin(async { Err(HostError::new("remote questions return through the task driver")) })

@@ -9,7 +9,7 @@ use crate::experts::{ExpertTool, Floor, PendingRequest, Presentation};
 use crate::generation::ReplySource;
 use crate::tool_executor::{CallId, HostedTool, Pending, ToolOutcome, answer};
 use crate::trace::InterruptCause;
-use lk_agents_abi::llm::tool_executor::ASK_IN_OWN_WORDS;
+use lk_agents_abi::llm::tool_executor::{ASK_IN_OWN_WORDS, READ_BACK_APPROVAL};
 use lk_agents_abi::{ChatItem, ChatMessage, Ts};
 use lk_agents_core::delegation::remote::facts::IDS_ARE_NOT_SPOKEN;
 use lk_agents_core::markup::ChatMessageExt;
@@ -84,7 +84,7 @@ impl VoiceDriver {
                 self.session.experts.exact(&output_id, occurrence, text.clone(), call.clone());
             }
             ToolUpdate::Final { report } => match &report.outcome {
-                ToolOutcome::InputRequired { question, verbatim, .. } => {
+                ToolOutcome::InputRequired { question, verbatim, approval } => {
                     let request_id = self.session.ids.mint("ask");
                     if report.input_request.is_none() {
                         self.retain_body_question(
@@ -94,11 +94,12 @@ impl VoiceDriver {
                             question,
                         );
                     }
-                    self.session.experts.ask(
+                    self.session.experts.ask_with_approval(
                         &output_id,
                         &request_id,
                         question.clone(),
                         *verbatim,
+                        *approval,
                         report.input_request.as_deref().cloned(),
                     );
                 }
@@ -224,7 +225,14 @@ impl VoiceDriver {
                 Presentation::Questions(questions) => {
                     let verbatim = questions.iter().any(|q| q.verbatim);
                     let speech = match questions.as_slice() {
-                        [q] if q.verbatim => self.say_tool_text(now, q.question.clone(), outside),
+                        [q] if q.verbatim => {
+                            if self.can_say_exact() || !q.approval {
+                                self.say_tool_text(now, q.question.clone(), outside)
+                            } else {
+                                let instructions = format!("{READ_BACK_APPROVAL}{}", q.question);
+                                self.reply_with_instructions(now, instructions, None, outside)
+                            }
+                        }
                         [q] => {
                             let instructions = format!("{ASK_IN_OWN_WORDS}{}", q.question);
                             self.reply_with_instructions(now, instructions, None, outside)

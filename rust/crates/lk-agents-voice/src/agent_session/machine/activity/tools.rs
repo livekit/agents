@@ -631,12 +631,21 @@ impl VoiceDriver {
             Delivery::Fail(reason) => {
                 self.end_voice_task(now, speech, Err(VoiceTaskEnded::Failed(reason)))
             }
-            Delivery::Ask { question: ask, call_id } => {
+            Delivery::Ask { question: ask, call_id, approval } => {
                 self.retain_local_question(speech, &call_id, &ask.question);
                 let output = crate::events::RunOutcome::InputRequired(ask.clone());
                 self.session.runs.outputs.insert(speech, output.clone());
                 let asking = if ask.verbatim {
-                    self.say_tool_text(now, ask.question.clone(), voice_run)
+                    if self.can_say_exact() || !approval {
+                        self.say_tool_text(now, ask.question.clone(), voice_run)
+                    } else {
+                        let instructions = format!(
+                            "{}{}",
+                            lk_agents_abi::llm::tool_executor::READ_BACK_APPROVAL,
+                            ask.question
+                        );
+                        self.reply_with_instructions(now, instructions, None, voice_run)
+                    }
                 } else {
                     let instructions = format!(
                         "{}{}",

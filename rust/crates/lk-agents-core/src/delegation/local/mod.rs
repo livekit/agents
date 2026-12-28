@@ -64,7 +64,7 @@ pub enum Step {
     Done(ToolOutcome),
     /// The child waits on the person: on a call the question is put to them and the answer
     /// resumes the child; elsewhere the call ends on it ([`Step::outcome`]).
-    Ask { question: String, verbatim: bool },
+    Ask { question: String, verbatim: bool, approval: bool },
 }
 
 impl Step {
@@ -72,7 +72,9 @@ impl Step {
     pub fn outcome(self) -> ToolOutcome {
         match self {
             Step::Done(outcome) => outcome,
-            Step::Ask { question, verbatim } => ToolOutcome::InputRequired { question, verbatim },
+            Step::Ask { question, verbatim, approval } => {
+                ToolOutcome::InputRequired { question, verbatim, approval }
+            }
         }
     }
 }
@@ -95,7 +97,18 @@ pub fn settle(result: &Result<RunResult, RunError>, output: Option<&Value>) -> S
             None => ToolOutcome::Failed("the agent's output could not be serialized".into()),
         }),
         RunOutcome::InputRequired(ask) => {
-            Step::Ask { question: ask.question.clone(), verbatim: ask.verbatim }
+            let approval = result.pending_call.as_ref().is_some_and(|pending| {
+                result.all_messages.iter().any(|item| {
+                    matches!(
+                        item,
+                        ChatItem::FunctionCall(call)
+                            if call.id == pending.id
+                                && crate::approval::mark(call)
+                                    == Some(lk_agents_abi::llm::tool_executor::Approval::Asked)
+                    )
+                })
+            });
+            Step::Ask { question: ask.question.clone(), verbatim: ask.verbatim, approval }
         }
         RunOutcome::NoOutput if result.interrupted => Step::Done(ToolOutcome::Cancelled),
         RunOutcome::NoOutput => {
@@ -180,10 +193,17 @@ mod tests {
     fn a_childs_question_passes_up_as_asked() {
         let ask = RunQuestion { question: "Confirm?".into(), verbatim: true };
         let step = settle(&result(RunOutcome::InputRequired(ask)), None);
-        assert_eq!(step, Step::Ask { question: "Confirm?".into(), verbatim: true });
+        assert_eq!(
+            step,
+            Step::Ask { question: "Confirm?".into(), verbatim: true, approval: false }
+        );
         assert_eq!(
             step.outcome(),
-            ToolOutcome::InputRequired { question: "Confirm?".into(), verbatim: true }
+            ToolOutcome::InputRequired {
+                question: "Confirm?".into(),
+                verbatim: true,
+                approval: false,
+            }
         );
     }
 

@@ -210,8 +210,12 @@ fn a_detached_final_question_uses_its_native_occurrence_and_original_canonical_c
             call: body,
             report: ToolReport {
                 input_request: Some(Box::new(reference.clone())),
-                ..ToolOutcome::InputRequired { question: "Which date?".into(), verbatim: false }
-                    .into()
+                ..ToolOutcome::InputRequired {
+                    question: "Which date?".into(),
+                    verbatim: false,
+                    approval: false,
+                }
+                .into()
             },
         },
     });

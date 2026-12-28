@@ -1,9 +1,10 @@
 use lk_agents_abi::ChatItem;
 use lk_agents_abi::a2a::{
-    metadata::VERBATIM_KEY,
+    metadata::{APPROVAL_KEY, VERBATIM_KEY},
     turn::HandlerOutput,
     turn::{HandlerCompleted, HandlerOutcome, HandlerRun},
 };
+use lk_agents_abi::llm::tool_executor::Approval;
 use lk_agents_abi::storage::{
     StorageError, TaskState,
     journal::{ToolExecution, ToolPhase},
@@ -52,6 +53,19 @@ impl lk_agents_abi::a2a::turn::HandlerOutcomes for HandlerOutcomes {
         if let Some(asked) = runs.iter().rev().find(|run| run.question.is_some()) {
             output.input_required = asked.question.clone();
             output.pending_call = asked.pending_call.clone();
+            let approval = asked.pending_call.as_ref().is_some_and(|pending| {
+                asked.items.iter().any(|item| {
+                    matches!(
+                        item,
+                        ChatItem::FunctionCall(call)
+                            if call.id == pending.id
+                                && crate::approval::mark(call) == Some(Approval::Asked)
+                    )
+                })
+            });
+            if approval {
+                output.metadata.entry(APPROVAL_KEY).or_insert(Value::Bool(true));
+            }
         }
         let mut events = Vec::new();
         for run in runs {

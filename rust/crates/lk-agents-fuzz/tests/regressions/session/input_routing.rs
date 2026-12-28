@@ -509,6 +509,7 @@ fn response_handoff(reused_call_ids: bool) {
                     outcome: ToolOutcome::InputRequired {
                         question: "Which day?".into(),
                         verbatim: true,
+                        approval: false,
                     },
                     input_request: Some(Box::new(InputRequestRef::RemoteTask {
                         remote_id: REMOTE.into(),

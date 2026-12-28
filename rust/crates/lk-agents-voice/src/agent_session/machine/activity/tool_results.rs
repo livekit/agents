@@ -252,7 +252,12 @@ mod tests {
         );
         let execution = answer(
             &call,
-            ToolOutcome::InputRequired { question: "Which date?".into(), verbatim: true }.into(),
+            ToolOutcome::InputRequired {
+                question: "Which date?".into(),
+                verbatim: true,
+                approval: false,
+            }
+            .into(),
             UNIX_EPOCH,
         );
         let hook = HookId(7);

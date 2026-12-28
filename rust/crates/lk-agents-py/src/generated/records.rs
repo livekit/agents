@@ -1494,6 +1494,7 @@ pub mod a2a_remote {
                 question,
                 verbatim,
                 verbatim_full,
+                approval,
                 outcome,
             } => {
                 let kwargs = ::pyo3::types::PyDict::new(py);
@@ -1522,6 +1523,10 @@ pub mod a2a_remote {
                 kwargs.set_item(
                     "verbatim_full",
                     ::pyo3::IntoPyObjectExt::into_bound_py_any(verbatim_full, py)?,
+                )?;
+                kwargs.set_item(
+                    "approval",
+                    ::pyo3::IntoPyObjectExt::into_bound_py_any(approval, py)?,
                 )?;
                 kwargs.set_item(
                     "outcome",
@@ -25257,6 +25262,12 @@ pub mod tool_report {
                     "verbatim",
                     |v| v.extract::<bool>(),
                 )?,
+                approval: crate::py_values::attr_with(
+                    obj,
+                    "ToolOutcomeInputRequired",
+                    "approval",
+                    |v| v.extract::<bool>(),
+                )?,
             });
         }
         if obj.is_instance(TOOL_OUTCOME_WORKING.import(
@@ -25461,6 +25472,7 @@ pub mod tool_report {
             ::lk_agents_abi::llm::tool_executor::ToolOutcome::InputRequired {
                 question,
                 verbatim,
+                approval,
             } => {
                 let kwargs = ::pyo3::types::PyDict::new(py);
                 kwargs.set_item(
@@ -25470,6 +25482,10 @@ pub mod tool_report {
                 kwargs.set_item(
                     "verbatim",
                     ::pyo3::IntoPyObjectExt::into_bound_py_any(verbatim, py)?,
+                )?;
+                kwargs.set_item(
+                    "approval",
+                    ::pyo3::IntoPyObjectExt::into_bound_py_any(approval, py)?,
                 )?;
                 crate::py_calls::call(
                     TOOL_OUTCOME_INPUT_REQUIRED

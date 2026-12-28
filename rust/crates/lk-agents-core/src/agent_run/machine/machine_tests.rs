@@ -589,6 +589,7 @@ fn a_tool_question_is_worded_by_the_facing_agent_only() {
     let ask = |_: &str| ToolOutcome::InputRequired {
         question: "photo of the damage".into(),
         verbatim: false,
+        approval: false,
     };
     let mut d = Driver::new(text_agent(vec![string_tool("photo", "x")]), "claim", vec![]);
     d.reply("", &[("photo", json!({"x": "1"}))]);
@@ -632,9 +633,11 @@ fn a_sibling_result_reaches_the_person_with_the_question() {
     let outcome = |verbatim: bool| {
         move |name: &str| match name {
             "look_up" => value("3 documents about 'Q3 audit'"),
-            _ => {
-                ToolOutcome::InputRequired { question: "Export at high priority?".into(), verbatim }
-            }
+            _ => ToolOutcome::InputRequired {
+                question: "Export at high priority?".into(),
+                verbatim,
+                approval: false,
+            },
         }
     };
     let calls =
@@ -688,6 +691,7 @@ fn an_empty_phrasing_reply_streams_the_original_question_before_settlement() {
     driver.run_tools(|_| ToolOutcome::InputRequired {
         question: "Photo of the damage?".into(),
         verbatim: false,
+        approval: false,
     });
     driver.reply("", &[]);
     assert!(driver.effects.iter().any(|effect| matches!(effect,
@@ -703,6 +707,7 @@ fn a_matched_input_origin_does_not_dispatch_or_rewrite_a_tool_call() {
     d.run_tools(|_| ToolOutcome::InputRequired {
         question: "Which policy?".into(),
         verbatim: true,
+        approval: false,
     });
     let first = d.result().clone();
     let mut input = d.run.input.clone();
@@ -788,8 +793,12 @@ fn tool_metadata_is_recorded_with_its_original_call() {
     });
     driver.send(AgentRunEvent::ToolSettled {
         call,
-        report: (ToolOutcome::InputRequired { question: "Which payer?".into(), verbatim: false })
-            .into(),
+        report: (ToolOutcome::InputRequired {
+            question: "Which payer?".into(),
+            verbatim: false,
+            approval: false,
+        })
+        .into(),
     });
     driver.reply("Which payer?", &[]);
     let call = driver

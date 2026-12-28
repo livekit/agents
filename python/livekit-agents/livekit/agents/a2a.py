@@ -283,23 +283,33 @@ class _Delegation:
         self._ctx._tool_update(ToolReport(outcome=ToolOutcomeUpdate(message=fact, raw="")))
 
     async def _core_question(
-        self, question: str, verbatim: bool, input_request: InputRequestRef | None
+        self,
+        question: str,
+        verbatim: bool,
+        approval: bool,
+        input_request: InputRequestRef | None,
     ) -> None:
         self._ctx._tool_update(
             ToolReport(
-                outcome=ToolOutcomeInputRequired(question=question, verbatim=verbatim),
+                outcome=ToolOutcomeInputRequired(
+                    question=question, verbatim=verbatim, approval=approval
+                ),
                 input_request=input_request,
             )
         )
 
     async def _core_ask(
-        self, question: str, verbatim: bool, input_request: InputRequestRef | None
+        self,
+        question: str,
+        verbatim: bool,
+        approval: bool,
+        input_request: InputRequestRef | None,
     ) -> DelegationInput:
         ctx = self._ctx
         assert ctx._session is not None
         ctx._expert_answer = asyncio.get_running_loop().create_future()
         ctx._session._settled_by_events(ctx._expert_answer)
-        outcome = ToolOutcomeInputRequired(question=question, verbatim=verbatim)
+        outcome = ToolOutcomeInputRequired(question=question, verbatim=verbatim, approval=approval)
         try:
             ctx._tool_update(ToolReport(outcome=outcome, input_request=input_request))
             return await ctx._expert_answer

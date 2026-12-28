@@ -187,6 +187,7 @@ fn terminal_tool_selection_and_canonical_items_follow_model_order_not_completion
                 report: (ToolOutcome::InputRequired {
                     question: format!("{}?", item.name),
                     verbatim: true,
+                    approval: false,
                 })
                 .into(),
             });
@@ -251,7 +252,7 @@ fn retry_budget_failure_has_no_selected_terminal_delivery_and_cannot_be_reopened
         if name == "retry" {
             ToolOutcome::ModelRetry("try again".into())
         } else {
-            ToolOutcome::InputRequired { question: "city?".into(), verbatim: true }
+            ToolOutcome::InputRequired { question: "city?".into(), verbatim: true, approval: false }
         }
     });
     let (step, items, _) = d.step_settled();

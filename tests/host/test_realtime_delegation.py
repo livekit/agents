@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 from a2a.types import a2a_pb2 as pb
@@ -25,6 +26,10 @@ from tests.fakes import (
 from .a2a_peer import Peer
 
 ASK = "Ask the person this, in your own words, as your whole reply, and add nothing else: "
+READ_BACK = (
+    "Read this confirmation back to the person in your own voice, "
+    "keeping every detail intact, and ask them to confirm: "
+)
 PROGRESS = "Tell the person how their request is going"
 RESULTS = "New results arrived from background tool calls"
 
@@ -350,3 +355,189 @@ async def test_a_remote_failure_is_the_realtime_tools_error(peer: Peer) -> None:
         [output] = [i for i in session.history.items if i.type == "function_call_output"]
         assert output.is_error and output.output == "coverage unavailable"
         assert desk.outcomes == [("coverage unavailable", True)]
+
+
+# Catches: `needs_approval` refusing on a realtime session with no TTS, or skipping exact TTS
+# when a TTS provider is configured.
+async def test_a_realtime_call_presents_needs_approval_without_tts() -> None:
+    booked: list[str] = []
+
+    def read_back(slot: str) -> str:
+        return f"Please confirm: book {slot}. Yes or no?"
+
+    def reply(history: ChatContext, instructions: str | None) -> RealtimeReply:
+        if instructions is not None and instructions.startswith(READ_BACK):
+            return instructions.removeprefix(READ_BACK)
+        if any(i.type == "function_call_output" and i.output == "booked" for i in history.items):
+            return "Booked."
+        return tool_call("book", slot="Friday at 9")
+
+    def approve(history: ChatContext) -> FunctionToolCall:
+        prompt = json.loads(last_input(history) or "{}")
+        [candidate] = prompt["candidates"]
+        return tool_call(
+            "route_input_response",
+            candidates=[candidate["index"]] if prompt["latest_message"] == "Yes" else [],
+            unclear=False,
+        )
+
+    agent = Agent(name="desk", instructions="Help.")
+
+    @agent.tool(needs_approval=read_back)
+    async def book(slot: str) -> str:
+        """Book the slot."""
+        booked.append(slot)
+        return "booked"
+
+    store = ContextStore()
+    async with VoiceSession(
+        llm=FakeRealtime(reply),
+        context=store.bind(),
+        vad=None,
+        delegation=DelegationOptions(routing_model=FakeLLM(approve)),
+    ) as session:
+        await session.start(agent)
+        session.generate_reply(user_input="Book Friday at 9.")
+        await until(
+            lambda: said(session, "Please confirm: book Friday at 9. Yes or no?"),
+            "the approval read-back was not spoken by the realtime model",
+        )
+        await session.wait_for_idle()
+        assert booked == []
+
+        session.generate_reply(user_input="Yes")
+        await until(lambda: said(session, "Booked."), "the approved booking did not run")
+        assert booked == ["Friday at 9"]
+
+
+async def test_a_realtime_call_with_tts_speaks_needs_approval_verbatim() -> None:
+    from tests.fakes import FakeAudioOutput, FakeTTS
+
+    booked: list[str] = []
+    prompt_text = "Please confirm: book Friday at 9. Yes or no?"
+
+    def read_back(slot: str) -> str:
+        return prompt_text
+
+    def reply(history: ChatContext, instructions: str | None) -> RealtimeReply:
+        assert instructions is None or not instructions.startswith(READ_BACK)
+        return tool_call("book", slot="Friday at 9")
+
+    agent = Agent(name="desk", instructions="Help.")
+
+    @agent.tool(needs_approval=read_back)
+    async def book(slot: str) -> str:
+        """Book the slot."""
+        booked.append(slot)
+        return "booked"
+
+    tts = FakeTTS(streaming=False)
+    async with VoiceSession(
+        llm=FakeRealtime(reply), tts=tts, context=ContextStore().bind(), vad=None
+    ) as session:
+        session.output.audio = FakeAudioOutput()
+        await session.start(agent)
+        session.generate_reply(user_input="Book Friday at 9.")
+        await until(
+            lambda: said(session, prompt_text),
+            "the approval read-back was not spoken verbatim via TTS",
+        )
+        await session.wait_for_idle()
+        assert " ".join(tts.texts) == prompt_text
+        assert booked == []
+
+
+# Catches: a remote A2A backend's `needs_approval` read-back stalling on a realtime frontend
+# without TTS because the approval marker did not cross A2A metadata.
+async def test_a_realtime_call_presents_remote_needs_approval_without_tts(
+    tmp_path: Path,
+) -> None:
+    from livekit.agents import AgentServer, TextSession
+    from livekit.agents.a2a import A2ASessionContext
+    from livekit.agents.storage import SQLiteStorage
+    from tests.e2e.resources import serving
+
+    booked: list[str] = []
+    prompt_text = "Please confirm: book Friday at 9 for patient@example.com. Yes or no?"
+
+    def read_back(slot: str) -> str:
+        return prompt_text
+
+    backend_model = FakeLLM(
+        [
+            tool_call("book", slot="Friday at 9"),
+            tool_call("book", slot="Friday at 9"),
+            "Booked.",
+        ]
+    )
+    backend = Agent(name="back_office", instructions="Book.", llm=backend_model)
+
+    @backend.tool(needs_approval=read_back)
+    async def book(slot: str) -> str:
+        """Book the slot."""
+        booked.append(slot)
+        return "booked"
+
+    def route(history: ChatContext) -> FunctionToolCall:
+        prompt = json.loads(last_input(history) or "{}")
+        [candidate] = prompt["candidates"]
+        if "proposed_call" in prompt:
+            [response] = candidate["responses"]
+            return tool_call(
+                "route_remote_call",
+                action="respond",
+                candidate=candidate["index"],
+                response=response["index"],
+            )
+        return tool_call("route_input_response", candidates=[candidate["index"]], unclear=False)
+
+    server = AgentServer(agent_name="clinic", storage=SQLiteStorage(directory=tmp_path))
+
+    @server.a2a_session(endpoint="backend", description="Books appointments.")
+    async def handle(ctx: A2ASessionContext) -> object:
+        return await TextSession(
+            agent=backend, delegation=DelegationOptions(routing_model=FakeLLM(route))
+        ).run(ctx.message, context=ctx.store.bind())
+
+    forwarded: set[str] = set()
+
+    def frontend_reply(history: ChatContext, instructions: str | None) -> RealtimeReply:
+        if instructions is not None and instructions.startswith(READ_BACK):
+            return instructions.removeprefix(READ_BACK)
+        if instructions is not None and "Booked." in instructions:
+            return "Booked."
+        latest = latest_human(history)
+        if latest is not None and latest not in forwarded:
+            forwarded.add(latest)
+            return tool_call("backend", request=latest)
+        return "Checking."
+
+    async with serving(server) as base_url:
+        remote = RemoteAgent(
+            f"{base_url}/backend",
+            name="backend",
+            description="Books appointments.",
+            conn_options=APIConnectOptions(max_retry=0),
+        )
+        frontend = Agent(name="front_desk", instructions="Help.", tools=[remote.as_tool()])
+        async with VoiceSession(
+            llm=FakeRealtime(frontend_reply),
+            context=ContextStore().bind(),
+            vad=None,
+            delegation=DelegationOptions(routing_model=FakeLLM(route)),
+        ) as session:
+            await session.start(frontend)
+            session.generate_reply(user_input="Book Friday at 9.")
+            await until(
+                lambda: said(session, prompt_text),
+                "the remote approval read-back was not spoken by the realtime model",
+            )
+            await session.wait_for_idle()
+            assert booked == []
+
+            session.generate_reply(user_input="Yes")
+            await until(
+                lambda: said(session, "Booked."),
+                "the remote approval never completed after yes",
+            )
+            assert booked == ["Friday at 9"]

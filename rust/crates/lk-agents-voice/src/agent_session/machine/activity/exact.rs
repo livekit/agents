@@ -8,10 +8,14 @@ pub(super) const EXACT_TTS_REQUIRED: &str =
     "exact tool output requires an explicit TTS provider or TTS node in a realtime session";
 
 impl VoiceDriver {
+    pub(crate) fn can_say_exact(&self) -> bool {
+        !(self.activity.realtime().is_some() && self.session.tts.is_none())
+    }
+
     /// Exact tool output cannot delegate wording to a generative realtime model. Registered
     /// TTS includes a configured TTS node wrapping its provider; ordinary say stays separate.
     fn exact_text_supported(&mut self) -> bool {
-        if self.activity.realtime().is_some() && self.session.tts.is_none() {
+        if !self.can_say_exact() {
             self.record_trace(crate::trace::SpeechStep::SayRefused {
                 why: crate::trace::SayRefusal::NoVoice,
             });

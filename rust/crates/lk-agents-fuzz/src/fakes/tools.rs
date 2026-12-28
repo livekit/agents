@@ -530,8 +530,12 @@ pub fn outcome_of(answer: Answer, text: &str) -> ToolOutcome {
         Answer::Completed => ToolOutcome::Completed { text, verbatim: false },
         Answer::Failed => ToolOutcome::Failed(text),
         Answer::Rejected => ToolOutcome::Rejected(text),
-        Answer::Ask => ToolOutcome::InputRequired { question: text, verbatim: false },
-        Answer::AskVerbatim => ToolOutcome::InputRequired { question: text, verbatim: true },
+        Answer::Ask => {
+            ToolOutcome::InputRequired { question: text, verbatim: false, approval: false }
+        }
+        Answer::AskVerbatim => {
+            ToolOutcome::InputRequired { question: text, verbatim: true, approval: false }
+        }
         Answer::Working => ToolOutcome::Working(Some(text)),
     }
 }

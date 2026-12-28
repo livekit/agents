@@ -241,8 +241,9 @@ impl Delegate {
                 .collect();
             let all_messages = result.map(|r| r.all_messages).unwrap_or_default();
             match step {
-                Step::Ask { question, verbatim } if live => {
-                    let asked = self.host.ask(&self.cx, &self.context, question, verbatim, None);
+                Step::Ask { question, verbatim, approval } if live => {
+                    let asked =
+                        self.host.ask(&self.cx, &self.context, question, verbatim, approval, None);
                     let answer = tokio::select! {
                         biased;
                         () = self.stop.cancelled() => return ToolOutcome::Cancelled,

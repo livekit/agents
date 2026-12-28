@@ -123,6 +123,10 @@ class ToolOutcomeInputRequired:
 
     question: str
     verbatim: bool = False
+    approval: bool = False
+    """`needs_approval` read-back: exact where supported, model-voiced when a realtime or
+    duplex call has no TTS.
+    """
 
 
 @dataclass(kw_only=True, slots=True)
