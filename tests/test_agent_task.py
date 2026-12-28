@@ -203,6 +203,174 @@ async def test_caught_task_startup_failure_does_not_block_later_run() -> None:
             release_parent.set()
 
 
+@pytest.mark.parametrize("yield_before_raise", [False, True])
+async def test_on_enter_failure_resumes_parent_without_run(yield_before_raise: bool) -> None:
+    """When AgentTask.on_enter raises outside session.run(), the parent resumes and keeps its tools."""
+
+    class FailingTask(AgentTask[str]):
+        def __init__(self) -> None:
+            super().__init__(instructions="failing task")
+
+        async def on_enter(self) -> None:
+            if yield_before_raise:
+                await asyncio.sleep(0)
+            raise ConnectionError("boom")
+
+    failing_task = FailingTask()
+
+    class Parent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="parent")
+
+        @function_tool
+        async def run_task(self, ctx: RunContext) -> str:
+            """Run the child task."""
+            try:
+                return await failing_task
+            except ConnectionError:
+                return "recovered"
+
+        @function_tool
+        async def parent_tool(self, ctx: RunContext) -> str:
+            """Tool available only on the parent agent."""
+            return "parent_ok"
+
+    parent = Parent()
+    llm = FakeLLM(
+        fake_responses=[
+            _reply("go", "", _tool_call("run_task", "c1")),
+            _reply("recovered", "handled error"),
+            _reply("next", "", _tool_call("parent_tool", "c2")),
+            _reply("parent_ok", "parent answered"),
+        ]
+    )
+    async with AgentSession(llm=llm) as session:
+        await session.start(parent)
+
+        first = await asyncio.wait_for(session.generate_reply(user_input="go"), timeout=5.0)
+        assert first.chat_items[-1].text_content == "handled error"
+        assert session.current_agent is parent
+        assert failing_task.done()
+        assert not session._run_suspensions
+
+        second = await asyncio.wait_for(session.generate_reply(user_input="next"), timeout=5.0)
+        assert second.chat_items[-1].text_content == "parent answered"
+
+
+@pytest.mark.parametrize("catch_in_tool", [True, False])
+async def test_on_enter_failure_resumes_parent_inside_run(catch_in_tool: bool) -> None:
+    """When AgentTask.on_enter raises inside session.run(), the run finishes and parent resumes."""
+
+    class FailingTask(AgentTask[str]):
+        def __init__(self) -> None:
+            super().__init__(instructions="failing task")
+
+        async def on_enter(self) -> None:
+            await asyncio.sleep(0)
+            raise ConnectionError("boom")
+
+    failing_task = FailingTask()
+
+    class Parent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="parent")
+
+        @function_tool
+        async def run_task(self, ctx: RunContext) -> str:
+            """Run the child task."""
+            if catch_in_tool:
+                try:
+                    return await failing_task
+                except ConnectionError:
+                    return "recovered"
+            return await failing_task
+
+        @function_tool
+        async def parent_tool(self, ctx: RunContext) -> str:
+            """Tool available only on the parent agent."""
+            return "parent_ok"
+
+    parent = Parent()
+    llm = FakeLLM(
+        fake_responses=[
+            _reply("go", "", _tool_call("run_task", "c1")),
+            _reply(
+                "recovered" if catch_in_tool else "An internal error occurred",
+                "after task error",
+            ),
+            _reply("next", "", _tool_call("parent_tool", "c2")),
+            _reply("parent_ok", "parent answered"),
+        ]
+    )
+    async with AgentSession(llm=llm) as session:
+        await session.start(parent)
+
+        first = await asyncio.wait_for(session.run(user_input="go"), timeout=5.0)
+        first.expect.contains_function_call_output(
+            output="recovered" if catch_in_tool else "An internal error occurred",
+            is_error=not catch_in_tool,
+        )
+        assert [e.item.text_content for e in first.events if e.type == "message"] == [
+            "after task error"
+        ]
+        assert session.current_agent is parent
+        assert failing_task.done()
+        assert not session._run_suspensions
+
+        second = await asyncio.wait_for(session.run(user_input="next"), timeout=5.0)
+        second.expect.contains_function_call_output(output="parent_ok", is_error=False)
+        assert [e.item.text_content for e in second.events if e.type == "message"] == [
+            "parent answered"
+        ]
+
+
+async def test_on_enter_task_group_failure_with_realtime_model_resumes_parent() -> None:
+    """TaskGroup failure bubbling out of a wrapper task's on_enter restores the parent."""
+
+    class InstantSubTask(AgentTask[str]):
+        def __init__(self) -> None:
+            super().__init__(instructions="instant")
+
+        async def on_enter(self) -> None:
+            self.complete("done")
+
+    class WrapperTask(AgentTask[str]):
+        def __init__(self) -> None:
+            super().__init__(instructions="*none*")
+
+        async def on_enter(self) -> None:
+            group = TaskGroup(summarize_chat_ctx=True)
+            group.add(InstantSubTask, id="sub", description="sub task")
+            await group
+
+    wrapper = WrapperTask()
+    caught: AssertionError | None = None
+    done = asyncio.Event()
+
+    class Parent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="parent")
+
+        async def on_enter(self) -> None:
+            nonlocal caught
+            try:
+                await wrapper
+            except AssertionError as exc:
+                caught = exc
+            finally:
+                done.set()
+
+    parent = Parent()
+    async with AgentSession(llm=FakeRealtimeModel()) as session:
+        await session.start(parent)
+        await asyncio.wait_for(done.wait(), timeout=5.0)
+        assert caught is not None
+        assert "llm must be a LLM instance" in str(caught)
+        assert session.current_agent is parent
+        assert wrapper.done()
+        assert not session._run_suspensions
+
+
 class OuterTask(AgentTask):
     def __init__(self) -> None:
         super().__init__(instructions="outer task")
