@@ -1,0 +1,55 @@
+python/livekit-agents/livekit/agents/_generated/_core_voice.pyi
+  s_87d1461589e6a8::t_dbf0d1e5f96090 78
+python/livekit-agents/livekit/agents/_generated/session_wire.py
+  s_87d1461589e6a8::t_a80c546d1b88fe 147
+python/livekit-agents/livekit/agents/voice/amd.py
+  s_87d1461589e6a8::t_bc00b999f91508 253-254,395
+rust/crates/lk-agents-py/src/generated/voice.rs
+  s_87d1461589e6a8::t_c15e6bf18203a4 15
+rust/crates/lk-agents-runtime/src/voice/amd/callee.rs
+  s_87d1461589e6a8::t_1ec2a6d468d3eb 33-34,43-44,150-152
+rust/crates/lk-agents-runtime/src/voice/amd/prompts.rs
+  s_87d1461589e6a8::t_445030207dc043 39
+docs/proposals/amd-test-coverage.md
+  s_87d1461589e6a8::t_df4fe26374733e 140
+python/livekit-agents/livekit/agents/voice/_session_bindings.py
+  s_87d1461589e6a8::t_210f06b54ccf2f 179,497-498
+python/livekit-agents/livekit/agents/voice/agent_session.py
+  s_87d1461589e6a8::t_340972a432e1cb 139-140
+rust/crates/lk-agents-abi/src/voice/amd.rs
+  s_87d1461589e6a8::t_1bd1d7b0433e0b 435
+rust/crates/lk-agents-abi/src/voice/events.rs
+  s_87d1461589e6a8::t_e99200ec438807 580-581
+rust/crates/lk-agents-abi/src/voice/session.rs
+  s_87d1461589e6a8::t_dcf704c1176cfa 189-191
+rust/crates/lk-agents-fuzz/tests/regressions/amd/executor.rs
+  s_87d1461589e6a8::t_25b3858c109405 11,18,687-714
+rust/crates/lk-agents-runtime/src/voice/amd/host.rs
+  s_87d1461589e6a8::t_bce11d54b22fde 281-283
+rust/crates/lk-agents-runtime/src/voice/amd/mod.rs
+  s_87d1461589e6a8::t_9d60bb49ca1364 50,172-173,184,382,386-394,450-451,455,457-465
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate.rs
+  s_87d1461589e6a8::t_81ff16d53f1dca 516-517,519-520,522-525,527-534,540,543
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/voice_task.rs
+  s_87d1461589e6a8::t_611b9c52ea39d4 235,247-248
+rust/crates/lk-agents-voice/src/run_result.rs
+  s_87d1461589e6a8::t_e11062d2fdeb3b 240-245
+tests/host/test_amd.py
+  s_87d1461589e6a8::t_e1f44ef76e4c75 16,714-739,749-771,1142-1155,1604-1677,1882-1907
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3871b792be637b2203ae38fd5b2981227cc5b594",
+  "prompts": {},
+  "sessions": {
+    "s_87d1461589e6a8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a6a43ed1-e80b-4743-bc17-209ef6cc453b",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
