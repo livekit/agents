@@ -35,6 +35,8 @@ mod driver;
 mod exchange;
 pub mod journal;
 
+use configuration::Project;
+
 #[cfg(test)]
 #[path = "remote_tests.rs"]
 mod tests;
@@ -1151,64 +1153,3 @@ impl lk_agents_abi::a2a::remote::RemoteConfiguration for RemoteInteraction {
 
 /// The identity of the tokens a remote tool mints for itself.
 const DELEGATE: &str = "delegate";
-
-/// The server's LiveKit project as the host passes it, with the base URL of the server's own
-/// endpoints; empty values when there is none.
-#[derive(Clone, PartialEq, Eq)]
-struct Project {
-    url: String,
-    api_key: String,
-    api_secret: String,
-    endpoints: String,
-}
-
-impl Project {
-    /// The project the host passes, serving the endpoints of the server this process runs.
-    fn new(url: String, api_key: String, api_secret: String) -> Self {
-        let endpoints =
-            lk_agents_net::env::server_setting("LIVEKIT_AGENT_ENDPOINTS_URL").unwrap_or_default();
-        Self { url, api_key, api_secret, endpoints }
-    }
-
-    /// The project with its URL as an HTTP origin, when `endpoint` is on that origin or is one
-    /// of the server's own endpoints, wherever its listener is: the project's credentials sign
-    /// for both, and the receiving endpoint authorizes the grant as it does any caller's.
-    fn serving(&self, endpoint: &str) -> Result<Option<Self>, AgentClientError> {
-        let Project { url, api_key, api_secret, endpoints } = self;
-        if api_key.is_empty() || api_secret.is_empty() {
-            return Ok(None);
-        }
-        let destination = url::Url::parse(endpoint).map_err(protocol)?;
-        let project = |url: url::Url| Project {
-            url: url.to_string(),
-            api_key: api_key.clone(),
-            api_secret: api_secret.clone(),
-            endpoints: endpoints.clone(),
-        };
-        if let Some(own) = http_url(endpoints)
-            && own.origin() == destination.origin()
-            && destination
-                .path()
-                .strip_prefix(own.path().trim_end_matches('/'))
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        {
-            return Ok(Some(project(own)));
-        }
-        match http_url(url) {
-            Some(url) if url.origin() == destination.origin() => Ok(Some(project(url))),
-            _ => Ok(None),
-        }
-    }
-}
-
-/// `value` as an HTTP(S) URL without credentials (`ws`/`wss` become `http`/`https`).
-fn http_url(value: &str) -> Option<url::Url> {
-    let mut url = url::Url::parse(value).ok()?;
-    let scheme = match url.scheme() {
-        "ws" | "http" => "http",
-        "wss" | "https" => "https",
-        _ => return None,
-    };
-    (url.set_scheme(scheme).is_ok() && url.username().is_empty() && url.password().is_none())
-        .then_some(url)
-}
