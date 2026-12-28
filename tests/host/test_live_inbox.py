@@ -323,7 +323,10 @@ async def test_a_correction_waits_for_a_turn_longer_than_the_wait_timeout(
         correction = send("Actually Saturday", "change", context_id=thread, task_id=task)
         async with streaming(door, correction) as second:
             await until(lambda: second.events, "the correction was not admitted")
-            await asyncio.sleep(1)
+            # sent later, and it names no task: once its wait ran out, so did the correction's
+            async with streaming(door, send("Any parking?", "side", context_id=thread)) as side:
+                await until(lambda: side.reader.done(), "the question did not run out of its wait")
+                assert side.final()["status"]["state"] == "TASK_STATE_FAILED"  # type: ignore[index]
             release.set()
             await asyncio.wait_for(asyncio.gather(first.reader, second.reader), timeout=5)
             for stream in (first, second):
