@@ -18,7 +18,7 @@ def _filter_extra(extra: dict[str, Any]) -> dict[str, Any]:
 def to_chat_ctx(
     chat_ctx: llm.ChatContext,
     *,
-    inject_dummy_user_message: bool = True,
+    inject_dummy_user_message: bool = False,
     prompt_cache_breakpoints: bool = False,
 ) -> tuple[list[dict], Literal[None]]:
     """Convert to Chat Completions messages.
@@ -26,6 +26,9 @@ def to_chat_ctx(
     With ``prompt_cache_breakpoints``, text before each :class:`llm.CacheBreakpoint`
     is sent as its own part tagged with ``prompt_cache_breakpoint``. Without it the
     markers are dropped and the output matches a context that never had them.
+
+    With ``inject_dummy_user_message``, a request that would end on an assistant
+    message gets a ``"."`` user message: Gemini rejects requests ending on a model turn.
     """
     if not prompt_cache_breakpoints:
         chat_ctx = merge_dynamic_instructions(chat_ctx)
@@ -59,6 +62,13 @@ def to_chat_ctx(
         # append tool outputs following the tool calls
         for tool_output in group.tool_outputs:
             messages.append(_to_chat_item(tool_output))
+
+    if inject_dummy_user_message:
+        last = next(
+            (m for m in reversed(messages) if m["role"] not in ("system", "developer")), None
+        )
+        if last is not None and last["role"] == "assistant":
+            messages.append({"role": "user", "content": "."})
 
     return messages, None
 

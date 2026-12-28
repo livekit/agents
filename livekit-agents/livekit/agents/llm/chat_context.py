@@ -831,7 +831,7 @@ class ChatContext:
         self,
         format: Literal["openai", "openai.responses"],
         *,
-        inject_dummy_user_message: bool = True,
+        inject_dummy_user_message: NotGivenOr[bool] = NOT_GIVEN,
         prompt_cache_breakpoints: bool = False,
     ) -> tuple[list[dict], Literal[None]]: ...
 
@@ -872,18 +872,20 @@ class ChatContext:
         format: Literal["openai", "openai.responses", "google", "aws", "anthropic", "mistralai"]
         | str,
         *,
-        inject_dummy_user_message: bool = True,
+        inject_dummy_user_message: NotGivenOr[bool] = NOT_GIVEN,
         **kwargs: Any,
     ) -> tuple[list[dict], Any]:
         """Convert the chat context to a provider-specific format.
 
         If ``inject_dummy_user_message`` is ``True``, a dummy user message will be added
-        to the beginning or end of the chat context depending on the provider.
+        to the beginning or end of the chat context depending on the provider. When not
+        given, each format uses its own default: on, except for the OpenAI formats.
 
         This is necessary because some providers expect a user message to be present for
         generating a response.
         """
-        kwargs["inject_dummy_user_message"] = inject_dummy_user_message
+        if is_given(inject_dummy_user_message):
+            kwargs["inject_dummy_user_message"] = inject_dummy_user_message
 
         if format == "openai":
             return _provider_format.openai.to_chat_ctx(self, **kwargs)
@@ -896,9 +898,12 @@ class ChatContext:
         elif format == "anthropic":
             return _provider_format.anthropic.to_chat_ctx(self, **kwargs)
         elif format == "mistralai":
-            return _provider_format.mistralai.to_conversations_ctx(
-                self, inject_dummy_user_message=inject_dummy_user_message
+            mistral_kwargs = (
+                {"inject_dummy_user_message": inject_dummy_user_message}
+                if is_given(inject_dummy_user_message)
+                else {}
             )
+            return _provider_format.mistralai.to_conversations_ctx(self, **mistral_kwargs)
         else:
             raise ValueError(f"Unsupported provider format: {format}")
 

@@ -301,6 +301,62 @@ async def _wire_body(model: inference.LLM, **chat_kwargs: Any) -> dict[str, Any]
     return captured
 
 
+def _ctx_ending_on_assistant() -> llm.ChatContext:
+    ctx = llm.ChatContext()
+    ctx.add_message(role="user", content="Transfer me to billing.")
+    ctx.add_message(role="assistant", content="Hi, this is the billing desk.")
+    return ctx
+
+
+async def _sent_messages(model: llm.LLM) -> list[dict[str, Any]]:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.update(json.loads(request.content))
+        return _sse_response(_TEXT + _STOP + _DONE)
+
+    await model._client.close()
+    model._client = _client(handler)
+    async with model.chat(chat_ctx=_ctx_ending_on_assistant()) as stream:
+        async for _ in stream:
+            pass
+    await model.aclose()
+    return captured["messages"]
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_roles"),
+    [
+        ("google/gemini-3.5-flash-lite", ["user", "assistant", "user"]),
+        ("gemini-4-neon", ["user", "assistant", "user"]),
+        ("gpt-5-mini", ["user", "assistant"]),
+    ],
+)
+async def test_openai_plugin_ends_gemini_requests_on_a_user_turn(
+    model: str, expected_roles: list[str]
+) -> None:
+    plugin_llm = openai_plugin.LLM(model=model, client=_client(lambda _: _sse_response(_DONE)))
+
+    messages = await _sent_messages(plugin_llm)
+
+    assert [m["role"] for m in messages] == expected_roles
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_roles"),
+    [
+        ("google/gemini-3.5-flash", ["user", "assistant", "user"]),
+        ("openai/gpt-5.4", ["user", "assistant"]),
+    ],
+)
+async def test_inference_ends_gemini_requests_on_a_user_turn(
+    model: str, expected_roles: list[str]
+) -> None:
+    messages = await _sent_messages(_llm(model))
+
+    assert [m["role"] for m in messages] == expected_roles
+
+
 @pytest.mark.parametrize(
     "response_format",
     [

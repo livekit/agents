@@ -252,6 +252,74 @@ def test_openai_format_preserves_mid_conversation_system_messages():
     assert messages[-1]["content"] == instructions
 
 
+def _ctx_ending_on_assistant() -> ChatContext:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content="Transfer me to billing.")
+    chat_ctx.add_message(role="assistant", content="Hi, this is the billing desk.")
+    return chat_ctx
+
+
+def test_openai_format_does_not_inject_a_user_message_by_default():
+    messages, _ = _ctx_ending_on_assistant().to_provider_format(format="openai")
+
+    assert [m["role"] for m in messages] == ["user", "assistant"]
+
+
+def test_openai_format_injects_a_trailing_user_message_when_asked():
+    messages, _ = _ctx_ending_on_assistant().to_provider_format(
+        format="openai", inject_dummy_user_message=True
+    )
+
+    assert [m["role"] for m in messages] == ["user", "assistant", "user"]
+    assert messages[-1] == {"role": "user", "content": "."}
+
+
+def test_openai_format_looks_past_trailing_system_messages():
+    chat_ctx = _ctx_ending_on_assistant()
+    chat_ctx.add_message(role="system", content="Tell the caller the result.")
+
+    messages, _ = chat_ctx.to_provider_format(format="openai", inject_dummy_user_message=True)
+
+    assert [m["role"] for m in messages] == ["user", "assistant", "system", "user"]
+
+
+def test_openai_format_does_not_inject_after_a_user_message():
+    chat_ctx = _ctx_ending_on_assistant()
+    chat_ctx.add_message(role="user", content="Thanks.")
+
+    messages, _ = chat_ctx.to_provider_format(format="openai", inject_dummy_user_message=True)
+
+    assert [m["role"] for m in messages] == ["user", "assistant", "user"]
+    assert messages[-1]["content"] == "Thanks."
+
+
+def test_openai_format_does_not_inject_after_a_tool_result():
+    # text sent with a tool call is grouped before the call's output, so the
+    # request ends on the tool result even when that text is the last item
+    chat_ctx = ChatContext(
+        [
+            ChatMessage(role="user", content=["Check order 1001."], created_at=1.0),
+            FunctionCall(
+                id="item_1/fnc_0", call_id="c1", name="lookup", arguments="{}", created_at=2.0
+            ),
+            FunctionCallOutput(
+                call_id="c1", name="lookup", output="{}", is_error=False, created_at=3.0
+            ),
+            ChatMessage(id="item_1", role="assistant", content=["Checking."], created_at=4.0),
+        ]
+    )
+
+    messages, _ = chat_ctx.to_provider_format(format="openai", inject_dummy_user_message=True)
+
+    assert messages[-1]["role"] == "tool"
+
+
+def test_google_format_still_injects_by_default():
+    turns, _ = _ctx_ending_on_assistant().to_provider_format(format="google")
+
+    assert turns[-1] == {"role": "user", "parts": [{"text": "."}]}
+
+
 def test_mistralai_format_converts_mid_conversation_instructions():
     chat_ctx, instructions = _ctx_with_per_turn_instructions()
 
