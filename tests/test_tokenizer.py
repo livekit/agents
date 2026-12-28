@@ -574,13 +574,13 @@ def test_basic_sent_still_splits_after_a_number() -> None:
         ("Agents run on LLMs. They call tools.", ["Agents run on LLMs.", "They call tools."]),
         # titles are kept, also after an opening quote or text written without spaces
         ("Ask Ms. Lee. She knows.", ["Ask Ms. Lee.", "She knows."]),
-        ('Ask "Dr. Lee" first. He knows.', ['Ask "Dr. Lee" first.', "He knows."]),
-        ("我是Dr. Lee。你好。", ["我是Dr. Lee。", "你好。"]),
+        ('Ask "Ms. Lee" first. She knows.', ['Ask "Ms. Lee" first.', "She knows."]),
+        ("我是Ms. Lee。你好。", ["我是Ms. Lee。", "你好。"]),
+        # Czech and Slovak titles end in "Dr."
+        ("To je MUDr. Novák. Pracuje zde.", ["To je MUDr. Novák.", "Pracuje zde."]),
     ],
 )
-def test_basic_sent_only_protects_a_title_that_is_a_whole_word(
-    text: str, expected: list[str]
-) -> None:
+def test_basic_sent_tells_the_title_ms_from_a_plural(text: str, expected: list[str]) -> None:
     assert basic.SentenceTokenizer(min_sentence_len=1).tokenize(text) == expected
 
 
