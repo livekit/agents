@@ -183,6 +183,9 @@ class _TurnSnapshot:
 
 class RecognitionHooks(Protocol):
     @property
+    def using_default_vad(self) -> bool: ...
+
+    @property
     def interruption_by_audio_activity_enabled(self) -> bool: ...
 
     @interruption_by_audio_activity_enabled.setter
@@ -192,6 +195,8 @@ class RecognitionHooks(Protocol):
     def on_interruption_error(self, error: inference.InterruptionDetectionError) -> None: ...
     def on_backchannel_confirmed(self) -> None: ...
     def on_start_of_speech(self, ev: vad.VADEvent | None, speech_start_time: float) -> None: ...
+    def on_vad_available(self, available: bool) -> None: ...
+    def on_vad_activity(self, ev: vad.VADEvent, *, input_duration: float) -> None: ...
     def on_vad_inference_done(self, ev: vad.VADEvent) -> None: ...
     def on_end_of_speech(self, ev: vad.VADEvent | None, *, speech_end_time: float) -> None: ...
     def on_interim_transcript(self, ev: stt.SpeechEvent, *, speaking: bool | None) -> None: ...
@@ -313,6 +318,8 @@ class _STTPipeline:
 
 
 class AudioRecognition:
+    _observe_vad = False
+
     def __init__(
         self,
         session: AgentSession,
@@ -500,9 +507,11 @@ class AudioRecognition:
     def _start(
         self,
         *,
+        observe_vad: bool = False,
         stt_pipeline: _STTPipeline | None = None,
         turn_detector_stream: _StreamingTurnDetectorStream | None = None,
     ) -> None:
+        self._observe_vad = observe_vad
         self._update_stt(self._stt, pipeline=stt_pipeline)
         self._update_vad(self._vad)
         self._update_interruption_detection(self._interruption_detection)
@@ -864,6 +873,13 @@ class AudioRecognition:
         ``frame`` (e.g. a silence substitute during AEC warmup or uninterruptible
         speech). VAD and the interruption channel always receive ``frame``.
         """
+        if (
+            self._sample_rate is not None
+            and self._observe_vad
+            and self._sample_rate != frame.sample_rate
+        ):
+            # Silero fixes its input rate at the first frame and drops mismatches.
+            self._restart_vad()
         self._sample_rate = frame.sample_rate
         self._num_channels = frame.num_channels
         if self._stt_pipeline is not None:
@@ -873,6 +889,8 @@ class AudioRecognition:
             self._stt_pipeline.audio_ch.send_nowait(stt_frame if stt_frame is not None else frame)
 
         if self._vad_ch is not None:
+            if self._observe_vad:
+                self._vad_input_duration += frame.duration
             self._vad_ch.send_nowait(frame)
 
         if self._interruption_ch is not None:
@@ -1009,8 +1027,22 @@ class AudioRecognition:
                 f"Raise the VAD's min_silence_duration to at least {required}s."
             )
 
+    def _restart_vad(self) -> None:
+        if self._vad_ch is not None and not self._closing.is_set():
+            self._update_vad(self._detector)
+
+    def _on_vad_stopped(self, task: asyncio.Task[None]) -> None:
+        if not task.cancelled():
+            task.exception()  # _vad_task already logged any error
+        if task is not self._vad_atask or self._closing.is_set():
+            return  # planned replacement or teardown
+        self._update_vad(None)
+
     def _update_vad(self, vad: vad.VAD | None) -> None:
-        self._vad = vad
+        # A default detector can wake a model while the provider still owns turns.
+        self._vad_input_duration = 0.0
+        self._detector = vad
+        self._vad = None if self._observe_vad and self._hooks.using_default_vad else vad
         self._check_vad_silence_requirement()
         if vad:
             self._vad_stream = None
@@ -1018,6 +1050,8 @@ class AudioRecognition:
             self._vad_atask = asyncio.create_task(
                 self._vad_task(vad, self._vad_ch, self._vad_atask)
             )
+            if self._observe_vad:
+                self._vad_atask.add_done_callback(self._on_vad_stopped)
         elif self._vad_atask is not None:
             task = asyncio.create_task(aio.cancel_and_wait(self._vad_atask))
             task.add_done_callback(lambda _: self._tasks.discard(task))
@@ -1025,6 +1059,9 @@ class AudioRecognition:
             self._vad_atask = None
             self._vad_ch = None
             self._vad_stream = None
+
+        if self._observe_vad and vad is None:
+            self._hooks.on_vad_available(False)
 
         self._set_interruption_enabled(
             self._interruption_detection is not None and self._vad is not None
@@ -1500,6 +1537,7 @@ class AudioRecognition:
                 if self._vad_speech_started:
                     if self._vad_stream is not None:
                         self._vad_stream.flush()
+                        self._vad_input_duration = 0.0
                     else:
                         self._update_vad(self._vad)
 
@@ -2245,7 +2283,12 @@ class AudioRecognition:
         task: asyncio.Task[None] | None,
     ) -> None:
         if task is not None:
-            await aio.cancel_and_wait(task)
+            try:
+                await aio.cancel_and_wait(task)
+            finally:
+                # Another replacement must wait for the first forwarder to stop.
+                if self._observe_vad and not task.done():
+                    await asyncio.wait([task])
 
         stream = vad.stream()
         self._vad_stream = stream
@@ -2256,13 +2299,38 @@ class AudioRecognition:
                 stream.push_frame(frame)
 
         forward_task = asyncio.create_task(_forward())
+        if self._observe_vad:
+            if self._vad_ch is audio_input:
+                self._hooks.on_vad_available(True)
+
+            # A failed input can leave the output iterator waiting forever.
+            def _check_input(fwd: asyncio.Task[None]) -> None:
+                if not fwd.cancelled() and fwd.exception() and self._vad_ch is audio_input:
+                    assert self._vad_atask is not None
+                    self._vad_atask.cancel()
+
+            forward_task.add_done_callback(_check_input)
 
         try:
             async for ev in stream:
+                if self._observe_vad:
+                    if self._vad_ch is not audio_input:
+                        continue  # the replacement task will cancel this stream
+                    self._hooks.on_vad_activity(ev, input_duration=self._vad_input_duration)
+                    if self._vad is None:
+                        continue
                 await self._on_vad_event(ev)
         finally:
             await aio.cancel_and_wait(forward_task)
-            await stream.aclose()
+            if self._observe_vad and not self._closing.is_set():
+                # A slow close must not block a replacement detector or provider fallback.
+                with contextlib.suppress(RuntimeError):  # already closed
+                    stream.end_input()
+                close = asyncio.create_task(stream.aclose())
+                self._tasks.add(close)
+                close.add_done_callback(self._tasks.discard)
+            else:
+                await stream.aclose()
             if self._vad_stream is stream:
                 self._vad_stream = None
 

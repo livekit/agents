@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections import deque
 from collections.abc import Callable
@@ -255,6 +256,7 @@ class DuplexRealtimeAdapter(RealtimeModel):
         *,
         gate: Callable[[], AudioGate] | None = None,
         audio_timeout: float = _AUDIO_TIMEOUT,
+        pause_after_inactivity: float | None = None,
     ) -> None:
         """Run a duplex model as an ordinary realtime session.
 
@@ -264,8 +266,20 @@ class DuplexRealtimeAdapter(RealtimeModel):
                 or an adaptive one that learns the model's silence.
             audio_timeout: How long to wait for the next frame before the output counts as
                 finished, for a provider that stops sending rather than streaming its silence.
+            pause_after_inactivity: Seconds of inactivity before the model pauses.
+                Defaults to None (disabled). LiveKit uses local speech detection
+                to resume the model. The next reply may take longer.
         """
         caps: DuplexCapabilities = duplex_model.capabilities
+        if pause_after_inactivity is not None:
+            if (
+                isinstance(pause_after_inactivity, bool)
+                or not 0 < pause_after_inactivity < math.inf
+            ):
+                raise ValueError("pause_after_inactivity must be a positive number of seconds")
+            if not caps.supports_inactivity_pause:
+                raise ValueError(f"{duplex_model.model} does not support pause_after_inactivity")
+        self._pause_after_inactivity = pause_after_inactivity
         super().__init__(
             capabilities=RealtimeCapabilities(
                 message_truncation=False,
@@ -286,6 +300,11 @@ class DuplexRealtimeAdapter(RealtimeModel):
         self._duplex_model = duplex_model
         self._gate = gate
         self._audio_timeout = audio_timeout
+
+    @property
+    def pause_after_inactivity(self) -> float | None:
+        """Seconds of inactivity before the model pauses, or None to keep it connected."""
+        return self._pause_after_inactivity
 
     @property
     def duplex_model(self) -> DuplexModel:
@@ -331,6 +350,7 @@ class _DuplexRealtimeSession(RealtimeSession):
         # the model's words waiting for the sound that carries them, and since when
         self._fragments: deque[DuplexOutputTranscriptDelta] = deque()
         self._waiting_since_ms = 0
+        self._last_output_at = 0.0
         # user_initiated has to be settled before a burst's event goes out, or the framework
         # schedules it as a turn of the model's own as well
         self._pending_reply: asyncio.Future[GenerationCreatedEvent] | None = None
@@ -339,6 +359,19 @@ class _DuplexRealtimeSession(RealtimeSession):
         # the conversation as the framework sees it: the adapter names every message, so this is
         # what a context update diffs against, and only what is new reaches the model
         self._chat_ctx = ChatContext.empty()
+        self._agent_busy: Callable[[], bool] | None = None
+        if adapter.pause_after_inactivity is not None:
+            from ._duplex_idle import _DuplexIdle
+
+            duplex._duplex_idle = _DuplexIdle(
+                duplex,
+                pause_after_inactivity=adapter.pause_after_inactivity,
+                busy=self._busy,
+            )
+            duplex.on("_delegated_response", duplex._duplex_idle.activity)
+            duplex.on("function_call", duplex._duplex_idle.activity)
+            duplex.on("input_audio_transcription_completed", duplex._duplex_idle.activity)
+        self._audio_input = duplex._duplex_idle or duplex
 
         duplex.on("transcript_delta", self._on_transcript_delta)
         duplex.on("function_call", self._on_function_call)
@@ -354,6 +387,24 @@ class _DuplexRealtimeSession(RealtimeSession):
         self._segment_atask = asyncio.create_task(
             self._segment_task(), name="DuplexRealtimeSession.segment"
         )
+
+    def _busy(self) -> bool:
+        # If audio stopped, its clock cannot expire words still waiting for sound.
+        if self._fragments and self._burst is None:
+            if time.perf_counter() - self._last_output_at < _UNCLAIMED_TRANSCRIPT_MS / 1000:
+                return True
+            self._emit_as_text(len(self._fragments))
+        return (
+            self._burst is not None
+            or (self._pending_reply is not None and not self._pending_reply.done())
+            or self._duplex.background_work_running
+            or (self._agent_busy is not None and self._agent_busy())
+        )
+
+    def _on_model_output(self) -> None:
+        if idle := self._duplex._duplex_idle:
+            self._last_output_at = time.perf_counter()
+            idle.activity()
 
     async def _segment_task(self) -> None:
         def _on_timeout() -> None:
@@ -479,6 +530,7 @@ class _DuplexRealtimeSession(RealtimeSession):
             self._attach_fragments(burst)
             if (message := burst.close()) is not None:
                 self._chat_ctx.insert(message)
+            self._on_model_output()
         self._waiting_since_ms = self._audio_ms
 
     def _attach_fragments(self, burst: _Burst) -> None:
@@ -498,6 +550,7 @@ class _DuplexRealtimeSession(RealtimeSession):
         if not self._fragments:
             self._waiting_since_ms = self._audio_ms
         self._fragments.append(ev)
+        self._on_model_output()
         # words for sound the last burst already played go out at once, as text on their own,
         # rather than wait for the next sound and be taken for its words
         last = self._last_burst
@@ -557,7 +610,9 @@ class _DuplexRealtimeSession(RealtimeSession):
         self._fragments.clear()
         self._close_burst()
         self._last_burst = None
-        self._fail_pending_reply("the session reconnected before the model replied")
+        # A request that woke the provider belongs to the new connection.
+        if not self._duplex._paused_for_inactivity:
+            self._fail_pending_reply("the session reconnected before the model replied")
         self.emit("session_reconnected", ev)
 
     # RealtimeSession
@@ -640,9 +695,12 @@ class _DuplexRealtimeSession(RealtimeSession):
         self._duplex._update_options(tool_choice=tool_choice)
 
     def push_audio(self, frame: rtc.AudioFrame) -> None:
-        self._duplex.push_audio(frame)
+        self._audio_input.push_audio(frame)
 
     def push_video(self, frame: rtc.VideoFrame) -> None:
+        idle = self._duplex._duplex_idle
+        if idle is not None and not idle.accepting_audio:
+            return
         self._duplex.push_video(frame)
 
     def generate_reply(
@@ -653,12 +711,27 @@ class _DuplexRealtimeSession(RealtimeSession):
         tools: NotGivenOr[list[Tool]] = NOT_GIVEN,
     ) -> asyncio.Future[GenerationCreatedEvent]:
         fut: asyncio.Future[GenerationCreatedEvent] = asyncio.Future()
-        try:
-            self._duplex._generate_reply(
-                instructions=instructions, tool_choice=tool_choice, tools=tools
-            )
-        except RealtimeError as e:
-            fut.set_exception(e)
+
+        def ask() -> None:
+            if fut.done():
+                return
+            try:
+                self._duplex._generate_reply(
+                    instructions=instructions, tool_choice=tool_choice, tools=tools
+                )
+            except RealtimeError as e:
+                fut.set_exception(e)
+
+        idle = self._duplex._duplex_idle
+        if (
+            idle is not None
+            and type(self._duplex)._generate_reply is not DuplexSession._generate_reply
+        ):
+            idle.commit_audio(ask)
+        else:
+            # A model that decides for itself must reject the request without waking.
+            ask()
+        if fut.done():
             return fut
 
         # the reply is the next speech to open; asking is a request the model may never answer
@@ -674,10 +747,12 @@ class _DuplexRealtimeSession(RealtimeSession):
         return fut
 
     def commit_audio(self) -> None:
-        pass  # input is consumed continuously, there is no buffer to commit
+        if self._duplex._duplex_idle is not None:
+            self._duplex._duplex_idle.commit_audio()
 
     def clear_audio(self) -> None:
-        pass
+        if self._duplex._duplex_idle is not None:
+            self._duplex._duplex_idle.clear_audio()
 
     def interrupt(self) -> None:
         # barge-in is the model's own and cannot be cancelled, but the framework stops reading

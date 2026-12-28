@@ -46,10 +46,12 @@ def _frame(level: float, *, duration_ms: int = FRAME_MS) -> rtc.AudioFrame:
 
 
 class _FakeDuplexModel(llm.DuplexModel):
-    def __init__(self) -> None:
+    def __init__(self, *, supports_inactivity_pause: bool = False) -> None:
         super().__init__(
             capabilities=llm.DuplexCapabilities(
-                user_transcription=True, auto_tool_reply_generation=True
+                user_transcription=True,
+                auto_tool_reply_generation=True,
+                supports_inactivity_pause=supports_inactivity_pause,
             )
         )
         self.session_obj: _FakeDuplexSession | None = None
@@ -81,6 +83,8 @@ class _FakeDuplexSession(llm.DuplexSession):
         self.replies_requested: list[object] = []
         self.pushed: list[rtc.AudioFrame] = []
         self.fail_instructions = False
+        self.reconnects = 0
+        self._connection: asyncio.Task[None] | None = None
 
     @property
     def audio_stream(self) -> aio.Chan[llm.DuplexAudioFrame]:
@@ -110,6 +114,8 @@ class _FakeDuplexSession(llm.DuplexSession):
 
     async def aclose(self) -> None:
         await super().aclose()
+        if self._connection is not None:
+            await aio.cancel_and_wait(self._connection)
         if not self.audio_ch.closed:
             self.audio_ch.close()
 
@@ -135,6 +141,27 @@ class _FakeDuplexSession(llm.DuplexSession):
         await super()._update_session(instructions=instructions, chat_ctx=chat_ctx, tools=tools)
 
     # test helpers
+
+    def connect(self) -> asyncio.Event:
+        """Acknowledge the first connection. The test can delay later acknowledgements."""
+        idle = self._duplex_idle
+        assert idle is not None
+        ready = asyncio.Event()
+        ready.set()
+        idle.connected()
+
+        async def serve() -> None:
+            while True:
+                await idle.requested.wait()
+                idle.disconnected()
+                if not await idle.wait_for_resume():
+                    return
+                self.reconnects += 1
+                await ready.wait()
+                idle.connected()
+
+        self._connection = asyncio.create_task(serve())
+        return ready
 
     def push(self, level: float, *, count: int = 1, start_ms: int | None = None) -> None:
         for i in range(count):
@@ -1174,3 +1201,594 @@ async def test_input_silence_takes_the_rate_of_the_users_audio() -> None:
         await asyncio.sleep(0.15)
         assert model.session_obj is not None
         assert {f.sample_rate for f in model.session_obj.pushed} == {16000}
+
+
+def _pcm(frames: list[rtc.AudioFrame]) -> bytes:
+    return b"".join(frame.data for frame in frames)
+
+
+def test_fallback_warns_once_for_idle_pause(caplog: pytest.LogCaptureFixture) -> None:
+    def adapter(delay: float | None = None) -> llm.DuplexRealtimeAdapter:
+        model = _FakeDuplexModel(supports_inactivity_pause=True)
+        return llm.DuplexRealtimeAdapter(model, pause_after_inactivity=delay)
+
+    llm.RealtimeModelFallbackAdapter([adapter()])
+    assert "pause_after_inactivity" not in caplog.text
+
+    llm.RealtimeModelFallbackAdapter([adapter(), adapter(1), adapter(2)])
+    levels = [r.levelno for r in caplog.records if "pause_after_inactivity" in r.message]
+    assert levels == [logging.WARNING]
+
+
+@pytest.mark.parametrize("delay", [0, -0.5, float("inf"), float("nan"), True])
+def test_local_disconnect_requires_a_positive_finite_delay(delay: float) -> None:
+    model = _FakeDuplexModel(supports_inactivity_pause=True)
+    with pytest.raises(ValueError, match="pause_after_inactivity"):
+        llm.DuplexRealtimeAdapter(model, pause_after_inactivity=delay)
+
+
+def test_an_unsupported_model_cannot_disconnect_for_idle() -> None:
+    with pytest.raises(ValueError, match="pause_after_inactivity"):
+        llm.DuplexRealtimeAdapter(_FakeDuplexModel(), pause_after_inactivity=2.0)
+
+
+@pytest.mark.parametrize("at_start", [True, False], ids=["startup", "update"])
+async def test_idle_keeps_listening_until_vad_is_restored(
+    at_start: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    from livekit.agents import Agent, AgentSession, inference
+
+    from .fake_io import FakeAudioInput
+
+    model = _FakeDuplexModel(supports_inactivity_pause=True)
+    adapter = llm.DuplexRealtimeAdapter(model, pause_after_inactivity=0.1)
+    async with AgentSession(
+        llm=adapter, vad=None if at_start else NOT_GIVEN, aec_warmup_duration=None
+    ) as session:
+        session.input.audio = mic = FakeAudioInput()
+        agent = Agent(instructions="")
+        await session.start(agent)
+        raw = model.session_obj
+        assert raw is not None
+        raw.connect()
+        if not at_start:
+            await asyncio.sleep(0.2)
+            assert raw._paused_for_inactivity
+            agent.update_options(vad=None)
+
+        await asyncio.sleep(0.3)
+        speech = _frame(0.3)
+        mic.push(speech)
+        await asyncio.sleep(0.2)
+        assert not raw._paused_for_inactivity
+        assert bytes(speech.data) in _pcm(raw.pushed)
+        assert any(
+            r.levelno == logging.WARNING and "VAD" in r.message and "duplex" in r.message.lower()
+            for r in caplog.records
+        )
+
+        # Audio sent while detection was off must not become the next wake prefix.
+        mic.push(speech)
+        await asyncio.sleep(0.02)
+        agent.update_options(vad=inference.VAD())
+        await asyncio.sleep(0.15)
+        assert raw._paused_for_inactivity
+        raw.pushed.clear()
+        assert raw._duplex_idle
+        raw._duplex_idle.speech(True)
+        fresh = _frame(0.4)
+        mic.push(fresh)
+        await asyncio.sleep(0.2)
+        assert raw.pushed and bytes(raw.pushed[0].data) == bytes(fresh.data)
+
+
+@pytest.mark.parametrize(
+    "min_speech_duration, pause_after, ready_delay",
+    [(0.025, 0.2, 0), (0.325, 0.05, 0.25), (0.325, 0.55, 0)],
+    ids=["ordinary", "late_socket", "speech_before_pause"],
+)
+async def test_local_idle_keeps_recording_and_preserves_speech_through_reconnect(
+    min_speech_duration: float, pause_after: float, ready_delay: float
+) -> None:
+    from unittest.mock import MagicMock
+
+    from livekit.agents import Agent, AgentSession
+    from livekit.agents.voice.recorder_io.recorder_io import RecorderAudioInput, RecorderIO
+
+    from .fake_io import FakeAudioInput
+    from .fake_stt import FakeUserSpeech
+    from .fake_vad import FakeVAD
+
+    model = _FakeDuplexModel(supports_inactivity_pause=True)
+    adapter = llm.DuplexRealtimeAdapter(model, pause_after_inactivity=pause_after)
+    vad = FakeVAD(
+        fake_user_speeches=[
+            FakeUserSpeech(start_time=0.5, end_time=1.0, transcript="", stt_delay=0)
+        ],
+        min_speech_duration=min_speech_duration,
+        min_silence_duration=0.1,
+    )
+    mic = FakeAudioInput()
+    recorded: list[rtc.AudioFrame] = []
+    source = RecorderAudioInput(
+        recording_io=MagicMock(spec=RecorderIO, recording=True),
+        source=mic,
+        on_frame=lambda _at, frame: recorded.append(frame),
+    )
+    frames = [_frame(i / 20) for i in range(1, 11)]
+    async with AgentSession(llm=adapter, vad=vad, aec_warmup_duration=None) as session:
+        session.input.audio = source
+        agent = Agent(instructions="")
+        await session.start(agent)
+        raw = model.session_obj
+        assert raw is not None
+        ready = raw.connect()
+        ready.clear()
+        # A buffered prefix can arrive all at once before live capture continues.
+        for frame in frames[:3]:
+            mic.push(frame)
+        await asyncio.sleep(0.3)
+        for frame in frames[3:6]:
+            mic.push(frame)
+            await asyncio.sleep(0.1)
+        assert raw._paused_for_inactivity
+        raw.pushed.clear()
+        for frame in frames[6:9]:
+            mic.push(frame)
+            await asyncio.sleep(0.1)
+        if ready_delay:
+            await asyncio.sleep(ready_delay)  # the caller finishes before the socket is ready
+        assert raw._paused_for_inactivity and not raw.pushed
+        ready.set()
+        mic.push(frames[-1])
+        await _settle()
+        assert not raw._paused_for_inactivity
+        await asyncio.sleep(1.05)
+        assert raw._paused_for_inactivity and raw.reconnects == 1
+        assert session.input.audio is source and agent.duplex_session is raw
+        # Speech starts at 500 ms. Replay from 250 ms through setup and live input once.
+        expected = _pcm(frames)[int(0.25 * SAMPLE_RATE) * 2 :]
+        audio = _pcm(raw.pushed)
+        assert audio.startswith(expected)
+        assert not any(audio[len(expected) :])
+        assert _pcm(recorded) == _pcm(frames)
+
+
+@pytest.mark.parametrize("explicit_vad", [False, True], ids=["default", "explicit"])
+async def test_idle_wake_preserves_the_source_of_user_turns(
+    explicit_vad: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from livekit.agents import Agent, AgentSession, inference
+
+    from .fake_io import FakeAudioInput
+    from .fake_stt import FakeUserSpeech
+    from .fake_vad import FakeVAD
+
+    model = _FakeDuplexModel(supports_inactivity_pause=True)
+    adapter = llm.DuplexRealtimeAdapter(model, pause_after_inactivity=0.1)
+    detector = FakeVAD(
+        fake_user_speeches=[FakeUserSpeech(start_time=0, end_time=0.5, transcript="", stt_delay=0)],
+        min_silence_duration=0.1,
+    )
+    monkeypatch.setattr(inference.VAD, "stream", lambda self: detector.stream())
+    async with AgentSession(
+        llm=adapter, vad=detector if explicit_vad else NOT_GIVEN, aec_warmup_duration=None
+    ) as session:
+        session.input.audio = mic = FakeAudioInput()
+        await session.start(Agent(instructions=""))
+        raw = model.session_obj
+        assert raw is not None
+        raw.connect()
+        states: list[str] = []
+        session.on("user_state_changed", lambda ev: states.append(ev.new_state))
+        if explicit_vad:
+            raw.heard("before", "Earlier speech.")
+            assert not states
+        await asyncio.sleep(0.2)
+        assert raw._paused_for_inactivity
+        # Queued input can include the entire word before the detector reports its start.
+        word = _frame(0.2, duration_ms=500)
+        mic.push(word)
+        mic.push(_frame(0, duration_ms=500))
+        await asyncio.sleep(0.2)
+        assert not raw._paused_for_inactivity
+        assert _pcm(raw.pushed).startswith(bytes(word.data))
+        assert states == (["speaking"] if explicit_vad else [])
+        raw.heard("caller", "Hello.")
+        assert states == (["speaking"] if explicit_vad else ["speaking", "listening"])
+        await asyncio.sleep(0.6)
+        assert states == ["speaking", "listening"]
+        assert raw._paused_for_inactivity
+
+
+async def test_replacing_vad_ignores_stale_speech_and_keeps_listening_during_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from livekit.agents import Agent, AgentSession, vad
+
+    from .fake_io import FakeAudioInput
+    from .fake_stt import FakeUserSpeech
+    from .fake_vad import FakeVAD, FakeVADStream
+
+    agent = Agent(instructions="")
+    stale = asyncio.Event()
+    speech = FakeUserSpeech(start_time=0, end_time=0.5, transcript="", stt_delay=0)
+
+    class LastEvent(FakeVADStream):
+        async def __anext__(self) -> vad.VADEvent:
+            ev = await super().__anext__()
+            if not stale.is_set():
+                agent.update_options(vad=FakeVAD(fake_user_speeches=[speech]))
+                stale.set()
+            return ev
+
+        async def aclose(self) -> None:
+            await super().aclose()
+            await asyncio.sleep(5)
+
+    model = _FakeDuplexModel(supports_inactivity_pause=True)
+    adapter = llm.DuplexRealtimeAdapter(model, pause_after_inactivity=0.1)
+    detector = FakeVAD(fake_user_speeches=[speech])
+    monkeypatch.setattr(detector, "stream", lambda: LastEvent(detector))
+    async with AgentSession(llm=adapter, vad=detector, aec_warmup_duration=None) as session:
+        session.input.audio = mic = FakeAudioInput()
+        await session.start(agent)
+        raw = model.session_obj
+        assert raw is not None
+        raw.connect()
+        states: list[str] = []
+        session.on("user_state_changed", lambda ev: states.append(ev.new_state))
+        await asyncio.sleep(0.2)
+        assert raw._paused_for_inactivity
+        mic.push(_frame(0.2))
+        await asyncio.wait_for(stale.wait(), timeout=1.0)
+        await asyncio.sleep(0.2)
+        assert not states
+        assert raw._paused_for_inactivity and not raw.pushed
+        word = _frame(0.4)
+        mic.push(word)
+        await asyncio.sleep(0.2)
+        assert bytes(word.data) in _pcm(raw.pushed)
+
+
+@pytest.mark.parametrize("action", ["clear", "disable", "detach"])
+async def test_input_changes_while_reconnecting_during_speech(
+    action: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from livekit.agents import Agent, AgentSession, inference
+
+    from .fake_io import FakeAudioInput
+    from .fake_stt import FakeUserSpeech
+    from .fake_vad import FakeVAD
+
+    model = _FakeDuplexModel(supports_inactivity_pause=True)
+    adapter = llm.DuplexRealtimeAdapter(model, pause_after_inactivity=0.2)
+    # Each detector stream must wait for microphone input before it reports speech.
+    speech = FakeUserSpeech(start_time=0, end_time=1, transcript="", stt_delay=0)
+    monkeypatch.setattr(
+        inference.VAD, "stream", lambda self: FakeVAD(fake_user_speeches=[speech]).stream()
+    )
+    async with AgentSession(llm=adapter, aec_warmup_duration=None) as session:
+        session.input.audio = mic = FakeAudioInput()
+        await session.start(Agent(instructions=""))
+        raw = model.session_obj
+        assert raw is not None
+        ready = raw.connect()
+        ready.clear()
+        await asyncio.sleep(0.3)
+        assert raw._paused_for_inactivity
+        word = _frame(0.1)
+        mic.push(word)
+        await asyncio.sleep(0.1)
+        # The default detector only wakes the transport. The provider owns user turns.
+        assert session.user_state == "listening"
+        if action == "detach":
+            session.input.audio = None
+        elif action == "disable":
+            session.input.set_audio_enabled(False)
+            mic.push(_frame(0.9))
+        else:
+            session.clear_user_turn()
+        ready.set()
+        await asyncio.sleep(0.3)
+        # Releasing push-to-talk keeps the word. Clearing the turn discards it.
+        assert [bytes(f.data) for f in raw.pushed if any(f.data)] == (
+            [] if action == "clear" else [bytes(word.data)]
+        )
+        assert raw._paused_for_inactivity == (action != "clear")
+        if action == "detach":
+            session.input.audio = mic = FakeAudioInput()
+        elif action == "disable":
+            session.input.set_audio_enabled(True)
+        fresh = _frame(0.4)
+        mic.push(fresh)
+        await asyncio.sleep(0.2)
+        assert not raw._paused_for_inactivity
+        assert bytes(fresh.data) in _pcm(raw.pushed)
+        await asyncio.sleep(2)
+        assert raw._paused_for_inactivity
+
+
+@pytest.mark.parametrize("failure", ["stream", "push", "explicit"])
+async def test_idle_vad_failure_reconnects_and_keeps_listening(
+    failure: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from livekit.agents import Agent, AgentSession, inference, vad
+
+    from .fake_io import FakeAudioInput
+
+    class Stopped(vad.VADStream):
+        async def _main_task(self) -> None:
+            for _ in range(6):
+                await self._input_ch.recv()
+
+        def push_frame(self, frame: rtc.AudioFrame) -> None:
+            if failure == "push":
+                raise RuntimeError("detector offline")
+            super().push_frame(frame)
+
+    monkeypatch.setattr(inference.VAD, "stream", lambda self: Stopped(self))
+    model = _FakeDuplexModel(supports_inactivity_pause=True)
+    adapter = llm.DuplexRealtimeAdapter(model, pause_after_inactivity=0.1)
+    async with AgentSession(
+        llm=adapter,
+        vad=inference.VAD() if failure == "explicit" else NOT_GIVEN,
+        aec_warmup_duration=None,
+    ) as session:
+        session.input.audio = mic = FakeAudioInput()
+        await session.start(Agent(instructions=""))
+        raw = model.session_obj
+        assert raw is not None
+        raw.connect()
+        await asyncio.sleep(0.2)
+        assert raw._paused_for_inactivity
+        # The detector can fail before it reports the start of a word.
+        start = [_frame(i / 10) for i in range(1, 7)]
+        for frame in start:
+            mic.push(frame)
+            await asyncio.sleep(frame.duration)
+        speech = _frame(0.3)
+        mic.push(speech)
+        await asyncio.sleep(0.25)
+        assert not raw._paused_for_inactivity
+        assert _pcm(raw.pushed) == _pcm([*start, speech])
+        assert any("VAD" in r.message and r.levelno == logging.WARNING for r in caplog.records)
+        states: list[str] = []
+        session.on("user_state_changed", lambda ev: states.append(ev.new_state))
+        raw.heard("after-failure", "Still here.")
+        assert states == ["speaking", "listening"]
+
+
+async def test_idle_delivers_unclaimed_words_before_pausing() -> None:
+    model = _FakeDuplexModel(supports_inactivity_pause=True)
+    rt = llm.DuplexRealtimeAdapter(model, pause_after_inactivity=5).session()
+    raw = model.session_obj
+    assert raw and raw._duplex_idle
+    generations: list[llm.GenerationCreatedEvent] = []
+    rt.on("generation_created", generations.append)
+    try:
+        raw.connect()
+        raw._duplex_idle.set_vad_available(True)
+        raw.say("Still here.")
+        await asyncio.sleep(4)
+        assert not generations  # The audio stream has not advanced.
+        await asyncio.sleep(1.1)
+        assert raw._paused_for_inactivity
+        assert (await _read(generations[0])) == (0, "Still here.")
+    finally:
+        await rt.aclose()
+
+
+async def test_idle_waits_for_playout_and_turns_and_follows_the_active_agents_vad() -> None:
+    from livekit.agents import Agent, AgentSession
+
+    from .fake_io import FakeAudioInput, FakeAudioOutput
+
+    class FinalAgent(Agent):
+        async def on_exit(self) -> None:
+            # Releasing the detector during shutdown must not reopen a paid connection.
+            self.update_options(vad=None)
+
+    model = _FakeDuplexModel(supports_inactivity_pause=True)
+    adapter = llm.DuplexRealtimeAdapter(model, pause_after_inactivity=0.1)
+    async with AgentSession(llm=adapter) as session:
+        session.input.audio = FakeAudioInput()
+        session.output.audio = output = FakeAudioOutput()
+        await session.start(Agent(instructions=""))
+        raw = model.session_obj
+        assert raw is not None
+        raw.connect()
+        await output.capture_frame(_frame(0.2, duration_ms=500))
+        output.flush()
+        await asyncio.sleep(0.3)
+        assert not raw._paused_for_inactivity
+        async with session._claim_user_turn():
+            await asyncio.sleep(0.4)
+            assert not raw._paused_for_inactivity
+        async with session._wait_for_idle_and_hold():
+            await asyncio.sleep(0.2)
+            assert not raw._paused_for_inactivity
+        await asyncio.sleep(0.2)
+        assert raw._paused_for_inactivity
+
+        # A compatible handoff must not reconnect just to close the old detector.
+        session.update_agent(Agent(instructions=""))
+        await asyncio.sleep(0.3)
+        assert model.session_obj is raw and raw._paused_for_inactivity and raw.reconnects == 0
+        session.update_agent(Agent(instructions="", vad=None))
+        await asyncio.sleep(0.3)
+        assert model.session_obj is raw and not raw._paused_for_inactivity
+        session.update_agent(FinalAgent(instructions=""))
+        await asyncio.sleep(0.3)
+        assert model.session_obj is raw and raw._paused_for_inactivity
+    assert raw.reconnects == 1
+
+
+@pytest.mark.parametrize("clear", [False, True], ids=["expired", "cleared"])
+async def test_idle_request_discards_stale_input_and_waits_for_the_reply(clear: bool) -> None:
+    model = _FakeDuplexModel(supports_inactivity_pause=True)
+    model.askable = True
+    rt = llm.DuplexRealtimeAdapter(
+        model, pause_after_inactivity=0.1, gate=lambda: FixedGate(0.01)
+    ).session()
+    raw = model.session_obj
+    assert raw and raw._duplex_idle
+    try:
+        raw._duplex_idle.set_vad_available(True)
+        raw.connect()
+        await asyncio.sleep(0.2)
+        assert raw._paused_for_inactivity
+        rt.push_audio(_frame(0.1))
+        if clear:
+            rt.clear_audio()
+        else:
+            await asyncio.sleep(0.6)
+        fresh = _frame(0.2)
+        rt.push_audio(fresh)
+        reply = rt.generate_reply(instructions="Hello")
+        await asyncio.sleep(0.3)
+        assert not raw._paused_for_inactivity
+        assert raw.pushed and bytes(raw.pushed[0].data) == bytes(fresh.data)
+        for _ in range(5):
+            raw.push(0.5)
+            await asyncio.sleep(0.08)
+            assert not raw._paused_for_inactivity
+        assert reply.done() and reply.result().user_initiated
+        raw.push(0, count=10)
+        await asyncio.sleep(0.2)
+        assert raw._paused_for_inactivity
+    finally:
+        await rt.aclose()
+
+
+async def test_next_wake_does_not_repeat_a_committed_turn() -> None:
+    model = _FakeDuplexModel(supports_inactivity_pause=True)
+    rt = llm.DuplexRealtimeAdapter(model, pause_after_inactivity=0.1).session()
+    raw = model.session_obj
+    assert raw and raw._duplex_idle
+    try:
+        raw._duplex_idle.set_vad_available(True)
+        raw.connect()
+        await asyncio.sleep(0.15)
+        first, second = _frame(0.2), _frame(0.4)
+        rt.push_audio(first)
+        rt.commit_audio()
+        await asyncio.sleep(0.15)
+        assert raw._paused_for_inactivity
+        rt.push_audio(second)
+        raw._duplex_idle.speech(True)
+        await asyncio.sleep(0.05)
+        assert _pcm(raw.pushed) == _pcm([first, second])
+    finally:
+        await rt.aclose()
+
+
+async def test_no_idle_timeout_keeps_a_supported_model_on_the_direct_audio_path() -> None:
+    model = _FakeDuplexModel(supports_inactivity_pause=True)
+    rt = llm.DuplexRealtimeAdapter(model).session()
+    raw = model.session_obj
+    assert raw
+    try:
+        mic = _frame(0.25, duration_ms=20)
+        rt.push_audio(mic)
+        await asyncio.sleep(10)
+        assert not raw._paused_for_inactivity
+        assert _pcm(raw.pushed) == bytes(mic.data)
+        assert all(f.sample_rate == mic.sample_rate and f.num_channels == 1 for f in raw.pushed)
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.parametrize("speech", ["before_mute", "during_mute", "ended", "cleared"])
+async def test_unmute_wakes_only_for_ongoing_speech(speech: str) -> None:
+    model = _FakeDuplexModel(supports_inactivity_pause=True)
+    rt = llm.DuplexRealtimeAdapter(model, pause_after_inactivity=0.1).session()
+    raw = model.session_obj
+    assert raw and raw._duplex_idle
+    idle = raw._duplex_idle
+    try:
+        idle.set_vad_available(True)
+        raw.connect()
+        if speech == "before_mute":
+            idle.speech(True)
+        idle.set_muted(True)
+        await asyncio.sleep(0.2)
+        assert raw._paused_for_inactivity
+        if speech != "before_mute":
+            idle.speech(True)
+        rt.push_audio(_frame(0.8))
+        if speech == "ended":
+            idle.speech(False)
+        elif speech == "cleared":
+            rt.clear_audio()
+        await asyncio.sleep(0.05)
+        assert raw._paused_for_inactivity
+
+        idle.set_muted(False)
+        live = _frame(0.3)
+        rt.push_audio(live)
+        await asyncio.sleep(0.3)
+        if speech == "ended":
+            assert raw._paused_for_inactivity and not raw.pushed
+        else:
+            assert not raw._paused_for_inactivity
+            assert [bytes(f.data) for f in raw.pushed if any(f.data)] == [bytes(live.data)]
+    finally:
+        await rt.aclose()
+
+
+async def test_idle_timeout_starts_when_local_playback_ends() -> None:
+    from livekit.agents import Agent, AgentSession
+
+    from .fake_io import FakeAudioOutput
+
+    model = _FakeDuplexModel(supports_inactivity_pause=True)
+    adapter = llm.DuplexRealtimeAdapter(model, pause_after_inactivity=1)
+    async with AgentSession(llm=adapter) as session:
+        session.output.audio = FakeAudioOutput()
+        await session.start(Agent(instructions=""))
+        raw = model.session_obj
+        assert raw is not None
+        raw.connect()
+        await asyncio.sleep(0.5)
+        audio = aio.Chan[rtc.AudioFrame]()
+        audio.send_nowait(_frame(0.2, duration_ms=400))
+        audio.close()
+        await session.say("Hello", audio=audio, add_to_chat_ctx=False)
+        await asyncio.sleep(0.9)
+        assert not raw._paused_for_inactivity
+        await asyncio.sleep(0.2)
+        assert raw._paused_for_inactivity
+
+
+async def test_handoff_preserves_speech_while_reused_duplex_session_reconnects() -> None:
+    from livekit.agents import Agent, AgentSession
+
+    from .fake_io import FakeAudioInput
+    from .fake_stt import FakeUserSpeech
+    from .fake_vad import FakeVAD
+
+    model = _FakeDuplexModel(supports_inactivity_pause=True)
+    adapter = llm.DuplexRealtimeAdapter(model, pause_after_inactivity=0.1)
+    vad = FakeVAD(
+        fake_user_speeches=[FakeUserSpeech(start_time=0, end_time=0.4, transcript="", stt_delay=0)],
+        min_silence_duration=0.1,
+    )
+    async with AgentSession(llm=adapter, vad=vad, aec_warmup_duration=None) as session:
+        session.input.audio = mic = FakeAudioInput()
+        await session.start(Agent(instructions=""))
+        raw = model.session_obj
+        assert raw is not None
+        ready = raw.connect()
+        ready.clear()
+        await asyncio.sleep(0.2)
+        assert raw._paused_for_inactivity
+        word = _frame(0.2, duration_ms=400)
+        mic.push(word)
+        await asyncio.sleep(0.55)
+        session.update_agent(Agent(instructions=""))
+        await asyncio.sleep(0.1)
+        assert session.current_agent.duplex_session is raw and not raw.pushed
+        ready.set()
+        await asyncio.sleep(0.05)
+        assert _pcm(raw.pushed) == bytes(word.data)

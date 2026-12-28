@@ -95,6 +95,7 @@ _OUTPUT_SILENCE_RMS = 0.0007
 # events for the interaction a dropped connection carried: the next one never heard that input,
 # and is created with the tools an update carried
 _STALE_ON_RECONNECT = frozenset({"input.audio.append", "input.video.append", "interaction.update"})
+_USAGE_EVENTS = ("interaction.status_update", "interaction.completed", "interaction.cancelled")
 
 DEFAULT_IMAGE_ENCODE_OPTIONS = images.EncodeOptions(
     format="JPEG",
@@ -256,6 +257,8 @@ class GeminiLiveDuplexSession(
         self._create_sent = False
         self._created_fut: asyncio.Future[None] = asyncio.Future()
         self._interaction_id: str | None = None
+        self._interaction_busy = False
+        self._last_input: dict[str, Any] | None = None
         # where the input audio sent so far reaches, on the perf_counter clock
         self._audio_sent_until = 0.0
         self._last_audio_pushed_at = float("-inf")
@@ -290,6 +293,11 @@ class GeminiLiveDuplexSession(
     # outbound
 
     def send_event(self, event: dict[str, Any]) -> None:
+        if idle := self._duplex_idle:
+            if event.get("event_type") not in _STALE_ON_RECONNECT:
+                idle.wake()
+            elif self._idle_requested:
+                return
         with contextlib.suppress(utils.aio.channel.ChanClosed):
             self._msg_ch.send_nowait(event)
 
@@ -354,6 +362,16 @@ class GeminiLiveDuplexSession(
                         return
                     self._between_interactions = False
                     await self._run_ws(ws_conn)
+                    if self._duplex_idle is not None and self._idle_requested:
+                        self._between_interactions = True
+                        self._created_at = None
+                        self._draining = False
+                        self._num_retries = 0
+                        self._reconnecting = True
+                        self._drop_interaction(lost=True)
+                        self._created_fut = asyncio.Future()
+                        if not await self._duplex_idle.wait_for_resume():
+                            return
                 except APIError as e:
                     self._between_interactions = True
                     created_at, self._created_at = self._created_at, None
@@ -416,6 +434,8 @@ class GeminiLiveDuplexSession(
         for transcript in list(self._transcripts.values()):
             self._end_transcript(transcript)
         self._transcripts.clear()
+        self._interaction_busy = False
+        self._last_input = None
         self._epoch += 1
         # every call is now a lost one, kept until its result arrives or it is evicted
         while len(self._calls) > _MAX_LOST_CALLS:
@@ -442,14 +462,15 @@ class GeminiLiveDuplexSession(
     def _reset_for_reconnect(self) -> None:
         # a new connection is a new interaction, seeded with the conversation's text; what it
         # heard and the calls it had open are gone
-        logger.warning(
-            "Gemini Live Duplex reconnected as a new interaction; it knows the conversation so "
-            "far, but not calls still running",
-            extra={"interaction_id": self._interaction_id},
-        )
-        self._bstream.clear()
-        self._input_resampler = None
-        self._input_pending = False
+        if self._paused_for_inactivity:
+            self._audio_sent_until = 0.0
+        else:
+            logger.warning(
+                "Gemini Live Duplex reconnected as a new interaction; it knows the conversation so "
+                "far, but not calls still running",
+                extra={"interaction_id": self._interaction_id},
+            )
+        self._reset_input()
         self._interaction_id = None
 
     def _create_ws_url_and_headers(self) -> tuple[str, dict[str, str]]:
@@ -497,6 +518,7 @@ class GeminiLiveDuplexSession(
 
     async def _run_ws(self, ws_conn: aiohttp.ClientWebSocketResponse) -> None:
         closing = False
+        idle = self._duplex_idle
 
         async def _send_task() -> None:
             nonlocal closing
@@ -508,12 +530,17 @@ class GeminiLiveDuplexSession(
             self._create_sent = True
             await self._ws_send(ws_conn, self._create_event())
             created = self._created_fut
-            await asyncio.wait([created], timeout=_CREATE_TIMEOUT)
+            timeout = (
+                self._opts.conn_options.timeout if self._paused_for_inactivity else _CREATE_TIMEOUT
+            )
+            await asyncio.wait([created], timeout=timeout)
             if created.cancelled():
                 closing = True
                 return
             if not created.done():
                 raise APIConnectionError("Gemini Live Duplex interaction was not created")
+            if idle is not None:
+                idle.connected()
 
             async for msg in self._msg_ch:
                 if self._closing:
@@ -525,10 +552,18 @@ class GeminiLiveDuplexSession(
                 if is_result:
                     self._unsent_result = msg
                 await self._ws_send(ws_conn, msg)
+                if msg is self._last_input:
+                    self._last_input = None
                 if is_result:
                     self._unsent_result = None
                     self._result_lk_ids.pop(msg.get("call_id", ""), None)
+                    if idle is not None:
+                        idle.activity()
 
+            await _disconnect()
+
+        async def _disconnect() -> None:
+            nonlocal closing
             closing = True
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(
@@ -546,7 +581,9 @@ class GeminiLiveDuplexSession(
             while True:
                 # topped up before it runs dry, so the stream never falls behind real time
                 now = time.perf_counter()
-                if now - self._last_audio_pushed_at >= _KEEPALIVE_IDLE:
+                if now - self._last_audio_pushed_at >= _KEEPALIVE_IDLE and (
+                    idle is None or idle.accepting_audio
+                ):
                     # the caller's last words, still buffered, go out before any silence
                     self._flush_input()
                     if now + _KEEPALIVE_INTERVAL / 2 >= self._audio_sent_until:
@@ -603,6 +640,14 @@ class GeminiLiveDuplexSession(
                     # the framework is done with the session: a call or turn now has no one to
                     # handle it
                     continue
+                if self._idle_requested:
+                    kind = event.get("event_type")
+                    if kind in ("output.transcript.delta", "output.transcript.stop"):
+                        turn = self._transcripts.get(event.get("transcript_id", ""))
+                        if turn is None or turn.source != "user":
+                            continue
+                    elif kind != "error" and kind not in _USAGE_EVENTS:
+                        continue
                 self.emit("gemini_server_event_received", event)
                 try:
                     self._handle_event(event)
@@ -615,16 +660,27 @@ class GeminiLiveDuplexSession(
                     )
 
         send_task = asyncio.create_task(_send_task(), name="_send_task")
-        tasks = [
-            send_task,
-            asyncio.create_task(_recv_task(), name="_recv_task"),
-            asyncio.create_task(_keepalive_task(), name="_keepalive_task"),
-        ]
+        recv_task = asyncio.create_task(_recv_task(), name="_recv_task")
+        keepalive_task = asyncio.create_task(_keepalive_task(), name="_keepalive_task")
+        tasks: list[asyncio.Task[Any]] = [send_task, recv_task, keepalive_task]
+        if idle is not None:
+            tasks.append(asyncio.create_task(idle.requested.wait()))
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
+            if self._idle_requested and not self._closing:
+                await utils.aio.cancel_and_wait(send_task, keepalive_task)
+                await _disconnect()
+                # The server may finish the user transcript and report final usage.
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(recv_task, 0.25)
+        except APIConnectionError as e:
+            if not self._idle_requested or not e.retryable:
+                raise
         finally:
+            if idle is not None:
+                idle.disconnected()
             await utils.aio.cancel_and_wait(*tasks)
             await _close_quietly(ws_conn)
 
@@ -680,11 +736,13 @@ class GeminiLiveDuplexSession(
             # a clean close follows; the next interaction is seeded with the conversation
             logger.debug("Gemini Live Duplex connection is draining")
             self._draining = True
-        elif etype in (
-            "interaction.status_update",
-            "interaction.completed",
-            "interaction.cancelled",
-        ):
+        elif etype in _USAGE_EVENTS:
+            status = event.get("status") if etype == "interaction.status_update" else "idle"
+            if self._duplex_idle is not None and status:
+                busy = str(status).lower() in ("in_progress", "requires_action")
+                if busy != self._interaction_busy:
+                    self._interaction_busy = busy
+                    self._duplex_idle.activity()
             if isinstance(usage := event.get("usage"), dict):
                 self._handle_usage(usage, cancelled=etype == "interaction.cancelled")
         elif lk_google_debug:
@@ -804,7 +862,8 @@ class GeminiLiveDuplexSession(
         )
         if kind != "request":
             raise api_error
-        self._emit_error(api_error, recoverable=True)
+        if not self._idle_requested:
+            self._emit_error(api_error, recoverable=True)
 
     def _handle_usage(self, usage: dict[str, Any], *, cancelled: bool) -> None:
         # reported cumulatively per interaction, so only the delta goes to the collectors
@@ -886,6 +945,8 @@ class GeminiLiveDuplexSession(
 
     @property
     def background_work_running(self) -> bool:
+        if self._duplex_idle is not None and (self._interaction_busy or self._result_lk_ids):
+            return True
         return any(epoch == self._epoch for _, epoch in self._calls.values())
 
     def _accepts_input(self) -> bool:
@@ -917,6 +978,26 @@ class GeminiLiveDuplexSession(
             for nf in self._bstream.write(f.data.tobytes()):
                 self._send_frame(nf)
 
+    @property
+    def _input_drained(self) -> bool:
+        return self._last_input is None
+
+    def _reset_input(self) -> None:
+        self._bstream.clear()
+        self._input_resampler = None
+        self._input_pending = False
+
+    def _clear_idle_audio(self) -> None:
+        self._reset_input()
+        self._audio_sent_until = 0.0
+        self._last_input = None
+        if self._msg_ch.closed:
+            return
+        for _ in range(self._msg_ch.qsize()):
+            msg = self._msg_ch.recv_nowait()
+            if msg.get("event_type") != "input.audio.append":
+                self._msg_ch.send_nowait(msg)
+
     def _flush_input(self) -> None:
         if not self._input_pending:
             return
@@ -935,12 +1016,17 @@ class GeminiLiveDuplexSession(
         self._input_resampler = None
 
     def _send_frame(self, frame: rtc.AudioFrame) -> None:
-        self._send_audio(base64.b64encode(frame.data).decode("ascii"), frame.samples_per_channel)
+        data = base64.b64encode(frame.data).decode("ascii")
+        msg = self._send_audio(data, frame.samples_per_channel)
+        if self._duplex_idle is not None:
+            self._last_input = msg
 
-    def _send_audio(self, data: str, samples: int) -> None:
+    def _send_audio(self, data: str, samples: int) -> dict[str, Any]:
         now = time.perf_counter()
         self._audio_sent_until = max(self._audio_sent_until, now) + samples / INPUT_SAMPLE_RATE
-        self.send_event({"event_type": "input.audio.append", "data": data})
+        event = {"event_type": "input.audio.append", "data": data}
+        self.send_event(event)
+        return event
 
     def push_video(self, frame: rtc.VideoFrame) -> None:
         if not self._accepts_input():
