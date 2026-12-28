@@ -8,7 +8,7 @@ mod compaction;
 pub use compaction::{RETAINED_SETTLED_EVENTS, compact};
 mod projection;
 mod terminal;
-pub use terminal::observed;
+pub use terminal::{observed, status};
 mod validation;
 pub use validation::validate;
 #[cfg(test)]

@@ -729,10 +729,10 @@ fn a_remote_question_can_be_answered_on_every_task_it_was_asked_on_and_on_no_oth
     );
 }
 
-/// A saved remote question without a record belongs to the tasks that called its remote task,
-/// wherever it was presented.
+/// A saved remote question without a record belongs to the tasks whose calls were asked it,
+/// wherever it was presented, and to the task that presented it when no call can be told.
 #[test]
-fn a_restored_question_without_a_record_belongs_to_the_tasks_that_called_its_remote_task() {
+fn a_restored_question_without_a_record_belongs_to_the_tasks_whose_calls_were_asked_it() {
     let said = |task: &str| {
         let mut message = message(task, Role::User, "Find flights");
         agent_run::execution::record(&mut message.extra, task, None);
@@ -745,27 +745,35 @@ fn a_restored_question_without_a_record_belongs_to_the_tasks_that_called_its_rem
         }
         ChatItem::from(call)
     };
-    let (first, second) = ("task-42", "task-43");
+    let tasks = ["task-42", "task-43", "task-44"];
+    let [first, second, third] = tasks;
+    let one = vec![said(first), call("start", None), said(second)];
+    let recorded = vec![said(first), said(second), call("start", Some(first))];
+    let shared =
+        vec![said(first), call("start", None), said(second), call("again", None), said(third)];
     let cases = [
-        (vec![said(first), call("start", None), said(second)], false, [true, false]),
-        (vec![said(first), said(second), call("start", Some(first))], false, [true, false]),
-        (
-            vec![said(first), call("start", None), said(second), call("again", None)],
-            true,
-            [true, true],
-        ),
+        (one, None, true, [true, false, false]),
+        (recorded, None, true, [true, false, false]),
+        (shared.clone(), Some("question"), true, [true, true, false]),
+        (shared.clone(), Some("seat"), true, [false, true, false]),
+        (shared, Some("seat"), false, [false, false, true]),
     ];
-    for (mut history, shared, offered) in cases {
+    for (mut history, again, identified, offered) in cases {
         let mut driver =
             Driver::new(config(false, ChatHistory::Fresh, false), None, "Find flights");
         let mut reference = question(&mut driver.session);
-        if shared {
-            reference = question_for(&mut driver.session, "again", "flight", "seat");
+        if let Some(source) = again {
+            reference = question_for(&mut driver.session, "again", "flight", source);
         }
         present(&mut driver, vec![reference.clone()]);
         let mut state = driver.session.snapshot();
         let root = state.root_frame_id.clone();
-        for (id, request) in &mut state.remote_agents.get_mut("flights").unwrap().requests {
+        let remote = state.remote_agents.get_mut("flights").unwrap();
+        if !identified {
+            let inputs = &mut remote.tasks.get_mut("flight").unwrap().input_requests;
+            inputs.get_mut(reference.remote().unwrap().2).unwrap().source_message_id = None;
+        }
+        for (id, request) in &mut remote.requests {
             request.origin = Some(lk_agents_abi::session::ToolCallRef {
                 agent_id: root.value.clone(),
                 call_id: id.clone(),
@@ -778,7 +786,7 @@ fn a_restored_question_without_a_record_belongs_to_the_tasks_that_called_its_rem
         let restored = Session::new(driver.config.clone(), super::input(Some(saved))).unwrap();
         let on =
             |task| restored.offered(task, true).iter().any(|asked| asked.reference == reference);
-        assert_eq!([first, second].map(on), offered);
+        assert_eq!(tasks.map(on), offered, "asked again: {again:?}, identified: {identified}");
     }
 }
 
