@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 
 pub(super) struct Driver {
     sender: mpsc::Sender<Command>,
+    call_id: String,
     configuration: super::configuration::Configuration,
     enqueues: Background,
     cancellations: Mutex<
@@ -24,6 +25,8 @@ pub(super) struct Driver {
 
 pub(super) struct Command {
     pub message: Message,
+    /// The call whose message this is; a control or a read has none.
+    pub call_id: Option<String>,
     pub origin: Option<ToolCallRef>,
     pub done: Completion,
     pub response_claim: Option<Arc<RemoteResponseClaim>>,
@@ -74,13 +77,20 @@ impl Completion {
 impl Driver {
     pub fn channel(
         background: &Background,
+        call_id: String,
         configuration: super::configuration::Configuration,
     ) -> (Arc<Self>, mpsc::Receiver<Command>) {
         let (sender, receiver) = mpsc::channel(16);
         let enqueues =
             Background::new(Arc::default(), background.spawner.clone(), background.clock.clone());
         (
-            Arc::new(Self { sender, configuration, enqueues, cancellations: Mutex::default() }),
+            Arc::new(Self {
+                sender,
+                call_id,
+                configuration,
+                enqueues,
+                cancellations: Mutex::default(),
+            }),
             receiver,
         )
     }
@@ -97,6 +107,7 @@ impl Driver {
     async fn submit(
         &self,
         message: Message,
+        call_id: Option<&str>,
         response_claim: Option<Arc<RemoteResponseClaim>>,
         origin: Option<ToolCallRef>,
     ) -> Result<(), AgentClientError> {
@@ -105,6 +116,7 @@ impl Driver {
         self.sender
             .send(Command {
                 message,
+                call_id: call_id.map(str::to_owned),
                 origin,
                 done: Completion::Submission { outcome: outcome.clone(), done },
                 response_claim,
@@ -123,21 +135,27 @@ impl RemoteTaskDriver for Driver {
             .is_some_and(|other| self.configuration == other.configuration)
     }
 
+    fn call_id(&self) -> &str {
+        &self.call_id
+    }
+
     fn is_live(&self) -> bool {
         !self.sender.is_closed()
     }
 
     fn input<'a>(
         &'a self,
+        call_id: &'a str,
         input: DelegationInput,
         response_claim: Option<Arc<RemoteResponseClaim>>,
         origin: Option<ToolCallRef>,
     ) -> BoxFuture<'a, Result<(), AgentClientError>> {
-        Box::pin(self.submit(Message::Input(input), response_claim, origin))
+        Box::pin(self.submit(Message::Input(input), Some(call_id), response_claim, origin))
     }
 
     fn resume<'a>(
         &'a self,
+        call_id: &'a str,
         request_id: String,
         request: Box<lk_agents_abi::a2a::protocol::SendMessageRequest>,
         streaming: bool,
@@ -146,6 +164,7 @@ impl RemoteTaskDriver for Driver {
     ) -> BoxFuture<'a, Result<(), AgentClientError>> {
         Box::pin(self.submit(
             Message::Resume { request_id, request, streaming, input_request },
+            Some(call_id),
             None,
             origin,
         ))
@@ -181,6 +200,7 @@ impl RemoteTaskDriver for Driver {
         self.enqueues.spawn("remote task cancellation enqueue", async move {
             let command = Command {
                 message: Message::Cancel { task, retry_after },
+                call_id: None,
                 origin: None,
                 done: Completion::Cancellation { done, _receipt: queued_receipt },
                 response_claim: None,
@@ -196,7 +216,7 @@ impl RemoteTaskDriver for Driver {
         Box::pin(async move {
             // This command observes work already admitted by a duplicate exchange. Its
             // failure belongs to the original call, never a retry of that accepted work.
-            match self.submit(Message::Reconcile, None, None).await {
+            match self.submit(Message::Reconcile, None, None, None).await {
                 Ok(()) | Err(_) => {}
             }
         })

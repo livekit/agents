@@ -40,6 +40,10 @@ impl RemoteTaskDriver for Driver {
         panic!("this admission fixture never dispatches a task control")
     }
 
+    fn call_id(&self) -> &str {
+        "call"
+    }
+
     fn is_live(&self) -> bool {
         self.live.load(Ordering::Acquire)
     }
@@ -50,6 +54,7 @@ impl RemoteTaskDriver for Driver {
 
     fn input<'a>(
         &'a self,
+        _call_id: &'a str,
         _input: DelegationInput,
         _response_claim: Option<Arc<RemoteResponseClaim>>,
         _origin: Option<ToolCallRef>,
@@ -59,6 +64,7 @@ impl RemoteTaskDriver for Driver {
 
     fn resume<'a>(
         &'a self,
+        _call_id: &'a str,
         _request_id: String,
         _request: Box<lk_agents_abi::a2a::protocol::SendMessageRequest>,
         _streaming: bool,

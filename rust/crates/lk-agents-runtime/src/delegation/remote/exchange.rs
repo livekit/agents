@@ -32,23 +32,33 @@ impl Delegation {
 
     /// `None` means the peer admitted work onto an already-owned task. Its duplicate local
     /// stream has closed; the existing driver retains progress and result ownership.
+    /// `call_id` is the call whose message the peer just took, none for a subscription. Its
+    /// owner learns that before anything reads this reply, so before the outcome it brings.
     pub(super) async fn claim_reply(
         &mut self,
         reply: Reply,
+        call_id: Option<&str>,
     ) -> Result<Option<Owned<Reply>>, AgentClientError> {
         let reply = self.own_reply(reply);
-        if !reply.task_id.is_empty() {
+        let elsewhere = if reply.task_id.is_empty() {
+            None
+        } else {
             let task = lk_agents_abi::delegation::remote::RemoteTaskRef {
                 task_id: reply.task_id.clone(),
                 context_id: reply.thread_id.clone(),
             };
-            if let Some(driver) = self.driver_elsewhere(&task).await? {
-                close_observation(reply).await?;
-                driver.reconcile().await;
-                return Ok(None);
-            }
+            self.driver_elsewhere(&task).await?
+        };
+        let first_call_id = elsewhere.as_ref().map_or(self.driver.call_id(), |d| d.call_id());
+        if let (Some(owner), Some(call_id)) = (&self.request.owner, call_id)
+            && call_id != first_call_id
+        {
+            owner.call_forwarded(call_id, first_call_id);
         }
-        Ok(Some(reply))
+        let Some(driver) = elsewhere else { return Ok(Some(reply)) };
+        close_observation(reply).await?;
+        driver.reconcile().await;
+        Ok(None)
     }
 
     pub(super) async fn driver_elsewhere(
@@ -133,7 +143,7 @@ impl Delegation {
         // only an answered refusal proves that the peer did not take the message
         let refused = matches!(sent, Err(ClientError::Rpc { .. }));
         let sent = match sent {
-            Ok(reply) => self.claim_reply(reply).await,
+            Ok(reply) => self.claim_reply(reply, command.call_id.as_deref()).await,
             Err(error) => Err(error.into()),
         };
         drop(response_claim);
@@ -173,11 +183,12 @@ impl Delegation {
     }
 
     /// Retrying a local wait never creates a second observation of an already-owned task.
-    /// An undispatched operation keeps its exact saved message and journal identity.
+    /// An undispatched operation keeps its exact saved message and journal identity. Returns what
+    /// the call reads when another call's driver observes the task.
     pub(super) async fn recover_live(
         &mut self,
         recovery: &RemoteRecovery,
-    ) -> Result<bool, AgentClientError> {
+    ) -> Result<Option<&'static str>, AgentClientError> {
         let task = match recovery {
             RemoteRecovery::GetTask(task) => task.clone(),
             RemoteRecovery::Dispatch { request, .. } => match request.as_ref() {
@@ -188,29 +199,30 @@ impl Delegation {
                             context_id: context_id.clone(),
                         }
                     }
-                    _ => return Ok(false),
+                    _ => return Ok(None),
                 },
-                _ => return Ok(false),
+                _ => return Ok(None),
             },
-            RemoteRecovery::Observed(_) | RemoteRecovery::Uncertain => return Ok(false),
+            RemoteRecovery::Observed(_) | RemoteRecovery::Uncertain => return Ok(None),
         };
-        let Some(owner) = &self.request.owner else { return Ok(false) };
+        let Some(owner) = &self.request.owner else { return Ok(None) };
         let identity = self.interaction.0.lock().policy.snapshot().id;
         let Some(driver) = owner
             .remote_driver(&identity.remote_id, &identity.endpoint, &task)
             .await
             .map_err(input_error)?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         self.check_configuration(driver.as_ref())?;
-        match recovery {
+        Ok(match recovery {
             RemoteRecovery::Dispatch { request_id, request, streaming, input_request } => {
                 let A2ARequest::Send(send) = request.as_ref() else {
                     return Err(protocol("a recovered task message needs its saved send"));
                 };
                 driver
                     .resume(
+                        self.driver.call_id(),
                         request_id.clone(),
                         send.clone(),
                         *streaming,
@@ -218,11 +230,14 @@ impl Delegation {
                         self.request.origin.clone(),
                     )
                     .await?;
+                Some(facts::FORWARDED)
             }
-            RemoteRecovery::GetTask(_) => driver.reconcile().await,
-            RemoteRecovery::Observed(_) | RemoteRecovery::Uncertain => {}
-        }
-        Ok(true)
+            RemoteRecovery::GetTask(_) => {
+                driver.reconcile().await;
+                Some(facts::TRACKED)
+            }
+            RemoteRecovery::Observed(_) | RemoteRecovery::Uncertain => None,
+        })
     }
 
     /// The observation stream ended or failed before an outcome. A known task is followed on
@@ -248,7 +263,7 @@ impl Delegation {
                 .await
             {
                 Ok(followed) => {
-                    *reply = self.claim_reply(followed).await?;
+                    *reply = self.claim_reply(followed, None).await?;
                     return Ok(reply.is_none().then(|| settled(facts::TRACKED)));
                 }
                 Err(failure) => loss = ObservationLoss::resubscribe_failed(task, &failure),

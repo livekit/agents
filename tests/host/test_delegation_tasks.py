@@ -509,14 +509,12 @@ async def test_voice_clarification_reuses_the_live_task_without_claiming_a_respo
         )
         microphone.speak(0.4)
         await until(
-            lambda: any(
-                item.type == "function_call_output"
-                and item.id == f"{original.id}_out"
-                and "Booked for Friday" in item.output
-                for item in session.history.items
-            ),
-            "the task's accepted result did not resolve the original call",
+            lambda: any("Booked for Friday" in o.output for o in call_outputs(session)),
+            "the task's accepted result was not recorded",
         )
+        clarified, answered = call_outputs(session)[1:]
+        assert clarified.output == FORWARDED
+        assert "Booked for Friday" in answered.output, "the answer's call carries the result"
         assert len(peer.messages) == 3
         assert peer.messages[2]["taskId"] == "booking-42"
         assert peer.messages[2]["parts"][0] == {"text": "Friday"}, (
@@ -836,7 +834,8 @@ async def test_a_follow_up_to_a_working_task_loses_no_result(
     inbox: Literal["queue", "live"],
     asks: bool,
 ) -> None:
-    """An accepted correction and its result belong to the original task."""
+    """An accepted correction continues the original task, whose result is told as the
+    correction's own output, before what the agent said since."""
     release = asyncio.Event()
     received: list[tuple[str, str]] = []
 
@@ -849,8 +848,12 @@ async def test_a_follow_up_to_a_working_task_loses_no_result(
 
     store = ContextStore()
     task_ids: list[str] = []
+    told: list[ChatContext] = []
 
     def frontend(history: ChatContext) -> str | FunctionToolCall:
+        if instruction(history)[0].startswith(RESULTS):
+            told.append(history)
+            return "It's Saturday."
         calls = [item for item in history.items if item.type == "function_call"]
         if not calls:
             return tool_call("travel", request="Book Friday")
@@ -894,11 +897,24 @@ async def test_a_follow_up_to_a_working_task_loses_no_result(
             await session.wait_for_idle()
             assert not [o.output for o in outputs() if o.is_error]
             assert received == [(task_ids[0], "Book Friday"), (task_ids[0], "Actually Saturday")]
-            assert "Changed to Saturday" in outputs()[0].output
-            assert sum("Changed to Saturday" in o.output for o in outputs()) == 1
+            [request] = told
+            assert [
+                item.output if item.type == "function_call_output" else item.text_content
+                for item in request.items[:-1]
+                if item.type in ("message", "function_call_output")
+            ] == [
+                "Help with travel.",
+                "Book Friday",
+                ENDED.format("Book Friday"),
+                "Okay.",
+                "Actually Saturday",
+                "Changed to Saturday",
+                "Okay.",
+            ]
+            assert f"(call_ids: ['{outputs()[1].call_id}'])" in instruction(request)[0]
 
 
-async def test_a_working_task_correction_keeps_the_original_call_as_the_only_result_owner(
+async def test_a_working_task_corrections_call_is_the_only_result_owner(
     peer: Peer,
 ) -> None:
     peer.hold = True
@@ -939,17 +955,11 @@ async def test_a_working_task_correction_keeps_the_original_call_as_the_only_res
         )
         await session.generate_reply(user_input="Book a flight for Friday")
         await until(lambda: len(peer.messages) == 1, "the original flight request never started")
-        original = next(item for item in session.history.items if item.type == "function_call")
         peer.hold = False
         await session.generate_reply(user_input="Actually Saturday")
         await until(
-            lambda: any(
-                item.type == "function_call_output"
-                and item.id == f"{original.id}_out"
-                and "Confirmed" in item.output
-                for item in session.history.items
-            ),
-            "the correction's result did not resolve the original tool call",
+            lambda: any("Confirmed" in output.output for output in call_outputs(session)),
+            "the correction's result was not recorded",
         )
         await session.wait_for_idle()
         assert said(session, "Saturday confirmed.")
@@ -961,12 +971,10 @@ async def test_a_working_task_correction_keeps_the_original_call_as_the_only_res
         assert peer.messages[1]["taskId"] == "remote-task"
         calls = [item for item in session.history.items if item.type == "function_call"]
         assert len(calls) == 2
-        outputs = [item for item in session.history.items if item.type == "function_call_output"]
-        accepted = [item for item in outputs if "Confirmed" in item.output]
-        assert len(accepted) == 1 and accepted[0].id == f"{original.id}_out"
-        correction = next(item for item in outputs if item.id == f"{calls[1].id}_out")
-        assert not correction.is_error
-        assert correction.output == "Follow-up forwarded to the existing task."
+        first, correction = call_outputs(session)
+        assert first.output == ENDED.format("Book a flight for Friday")
+        assert correction.id == f"{calls[1].id}_out"
+        assert not correction.is_error and "Confirmed" in correction.output
         saved = await store.load_session()
         remote = saved.remote_agents[peer.url]
         assert sum(event.kind == "request_recorded" for event in remote.events) == 2
@@ -1030,6 +1038,28 @@ async def test_a_call_that_running_work_covers_sends_nothing(peer: Peer) -> None
         covered = call_outputs(session)[1]
         assert not covered.is_error and "already tracked" in covered.output
         assert peer.methods == ["SendStreamingMessage"]
+
+
+async def test_a_change_whose_reply_was_cut_carries_the_result(peer: Peer) -> None:
+    """The person cuts the reply that sent the change before the backend took the change."""
+    taken = asyncio.Event()
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        [ended] = travel_task(message, "trip", "Booked for Saturday", completed=True)
+        working = {"task": {**ended["task"], "status": {"state": "TASK_STATE_WORKING"}}}
+        return [taken, ended] if "taskId" in message else [working, asyncio.Event()]
+
+    peer.events = events
+    async with travel_desk(peer, "continue", "trip") as session:
+        reply = session.generate_reply(user_input="Actually Saturday")
+        await until(lambda: len(peer.messages) == 2, "the change was not sent")
+        await session.interrupt()
+        assert reply.interrupted
+        taken.set()
+        await until(lambda: len(call_outputs(session)) == 2, "the change's call never ended")
+        first, change = call_outputs(session)
+        assert first.output == ENDED.format("Book Friday")
+        assert change.output == "Booked for Saturday"
 
 
 async def test_a_follow_up_refused_because_its_task_just_ended_says_so(
@@ -1149,7 +1179,7 @@ async def test_a_forwarded_voice_answer_is_not_reasked_when_the_agent_returns(pe
     assert not task.cancel_requested
 
 
-async def test_a_new_request_merged_into_an_idle_task_resolves_only_its_original_call(
+async def test_a_new_request_merged_into_an_idle_task_carries_its_only_result(
     peer: Peer,
 ) -> None:
     """A peer can attach new work to a task whose original live call is waiting for input."""
@@ -1209,25 +1239,15 @@ async def test_a_new_request_merged_into_an_idle_task_resolves_only_its_original
             lambda: said(session, "Which flight date?"),
             "the original task did not enter its waiting-for-input state",
         )
-        original = next(item for item in session.history.items if item.type == "function_call")
         await session.generate_reply(user_input="Also find a hotel")
         await until(
-            lambda: any(
-                item.type == "function_call_output"
-                and item.id == f"{original.id}_out"
-                and "Flight and hotel confirmed" in item.output
-                for item in session.history.items
-            ),
+            lambda: any("Flight and hotel confirmed" in o.output for o in call_outputs(session)),
             "merging a new request stranded the original task's result owner",
         )
         await session.wait_for_idle()
-        calls = [item for item in session.history.items if item.type == "function_call"]
-        assert len(calls) == 2
-        outputs = [item for item in session.history.items if item.type == "function_call_output"]
-        final = [item for item in outputs if "Flight and hotel confirmed" in item.output]
-        assert len(final) == 1 and final[0].id == f"{original.id}_out"
-        merged = next(item for item in outputs if item.id == f"{calls[1].id}_out")
-        assert not merged.is_error and "Follow-up forwarded" in merged.output
+        original, merged = call_outputs(session)
+        assert original.output == ENDED.format("Book a flight")
+        assert not merged.is_error and "Flight and hotel confirmed" in merged.output
         assert peer.methods.count("SendStreamingMessage") == 2, "business input was resent"
         assert peer.methods.count("GetTask") == 1, "the sole owner reconciles the merged task"
         assert "SubscribeToTask" not in peer.methods
@@ -1418,6 +1438,8 @@ async def test_one_utterance_answering_both_tasks_reaches_each_once(peer: Peer) 
 
 
 RESULTS = "New results arrived from background tool calls"
+FORWARDED = "Follow-up forwarded to the existing task."
+ENDED = 'The request ("{}") has ended; its outcome, if any, is a later item.'
 
 
 def instruction(history: ChatContext) -> tuple[str, Any]:
@@ -1506,7 +1528,7 @@ async def test_a_question_stays_on_its_call_until_the_task_says_something_newer(
         return [{"task": {**task, "status": {"state": "TASK_STATE_WORKING"}}}, {"task": task}]
 
     peer.events = events
-    read: dict[str, str] = {}
+    read: dict[str, list[str]] = {}
 
     def desk(history: ChatContext) -> str | FunctionToolCall:
         head, _ = instruction(history)
@@ -1518,7 +1540,7 @@ async def test_a_question_stays_on_its_call_until_the_task_says_something_newer(
         if not calls:
             return tool_call("travel", request=said)
         if said.startswith("Go on"):
-            read[said] = outputs[0]
+            read[said] = outputs
             return "Okay."
         if len(calls) == ["Book a room", "With breakfast", "Two nights"].index(said):
             return tool_call("travel", request=said, task_id="hotel")
@@ -1545,10 +1567,10 @@ async def test_a_question_stays_on_its_call_until_the_task_says_something_newer(
             await session.wait_for_idle()
             await session.generate_reply(user_input=f"Go on {n}")
 
-    first, second, last = read["Go on 1"], read["Go on 2"], read["Go on 3"]
+    first, second, last = read["Go on 1"][0], read["Go on 2"][0], read["Go on 3"]
     assert "Asked by remote task hotel" in first and questions[0] in first
     assert questions[1] in second and questions[0] not in second
-    assert last == "Booked"
+    assert last == [ENDED.format("Book a room"), FORWARDED, "Booked"]
 
 
 async def test_continuing_one_remote_leaves_another_with_the_same_task_id_open(peer: Peer) -> None:

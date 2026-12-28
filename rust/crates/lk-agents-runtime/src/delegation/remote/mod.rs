@@ -316,16 +316,17 @@ impl RemoteInteraction {
                 })
             }),
         );
-        let configuration = {
+        let (call_id, configuration) = {
             let state = self.inner.0.lock();
-            configuration::Configuration::new(
+            let configuration = configuration::Configuration::new(
                 &state.policy.snapshot().id.endpoint,
                 &state.project,
                 request.configured_token.as_deref(),
                 request.shared.as_ref().map(|(thread, _)| thread.as_str()),
-            )?
+            )?;
+            (state.call.id.clone(), configuration)
         };
-        let (driver, commands) = driver::Driver::channel(&background, configuration);
+        let (driver, commands) = driver::Driver::channel(&background, call_id, configuration);
         let delegation = Delegation {
             interaction: self.inner.clone(),
             client,
@@ -468,6 +469,7 @@ impl Delegation {
         {
             driver
                 .input(
+                    self.driver.call_id(),
                     DelegationInput { arguments, structured, input_request: selected },
                     admitted.response_claim,
                     self.request.origin.clone(),
@@ -543,13 +545,13 @@ impl Delegation {
         if let Some(recovery) = &recovery {
             let restoring = self.recover_live(recovery);
             tokio::pin!(restoring);
-            let forwarded = tokio::select! {
+            let settling = tokio::select! {
                 biased;
                 restored = &mut restoring => restored?,
                 () = stop.cancelled() => return Ok(cancelled()),
             };
-            if forwarded {
-                return Ok(settled(facts::TRACKED));
+            if let Some(fact) = settling {
+                return Ok(settled(fact));
             }
         }
         let prepared = if recovery.is_none() {
@@ -603,7 +605,8 @@ impl Delegation {
                     .client
                     .resume_send(*request, streaming, &self.request.cx, observer)
                     .await?;
-                *reply = self.claim_reply(resumed).await?;
+                let driver = self.driver.clone();
+                *reply = self.claim_reply(resumed, Some(driver.call_id())).await?;
                 if reply.is_none() {
                     return Ok(settled(facts::FORWARDED));
                 }
@@ -653,8 +656,9 @@ impl Delegation {
                     default_context,
                 )?;
                 let input = self.interaction.0.lock().policy.snapshot().input_request;
+                let driver = self.driver.clone();
                 let sent = match self.send(message, None, input).await {
-                    Ok(reply) => self.claim_reply(reply).await,
+                    Ok(reply) => self.claim_reply(reply, Some(driver.call_id())).await,
                     Err(error) => Err(error.into()),
                 };
                 drop(self.response_claim.take());
@@ -755,7 +759,7 @@ impl Delegation {
                         .subscribe_observed(task, None, &self.request.cx, observer)
                         .await
                         .map_err(AgentClientError::from)?;
-                    *reply = self.claim_reply(followed).await?;
+                    *reply = self.claim_reply(followed, None).await?;
                     if reply.is_none() {
                         return Ok(settled(facts::TRACKED));
                     }

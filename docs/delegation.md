@@ -336,7 +336,23 @@ request) so "the export" maps to an ID:
 IDs are for tool calls only. Presentation prompts that carry them tell the model never to say
 them; verbatim questions, exact output and spoken results never include them. A finished
 task's result replaces its running fact when it arrives, not when it is spoken: ended work
-cannot be targeted.
+cannot be targeted. On a call, the result or failure of a task that took later messages is the
+output of the newest call that sent one, so it never reads as the answer to an older request:
+
+| The call | What the model reads once the task ended |
+| --- | --- |
+| The newest one whose message the task took | The result or the failure; empty after a cancel or an end with no result |
+| The task's first call, when a later one carries the outcome | `The request ("<request>") has ended; its outcome, if any, is a later item.` |
+| One between them | Still `Follow-up forwarded to the existing task.` |
+
+Until the task ends, its first call keeps the running fact or the open question. The outcome is
+written when the steps that made the first and the newest call are recorded, so a slow local tool
+in either step holds it back. When a desk attaches a message that names no task to a running task,
+an outcome that arrives at the same moment can stay on the earlier call. On a `live` desk, a change
+can be accepted when its task ends before the change's handler reaches the conversation. The task's
+last answer, made without the change, is then the output of the change's call. The application's
+`ToolCallEnded` still names the first call, whose body is what ended, while the history has the
+outcome on the newest one.
 
 Beside the remote tool, `.as_tool()` offers a sibling `cancel_<tool name>` tool for the person's
 "stop that" requests:
@@ -358,10 +374,9 @@ a plain fact for the frontend to relay:
 | The peer definitely refused the control | That task could not be cancelled. |
 | A lost reply, or reconciliation showing work still running | Cancelling the task was requested, but it is not confirmed yet whether it stopped. |
 
-One live task has one native observer and original result owner. Further calls to it wait for
-message admission; the original call receives the final result. A peer merging requests cannot
-create another result owner. Native state, rather than copied model-history metadata, owns
-continuation authority.
+One live task has one native observer, which brings its one result. Further calls to it wait
+for message admission. A peer merging requests cannot create another observer or result.
+Native state, rather than copied model-history metadata, owns continuation authority.
 
 ## Progress and exact output
 
@@ -649,8 +664,10 @@ to information already sent.
 #### C1. The person changes or repeats a running request
 
 The frontend identifies affected work and preserves unchanged constraints. An earlier result
-cannot satisfy a revised request. Repetition alone does not authorize another business action.
-An explicit `task_id` continues known work; continuation does not undo committed effects.
+cannot satisfy a revised request, except when a `live` backend accepts the change
+[too late to use it](#targeting-a-remote-task). Repetition alone does not authorize another
+business action. An explicit `task_id` continues known work; continuation does not undo
+committed effects.
 
 With a routing model, a change, a correction or an added detail continues the running task:
 the backend receives it as one more message. On a `queue` backend the running turn ends first,
@@ -665,8 +682,8 @@ result; otherwise the call is sent. Routing never cancels or replaces a task. Th
 | Its message reached a task that had just ended | `the task has ended; start new work without task_id` |
 
 **Example:** "Find a table Friday for six" becomes "Make it Saturday". Six remains the party
-size, and a Friday result cannot be presented as Saturday's booking. The same task receives
-"Make it Saturday".
+size. The same task receives "Make it Saturday", and once the backend's conversation has it, a
+Friday result cannot be presented as Saturday's booking.
 
 #### C2. A change answers an open question
 
@@ -717,7 +734,7 @@ confirmation in that reply or afterward. It does not say the booking is still be
 #### R2. Two results arrive close together
 
 Results ready at the same presentation opportunity are presented together without a fixed
-batching delay. Each result resolves its original call. A later result remains eligible for
+batching delay. Each result resolves its own task's call. A later result remains eligible for
 its own presentation. Exact output and verbatim results preserve their separate ordering.
 
 **Unspecified:** whether a result arriving during generation must join a reply whose playback
@@ -917,7 +934,7 @@ only "Your booking...", those words do not become a complete confirmation.
 #### A9. A result overtakes progress, or many updates arrive
 
 Obsolete queued progress is withdrawn. Useful ready updates can be batched. Silent updates
-do not request speech; exact output keeps its order. Results retain their original call owner.
+do not request speech; exact output keeps its order. A result still resolves its own task's call.
 
 **Example:** "Checking availability" waits to be announced when the confirmed reservation
 arrives. The obsolete progress is withdrawn and the confirmation can be presented. An admitted

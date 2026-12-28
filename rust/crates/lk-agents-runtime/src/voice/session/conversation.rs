@@ -84,6 +84,18 @@ impl SessionCommands for VoiceSession {
         }
     }
 
+    fn call_forwarded(&self, call_id: &str, first_call_id: &str) {
+        let forwarded = lk_agents_voice::agent_session::VoiceEvent::CallForwarded {
+            call_id: call_id.into(),
+            first_call_id: first_call_id.into(),
+        };
+        // An ended session has no outcome left to place.
+        let _ = self.running(|running| {
+            let _ = running.api.send(forwarded);
+            Ok(())
+        });
+    }
+
     fn remote_driver<'a>(
         &'a self,
         remote_id: &'a str,

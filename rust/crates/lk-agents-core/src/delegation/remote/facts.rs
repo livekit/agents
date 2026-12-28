@@ -16,7 +16,7 @@ pub const LOCAL_RUNNING: &str =
 
 /// The output of a call that sent nothing: an existing task already covers it.
 pub const TRACKED: &str = "This request is already tracked by the existing remote task; \
-     progress, questions and result arrive through its original call.";
+     its progress, questions and result arrive separately.";
 
 /// The output of a call whose message an existing task received.
 pub const FORWARDED: &str = "Follow-up forwarded to the existing task.";

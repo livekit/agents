@@ -44,12 +44,17 @@ impl RemoteTaskDriver for AdmissionCandidate {
         panic!("this admission fixture never dispatches a task control")
     }
 
+    fn call_id(&self) -> &str {
+        "call"
+    }
+
     fn is_live(&self) -> bool {
         true
     }
 
     fn input<'a>(
         &'a self,
+        _call_id: &'a str,
         _input: DelegationInput,
         _response_claim: Option<Arc<RemoteResponseClaim>>,
         _origin: Option<lk_agents_abi::session::ToolCallRef>,
@@ -59,6 +64,7 @@ impl RemoteTaskDriver for AdmissionCandidate {
 
     fn resume<'a>(
         &'a self,
+        _call_id: &'a str,
         _request_id: String,
         _request: Box<lk_agents_abi::a2a::protocol::SendMessageRequest>,
         _streaming: bool,

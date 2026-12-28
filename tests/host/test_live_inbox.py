@@ -381,7 +381,7 @@ async def test_a_delegating_call_ends_with_its_live_tasks_result_after_a_change(
     a2a_door: Door,
 ) -> None:
     """A change forwarded after the held tool's progress keeps the caller's call open until the
-    task's result."""
+    task's result, which the change's call carries."""
     service = BookingService()
     desk = front_desk(service)
     threads: list[str] = []
@@ -425,16 +425,18 @@ async def test_a_delegating_call_ends_with_its_live_tasks_result_after_a_change(
             ):
                 await asyncio.sleep(0.01)
 
-        def call() -> FunctionCallOutput:
-            return next(i for i in session.history.items if i.type == "function_call_output")
+        def outputs() -> list[FunctionCallOutput]:
+            return [i for i in session.history.items if i.type == "function_call_output"]
 
         await session.generate_reply(user_input="Make it two nights.")
-        await until(lambda: relayed or call().is_error, "the change's reply never arrived", 5)
-        assert not call().is_error, call().output
+        await until(lambda: relayed or outputs()[0].is_error, "the change's reply never arrived", 5)
+        assert not outputs()[0].is_error, outputs()[0].output
         service.gate.set()
         await until(
-            lambda: "Booked reservation R1." in call().output, "the result never arrived", 5
+            lambda: "Booked reservation R1." in outputs()[-1].output, "the result never arrived", 5
         )
+        first, _change = outputs()
+        assert "has ended" in first.output
     assert service.effects == [service.started[0]]
 
 

@@ -1,5 +1,5 @@
 use super::*;
-use lk_agents_fuzz::drive::simulate;
+use lk_agents_fuzz::drive::{Policy, simulate};
 use lk_agents_fuzz::fakes::a2a_peer::{PeerScript, question, result};
 
 /// The frontend delegates `request`, then lets `ms` pass.
@@ -115,6 +115,41 @@ fn the_result_resolves_its_original_call_once() {
             .collect();
         assert_eq!(returned, [original], "the result did not return once, to its own call");
     });
+}
+
+// Catches: the task's outcome reaching the session before the notice that a later call's message
+// continued the task, so the result is written above the change it answers.
+#[test]
+fn a_result_right_after_a_change_is_on_the_changes_call() {
+    use lk_agents_abi::voice::session::VoiceSession as _;
+    for schedule in 0..64 {
+        simulate(async move {
+            // every other peer replies to the change right before the outcome, on the same stream
+            let progress = (schedule % 2) as u8;
+            let script = PeerScript { progress, work_ms: 0, ..PeerScript::default() };
+            let mut run = Run::start(&frontend(script, true), schedule, Policy::TaskOrder).await;
+            let mut call = Call::new();
+            delegate(&mut run, &mut call, "Book a table for two", 1_000).await;
+            answer(&mut run, &mut call, "Friday", 1_000).await;
+            let outputs: Vec<_> = run
+                .registry
+                .session()
+                .unwrap()
+                .agent_chat_ctx()
+                .into_iter()
+                .filter_map(|item| match item {
+                    lk_agents_abi::ChatItem::FunctionCallOutput(output) => Some(output.output),
+                    _ => None,
+                })
+                .collect();
+            call.hang_up(&mut run).await;
+            assert!(
+                matches!(outputs.as_slice(), [first, change]
+                        if first.contains("has ended") && *change == result("task-1")),
+                "schedule {schedule}: {outputs:?}"
+            );
+        });
+    }
 }
 
 // Catches: hanging up while the desk works cancelling the remote task: ending the call stops the
