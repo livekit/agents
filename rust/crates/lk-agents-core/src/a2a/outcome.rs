@@ -193,6 +193,7 @@ pub fn settle(s: Settle<'_>) -> Result<Settlement, StorageError> {
         interrupted: s.stop.is_some() || out.interrupted,
     };
     let answer = s.answer_task.to_owned();
+    // before the answer's row: its write looks for messages that name a task merged into it
     settled.merge_batch(s.batch, s.task_ids, &answer);
     if s.stop == Some(Stop::ClientCanceled) || (settled.interrupted && s.answer_canceled) {
         return Ok(settled.client_canceled(answer, s.answer_canceled, s.continued));

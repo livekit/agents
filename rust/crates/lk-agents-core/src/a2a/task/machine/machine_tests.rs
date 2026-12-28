@@ -624,6 +624,25 @@ fn a_reply_to_a_merged_question_continues_the_task_that_answers_it() {
     assert_eq!(step(&mut m, committed), Operation::ReadTask("receipt".into()));
 }
 
+/// An overtaken correction of a merged task waits for the owner's answer, then ends on the task it
+/// named: a caller sent to a working owner would find no answer there.
+#[test]
+fn an_overtaken_correction_of_a_merged_task_ends_on_the_task_it_named() {
+    let mut m = continuing(Policy::Queue, Some("merged"));
+    turn(&mut m, Some(question()), answered("Saturday"));
+    let owner = |status| {
+        let message_id = Some("asked".into());
+        TaskRow { task_id: "waiting".into(), message_id, ..row(status) }
+    };
+    let held = Some(owner(TaskState::Working));
+    let committed = Completion::Committed { task: held, run_id: "receipt".into() };
+    assert!(at(&mut m, Duration::ZERO, Ok(committed)).is_empty());
+    let read = operation(m.handle(A2aTaskEvent::Wake, Duration::from_secs(1)));
+    assert_eq!(read, Operation::ReadTask("waiting".into()));
+    let done = Completion::Task(Some(owner(TaskState::Completed)));
+    assert_eq!(step(&mut m, done), Operation::ReadTask("merged".into()));
+}
+
 /// A message whose named task ended while it waited runs nothing: its row points at that task.
 #[test]
 fn a_message_to_a_task_that_ended_meanwhile_does_not_run() {

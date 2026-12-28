@@ -646,11 +646,15 @@ impl TaskMachine {
             .filter(|_| matches!(self.policy, Policy::Queue | Policy::Batch | Policy::Live))
     }
 
-    /// A resend can find its completed receipt before it observes the actual answer.
+    /// The task to read after `row`: a merged row refers to the task that answers it, and once
+    /// that one is answered the request ends on the task it named.
     fn continuation(&self, row: &TaskRow) -> Option<String> {
-        let target = self.target()?;
-        (row.task_id != *target && row.data.metadata.contains_key(MERGED_INTO_KEY))
-            .then(|| target.clone())
+        let target = self.target().filter(|target| **target != row.task_id)?;
+        if let Some(owner) = row.data.metadata.get(MERGED_INTO_KEY) {
+            return owner.as_str().map(str::to_owned);
+        }
+        let own = row.message_id.as_ref() == Some(&self.message.message_id);
+        (!own && answered(row)).then(|| target.clone())
     }
 
     fn accepted_task(&self) -> String {
@@ -902,7 +906,7 @@ impl TaskMachine {
             }
             (path, RunStep::Recover, Completion::Done) => self.on_recovered(path, now),
             (Path::Main, RunStep::Target, Completion::Task(target)) => {
-                // a merged task is as open as the task that answers it, which the turn reads
+                // a merged task is open: the turn reads its owner
                 let open = |row: TaskRow| {
                     !row.terminal() || row.data.metadata.contains_key(MERGED_INTO_KEY)
                 };
