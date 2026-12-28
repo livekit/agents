@@ -391,7 +391,7 @@ impl Inner {
         let created_by = self.clock.now().saturating_add(SETTLE);
         // Without a cursor, the first event is the task as it stands: the stream up to its end,
         // folded, sent with the cursor of its last event, so what follows is what came after.
-        let mut snapshot = offset.is_none().then(|| (None::<a2a::Task>, None::<String>));
+        let mut snapshot = offset.is_none();
         let mut offset = offset.unwrap_or_else(|| task_streams::START.to_owned());
         // What the stream holds last, up to where this subscription reads: from a cursor, the
         // record there. A task waits on a question only while that is the question: events after
@@ -445,28 +445,34 @@ impl Inner {
                 Err(error) => return Err(error.into()),
             };
             let idle = batch.records.is_empty();
-            let mut records = batch.records;
-            if let Some((task, tail)) = snapshot.as_mut() {
-                for (cursor, record) in records.drain(..) {
-                    last = stream::last_of(&record);
-                    at = last.clone();
-                    if let Ok(event) = serde_json::from_value(record) {
-                        wire::fold(task, event);
-                    }
-                    *tail = Some(cursor);
+            if snapshot && !idle {
+                snapshot = false;
+                offset = batch.next;
+                let records = batch.records;
+                let (ended, stored) = self
+                    .begin_with_task(
+                        &id,
+                        principal,
+                        task,
+                        &streams,
+                        records,
+                        batch.closed,
+                        &mut offset,
+                        &mut last,
+                        sender,
+                    )
+                    .await?;
+                if ended {
+                    return Ok(());
                 }
-                // Not at the end yet: read on to it, without waiting.
-                if !idle && !batch.closed {
-                    offset = batch.next;
-                    continue;
+                at = last.clone();
+                started = true;
+                if let Some(state) = stored {
+                    live = !waits(state, &at);
                 }
-                if let Some((Some(task), Some(tail))) = snapshot.take() {
-                    let event = a2a::StreamResponse::Task(task);
-                    sender.send(Ok(wire::success(id.clone(), event, Some(&tail)))).await;
-                    started = true;
-                }
+                continue;
             }
-            for (cursor, record) in records {
+            for (cursor, record) in batch.records {
                 last = stream::last_of(&record);
                 at = last.clone();
                 sender.send(Ok(wire::success(id.clone(), record, Some(&cursor)))).await;
@@ -527,6 +533,79 @@ impl Inner {
                 return Ok(());
             }
         }
+    }
+
+    /// Begins a subscription without a cursor with the task as it stands, as A2A asks: `records`,
+    /// the stream as its first read found it, folded into one task, sent with the cursor of the
+    /// last; later records follow as events. The stream is not the only word on the task: a
+    /// task that ended without its stream saying so (a cancel, a lost worker, a failed turn), or
+    /// that waits on a question the stream lacks, takes its stored status. One that ended has
+    /// its turn's last events, still on their way, waited for through [`SETTLE`] and folded in
+    /// first; nothing follows it, so the subscription ends. Whether it ended, and the task's
+    /// stored state.
+    #[allow(clippy::too_many_arguments, reason = "the subscription's state it carries on with")]
+    async fn begin_with_task(
+        &self,
+        id: &JsonRpcId,
+        principal: &AuthPrincipal,
+        task: &TaskRef,
+        streams: &task_streams::TaskStreams,
+        records: Vec<(String, serde_json::Value)>,
+        mut closed: bool,
+        offset: &mut String,
+        last: &mut Last,
+        sender: &Sender,
+    ) -> Result<(bool, Option<TaskState>), DoorError> {
+        let mut folded = None;
+        let mut tail = None;
+        let mut fold = |records: Vec<(String, serde_json::Value)>, last: &mut Last| {
+            for (cursor, record) in records {
+                *last = stream::last_of(&record);
+                if let Ok(event) = serde_json::from_value(record) {
+                    wire::fold(&mut folded, event);
+                }
+                tail = Some(cursor);
+            }
+        };
+        fold(records, last);
+        let row = self.task_row(principal, task).await?;
+        let ended = row.as_ref().is_some_and(TaskRow::terminal);
+        if ended && *last != Last::Terminal && !closed {
+            let comment =
+                DoorFrame { json: String::new(), sse: KEEP_ALIVE_COMMENT.into(), is_error: false };
+            sender.send(Ok(comment)).await;
+            while !closed {
+                let read = streams.read(&task.id, offset, true);
+                match lk_agents_abi::timeout(&*self.clock, SETTLE, read).await {
+                    Ok(Ok(batch)) if !batch.records.is_empty() || batch.closed => {
+                        closed = batch.closed;
+                        *offset = batch.next;
+                        fold(batch.records, last);
+                    }
+                    // Nothing more within it, or a read that failed: the row has the rest.
+                    _ => break,
+                }
+            }
+        }
+        let Some(row) = row else {
+            sender.send(Ok(rpc::got(id.clone(), task, None, None))).await;
+            return Ok((true, None));
+        };
+        let mut now = folded.unwrap_or_else(|| wire::task(&row, &task.context_id, Some(0), true));
+        let stored = wire::task(&row, &task.context_id, Some(0), false).status;
+        let asked = row.data.status_message.as_ref().map(|message| &message.message_id);
+        if ended && *last != Last::Terminal {
+            now.status = stored;
+            *last = Last::Terminal;
+        } else if row.status == TaskState::InputRequired
+            && matches!(&*last, Last::Question(question) if question.as_ref() != asked)
+        {
+            *last = Last::Question(asked.cloned());
+            now.status = stored;
+        }
+        let event = a2a::StreamResponse::Task(now);
+        sender.send(Ok(wire::success(id.clone(), event, tail.as_deref()))).await;
+        Ok((ended, Some(row.status)))
     }
 
     /// Whether `task_id`'s stream has nothing after `offset`: now, for a question; for a

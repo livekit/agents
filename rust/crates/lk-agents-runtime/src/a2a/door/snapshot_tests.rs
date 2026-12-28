@@ -95,3 +95,90 @@ async fn a_subscription_to_a_running_task_begins_with_it_and_follows_on() {
     door.aclose().await;
     store.close().await;
 }
+
+/// A task that ended without its stream saying so begins with its stored status, not the
+/// stream's: a canceled task waiting on a question is canceled, at the cursor of its last event,
+/// and nothing follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_canceled_while_its_stream_is_open_begins_canceled() {
+    let (store, door, clock) = frozen(Arc::new(AskingHost)).await;
+    let sent = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    assert_eq!(state(&sent.last().unwrap().1), Some("TASK_STATE_INPUT_REQUIRED"));
+    let task = &sent[0].1["task"];
+    let reference = json!({"id": task["id"], "contextId": task["contextId"]});
+    frames(&door, "CancelTask", reference.clone()).await;
+    let replay = frames_settled(&door, &clock, "SubscribeToTask", reference).await;
+    assert_eq!(replay.len(), 1, "{replay:?}");
+    let (cursor, first) = &replay[0];
+    assert_eq!(cursor, &sent.last().unwrap().0);
+    assert_eq!(first["task"]["status"]["state"], "TASK_STATE_CANCELED");
+    door.aclose().await;
+    store.close().await;
+}
+
+static STREAMING_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+host!(StreamingHost, |_ctx, turn| {
+    let mut n = 0;
+    while STREAMING_GATE.try_acquire().map(|permit| permit.forget()).is_err() {
+        turn.progress(format!("step {n}")).await;
+        n += 1;
+    }
+    HandlerOutput { output: Some(json!("done")), ..Default::default() }
+});
+
+/// A subscription to a task that streams without pause begins with the task as one read found
+/// it, then every later event once: what it follows on with is what came after that read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_to_a_streaming_task_follows_on_from_the_task_it_begins_with() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(StreamingHost));
+    let response = door.dispatch(body("SendStreamingMessage", json!({"message": {"messageId": "go", "role": "ROLE_USER", "parts": [{"text": "go"}]}})), principal(true), None, None, None, None, None).await;
+    let task = frame_of(&response.next().await.unwrap().unwrap()).1["task"].clone();
+    // Its caller reads on, so the turn keeps writing.
+    let sent = async {
+        let mut sent = Vec::new();
+        while let Some(frame) = response.next().await.unwrap() {
+            sent.push(frame_of(&frame));
+        }
+        sent
+    };
+    let subscribed = async {
+        let subscription = door
+            .dispatch(
+                body("SubscribeToTask", json!({"id": task["id"], "contextId": task["contextId"]})),
+                principal(true),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        let first = tokio::time::timeout(Duration::from_secs(5), subscription.next())
+            .await
+            .expect("the subscription begins while the task streams")
+            .unwrap()
+            .unwrap();
+        let (cursor, first) = frame_of(&first);
+        assert!(first.get("task").is_some(), "{first}");
+        STREAMING_GATE.add_permits(1);
+        let mut followed = Vec::new();
+        while let Some(frame) = subscription.next().await.unwrap() {
+            if !frame.json.is_empty() {
+                followed.push(frame_of(&frame));
+            }
+        }
+        (cursor.unwrap(), followed)
+    };
+    let (sent, (cursor, followed)) = tokio::join!(sent, subscribed);
+    // Cursors are fixed-width: what came after the task it began with sorts after its cursor.
+    let after: Vec<_> = sent
+        .into_iter()
+        .filter(|(c, _)| c.as_deref().is_some_and(|c| c > cursor.as_str()))
+        .collect();
+    assert_eq!(followed, after);
+    assert_eq!(state(&followed.last().unwrap().1), Some("TASK_STATE_COMPLETED"));
+    door.aclose().await;
+    store.close().await;
+}
