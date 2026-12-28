@@ -150,6 +150,9 @@ session's [voice policy](voice-session.md); interrupting speech alone does not c
 
 The frontend should acknowledge admitted work when useful, without claiming that an action
 already succeeded. Acknowledgement is model behavior; there is no automatic `announce` option.
+If the model spoke before it called the tool, a voice session does not ask it to speak again
+while the new task runs. If it said nothing, the session asks for a reply. A
+`function_tools_executed` handler can change this through `reply_required`.
 Results remain grounded in the remote's actual observations and the application service.
 
 ### Moving the conversation forward

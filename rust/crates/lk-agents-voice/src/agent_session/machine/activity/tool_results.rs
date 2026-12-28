@@ -59,6 +59,19 @@ impl VoiceDriver {
                 _ => {}
             }
         }
+        // The model spoke, then delegated: it knows nothing new until the task reports, so a
+        // second reply only repeats the first or makes something up.
+        if !end.forwarded_text_empty {
+            let delegations = self.activity.expert_tools();
+            for output in &mut event.function_call_outputs {
+                let running = end.executions.iter().any(|execution| {
+                    execution.call.call_id == output.call_id
+                        && execution.raw_update.is_some()
+                        && delegations.iter().any(|tool| tool.name == execution.call.name)
+                });
+                output.reply_required &= !running;
+            }
+        }
         let handling = Handling { speech, step, end, items, terminal_call, event };
         if !handling.event.function_calls.is_empty() && self.activity.hook_bound.is_some() {
             let id = self.activity.hooks.mint();
