@@ -120,7 +120,7 @@ Timer/external-event waits are execution scheduling facts, not additional A2A st
 | `GetTask`, `tasks/get` | an actual task, with `historyLength`; Message-only exchanges have none |
 | `ListTasks`, `tasks/list` | tracked work for `contextId`, filtered by status and paged by `pageSize` / `pageToken` |
 | `CancelTask`, `tasks/cancel` | explicit cancellation through the execution owner; terminal tasks are not cancelable |
-| `SubscribeToTask`, `tasks/resubscribe` | currently unsupported; durable execution does not imply event replay |
+| `SubscribeToTask`, `tasks/resubscribe` | with durable streams, the task's events after a cursor, then live ones until its terminal status or a question; otherwise unsupported |
 
 Task methods currently need LiveKit's additional `contextId` beside `id`. A stock client
 that sends only an ID gets `TaskNotFoundError`. This addressing restriction remains separate
@@ -145,8 +145,33 @@ taskless token-delta/tool-event feed; buffer ordinary Message output or define a
 extension. Promotion must occur before publishing task events, and cannot retroactively alter
 an already-returned Message. Client migration and pre-promotion streaming remain review gates.
 
-Events currently have no replay cursor. Reconnect to an actual task with `GetTask` to recover
-its current state/output, not past chunks. A public tool feed needs its own authorization,
+With durable streams (`LIVEKIT_AGENT_DURABLE_STREAMS=1`), each event of a task is appended to the
+task's stream before it is sent, and its SSE `id:` is its cursor. Cloud storage keeps the stream
+on agentstore; local storage keeps it in the directory's `streams.sqlite`, which deleting the
+thread clears.
+`SubscribeToTask` with `id`, `contextId` and `offset` (or `Last-Event-ID`) replays the events
+after that cursor, then follows the task until its terminal status, or until it waits on a
+question with nothing after it; without a cursor it starts at the task's first event. A question
+leaves the stream open, so after the answer a replay goes on with the answer's turn. A resent
+message is answered from its task and adds nothing to the stream, and of two answers to one
+question only the first to write keeps its events there; the other's are sent without an `id:`
+to its caller. An answer whose question the stream does not hold within five seconds, even
+when the stream does not exist yet, keeps nothing, and the stream is closed there. The caller needs read on the
+thread. An event the stream failed to
+keep is still sent, without an `id:`, and the stream is closed there, so a reader never resumes
+across a gap. A task can also end without its stream closing, when it is canceled or its worker
+is lost. Either way the subscription ends with the task's stored status, without an `id:`; a
+task that ended while the stream was open is noticed within one long-poll, and ends it after five
+more seconds with nothing new, so a turn's last events are not cut off. A caller whose events are kept
+and whose response falls behind is sent each event as it makes room, rather than detached at
+once as without durable streams; one that stays behind for five seconds in all is detached with
+an error, and resumes from its last cursor. A resent message's caller has no cursor and is
+detached at once, as without durable streams. An answer another answer beat is paced the same
+way, but its events have no cursor either: once detached, it recovers with `GetTask`. An event stream with nothing to send for 15 seconds sends an SSE comment
+(`: keep-alive`), so a subscription whose caller left ends even while its task is quiet; a
+subscription with nothing to replay to a running task begins with one, once the task, the
+stream and the offset are known good, so a refusal is still one JSON body. Without durable streams, events have no cursor: reconnect with
+`GetTask` to recover the current state/output, not past chunks. A public tool feed needs its own authorization,
 filtering and reconnect contract; the admin journal is not that feed.
 
 ## Answering a task
@@ -350,10 +375,10 @@ do not need to manufacture them. See [threads](../threads.md) and
 
 | Error                       | When |
 | --------------------------- | ---- |
-| `InvalidParamsError`        | a message with no `messageId`, params that are not an object; a body over the transport's payload budget |
+| `InvalidParamsError`        | a message with no `messageId`, params that are not an object; a body over the transport's payload budget; `SubscribeToTask` with a malformed `offset` or `Last-Event-ID` |
 | `TaskNotFoundError`         | an unknown task id; a `taskId` not in the message's thread; `tasks/*` with no `contextId` |
 | `TaskNotCancelableError`    | `tasks/cancel` on a terminal task |
-| `UnsupportedOperationError` | a message to a terminal task; a message to a thread whose turn runs, on an endpoint whose policy is `reject`; `SubscribeToTask` (use `GetTask`); `GetExtendedAgentCard` |
+| `UnsupportedOperationError` | a message to a terminal task; a message to a thread whose turn runs, on an endpoint whose policy is `reject`; `SubscribeToTask` without durable streams, or for a task that kept no stream (use `GetTask`; for an open task, answered once its stream has not appeared within 5 seconds); `GetExtendedAgentCard` |
 | `PushNotificationNotSupportedError` | any push notification config method |
 | `VersionNotSupportedError`  | an `A2A-Version` header other than `1.0` |
 | `InternalError`             | the endpoint's request budget is exhausted |
