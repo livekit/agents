@@ -431,7 +431,15 @@ async def test_a_dropped_stream_resumes_on_another_server_from_its_cursor(
     resumed = asyncio.create_task(follow())
     halfway.set()
     await asyncio.wait_for(resumed, 30)
-    replay = await collect(http_b, "SubscribeToTask", {"id": task_id, "contextId": ctx_id})
+    replay = await collect(
+        http_b, "SubscribeToTask", {"id": task_id, "contextId": ctx_id, "offset": "-1"}
+    )
+    # Without a cursor: the task as it ended, at the cursor of its last event.
+    [(cursor, snapshot)] = await collect(
+        http_b, "SubscribeToTask", {"id": task_id, "contextId": ctx_id}
+    )
+    assert cursor == replay[-1][0]
+    assert snapshot["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
 
     assert [c for c, _ in replay] == [f"{i:016d}" for i in range(1, len(replay) + 1)]
     assert results(replay[: len(seen)]) == results(seen)

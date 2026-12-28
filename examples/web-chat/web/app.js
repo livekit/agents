@@ -89,13 +89,20 @@ class Answer {
     const event = result.task ?? result.artifactUpdate ?? result.statusUpdate;
     if (!this.task) this.task = { id: event.taskId ?? event.id, contextId: event.contextId };
 
+    // Subscribing without a cursor begins with the task as it stands: the answer so far.
+    if (result.task?.artifacts) {
+      this.text = result.task.artifacts.flatMap((a) => a.parts).map((p) => p.text ?? "").join("");
+    }
     for (const part of result.artifactUpdate?.artifact.parts ?? []) {
-      this.bubble.textContent = this.text += part.text ?? "";
+      this.text += part.text ?? "";
+    }
+    if (this.text) {
+      this.bubble.textContent = this.text;
       this.bubble.classList.remove("pending");
     }
 
     // A question or a failure arrives as the final status message.
-    const parts = result.statusUpdate?.status.message?.parts;
+    const parts = (result.statusUpdate ?? result.task)?.status.message?.parts;
     if (parts && !this.text) this.bubble.textContent = parts.map((p) => p.text ?? "").join("");
   }
 
@@ -138,7 +145,7 @@ class Answer {
     }
   }
 
-  // Follows the task from `this.cursor` (from its first event without one) to its end.
+  // Follows the task from `this.cursor` (from the task as it stands without one) to its end.
   async resume() {
     const { token, agent } = await get(`token?browser=${browser}&thread=${this.task.contextId}`);
     const res = await call(token, agent, "SubscribeToTask", {
@@ -187,8 +194,8 @@ async function send(text) {
   await answer.follow(res);
 }
 
-// An answer still being written when the page closed: show its thread, then replay the answer
-// from its first event and follow it to the end.
+// An answer still being written when the page closed: show its thread, then the answer as it
+// stands, and follow it to the end.
 async function resumePending() {
   const task = JSON.parse(localStorage.pending ?? "null");
   if (!task) return;

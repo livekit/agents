@@ -353,8 +353,9 @@ impl Inner {
         Ok(())
     }
 
-    /// `SubscribeToTask`: the task's events after `offset` (its first without one), as its stream
-    /// keeps them, each with its cursor; then the events it publishes later, until its terminal
+    /// `SubscribeToTask`: the task's events after `offset`, as its stream keeps them, each with
+    /// its cursor; without one, as A2A asks, the task as it stands, its stream up to now folded
+    /// into one task at the cursor of its last event. Then the events it publishes later, until its terminal
     /// status closes the stream, it waits on a question at the stream's end, or the observer
     /// leaves. A task that kept no stream, or a door whose tasks keep none, answers that
     /// subscriptions are unsupported.
@@ -388,6 +389,9 @@ impl Inner {
         // not there yet may still be creating it.
         let creating = !found.terminal();
         let created_by = self.clock.now().saturating_add(SETTLE);
+        // Without a cursor, the first event is the task as it stands: the stream up to its end,
+        // folded, sent with the cursor of its last event, so what follows is what came after.
+        let mut snapshot = offset.is_none().then(|| (None::<a2a::Task>, None::<String>));
         let mut offset = offset.unwrap_or_else(|| task_streams::START.to_owned());
         // What the stream holds last, up to where this subscription reads: from a cursor, the
         // record there. A task waits on a question only while that is the question: events after
@@ -441,7 +445,28 @@ impl Inner {
                 Err(error) => return Err(error.into()),
             };
             let idle = batch.records.is_empty();
-            for (cursor, record) in batch.records {
+            let mut records = batch.records;
+            if let Some((task, tail)) = snapshot.as_mut() {
+                for (cursor, record) in records.drain(..) {
+                    last = stream::last_of(&record);
+                    at = last.clone();
+                    if let Ok(event) = serde_json::from_value(record) {
+                        wire::fold(task, event);
+                    }
+                    *tail = Some(cursor);
+                }
+                // Not at the end yet: read on to it, without waiting.
+                if !idle && !batch.closed {
+                    offset = batch.next;
+                    continue;
+                }
+                if let Some((Some(task), Some(tail))) = snapshot.take() {
+                    let event = a2a::StreamResponse::Task(task);
+                    sender.send(Ok(wire::success(id.clone(), event, Some(&tail)))).await;
+                    started = true;
+                }
+            }
+            for (cursor, record) in records {
                 last = stream::last_of(&record);
                 at = last.clone();
                 sender.send(Ok(wire::success(id.clone(), record, Some(&cursor)))).await;

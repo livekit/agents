@@ -78,10 +78,8 @@ async fn quiet_subscription_left(at_end: bool) {
     };
 
     let authorization = thread_authorization("customer:42");
-    let mut params = json!({"id": task["id"], "contextId": task["contextId"]});
-    if at_end {
-        params["offset"] = json!(cursor.unwrap());
-    }
+    let offset = if at_end { cursor.unwrap() } else { "-1".into() };
+    let params = json!({"id": task["id"], "contextId": task["contextId"], "offset": offset});
     let subscribe = body("SubscribeToTask", params);
     let leaving = Leaving {
         head: RequestHead {
@@ -162,7 +160,10 @@ async fn a_subscription_during_an_answers_turn_follows_it() {
 
     let subscription = door
         .dispatch(
-            body("SubscribeToTask", json!({"id": task["id"], "contextId": task["contextId"]})),
+            body(
+                "SubscribeToTask",
+                json!({"id": task["id"], "contextId": task["contextId"], "offset": "-1"}),
+            ),
             principal(true),
             None,
             None,
