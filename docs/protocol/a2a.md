@@ -185,12 +185,11 @@ both requests end with the next turn's outcome on the one task. Under `live`, a 
 while a tool of the task runs is not the outcome: its reply is a `working` status message. The
 reply to a follow-up is sent on that follow-up's own stream before the outcome; a resend gets
 both. A question or a failure of such a turn is the task's state and not a reply: a follow-up's
-request ends with it, unless the task moved on first. Under `live`, a follow-up whose handler
-has not yet called `agent.run` when the running turn ends is too late: that turn's answer
-completes the task. A new message with `taskId` on a terminal task is rejected, while a resend
-gets the saved result; create new work in the same context, optionally using
-`referenceTaskIds`, rather than reopening it. While a message on `queue` waits for its turn,
-the server confirms its `submitted` task from time to time, which moves the status `timestamp`.
+request ends with it, unless the task moved on first. A new message with `taskId` on a terminal
+task is rejected, while a resend gets the saved result; create new work in the same context,
+optionally using `referenceTaskIds`, rather than reopening it. While a message on `queue` waits
+for its turn, the server confirms its `submitted` task from time to time, which moves the
+status `timestamp`.
 
 ## Metadata keys
 
