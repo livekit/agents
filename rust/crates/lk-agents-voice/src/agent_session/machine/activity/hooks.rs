@@ -167,8 +167,13 @@ impl VoiceDriver {
             transcript_confidence: info.transcript_confidence,
             span: None,
         };
-        self.activity.pending_turn =
-            Some(PendingTurn { info, span, issued_at: now, hook: Some(id) });
+        self.activity.pending_turn = Some(PendingTurn {
+            info,
+            span,
+            issued_at: now,
+            hook: Some(id),
+            previous_outputs: BTreeMap::new(),
+        });
         self.issue_hook(now, call, None);
     }
 
@@ -324,13 +329,25 @@ impl VoiceDriver {
             }
             // A failed `on_user_turn_completed` stops the reply.
             HookKind::OnUserTurnCompleted => {
-                let edits = match outcome {
+                let mut edits = match outcome {
                     Turn(edits) => edits,
                     Failed | Raised(_) => vec![TurnEdit::StopResponse],
                     Returned | Filler(_) | FunctionToolsExecuted { .. } => Vec::new(),
                 };
                 // Matched to its parked turn; a late answer is dropped.
                 if let Some(pending) = self.activity.pending_turn.take_if(|p| p.hook == Some(id)) {
+                    // Refresh retained outputs without undoing a hook's redactions or removals.
+                    for edit in &mut edits {
+                        let TurnEdit::ReplaceItems(items) = edit else { continue };
+                        for item in items {
+                            if let lk_agents_abi::ChatItem::FunctionCallOutput(o) = item
+                                && pending.previous_outputs.get(&o.id) == Some(&o.output)
+                                && let Some(entry) = self.session.chat_ctx.entry(&o.id)
+                            {
+                                *item = entry.item.clone();
+                            }
+                        }
+                    }
                     let info = if local { pending.info } else { pending.finished(now) };
                     self.finish_turn(now, info, edits);
                     if !local {
