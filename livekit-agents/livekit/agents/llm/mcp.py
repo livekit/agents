@@ -203,11 +203,11 @@ class MCPServer(ABC):
         cursor: str | None = None
         seen_cursors: set[str] = set()
         while True:
-            params = mcp.types.PaginatedRequestParams(cursor=cursor) if cursor else None
+            params = mcp.types.PaginatedRequestParams(cursor=cursor) if cursor is not None else None
             result = await self._client.list_tools(params=params)
             tools.extend(result.tools)
             cursor = result.next_cursor
-            if not cursor:
+            if cursor is None:
                 break
             if cursor in seen_cursors:
                 logger.warning("MCP server repeated tool list cursor %r, stopping", cursor)
