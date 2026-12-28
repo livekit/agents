@@ -1,0 +1,21 @@
+rust/crates/lk-agents-worker/src/worker/mod.rs
+  s_db4f301692d7b1::t_7599d10adf13f7 369,406
+docs/internals/telemetry.md
+  s_db4f301692d7b1::t_7599d10adf13f7 278-281
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e770c9a36012eb1cee6d1db2fbc325941c9521e9",
+  "prompts": {},
+  "sessions": {
+    "s_db4f301692d7b1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "dffb06d9-49f8-467d-8631-ab2d79685ce9",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
