@@ -233,6 +233,22 @@ async def test_list_tools_stops_on_a_repeated_cursor() -> None:
 
 
 @pytest.mark.asyncio
+async def test_list_tools_follows_an_empty_string_cursor() -> None:
+    server = _FakeMCPServer(
+        pages={
+            None: (["get_weather"], ""),
+            "": (["get_time"], "page-3"),
+            "page-3": (["get_news"], None),
+        }
+    )
+
+    tools = await server.list_tools()
+
+    assert [t.info.name for t in tools] == ["get_weather", "get_time", "get_news"]
+    assert server._client.cursors == [None, "", "page-3"]  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
 async def test_list_tools_rebuilds_per_options() -> None:
     server = _FakeMCPServer(["echo"])
 
