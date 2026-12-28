@@ -168,6 +168,8 @@ impl Walk<'_> {
         // `discriminator`, a variant's `const` tag identifies the branch (#6688).
         schema.shift_remove("title");
         schema.shift_remove("discriminator");
+        // Strict decoding rejects the array constraint Pydantic emits for sets.
+        schema.shift_remove("uniqueItems");
 
         if schema.shift_remove("default").is_some() && self.null_sentinel_for_defaults {
             add_null_sentinel(schema);
