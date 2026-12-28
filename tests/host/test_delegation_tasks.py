@@ -1462,7 +1462,7 @@ async def test_an_answer_to_an_ended_task_is_told_only_as_that_tasks_outcome(
         peer.read_gate = asyncio.Event()
         await session.generate_reply(user_input="Friday")
         await until(lambda: "GetTask" in peer.methods, "the task was not read after the failure")
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.2)  # real wait: nothing may be told while the read is held
         assert errors(session) == [], "a retry was offered before the task's state was known"
         peer.read_gate.set()
         await until(
