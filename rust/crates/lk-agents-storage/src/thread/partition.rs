@@ -5,6 +5,7 @@ use crate::thread::run::{
 };
 use crate::thread::schema::*;
 use crate::{PartitionAccess, StorageError, TaskPickup, TaskWrite, WhenHeld};
+use lk_agents_abi::a2a::metadata::MERGED_INTO_KEY;
 use lk_agents_abi::storage::journal::{JournalEvent, RunStarted};
 use lk_agents_abi::storage::thread::Backoff;
 use lk_agents_abi::usage::Usage;
@@ -125,7 +126,12 @@ impl Partition {
     ) -> Result<bool, StorageError> {
         let fail = || async move {
             let message = SqlValue::json(status_message);
-            let fail = FailOrphan { partition_key: &self.name, task_id, status_message: message };
+            let fail = FailOrphan {
+                partition_key: &self.name,
+                task_id,
+                status_message: message,
+                merged_path: &format!("$.metadata.\"{MERGED_INTO_KEY}\""),
+            };
             Ok(self.thread.exec(fail).await? > 0)
         };
         let failed_by_it = || async move {
