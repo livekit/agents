@@ -1,0 +1,31 @@
+rust/crates/lk-agents-runtime/src/voice/session/host_drain_tests.rs
+  s_db4f301692d7b1::t_7599d10adf13f7 595-596,598,616
+docs/telemetry.md
+  s_db4f301692d7b1::t_7599d10adf13f7 352-353
+  s_db4f301692d7b1::t_2396b67ef5ffc3 354-357
+rust/crates/lk-agents-abi/src/worker/ipc_host.rs
+  s_db4f301692d7b1::t_7599d10adf13f7 362
+rust/crates/lk-agents-runtime/src/voice/session/host_drain.rs
+  s_db4f301692d7b1::t_7599d10adf13f7 274-276,282-285
+rust/crates/lk-agents-worker/src/ipc/job_run.rs
+  s_db4f301692d7b1::t_7599d10adf13f7 131
+docs/internals/telemetry.md
+  s_db4f301692d7b1::t_2396b67ef5ffc3 287-289
+  s_db4f301692d7b1::t_40f1a9a5da4a0c 290-292
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cd03e770a0ef19160716b357f32448f73a64ef0d",
+  "prompts": {},
+  "sessions": {
+    "s_db4f301692d7b1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "dffb06d9-49f8-467d-8631-ab2d79685ce9",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
