@@ -192,29 +192,6 @@ fn an_explicit_task_id_still_reads_the_question_it_continues() {
 }
 
 #[test]
-fn a_task_id_that_names_no_waiting_question_answers_no_other_question() {
-    let mut machine = machine();
-    let mut wire = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text("Friday.")]);
-    wire.message_id = "named".into();
-    wire.task_id = Some("task_done".into());
-    machine.start_turn(
-        vec![Message::from_a2a(&wire, 0.0, None).unwrap()],
-        vec!["task_received".into()],
-        Path::Main,
-        Duration::ZERO,
-    );
-
-    let next = machine
-        .turn_step(Step::Pending { named: true }, Completion::Task(None), Duration::ZERO)
-        .unwrap();
-
-    let Some(Operation::Handle(handle)) = next else {
-        panic!("the message opens its own handler, got {next:?}")
-    };
-    assert_eq!(handle.task_id, "task_received");
-}
-
-#[test]
 fn a_live_continuation_is_announced_as_the_task_it_names() {
     let mut wire = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text("High.")]);
     wire.message_id = "answer".into();
@@ -286,6 +263,7 @@ fn a_drain_with_nothing_to_run_keeps_the_open_live_turn() {
             answer_task: None,
             lease: LeaseAfterCommit::Keep,
             drained_id: Some(2),
+            changing: Vec::new(),
         })
     );
 
@@ -324,6 +302,42 @@ fn a_turn_that_leaves_its_tool_running_does_not_answer_the_task() {
     assert!(progress.patch.status_message.is_some());
     assert!(progress.patch.history.is_none(), "the receive stored the task's messages");
     assert!(!progress.patch.answered, "a request that watches the task keeps waiting");
+}
+
+#[test]
+fn a_save_names_a_task_only_while_a_picked_up_change_has_had_no_turn_end() {
+    let mut machine = machine();
+    let first = admit(&mut machine, "task_A");
+    let change = admit(&mut machine, "task_receipt");
+    machine.live.turns.get_mut(&change).unwrap().answer_task = "task_A".into();
+    let mut changing = |ending: Option<(&str, bool)>| {
+        machine.live.report =
+            ending.map(|(source, working)| LiveTurnReport { working, ..report(source) });
+        let Operation::Commit { changing, .. } = machine.commit_live_turn() else {
+            panic!("a live turn's save is a commit")
+        };
+        if ending.is_some() {
+            machine.live_step(LiveStep::Acknowledged, Completion::Done, Duration::ZERO).unwrap();
+        }
+        changing
+    };
+
+    assert_eq!(changing(Some((&first, true))), ["task_A"], "the change waits for its turn");
+    assert!(changing(Some((&change, true))).is_empty(), "this save ends the change's turn");
+    assert!(changing(None).is_empty(), "a tool that still runs is no change");
+}
+
+#[test]
+fn a_first_turn_that_still_runs_does_not_hold_a_changes_answer() {
+    let mut machine = machine();
+    admit(&mut machine, "task_A");
+    let change = admit(&mut machine, "task_receipt");
+    machine.live.turns.get_mut(&change).unwrap().answer_task = "task_A".into();
+    machine.live.report = Some(report(&change));
+
+    let commit = machine.commit_live_turn();
+
+    assert!(matches!(commit, Operation::Commit { changing, .. } if changing.is_empty()));
 }
 
 #[test]

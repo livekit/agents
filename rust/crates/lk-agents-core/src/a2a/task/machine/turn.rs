@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use lk_agents_abi::a2a_protocol as a2a;
 use lk_agents_abi::agent::run::RunError;
-use lk_agents_abi::storage::thread::{ItemRow, RunOutcome, TaskRow};
+use lk_agents_abi::storage::thread::{ItemRow, RunOutcome, TaskPatch, TaskRow};
 use lk_agents_abi::storage::{Ask, StorageError, TaskReply, TaskState};
 use lk_agents_abi::text_session::LiveTurnReport;
 
@@ -12,8 +12,8 @@ use super::{
     RunStep, Stage, TASKS_IN_CONTEXT, TaskMachine,
 };
 use crate::a2a::{
-    HandlerOutput, Message, Policy, Settle, Stop, TurnIds, answer_pending, batch_to_chat_message,
-    settle,
+    HandlerOutput, Message, Policy, Settle, Stop, TaskTransition, TurnIds, answer_pending,
+    batch_to_chat_message, merged_into, settle,
 };
 
 // Every storage read and the handler's stream are separate steps, so other requests and clients
@@ -121,16 +121,19 @@ impl TaskMachine {
             {
                 return self.managed_turn(*report, now);
             }
-            // under live a message continues only the task it names, never another question
-            (Step::Pending { named: true }, Completion::Task(None))
-                if self.policy == Policy::Live =>
-            {
-                self.prepare(None)
-            }
-            // the named question was answered meanwhile: the message answers the one waiting now
+            // the named task ended after the message was admitted: its requests end with it
             (Step::Pending { named: true }, Completion::Task(None)) => {
-                self.phase = Phase::Turn(Step::Pending { named: false });
-                Operation::ReadPending(None)
+                let turn = self.turning();
+                let named = turn.batch.last().and_then(|m| m.task_id.as_deref());
+                let metadata = Some(merged_into(named.expect("a named continuation")));
+                let ended = |task_id: &String| TaskTransition {
+                    task_id: task_id.clone(),
+                    status: TaskState::Completed,
+                    patch: TaskPatch { metadata: metadata.clone(), ..TaskPatch::default() },
+                };
+                let transitions = turn.task_ids.iter().map(ended).collect();
+                self.phase = Phase::Turn(Step::Settle);
+                Operation::Stage(Box::new(Stage { transitions, ..Stage::default() }))
             }
             (Step::Pending { .. }, Completion::Task(pending)) => self.prepare(pending.as_ref()),
             (Step::Prepare, Completion::Done) => self.open_handler(),
@@ -229,6 +232,7 @@ impl TaskMachine {
                         answer_task: Some(turn.answer_task),
                         lease: LeaseAfterCommit::Release,
                         drained_id: None,
+                        changing: Vec::new(),
                     }
                 }
             }
@@ -304,6 +308,7 @@ impl TaskMachine {
         let partition_question = self.policy != Policy::Concurrent;
         let live = self.policy == Policy::Live;
         let own_task = self.task_id.clone();
+        let announced = self.accepted_task();
         let working = self.live.report.as_ref().is_some_and(|report| report.working);
         let turn = self.turning();
         let out = turn.output.take().unwrap_or_default();
@@ -354,13 +359,14 @@ impl TaskMachine {
         // drained its own message: the receipt only points there.
         let own_continuation =
             live && turn.answer_task != own_task && turn.task_ids.contains(&own_task);
+        // this request ran the turn under the task it announced: its stream carried the reply
+        let streamed = own_continuation
+            && turn.answer_task == announced
+            && settled.transitions.iter().any(|t| !t.patch.replies.is_empty());
         if !turn.drain || own_continuation {
             self.answer = Some((turn.answer_task.clone(), settled.output));
         }
-        if own_continuation && settled.transitions.iter().any(|t| !t.patch.replies.is_empty()) {
-            // this request ran the turn, so its stream already carried the reply
-            self.replied += 1;
-        }
+        self.replied += usize::from(streamed);
         // the last handler, or a client's cancel, can end the task otherwise than its model did
         if let Some(LiveTurnReport { working: false, result, .. }) = &self.live.report
             && matches!(&**result, Ok(native) if !native.result.interrupted)

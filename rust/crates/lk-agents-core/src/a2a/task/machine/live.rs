@@ -292,6 +292,7 @@ impl TaskMachine {
                     answer_task: None,
                     lease: LeaseAfterCommit::Keep,
                     drained_id: None,
+                    changing: Vec::new(),
                 }));
             }
             return Ok(Some(self.wait_live()));
@@ -342,10 +343,23 @@ impl TaskMachine {
     pub(super) fn commit_live_turn(&mut self) -> Operation {
         self.turn.take();
         self.phase = Phase::Live(LiveStep::Commit);
+        let ending = self.live.report.as_ref().map(|report| &report.origin.request_id);
+        let changing = self
+            .live
+            .turns
+            .iter()
+            .filter(|(source, turn)| {
+                turn.settles == Settles::Result
+                    && Some(*source) != ending
+                    && !turn.task_ids.contains(&turn.answer_task)
+            })
+            .map(|(_, turn)| turn.answer_task.clone())
+            .collect();
         Operation::Commit {
             answer_task: None,
             lease: LeaseAfterCommit::Keep,
             drained_id: self.rows.last().map(|row| row.id),
+            changing,
         }
     }
 

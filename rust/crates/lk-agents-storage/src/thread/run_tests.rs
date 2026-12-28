@@ -465,6 +465,33 @@ async fn a_cancel_keeps_only_the_replies(backend: Backend) {
     fx.cleanup(&[&s]).await;
 }
 
+/// The answer, question or failure of a turn does not end a task whose change waits for its turn.
+async fn a_commit_keeps_a_changing_task_open(backend: Backend) {
+    let fx = backend.fixture(None).await;
+    let s = fx.thread().await;
+    let partition_key = s.partition(PARTITION_KEY);
+    let ask = Some(lk_agents_abi::storage::Ask::default());
+    for (n, status, patch) in [
+        (1, TaskState::Completed, TaskPatch::default()),
+        (2, TaskState::Failed, TaskPatch::default()),
+        (3, TaskState::InputRequired, TaskPatch { ask, ..TaskPatch::default() }),
+    ] {
+        let (task_id, run_id) = (format!("AST_{n}"), format!("r{n}"));
+        let mut run = partition_key
+            .open(RunOptions::new(&run_id, &task_id), &crate::Holder::new("test"))
+            .await
+            .unwrap();
+        run.tasks().write(&task_id, status, patch).await.unwrap();
+        let changing = vec![task_id.clone()];
+        run.commit(CommitOptions { changing, ..CommitOptions::default() }).await.unwrap();
+
+        let row = partition_key.task(&task_id).await.unwrap().unwrap();
+        assert_eq!(row.status, TaskState::Working, "{status:?}");
+        assert!(row.internal.is_none_or(|internal| internal.ask.is_none()));
+    }
+    fx.cleanup(&[&s]).await;
+}
+
 /// A client's cancel during the run wins: the run's commit lands its history but cannot
 /// move the canceled row, in either race order.
 async fn a_commit_never_overwrites_a_canceled_task(backend: Backend) {
@@ -671,6 +698,7 @@ crate::contract!(
     an_item_id_of_another_partition_fails_the_commit_without_mutation,
     a_cancel_never_overwrites_a_terminal_task,
     a_cancel_keeps_only_the_replies,
+    a_commit_keeps_a_changing_task_open,
     a_pickup_leaves_a_row_answered_working,
     a_commit_never_overwrites_a_canceled_task,
     a_concurrent_write_keeps_a_row_canceled_mid_turn,

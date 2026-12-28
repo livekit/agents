@@ -132,6 +132,8 @@ pub enum Operation {
         answer_task: Option<String>,
         lease: LeaseAfterCommit,
         drained_id: Option<i64>,
+        /// Tasks with a picked-up change whose turn is still to end: an outcome waits for it.
+        changing: Vec<String>,
     },
     /// Ends the open run without its writes: `run_ended` and the release.
     Abandon {
@@ -651,20 +653,27 @@ impl TaskMachine {
         }
     }
 
-    /// A resend can find its completed receipt before it observes the actual answer.
+    /// The task this message names, when its request is announced and answered under that id.
+    fn target(&self) -> Option<&String> {
+        self.message
+            .task_id
+            .as_ref()
+            .filter(|_| matches!(self.policy, Policy::Queue | Policy::Batch | Policy::Live))
+    }
+
+    /// The task to read after `row`: a merged row refers to the task that answers it, and once
+    /// that one is answered the request ends on the task it named.
     fn continuation(&self, row: &TaskRow) -> Option<String> {
-        let target = self.message.task_id.as_deref()?;
-        (matches!(self.policy, Policy::Queue | Policy::Live)
-            && row.task_id == self.task_id
-            && row.data.metadata.get(MERGED_INTO_KEY).and_then(Value::as_str) == Some(target))
-        .then(|| target.to_owned())
+        let target = self.target().filter(|target| **target != row.task_id)?;
+        if let Some(owner) = row.data.metadata.get(MERGED_INTO_KEY) {
+            return owner.as_str().map(str::to_owned);
+        }
+        let own = row.message_id.as_ref() == Some(&self.message.message_id);
+        (!own && answered(row)).then(|| target.clone())
     }
 
     fn accepted_task(&self) -> String {
-        match (&self.message.task_id, self.policy) {
-            (Some(target), Policy::Queue | Policy::Live) => target.clone(),
-            _ => self.task_id.clone(),
-        }
+        self.target().unwrap_or(&self.task_id).clone()
     }
 
     fn observe(&mut self) -> Operation {
@@ -912,7 +921,11 @@ impl TaskMachine {
             }
             (path, RunStep::Recover, Completion::Done) => self.on_recovered(path, now),
             (Path::Main, RunStep::Target, Completion::Task(target)) => {
-                if target.is_some_and(|row| !row.terminal()) {
+                // a merged task is open: the turn reads its owner
+                let open = |row: TaskRow| {
+                    !row.terminal() || row.data.metadata.contains_key(MERGED_INTO_KEY)
+                };
+                if target.is_some_and(open) {
                     if self.wait_timeout < PARTITION_POLL_PAUSE {
                         // a wait too short to pause in would try the partition again at once
                         return Ok(self.open_after_pause(now));
@@ -935,6 +948,12 @@ impl TaskMachine {
                     self.answer = None;
                     self.overtaken = true;
                     return Ok(self.poll(now));
+                }
+                if self.target().is_some_and(|target| *target != self.answering()) {
+                    // the turn answered another task, or none: the named task says which
+                    self.run_id = Some(run_id);
+                    self.answer = None;
+                    return Ok(Some(self.observe()));
                 }
                 return Err(self.on_committed(task, run_id));
             }
@@ -997,9 +1016,9 @@ impl TaskMachine {
         }
     }
 
-    /// This message's turn committed: the answer is its reply.
+    /// This message's turn committed: the answer is its reply, or its own row when nothing ran.
     fn on_committed(&mut self, task: Option<TaskRow>, run_id: String) -> Finish {
-        let (task_id, output) = self.answer.take().unwrap_or_default();
+        let (task_id, output) = self.answer.take().unwrap_or((self.task_id.clone(), None));
         Finish::Answer(Box::new(Answer {
             output,
             answered_by: Some(task_id.clone()),
@@ -1065,10 +1084,6 @@ impl TaskMachine {
             Completion::Done => return Ok(Some(self.observe())),
             other => return Err(self.unexpected(other)),
         };
-        if let Some(target) = row.as_ref().and_then(|row| self.continuation(row)) {
-            self.task_id = target;
-            return Ok(Some(self.observe()));
-        }
         // a turn of this message replied while the task's other work ran
         if let Some(task) = &row
             && let Some(internal) = &task.internal
@@ -1079,10 +1094,12 @@ impl TaskMachine {
                 .nth(self.replied)
         {
             self.replied += 1;
-            return Ok(Some(Operation::Reply {
-                task_id: task.task_id.clone(),
-                text: reply.text.clone(),
-            }));
+            let text = reply.text.clone();
+            return Ok(Some(Operation::Reply { task_id: self.accepted_task(), text }));
+        }
+        if let Some(target) = row.as_ref().and_then(|row| self.continuation(row)) {
+            self.task_id = target;
+            return Ok(Some(self.observe()));
         }
         if let Some(ref task) = row
             && answered(task)

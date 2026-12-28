@@ -583,7 +583,7 @@ is set. Otherwise the channel is `livekit/channel`, or `a2a` when absent.
 | Policy       | Behaviour                                                                                                                                                                                                                                                                      | Default for                      |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------- |
 | `queue`      | each message waits for the running turn, then gets its own turn and its own reply, in the order the messages arrived; nothing merged, nothing cancelled. A message that names a working task is that task's next turn instead: the running turn's answer, question or failure is not the task's outcome, and both requests end with the next turn's outcome on the one task | `a2a`, `delegation`, and unlisted channels |
-| `batch`      | messages are queued and answered together after `debounce`; correlate their request receipts without manufacturing or merging business tasks. Messages share a turn when they all name the same task, or when none names a task; a message with another destination starts the next one                                    | `sms`, `whatsapp`, `email`       |
+| `batch`      | messages are queued and answered together after `debounce`; correlate their request receipts without manufacturing or merging business tasks. Messages share a turn when they all name the same task, or when none names a task; a message with another destination starts the next one. A message that names a working task is that task's next turn, as under `queue`                                    | `sms`, `whatsapp`, `email`       |
 | `concurrent` | runs take no lease and may overlap; they append to the history and cannot save application fields or routing state. Only for endpoints that do not write application data                                                                                                                                      | opt-in                           |
 | `reject`     | the request fails with `UnsupportedOperationError`; include `runningTaskId` only when actual tracked work exists. Rejecting admission does not create a task                                                                                                      | opt-in                           |
 | `live` | one managed conversation serializes model turns while admitted tool bodies continue; each incoming message retains its request/result correlation and optional task destination | opt-in |
@@ -637,8 +637,9 @@ When the last handler raises after its `agent.run` returned, the task fails and 
 raises in the task's other handlers.
 A cancel stored in the last second before the last handler returns is not seen: the task is
 cancelled, but the other handlers get the result.
-A message picked up but whose handler has not yet called `agent.run` when the running turn
-ends is too late to change it: the old answer completes the task.
+The last turn to end gives the outcome: while a picked-up message has not had its turn, the
+answer, question or failure of another turn is not sent. A handler that returns or raises without
+`agent.run` has had its turn; one that never returns keeps the task open until it is cancelled.
 A handler that returns after that outcome keeps all of its context and application writes, or
 none when another handler saved that context after this one loaded it and the two differ: its
 run then ends `failed` with `context-version-conflict`.

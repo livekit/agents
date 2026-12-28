@@ -829,10 +829,10 @@ def said(session: VoiceSession, text: str) -> bool:
 
 
 @pytest.mark.parametrize("asks", [False, True], ids=["work-finishes", "work-asks"])
-@pytest.mark.parametrize("inbox", ["queue", "live"])
+@pytest.mark.parametrize("inbox", ["queue", "live", "batch"])
 async def test_a_follow_up_to_a_working_task_loses_no_result(
     a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]],
-    inbox: Literal["queue", "live"],
+    inbox: Literal["queue", "live", "batch"],
     asks: bool,
 ) -> None:
     """An accepted correction continues the original task, whose result is told as the

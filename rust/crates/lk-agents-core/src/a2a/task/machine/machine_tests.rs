@@ -612,24 +612,53 @@ fn a_refused_commit_of_an_unwritten_receipt_answers_the_error() {
 }
 
 /// A2A_SEED=68 88 130 (one_question_pending, Partition): a reply naming a question that a turn ahead
-/// already merged found no pending question and asked its own beside the newer one still waiting.
-/// Task correlation uses the waiting row, while the owner still classifies the human input.
+/// already merged continues the task that answers it, and never asks beside a waiting question.
 #[test]
-fn a_reply_to_a_merged_question_answers_the_one_waiting_now() {
+fn a_reply_to_a_merged_question_continues_the_task_that_answers_it() {
     let mut m = continuing(Policy::Queue, Some("merged"));
-    m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
-    m.pending = Some(1);
-    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(Some("merged".into())));
-    assert_eq!(step(&mut m, Completion::Task(None)), Operation::ReadPending(None));
-    let Operation::Stage(staged) = step(&mut m, Completion::Task(Some(question()))) else {
-        panic!("the waiting question is settled before the handler")
+    let answer = turn(&mut m, Some(question()), answered("Saturday"));
+    assert!(matches!(answer, Operation::Commit { answer_task: Some(t), .. } if t == "waiting"));
+    let row = TaskRow { task_id: "waiting".into(), ..row(TaskState::Completed) };
+    let committed = Completion::Committed { task: Some(row), run_id: "receipt".into() };
+    // the request ends under the task it named, which says who answered
+    assert_eq!(step(&mut m, committed), Operation::ReadTask("receipt".into()));
+}
+
+/// An overtaken correction of a merged task waits for the owner's answer, then ends on the task it
+/// named: a caller sent to a working owner would find no answer there.
+#[test]
+fn an_overtaken_correction_of_a_merged_task_ends_on_the_task_it_named() {
+    let mut m = continuing(Policy::Queue, Some("merged"));
+    turn(&mut m, Some(question()), answered("Saturday"));
+    let owner = |status| {
+        let message_id = Some("asked".into());
+        TaskRow { task_id: "waiting".into(), message_id, ..row(status) }
     };
-    let waiting = staged.transitions.iter().find(|t| t.task_id == "waiting").expect("settled");
-    assert_eq!(waiting.status, TaskState::Completed);
-    assert!(staged.edits.is_empty(), "transport admission cannot rewrite a tool result");
-    let Operation::Handle(_) = step(&mut m, Completion::Done) else {
-        panic!("the handler receives the whole message")
-    };
+    let held = Some(owner(TaskState::Working));
+    let committed = Completion::Committed { task: held, run_id: "receipt".into() };
+    assert!(at(&mut m, Duration::ZERO, Ok(committed)).is_empty());
+    let read = operation(m.handle(A2aTaskEvent::Wake, Duration::from_secs(1)));
+    assert_eq!(read, Operation::ReadTask("waiting".into()));
+    let done = Completion::Task(Some(owner(TaskState::Completed)));
+    assert_eq!(step(&mut m, done), Operation::ReadTask("merged".into()));
+}
+
+/// A message whose named task ended while it waited runs nothing: its row points at that task.
+#[test]
+fn a_message_to_a_task_that_ended_meanwhile_does_not_run() {
+    for policy in [Policy::Queue, Policy::Reject, Policy::Live] {
+        let mut m = continuing(policy, Some("ended"));
+        m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
+        m.pending = Some(1);
+        assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(Some("ended".into())));
+        let Operation::Stage(staged) = step(&mut m, Completion::Task(None)) else {
+            panic!("the message's row is settled without a handler")
+        };
+        let [row] = &staged.transitions[..] else { panic!("{staged:?}") };
+        assert_eq!((row.task_id.as_str(), row.status), ("receipt", TaskState::Completed));
+        assert_eq!(row.patch.metadata, Some(crate::a2a::merged_into("ended")));
+        assert!(matches!(step(&mut m, Completion::Done), Operation::Commit { .. }));
+    }
 }
 
 /// A2A_SEED=181 350 616 (commit_is_what_the_run_staged, Concurrent): overlapping concurrent turns
@@ -681,6 +710,27 @@ fn a_follow_up_publishes_the_reply_to_its_message_once() {
     assert!(matches!(step(&mut m, Completion::Done), Operation::ReadTask(_)));
     let effects = at(&mut m, Duration::ZERO, Ok(Completion::Task(Some(ended))));
     assert!(matches!(effects.as_slice(), [A2aTaskEffect::Finished(Ok(_))]), "{effects:?}");
+}
+
+/// A reply that the owner of a merged task stores is sent under the task the request named, also
+/// when the owner is answered first.
+#[test]
+fn a_reply_on_the_owner_of_a_merged_task_is_sent_under_the_named_task() {
+    let mut m = continuing(Policy::Live, Some("merged"));
+    m.phase = Phase::Observe;
+    m.pending = Some(1);
+    let reply = TaskReply { message_id: "m".into(), text: "Noted.".into() };
+    let owner = TaskRow {
+        task_id: "owner".into(),
+        message_id: Some("asked".into()),
+        internal: Some(TaskInternal { replies: vec![reply], ..Default::default() }),
+        ..row(TaskState::Completed)
+    };
+    let sent = step(&mut m, Completion::Task(Some(owner.clone())));
+    assert_eq!(sent, Operation::Reply { task_id: "merged".into(), text: "Noted.".into() });
+    step(&mut m, Completion::Done);
+    let next = step(&mut m, Completion::Task(Some(owner)));
+    assert_eq!(next, Operation::ReadTask("merged".into()));
 }
 
 /// A run that raises writes only its `run_ended`;

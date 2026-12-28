@@ -114,6 +114,7 @@ pub fn run_commit(w: RunWrites<'_>) -> Result<Commit, StorageError> {
             }),
         ),
         read_task: w.answer_task,
+        changing: Vec::new(),
     })
 }
 
@@ -271,6 +272,8 @@ pub struct CommitOptions {
     pub drained_id: Option<i64>,
     /// The task the turn answers, read back with the commit.
     pub answer_task: Option<String>,
+    /// Tasks with a picked-up change whose turn is still to end: this commit gives them no outcome.
+    pub changing: Vec<String>,
 }
 
 /// Everything a run reads and writes, committed together.
@@ -402,6 +405,7 @@ impl Run {
             drained_id: opts.drained_id,
             answer_task: opts.answer_task,
         })?;
+        commit.changing = opts.changing;
         commit.context_scopes = self.context_scopes.clone();
         commit.scope_writes = self.scope_writes.clone();
         commit.app_writes = self.app_writes.clone();
@@ -714,20 +718,26 @@ impl Tasks {
         }
     }
 
-    /// An addressed working task or pending question. Only a question can be implicit.
+    /// An addressed working task or pending question; a merged task stands for the task it was
+    /// merged into. Only a question can be implicit.
     pub async fn continuation(
         &self,
         task_id: Option<&str>,
     ) -> Result<Option<TaskRow>, StorageError> {
         if let Some(task_id) = task_id {
-            return Ok(self
-                .find(|row| row.task_id == task_id, self.partition_key.task(task_id))
-                .await?
-                .filter(|row| {
-                    row.status == TaskState::Working
-                        || (row.status == TaskState::InputRequired
-                            && row.internal.as_ref().is_some_and(|internal| internal.ask.is_some()))
-                }));
+            let mut named =
+                self.find(|row| row.task_id == task_id, self.partition_key.task(task_id)).await?;
+            if let Some(owner) =
+                named.as_ref().and_then(|row| row.data.metadata.get(MERGED_INTO_KEY)?.as_str())
+            {
+                named =
+                    self.find(|row| row.task_id == owner, self.partition_key.task(owner)).await?;
+            }
+            return Ok(named.filter(|row| {
+                row.status == TaskState::Working
+                    || (row.status == TaskState::InputRequired
+                        && row.internal.as_ref().is_some_and(|internal| internal.ask.is_some()))
+            }));
         }
 
         if let Some(rows) = self.snapshot() {
