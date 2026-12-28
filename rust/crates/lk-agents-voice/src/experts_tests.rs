@@ -27,10 +27,6 @@ fn asked(output_id: &str, request_id: &str, question: &str) -> Presentation {
     }])
 }
 
-fn result(output_id: &str, outcome: ToolOutcome) -> Presentation {
-    Presentation::Outcomes(vec![Resolution { output_id: output_id.into(), outcome }])
-}
-
 fn ask(experts: &mut Experts, request_id: &str) -> bool {
     experts.ask("call_1", request_id, "What email should receive the receipt?".into(), false, None)
 }
@@ -65,7 +61,7 @@ fn an_answered_queued_question_is_withdrawn_without_losing_another_question() {
             std::time::UNIX_EPOCH,
         ),
     );
-    assert!(experts.response_queued(&reference));
+    assert_eq!(experts.response_queued(&reference), [pending("r1")]);
     // The answered expert acknowledges with a silent working update.
     experts.progress("call_1", 1, String::new());
     assert_eq!(experts.next(floor(&tools)), Some(asked("call_2", "r2", "Which seat?")));
@@ -233,8 +229,8 @@ fn duplicate_events_are_never_presented_twice_nor_resolve_the_call_twice() {
     assert!(!experts.outcome("call_1", done.clone()));
     assert!(!experts.outcome("call_9", done.clone()));
     experts.recorded("call_1");
-    assert_eq!(experts.next(floor(&tools)), Some(result("call_1", done)));
-    assert_eq!(experts.next(floor(&tools)), None);
+    assert_eq!(experts.pending_output("call_1", "working"), Some(done));
+    assert_eq!(experts.pending_output("call_1", "working"), None);
 }
 
 #[test]
@@ -270,9 +266,9 @@ fn a_checkpointed_response_retires_only_its_exact_question_even_after_agent_swit
     let mut stale = reference.clone();
     let InputRequestRef::RemoteTask { request_id, .. } = &mut stale else { unreachable!() };
     *request_id = "refund/input_0".into();
-    assert!(!experts.response_queued(&stale));
+    assert!(experts.response_queued(&stale).is_empty());
     assert_eq!(experts.collect(floor(&tools)), [pending("r1")]);
-    assert!(experts.response_queued(&reference));
+    assert_eq!(experts.response_queued(&reference), [pending("r1")]);
     experts.observe(floor(&[]));
     assert_eq!(
         experts.next(floor(&tools)),
@@ -281,7 +277,7 @@ fn a_checkpointed_response_retires_only_its_exact_question_even_after_agent_swit
     );
     assert!(experts.ask("call_1", "r2", "What budget?".into(), false, Some(stale)));
     assert!(
-        !experts.response_queued(&reference),
+        experts.response_queued(&reference).is_empty(),
         "a late admission cannot retire a replacement question"
     );
     assert_eq!(experts.next(floor(&tools)), Some(asked("call_1", "r2", "What budget?")));
@@ -309,11 +305,14 @@ fn an_outcome_resolves_the_originating_call_only_once_its_pending_output_is_reco
     let mut experts = opened();
     experts.outcome("call_1", ToolOutcome::Failed("Refund declined".into()));
     assert_eq!(experts.next(floor(&tools)), None);
-    experts.recorded("call_1");
+    assert_eq!(experts.pending_output("call_1", "working"), None);
+    assert!(experts.recorded("call_1"));
     assert_eq!(
-        experts.next(floor(&tools)),
-        Some(result("call_1", ToolOutcome::Failed("Refund declined".into())))
+        experts.pending_output("call_1", "working"),
+        Some(ToolOutcome::Failed("Refund declined".into()))
     );
+    assert!(!experts.recorded("call_1"));
+    assert_eq!(experts.next(floor(&tools)), None, "the deferred tool reply tells it");
 }
 
 #[test]
@@ -335,7 +334,7 @@ fn exact_outputs_keep_order_and_receipts_when_later_progress_and_results_overtak
         verbatim: false,
         more: None,
     };
-    assert!(experts.outcome("call_1", done.clone()));
+    assert!(experts.outcome("call_1", done));
     assert_eq!(experts.next(floor(&tools)), None, "source ownership is not recorded yet");
     experts.recorded("call_1");
     assert_eq!(
@@ -358,7 +357,6 @@ fn exact_outputs_keep_order_and_receipts_when_later_progress_and_results_overtak
             })
         );
     }
-    assert_eq!(experts.next(floor(&tools)), Some(result("call_1", done)));
     assert_eq!(experts.next(floor(&tools)), None, "an exact output cannot be presented twice");
 }
 
@@ -573,10 +571,6 @@ fn value(text: &str) -> ToolOutcome {
     ToolOutcome::Value { text: text.into(), reply_required: true, verbatim: false, more: None }
 }
 
-fn resolution(output_id: &str, outcome: ToolOutcome) -> Resolution {
-    Resolution { output_id: output_id.into(), outcome }
-}
-
 /// `count` exports tasks, each started and recorded by one frontend turn.
 fn exports_running(count: usize) -> Experts {
     let mut experts = Experts::default();
@@ -589,36 +583,18 @@ fn exports_running(count: usize) -> Experts {
 }
 
 #[test]
-fn results_ready_together_are_one_presentation_up_to_the_next_ordered_output() {
+fn a_result_is_offered_after_its_own_exact_text_by_an_agent_with_its_tool() {
     let tools = [exports()];
-    let mut experts = exports_running(4);
-    // Every task finishes while the frontend is busy; export_1 also sent an exact reference
-    // and export_3's result is verbatim.
+    let open = floor(&tools);
+    let mut experts = exports_running(2);
+    experts.exact("export_0", 1, "Reference 42.".into(), None);
     experts.outcome("export_0", value("Sales exported"));
-    experts.exact("export_1", 1, "Reference 42.".into(), None);
-    experts.outcome("export_2", value("Stock exported"));
-    experts.outcome("export_1", value("Margins exported"));
-    let verbatim = ToolOutcome::Value {
-        text: "Say: all done.".into(),
-        reply_required: true,
-        verbatim: true,
-        more: None,
-    };
-    experts.outcome("export_3", verbatim.clone());
-    // Results never overtake exact output that arrived before them.
-    assert_eq!(experts.next(floor(&tools)), Some(result("export_0", value("Sales exported"))));
-    assert!(matches!(experts.next(floor(&tools)), Some(Presentation::Exact { .. })));
-    // The two results ready behind it are one reply; each still resolves its own call.
-    assert_eq!(
-        experts.next(floor(&tools)),
-        Some(Presentation::Outcomes(vec![
-            resolution("export_2", value("Stock exported")),
-            resolution("export_1", value("Margins exported")),
-        ]))
-    );
-    // Verbatim text is never merged into a summary.
-    assert_eq!(experts.next(floor(&tools)), Some(result("export_3", verbatim)));
-    assert_eq!(experts.next(floor(&tools)), None, "each result is presented once");
+    experts.outcome("export_1", value("Stock exported"));
+    assert!(!experts.offers("export_0", open), "its exact text comes first");
+    assert!(experts.offers("export_1", open));
+    assert!(!experts.offers("export_1", floor(&[])), "the agent does not have its tool");
+    assert!(matches!(experts.next(open), Some(Presentation::Exact { .. })));
+    assert!(experts.offers("export_0", open));
 }
 
 #[test]
@@ -673,7 +649,6 @@ fn an_unheard_announcement_overtaken_by_its_result_is_withdrawn() {
     assert_eq!(experts.overtaken("export_0"), [SpeechId(1)]);
     experts.withdraw_announcement(SpeechId(1));
     experts.presentation_ended(SpeechId(1));
-    assert_eq!(experts.next(floor(&tools)), Some(result("export_0", value("Exported"))));
     assert_eq!(experts.next(floor(&tools)), None, "the finished task's progress is not re-queued");
 }
 
@@ -799,26 +774,18 @@ fn a_late_question_of_the_same_expert_follows_only_within_the_turns_two_question
 }
 
 #[test]
-fn results_are_not_held_by_a_waiting_question_but_progress_is_and_neither_joins_its_prompt() {
+fn progress_waits_for_an_asked_question_and_never_joins_its_prompt() {
     let tools = [exports()];
-    let mut experts = exports_running(3);
+    let mut experts = exports_running(2);
     experts.progress("export_1", 1, "Collecting stock".into());
-    experts.outcome("export_2", value("Margins exported"));
     experts.ask("export_0", "q", "Which region?".into(), false, None);
-    // The earlier progress and result are presentations of their own, never added to a prompt.
+    // The earlier progress is a presentation of its own, never added to a prompt.
     assert!(matches!(experts.next(floor(&tools)), Some(Presentation::Progress(_))));
-    assert_eq!(experts.next(floor(&tools)), Some(result("export_2", value("Margins exported"))));
     assert_eq!(
         experts.next(floor(&tools)),
         Some(Presentation::Questions(vec![export_question("export_0", "q", "Which region?")]))
     );
-    // While the person has not answered, a result is still presented; progress waits.
     experts.progress("export_1", 2, "Uploading stock".into());
-    experts.outcome("export_1", value("Stock exported"));
-    experts.open("export_3", exports());
-    experts.recorded("export_3");
-    experts.progress("export_3", 1, "Collecting sales".into());
-    assert_eq!(experts.next(floor(&tools)), Some(result("export_1", value("Stock exported"))));
     assert_eq!(experts.next(floor(&tools)), None, "routine progress waits for the person");
     experts.person_turn();
     assert!(matches!(experts.next(floor(&tools)), Some(Presentation::Progress(_))));
