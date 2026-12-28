@@ -312,6 +312,7 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
 
     def mark_avatar_lost(self) -> None:
         """Freeze the active avatar clip's played position and stop sending to the avatar."""
+        self._last_completed_avatar_playout_end_at = 0.0
         clip = self._active_clip
         if clip is None or clip.finished or clip.fallback_sink is not None:
             return
@@ -408,7 +409,39 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
     def _clip_played_completely(self, clip: _ActiveClip) -> bool:
         if clip.avatar_lost or clip.capture_failed or clip.bytes_sent <= 0:
             return False
+        if (
+            self._controller.is_ready
+            and clip.connection_generation == self._controller.connection_generation
+            and clip.on_air_at is None
+        ):
+            return False
         return self._estimated_raw_remaining_s(clip, include_margin=True) <= 0.0
+
+    def _complete_flushed_if_played_completely(self, clip: _ActiveClip) -> bool:
+        """Finish a flushed clip as non-interrupted if all submitted audio has played out."""
+        if clip.finished or not clip.flushed or not self._clip_played_completely(clip):
+            return False
+        self._emit_playback_started_once(
+            clip,
+            created_at=clip.on_air_at or min(self._now(), clip.expected_on_air_at),
+        )
+        self._complete_clip(
+            clip,
+            playback_position=self._clip_duration_s(clip.bytes_sent),
+            interrupted=False,
+        )
+        return True
+
+    def finish_completed_flushed_clip(self) -> bool:
+        """Settle the active flushed clip as complete if its submitted audio has already played out."""
+        clip = self._active_clip
+        if clip is None or not self._complete_flushed_if_played_completely(clip):
+            return False
+        if clip.done_future is not None and not clip.done_future.done():
+            clip.done_future.cancel()
+        if clip.finish_task is not None and not clip.finish_task.done():
+            clip.finish_task.cancel()
+        return True
 
     def _report_interrupted_progress(self, clip: _ActiveClip, played: float) -> None:
         if played <= 0.0:
@@ -424,19 +457,46 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
         )
         self.on_playback_progressed(started_at=started_at, offset=0.0, duration=played)
 
-    def _interrupt_clip_speech(self, clip: _ActiveClip) -> bool:
-        speech = clip.speech
+    def _interrupt_speech(self, speech: Any) -> bool:
         if speech is None or _is_own_speech_function_tool(speech):
             return False
-        if getattr(speech, "done", lambda: True)() or getattr(speech, "interrupted", False):
+        if getattr(speech, "done", lambda: True)():
             return False
+        if getattr(speech, "interrupted", False):
+            return True
         interrupt = getattr(speech, "interrupt", None)
         if callable(interrupt):
             with contextlib.suppress(Exception):
                 interrupt(force=True)
         return bool(getattr(speech, "interrupted", False))
 
-    def _complete_lost_clip(self, clip: _ActiveClip) -> None:
+    def _should_interrupt_speech(
+        self,
+        clip: _ActiveClip,
+        *,
+        server_aborted: bool = False,
+        done_timed_out: bool = False,
+    ) -> bool:
+        """Single rule deciding whether an interrupted avatar clip must interrupt its SpeechHandle."""
+        return clip.fallback_sink is None and (
+            clip.avatar_lost
+            or clip.capture_failed
+            or server_aborted
+            or (
+                done_timed_out
+                and self._controller.is_ready
+                and clip.connection_generation == self._controller.connection_generation
+            )
+        )
+
+    def _complete_interrupted_clip(
+        self,
+        clip: _ActiveClip,
+        *,
+        server_aborted: bool = False,
+        done_timed_out: bool = False,
+        discard_remaining_frames: bool | None = None,
+    ) -> None:
         if clip.finished:
             return
         played = self._played_s_for_clip(clip)
@@ -445,9 +505,37 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
             clip,
             playback_position=played,
             interrupted=True,
-            discard_remaining_frames=False,
-            interrupt_speech=True,
+            discard_remaining_frames=False if clip.avatar_lost else discard_remaining_frames,
+            interrupt_speech=self._should_interrupt_speech(
+                clip,
+                server_aborted=server_aborted,
+                done_timed_out=done_timed_out,
+            ),
         )
+
+    async def _complete_drained_or_interrupted_clip(self, clip: _ActiveClip) -> None:
+        self._commit_avatar_playout_end(clip)
+        if await self._drain_post_audio_end(clip):
+            self._complete_clip(
+                clip,
+                playback_position=self._clip_duration_s(clip.bytes_sent),
+                interrupted=False,
+            )
+            return
+        if self._complete_flushed_if_played_completely(clip):
+            return
+        self._complete_interrupted_clip(clip)
+
+    def _handle_capture_failure(self, clip: _ActiveClip | None, exc: Exception) -> None:
+        if clip is not None:
+            clip.capture_failed = True
+            self._commit_avatar_playout_end(clip)
+            speech = clip.speech
+        else:
+            speech = _SpeechHandleContextVar.get(None)
+        if self._interrupt_speech(speech):
+            return
+        raise exc
 
     def _estimated_raw_remaining_s(
         self, clip: _ActiveClip, *, include_margin: bool = True
@@ -724,7 +812,17 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
             )
 
         remaining_s = min(max(0.0, end_at - self._now()), budget_s)
+        if remaining_s <= 0.0:
+            self._emit_playback_started_once(
+                clip, created_at=clip.on_air_at or min(self._now(), clip.expected_on_air_at)
+            )
+            return True
         if not await self._wait_abort_or_timeout(clip, remaining_s):
+            if not clip.abort_wait_event.is_set() and self._clip_played_completely(clip):
+                self._emit_playback_started_once(
+                    clip, created_at=clip.on_air_at or min(self._now(), clip.expected_on_air_at)
+                )
+                return True
             return False
         self._emit_playback_started_once(clip, created_at=self._now())
         return True
@@ -800,7 +898,7 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
             self._closed = True
             self._close_event.set()
         if was_avatar_clip and interrupted and interrupt_speech:
-            self._interrupt_clip_speech(clip)
+            self._interrupt_speech(clip.speech)
         self.on_playback_finished(
             playback_position=playback_position,
             interrupted=interrupted,
@@ -818,7 +916,8 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
         """Capture an audio frame, resample to 24 kHz mono PCM16, and stream to ICO-1."""
         if self._discard_until_flush:
             return
-        if self._closed:
+        if self._closed or self._closed_segment_active:
+            self._interrupt_speech(_SpeechHandleContextVar.get(None))
             await super().capture_frame(frame)
             self._closed_segment_active = True
             return
@@ -829,6 +928,7 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
         ):
             await self._active_clip.finished_event.wait()
             if self._closed:
+                self._interrupt_speech(_SpeechHandleContextVar.get(None))
                 await super().capture_frame(frame)
                 self._closed_segment_active = True
                 return
@@ -857,12 +957,18 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
                     pending_on_air.append((cid, ts, ev))
 
             opened_at = self._now()
-            clip_id, done_fut = await self._controller.open_audio_clip(
-                when="now",
-                wait_for_done=True,
-                on_accepted_cb=_on_first_clip_accepted,
-                on_air_cb=_on_first_clip_on_air,
-            )
+            try:
+                clip_id, done_fut = await self._controller.open_audio_clip(
+                    when="now",
+                    wait_for_done=True,
+                    on_accepted_cb=_on_first_clip_accepted,
+                    on_air_cb=_on_first_clip_on_air,
+                )
+            except Exception as exc:
+                self._handle_capture_failure(None, exc)
+                await super().capture_frame(frame)
+                self._closed_segment_active = True
+                return
             await super().capture_frame(frame)
             new_clip = _ActiveClip(
                 clip_id=clip_id,
@@ -880,7 +986,7 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
                 self._on_clip_on_air(new_clip, pending_cid, pending_ev, on_air_at=pending_ts)
         else:
             clip = self._active_clip
-            if clip.avatar_lost:
+            if clip.avatar_lost or clip.capture_failed:
                 await super().capture_frame(frame)
                 return
             if clip.fallback_sink is not None:
@@ -932,12 +1038,16 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
                             pending_reopen_on_air.append((cid, ts, ev))
 
                     reopen_at = self._now()
-                    new_clip_id, new_done_fut = await self._controller.open_audio_clip(
-                        when="queue",
-                        wait_for_done=True,
-                        on_accepted_cb=_on_reopen_clip_accepted,
-                        on_air_cb=_on_reopen_clip_on_air,
-                    )
+                    try:
+                        new_clip_id, new_done_fut = await self._controller.open_audio_clip(
+                            when="queue",
+                            wait_for_done=True,
+                            on_accepted_cb=_on_reopen_clip_accepted,
+                            on_air_cb=_on_reopen_clip_on_air,
+                        )
+                    except Exception as exc:
+                        self._handle_capture_failure(clip, exc)
+                        return
                     if (
                         self._closed
                         or clip.finished
@@ -993,11 +1103,13 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
                         await super().capture_frame(frame)
                         await self._forward_frame_to_fallback(clip, frame)
                         return
-                    clip.capture_failed = True
-                    self._commit_avatar_playout_end(clip)
-                    raise IcosiaError(
-                        f"Control WebSocket is not ready for session {self._controller.session_id}"
+                    self._handle_capture_failure(
+                        clip,
+                        IcosiaError(
+                            f"Control WebSocket is not ready for session {self._controller.session_id}"
+                        ),
                     )
+                    return
             await super().capture_frame(frame)
 
         pcm = self._resampler.push(frame)
@@ -1006,14 +1118,20 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
 
     async def _send_chunked(self, clip: _ActiveClip, pcm: bytes) -> None:
         for offset in range(0, len(pcm), self._chunk_bytes):
-            if self._closed or clip.finished:
+            if self._closed or clip.finished or clip.capture_failed:
                 return
             if clip.connection_generation != self._controller.connection_generation:
-                clip.capture_failed = True
-                self._commit_avatar_playout_end(clip)
-                raise IcosiaError(f"Control WebSocket reconnected during audio clip {clip.clip_id}")
+                self._handle_capture_failure(
+                    clip,
+                    IcosiaError(f"Control WebSocket reconnected during audio clip {clip.clip_id}"),
+                )
+                return
             chunk = pcm[offset : offset + self._chunk_bytes]
-            await self._controller.send_audio_bytes(chunk)
+            try:
+                await self._controller.send_audio_bytes(chunk)
+            except Exception as exc:
+                self._handle_capture_failure(clip, exc)
+                return
             clip.clip_bytes_sent += len(chunk)
 
     def flush(self) -> None:
@@ -1035,7 +1153,7 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
         super().flush()
         clip.flushed = True
         if clip.avatar_lost:
-            asyncio.get_running_loop().call_soon(self._complete_lost_clip, clip)
+            asyncio.get_running_loop().call_soon(self._complete_interrupted_clip, clip)
             return
         if clip.fallback_sink is not None:
             if clip.fallback_resampler is not None:
@@ -1104,38 +1222,8 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
                     and not clip.abort_wait_event.is_set()
                     and clip.bytes_sent > 0
                 ):
-                    if self._clip_played_completely(clip):
-                        self._emit_playback_started_once(
-                            clip,
-                            created_at=clip.on_air_at or min(self._now(), clip.expected_on_air_at),
-                        )
-                        self._complete_clip(
-                            clip,
-                            playback_position=self._clip_duration_s(clip.bytes_sent),
-                            interrupted=False,
-                        )
-                        return
-                    if not self._controller.is_ready or self._draining_ws_loss:
-                        self._commit_avatar_playout_end(clip)
-                        drained = await self._drain_post_audio_end(clip)
-                        if drained:
-                            self._complete_clip(
-                                clip,
-                                playback_position=self._clip_duration_s(clip.bytes_sent),
-                                interrupted=False,
-                            )
-                            return
-                        if clip.avatar_lost:
-                            self._complete_lost_clip(clip)
-                            return
-                        played = self._played_s_for_clip(clip)
-                        self._report_interrupted_progress(clip, played)
-                        self._complete_clip(
-                            clip,
-                            playback_position=played,
-                            interrupted=True,
-                        )
-                        return
+                    await self._complete_drained_or_interrupted_clip(clip)
+                    return
                 if done_exc is not None:
                     raise done_exc
                 raise IcosiaError(
@@ -1145,20 +1233,31 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
                 await clip.done_future
             if tail and not clip.finished:
                 if clip.connection_generation != self._controller.connection_generation:
+                    clip.capture_failed = True
                     raise IcosiaError(
                         f"Control WebSocket reconnected before clip {clip.clip_id} finished"
                     )
-                await self._controller.send_audio_bytes(tail)
+                try:
+                    await self._controller.send_audio_bytes(tail)
+                except Exception:
+                    clip.capture_failed = True
+                    raise
                 clip.clip_bytes_sent += len(tail)
             if not clip.finished:
                 if (
                     clip.connection_generation != self._controller.connection_generation
                     or not self._controller.is_ready
+                    or not await self._controller.close_audio_clip(clip.clip_id)
                 ):
-                    raise IcosiaError(
-                        f"Control WebSocket reconnected before clip {clip.clip_id} finished"
-                    )
-                if not await self._controller.close_audio_clip(clip.clip_id):
+                    if (
+                        not clip.capture_failed
+                        and not clip.avatar_lost
+                        and not self._closed
+                        and not clip.abort_wait_event.is_set()
+                        and clip.bytes_sent > 0
+                    ):
+                        await self._complete_drained_or_interrupted_clip(clip)
+                        return
                     raise IcosiaError(
                         f"Control WebSocket disconnected before audio.end for clip {clip.clip_id}"
                     )
@@ -1175,64 +1274,38 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
                         and not self._closed
                         and not clip.abort_wait_event.is_set()
                     ):
-                        self._commit_avatar_playout_end(clip)
-                        drained = await self._drain_post_audio_end(clip)
-                        if drained:
-                            self._complete_clip(
-                                clip,
-                                playback_position=self._clip_duration_s(clip.bytes_sent),
-                                interrupted=False,
-                            )
-                            return
-                        if clip.avatar_lost:
-                            self._complete_lost_clip(clip)
-                            return
-                        played = self._played_s_for_clip(clip)
-                        self._report_interrupted_progress(clip, played)
-                        self._complete_clip(
-                            clip,
-                            playback_position=played,
-                            interrupted=True,
-                        )
+                        await self._complete_drained_or_interrupted_clip(clip)
                         return
                     raise
                 if _is_done_interrupted(receipt.done):
-                    played = self._played_s_for_clip(clip)
-                    self._report_interrupted_progress(clip, played)
-                    self._complete_clip(
-                        clip,
-                        playback_position=played,
-                        interrupted=True,
-                        interrupt_speech=True,
-                    )
+                    self._complete_interrupted_clip(clip, server_aborted=True)
                     return
         except asyncio.CancelledError:
-            if clip.avatar_lost:
-                self._complete_lost_clip(clip)
-            else:
+            if self._complete_flushed_if_played_completely(clip):
+                raise
+            if not clip.avatar_lost:
                 self._commit_avatar_playout_end(clip)
-                played = self._played_s_for_clip(clip)
-                self._report_interrupted_progress(clip, played)
-                self._complete_clip(
-                    clip,
-                    playback_position=played,
-                    interrupted=True,
-                )
+            self._complete_interrupted_clip(clip)
             raise
         except Exception as exc:
             logger.debug("ICOSIA audio clip %s completion notice", clip.clip_id, exc_info=exc)
-            if clip.avatar_lost:
-                self._complete_lost_clip(clip)
-                return
-            self._commit_avatar_playout_end(clip)
-            played = self._played_s_for_clip(clip)
-            self._report_interrupted_progress(clip, played)
-            self._complete_clip(
+            is_cmd_err = isinstance(exc, IcosiaCommandError)
+            is_done_timeout = isinstance(exc, (asyncio.TimeoutError, TimeoutError))
+            if not clip.avatar_lost and not is_cmd_err:
+                self._commit_avatar_playout_end(clip)
+            self._complete_interrupted_clip(
                 clip,
-                playback_position=played,
-                interrupted=True,
-                interrupt_speech=isinstance(exc, IcosiaCommandError),
+                server_aborted=is_cmd_err,
+                done_timed_out=is_done_timeout,
             )
+            if (
+                is_done_timeout
+                and not self._closed
+                and not clip.avatar_lost
+                and self._controller.is_ready
+                and clip.connection_generation == self._controller.connection_generation
+            ):
+                self._spawn(self._send_interrupt())
             return
         # Ensure playback_started is emitted before non-interrupted playback_finished
         self._emit_playback_started_once(
@@ -1282,24 +1355,19 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
 
         self._resampler.reset()
 
-        effective_playout_end = self._effective_last_avatar_playout_end_at()
-        if clip is not None:
+        was_avatar_lost = clip is not None and clip.avatar_lost
+        effective_playout_end = (
+            0.0 if was_avatar_lost else self._effective_last_avatar_playout_end_at()
+        )
+        if clip is not None and not was_avatar_lost:
             self._commit_avatar_playout_end(clip)
 
-        was_avatar_lost = clip is not None and clip.avatar_lost
         if clip is not None and not clip.finished:
-            played = self._played_s_for_clip(clip)
-            self._report_interrupted_progress(clip, played)
             if clip.done_future is not None and not clip.done_future.done():
                 clip.done_future.cancel()
             if clip.finish_task is not None and not clip.finish_task.done():
                 clip.finish_task.cancel()
-            self._complete_clip(
-                clip,
-                playback_position=played,
-                interrupted=True,
-                discard_remaining_frames=False,
-            )
+            self._complete_interrupted_clip(clip, discard_remaining_frames=False)
 
         if (
             not self._closed
@@ -1364,18 +1432,15 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
                     discard_remaining_frames=False,
                 )
             else:
-                played = self._played_s_for_clip(clip)
-                self._report_interrupted_progress(clip, played)
                 if clip.done_future is not None and not clip.done_future.done():
                     clip.done_future.cancel()
                 if clip.finish_task is not None and not clip.finish_task.done():
                     clip.finish_task.cancel()
-                self._complete_clip(
-                    clip,
-                    playback_position=played,
-                    interrupted=True,
-                    discard_remaining_frames=not clip.flushed,
-                )
+                if not self._complete_flushed_if_played_completely(clip):
+                    self._complete_interrupted_clip(
+                        clip,
+                        discard_remaining_frames=not clip.flushed,
+                    )
 
         for task in list(self._bg_tasks):
             task.cancel()
@@ -1513,7 +1578,10 @@ class AvatarSession(BaseAvatarSession[Literal["error"]]):
             output.audio = sink
 
     def _has_fallback_audio_output(self) -> bool:
-        if self._previous_audio_output is not None:
+        if (
+            self._deferred_permanent_fallback_sink is not None
+            or self._previous_audio_output is not None
+        ):
             return True
         session = self._session_ref
         if session is None:
@@ -1633,15 +1701,15 @@ class AvatarSession(BaseAvatarSession[Literal["error"]]):
         self._activate_temp_fallback(fallback_mode="idle", close_code=close_code)
 
     def _request_mid_speech_fallback(self) -> voice_io.AudioOutput | None:
-        if not self._started or self._closed:
+        if not self._started:
             return None
         if self._session_ref is None or self._audio_output is None:
             return None
         if _audio_tail(self._session_ref.output.audio) is not self._audio_output:
             return None
-        if self._close_requested:
-            if self._deferred_permanent_fallback_sink is not None:
-                return self._deferred_permanent_fallback_sink
+        if self._deferred_permanent_fallback_sink is not None:
+            return self._deferred_permanent_fallback_sink
+        if self._closed or self._close_requested:
             return None
         fallback = self._resolve_fallback_audio_output()
         if fallback is None:
@@ -1675,6 +1743,8 @@ class AvatarSession(BaseAvatarSession[Literal["error"]]):
                 elif detach:
                     self._session_ref.output.audio = None
             self._session_ref = None
+            if self._closed:
+                self._audio_output = None
             return
 
         if self._draining_after_ws_loss:
@@ -1747,10 +1817,8 @@ class AvatarSession(BaseAvatarSession[Literal["error"]]):
                 if wait_cap > 0.0:
                     await audio_out._wait_events(
                         [self._drain_released_event, self._drain_abort_event],
-                        wait_cap + 0.5,
+                        wait_cap,
                     )
-                    if not self._drain_released_event.is_set():
-                        await asyncio.sleep(0)
             elif audio_out is not None and not self._drain_abort_event.is_set():
                 rem = audio_out.remaining_avatar_playout_s()
                 if rem > 0.0:
@@ -2190,6 +2258,9 @@ class AvatarSession(BaseAvatarSession[Literal["error"]]):
                 and self._audio_output is not None
                 and self._audio_output.active_clip_played_completely
             )
+            if ws_lost_after_full_playout and self._audio_output is not None:
+                self._audio_output.finish_completed_flushed_clip()
+
             interrupted_speech = False
             if (
                 not ws_lost_after_full_playout
@@ -2658,8 +2729,6 @@ class AvatarSession(BaseAvatarSession[Literal["error"]]):
         self._drain_abort_event.set()
         self._drain_released_event.set()
         self._startup_abort_event.set()
-        if self._audio_output is not None:
-            self._audio_output.abort_ws_loss_drain()
         if self._provisioning_task is not None and not self._provisioning_task.done():
             self._provisioning_task.cancel()
         if self._deferred_join_task is not None and not self._deferred_join_task.done():
@@ -2686,6 +2755,42 @@ class AvatarSession(BaseAvatarSession[Literal["error"]]):
             self._closed = True
             self._detach_room_listeners()
 
+            if self._close_handler is not None and self._session_ref is not None:
+                if hasattr(self._session_ref, "off"):
+                    with contextlib.suppress(Exception):
+                        self._session_ref.off("close", self._close_handler)
+                self._close_handler = None
+
+            # Settle completed flushed clips and install any deferred fallback sink
+            # synchronously BEFORE awaiting task cancellations or waking grace waiters,
+            # so a mid-speech frame woken during teardown sees _deferred_permanent_fallback_sink.
+            audio_out = self._audio_output
+            if audio_out is not None:
+                audio_out.finish_completed_flushed_clip()
+
+            interrupted_speech = False
+            preserve_completed_clip = (
+                audio_out is not None
+                and audio_out.is_capturing_avatar_segment
+                and not audio_out.active_clip_is_lost
+                and audio_out.active_clip_played_completely
+            )
+            if (
+                not preserve_completed_clip
+                and audio_out is not None
+                and audio_out.has_active_avatar_segment
+                and not audio_out.active_clip_played_completely
+            ):
+                audio_out.mark_avatar_lost()
+                interrupted_speech = self._interrupt_active_avatar_speech()
+
+            self._restore_audio_output(
+                defer_for_lost_capture=interrupted_speech,
+                defer_for_completed_capture=preserve_completed_clip,
+            )
+            if audio_out is not None:
+                audio_out.abort_ws_loss_drain()
+
             if self._deferred_join_task is not None:
                 await utils.aio.cancel_and_wait(self._deferred_join_task)
                 self._deferred_join_task = None
@@ -2696,44 +2801,14 @@ class AvatarSession(BaseAvatarSession[Literal["error"]]):
                 if drain_task is not current_task:
                     await utils.aio.cancel_and_wait(drain_task)
 
-            if self._close_handler is not None and self._session_ref is not None:
-                if hasattr(self._session_ref, "off"):
-                    with contextlib.suppress(Exception):
-                        self._session_ref.off("close", self._close_handler)
-                self._close_handler = None
-
             if self._keepalive_task is not None:
                 await utils.aio.cancel_and_wait(self._keepalive_task)
                 self._keepalive_task = None
 
-            interrupted_speech = False
-            preserve_completed_clip = (
-                self._audio_output is not None
-                and self._audio_output.has_active_avatar_segment
-                and not self._audio_output.active_clip_is_lost
-                and (
-                    self._deferred_permanent_fallback_sink is not None
-                    or self._deferred_detach_audio
-                )
-                and self._audio_output.active_clip_played_completely
-            )
             if (
                 not preserve_completed_clip
-                and self._audio_output is not None
-                and self._audio_output.has_active_avatar_segment
-                and not self._audio_output.active_clip_played_completely
-            ):
-                self._audio_output.mark_avatar_lost()
-                interrupted_speech = self._interrupt_active_avatar_speech()
-
-            self._restore_audio_output(
-                defer_for_lost_capture=interrupted_speech,
-                defer_for_completed_capture=preserve_completed_clip,
-            )
-            if (
-                not preserve_completed_clip
-                and self._audio_output is not None
-                and self._audio_output.has_active_avatar_segment
+                and audio_out is not None
+                and audio_out.has_active_avatar_segment
                 and (
                     self._deferred_permanent_fallback_sink is not None
                     or self._deferred_detach_audio
@@ -2741,7 +2816,7 @@ class AvatarSession(BaseAvatarSession[Literal["error"]]):
             ):
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(
-                        self._audio_output.wait_active_clip_finished(),
+                        audio_out.wait_active_clip_finished(),
                         timeout=1.0,
                     )
                 if (
@@ -2754,29 +2829,37 @@ class AvatarSession(BaseAvatarSession[Literal["error"]]):
                     self._deferred_detach_audio = False
                     if (
                         self._session_ref is not None
-                        and _audio_tail(self._session_ref.output.audio) is self._audio_output
+                        and _audio_tail(self._session_ref.output.audio) is audio_out
                     ):
                         if target is not None:
                             self._swap_audio_tail(target)
                         elif detach:
                             self._session_ref.output.audio = None
 
+            preserve_completed_clip_now = (
+                preserve_completed_clip
+                and self._audio_output is audio_out
+                and audio_out is not None
+                and audio_out.is_capturing_avatar_segment
+                and not audio_out.active_clip_is_lost
+                and audio_out.active_clip_played_completely
+            )
             preserve_fallback_clip = (
                 self._deferred_permanent_fallback_sink is not None
-                and self._audio_output is not None
-                and self._audio_output.active_fallback_sink is not None
+                and self._audio_output is audio_out
+                and audio_out is not None
+                and audio_out.active_fallback_sink is not None
             )
-            preserve_active_clip = preserve_completed_clip or preserve_fallback_clip
+            preserve_active_clip = preserve_completed_clip_now or preserve_fallback_clip
             if not preserve_active_clip:
                 self._session_ref = None
 
-            if self._audio_output is not None:
-                audio_out = self._audio_output
-                if not preserve_active_clip:
+            if audio_out is not None:
+                if not preserve_active_clip and self._audio_output is audio_out:
                     self._audio_output = None
                 await audio_out.aclose(
                     preserve_fallback_clip=preserve_fallback_clip,
-                    preserve_active_clip=preserve_completed_clip,
+                    preserve_active_clip=preserve_completed_clip_now,
                 )
 
             if self._controller is not None:

@@ -2406,6 +2406,8 @@ async def test_mid_speech_reconnect_without_remaining_frames_finishes_interrupte
         assert avatar._controller is not None
         avatar._controller._reconnect_base_delay_s = 0.01
         assert avatar.audio_output is not None
+        clock = _FakeClock(1000.0)
+        clock.install(avatar.audio_output)
         avatar.audio_output.on("playback_finished", finished_events.append)
 
         reply1 = session.say("reply 1", audio=_reply1_audio())
@@ -2416,16 +2418,21 @@ async def test_mid_speech_reconnect_without_remaining_frames_finishes_interrupte
         await _wait_until(lambda: avatar._controller is not None and avatar._controller.is_ready)
 
         release_end.set()
-        await asyncio.wait_for(reply1.wait_for_playout(), timeout=5.0)
-
-        assert len(finished_events) == 1
-        assert finished_events[0].interrupted is True
-        assert 0.0 <= finished_events[0].playback_position <= 0.02
-        # No orphan audio or old drive.speech.audio.end on WS #1
+        await clock.wait_for_waiter()
+        # No orphan audio or old drive.speech.audio.end on WS #1 while draining
         assert len(server.ws_connection_logs[1]) == 1
         assert server.ws_connection_logs[1][0].startswith("TEXT:session.start:")
 
-        # Next reply speaks normally
+        clock.advance(10.0)
+        await asyncio.wait_for(reply1.wait_for_playout(), timeout=5.0)
+
+        assert len(finished_events) == 1
+        assert finished_events[0].interrupted is False
+        assert finished_events[0].playback_position == pytest.approx(0.02, abs=0.005)
+        assert len(server.ws_connection_logs[1]) == 1
+        assert server.ws_connection_logs[1][0].startswith("TEXT:session.start:")
+
+        # Next reply speaks normally after drain completes
         reply2 = session.say("reply 2", audio=_reply2_audio())
         await asyncio.wait_for(reply2.wait_for_playout(), timeout=1.0)
         assert len(finished_events) == 2
@@ -2524,19 +2531,28 @@ async def test_mid_speech_frame_during_reconnect_finishes_interrupted_and_next_r
         assert len(finished_events) == 1
         assert finished_events[0].interrupted is True
 
-        # Wait for reconnect to become ready, verify WS #1 received no orphan frames or old audio.end
+        # Wait for reconnect to become ready; truncated clip queues one intervene.interrupt
+        # before the next reply's audio.start/end, with no orphan frames or old audio.end
         reconnect_gate.set()
         await asyncio.wait_for(reconnected_ready_ev.wait(), timeout=5.0)
         await _wait_until(lambda: avatar._controller is not None and avatar._controller.is_ready)
-        assert len(server.ws_connection_logs[1]) == 1
-        assert server.ws_connection_logs[1][0].startswith("TEXT:session.start:")
 
-        # Next reply plays normally on WS #1
+        # Next reply plays normally on WS #1 after the deferred interrupt stops the old clip
         reply2 = session.say("reply 2", audio=_reply2_audio())
         await asyncio.wait_for(reply2.wait_for_playout(), timeout=5.0)
         assert len(finished_events) == 2
         assert finished_events[1].interrupted is False
-        assert server.ws_connection_logs[1][1].startswith("TEXT:drive.speech.audio.start:")
+        ws1_text_events = [
+            entry.split(":", 2)[1]
+            for entry in server.ws_connection_logs[1]
+            if entry.startswith("TEXT:")
+        ]
+        assert ws1_text_events == [
+            "session.start",
+            "intervene.interrupt",
+            "drive.speech.audio.start",
+            "drive.speech.audio.end",
+        ]
 
         gc.collect()
         await _yield_loop()
@@ -3574,6 +3590,13 @@ async def test_reconnect_without_room_audio_finishes_interrupted_without_hanging
     session = AgentSession[Any]()
     session_errors: list[ErrorEvent] = []
     session.on("error", session_errors.append)
+    history_items: list[tuple[str, bool]] = []
+
+    def _on_item_added(ev: Any) -> None:
+        if getattr(ev.item, "type", None) == "message":
+            history_items.append((ev.item.text_content, bool(ev.item.interrupted)))
+
+    session.on("conversation_item_added", _on_item_added)
 
     avatar = AvatarSession(
         api_key=server.expected_api_key,
@@ -3615,6 +3638,8 @@ async def test_reconnect_without_room_audio_finishes_interrupted_without_hanging
         release_frame2.set()
 
         await asyncio.wait_for(reply1.wait_for_playout(), timeout=5.0)
+        assert reply1.interrupted is True
+        assert all(interrupted for _, interrupted in history_items)
         assert len(finished_events) == 1
         assert finished_events[0].interrupted is True
         assert published_names == []
@@ -8291,7 +8316,7 @@ async def test_incomplete_segment_after_ws_reconnect_marks_segment_interrupted_w
                 )
             )
 
-            # Drop WS at 0.3 s into a 1.0 s clip, reconnect quickly while still incomplete, then flush seg 1
+            # Drop WS at 0.3 s into a 1.0 s clip, reconnect quickly while still playing, then flush seg 1
             clock.advance(0.3)
             await server._ws_connections[0].close(code=1011, message=b"quick drop")
             await asyncio.wait_for(reconnected_ev.wait(), timeout=5.0)
@@ -8300,17 +8325,1023 @@ async def test_incomplete_segment_after_ws_reconnect_marks_segment_interrupted_w
             )
 
             seg1_release_end.set()
+            # Segment 1 must drain on the fake clock instead of ending early as interrupted
+            await clock.wait_for_waiter()
+            assert len(finished_events) == 0
+            # No old audio.end and no premature segment 2 start on WS #1 while draining
+            assert server.ws_connection_logs[1] == [server.ws_connection_logs[1][0]]
+            assert server.ws_connection_logs[1][0].startswith("TEXT:session.start:")
+
+            # Once drain completes, segment 1 finishes non-interrupted at full duration and seg 2 plays
+            clock.advance(5.0)
             await asyncio.wait_for(reply.wait_for_playout(), timeout=5.0)
 
             assert reply.interrupted is False
             assert len(finished_events) == 2
-            assert finished_events[0].interrupted is True
-            assert finished_events[0].playback_position == pytest.approx(0.3, abs=0.05)
+            assert finished_events[0].interrupted is False
+            assert finished_events[0].playback_position == pytest.approx(1.0, abs=0.05)
             assert finished_events[1].interrupted is False
             assert len(server.ws_audio_by_clip) == 2
+            ws1_text_events = [
+                entry.split(":", 2)[1]
+                for entry in server.ws_connection_logs[1]
+                if entry.startswith("TEXT:")
+            ]
+            assert ws1_text_events == [
+                "session.start",
+                "drive.speech.audio.start",
+                "drive.speech.audio.end",
+            ]
             assert history_items == [("first part. second part.", False)]
         finally:
             seg1_release_end.set()
+            await avatar.aclose()
+            await session.aclose()
+            await server.stop()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("disconnect_after_playout", [True, False])
+async def test_tts_frame_after_permanent_disconnect_and_avatar_teardown_routes_to_deferred_room_audio(
+    disconnect_after_playout: bool,
+) -> None:
+    """When TTS resumes after permanent WS disconnect and avatar teardown sets _closed, remaining frames still route to the deferred room-audio sink."""
+    _FakeRoomAudioSource.instances.clear()
+    first_chunk_ev = asyncio.Event()
+    release_frame2 = asyncio.Event()
+    server = _MockIcosiaServer(
+        on_audio_chunk_received=first_chunk_ev.set,
+        on_air_delay_s=0.0,
+        hold_speech_done=True,
+    )
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    room, _, _ = _make_publishable_room()
+
+    session = AgentSession[Any]()
+    history_items: list[tuple[str, bool]] = []
+
+    def _on_item_added(ev: Any) -> None:
+        if getattr(ev.item, "type", None) == "message":
+            history_items.append((ev.item.text_content, bool(ev.item.interrupted)))
+
+    session.on("conversation_item_added", _on_item_added)
+    session_errors: list[ErrorEvent] = []
+    session.on("error", session_errors.append)
+
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+
+    async def _paused_streaming_reply1() -> Any:
+        yield _pcm_frame(ms=1000)
+        await release_frame2.wait()
+        yield _pcm_frame(ms=200)
+
+    async def _reply2_audio() -> Any:
+        yield _pcm_frame(ms=40)
+
+    with (
+        patch("livekit.rtc.AudioSource", _FakeRoomAudioSource),
+        patch(
+            "livekit.rtc.LocalAudioTrack.create_audio_track", side_effect=_fake_create_audio_track
+        ),
+    ):
+        try:
+            await session.start(
+                Agent(instructions="test"),
+                room=cast(rtc.Room, room),
+                room_options=RoomOptions(audio_input=False, audio_output=True),
+            )
+            await avatar.start(
+                session,
+                cast(rtc.Room, room),
+                livekit_url="wss://example.livekit.cloud",
+                livekit_api_key=lk_key,
+                livekit_api_secret=lk_secret,
+            )
+            assert avatar._controller is not None
+            avatar._controller._reconnect_base_delay_s = 0.005
+            assert avatar.audio_output is not None
+            clock = _FakeClock(1000.0)
+            clock.install(avatar.audio_output)
+
+            reply1 = session.say("sentence one. sentence two.", audio=_paused_streaming_reply1())
+            await asyncio.wait_for(first_chunk_ev.wait(), timeout=5.0)
+            await _wait_until(
+                lambda: (
+                    avatar.audio_output is not None
+                    and avatar.audio_output._active_clip is not None
+                    and avatar.audio_output._active_clip.on_air_at is not None
+                )
+            )
+
+            server.reject_ws_handshake = True
+            if disconnect_after_playout:
+                # Avatar finishes playing frame 1 completely before permanent disconnect happens
+                clock.advance(5.0)
+                await server._ws_connections[0].close(code=1011, message=b"ws lost after playout")
+                await _wait_until(lambda: len(session_errors) == 1)
+            else:
+                # WS fails permanently while frame 1 is still playing -> enters drain -> finishes drain -> teardown
+                clock.advance(0.2)
+                await server._ws_connections[0].close(code=1011, message=b"ws lost during playout")
+                await _wait_until(lambda: len(session_errors) == 1)
+                await clock.wait_for_waiter()
+                clock.advance(6.0)
+
+            # Wait until avatar teardown has completed and marked AvatarSession._closed = True
+            await _wait_until(lambda: avatar._closed and "sess_1" not in server.active_sessions)
+            assert len(_FakeRoomAudioSource.instances[0].captured_frames) == 0
+
+            # Queue a second reply while reply 1's paused TTS is about to resume
+            reply2 = session.say("queued reply 2", audio=_reply2_audio())
+
+            # TTS resumes with frame 2 in the same segment -> must play on deferred room audio
+            release_frame2.set()
+            await asyncio.wait_for(reply1.wait_for_playout(), timeout=5.0)
+            assert reply1.interrupted is False
+            room_ms_after_r1 = sum(
+                f.duration * 1000 for f in _FakeRoomAudioSource.instances[0].captured_frames
+            )
+            assert room_ms_after_r1 == pytest.approx(200.0, abs=30.0)
+
+            # Queued reply 2 must also play cleanly on room audio
+            await asyncio.wait_for(reply2.wait_for_playout(), timeout=5.0)
+            assert reply2.interrupted is False
+            room_ms_after_r2 = sum(
+                f.duration * 1000 for f in _FakeRoomAudioSource.instances[0].captured_frames
+            )
+            assert room_ms_after_r2 == pytest.approx(240.0, abs=30.0)
+            assert history_items == [
+                ("sentence one. sentence two.", False),
+                ("queued reply 2", False),
+            ]
+        finally:
+            release_frame2.set()
+            await avatar.aclose()
+            await session.aclose()
+            await server.stop()
+
+
+@pytest.mark.unit
+async def test_no_fallback_mid_reply_capture_failure_and_offline_first_frame_mark_speech_interrupted_while_reconnected_queued_reply_plays() -> (
+    None
+):
+    """Without room fallback, mid-reply capture failure and offline first-frame failure both mark speech/history interrupted, while a later reply after reconnect plays normally."""
+    first_chunk_ev = asyncio.Event()
+    reconnect_gate = asyncio.Event()
+    reconnected_ev = asyncio.Event()
+    release_frame2 = asyncio.Event()
+
+    def _on_ready(_ws: Any) -> None:
+        if len(server._ws_connections) >= 2:
+            reconnected_ev.set()
+
+    server = _MockIcosiaServer(
+        on_audio_chunk_received=first_chunk_ev.set,
+        on_air_delay_s=0.0,
+        reconnect_gate=reconnect_gate,
+        on_session_ready_sent=_on_ready,
+    )
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    room, _, writers = _make_publishable_room()
+
+    session = AgentSession[Any]()
+    history_items: list[tuple[str, bool]] = []
+
+    def _on_item_added(ev: Any) -> None:
+        if getattr(ev.item, "type", None) == "message":
+            history_items.append((ev.item.text_content, bool(ev.item.interrupted)))
+
+    session.on("conversation_item_added", _on_item_added)
+
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+
+    async def _two_sentence_audio() -> Any:
+        yield _pcm_frame(ms=1000)
+        await release_frame2.wait()
+        yield _pcm_frame(ms=1000)
+
+    async def _short_audio() -> Any:
+        yield _pcm_frame(ms=40)
+
+    try:
+        await avatar.start(
+            session,
+            cast(rtc.Room, room),
+            livekit_url="wss://example.livekit.cloud",
+            livekit_api_key=lk_key,
+            livekit_api_secret=lk_secret,
+        )
+        assert avatar._controller is not None
+        avatar._controller._reconnect_base_delay_s = 0.005
+        assert avatar.audio_output is not None
+        clock = _FakeClock(1000.0)
+        clock.install(avatar.audio_output)
+
+        await session.start(
+            Agent(instructions="test"),
+            room=cast(rtc.Room, room),
+            room_options=RoomOptions(audio_input=False, audio_output=False),
+        )
+
+        # Part A: sentence 1 plays 0.5 s on avatar, WS drops, sentence 2 fails capture (no fallback)
+        reply1_text = "one two three four five six seven eight nine ten eleven twelve"
+        reply1 = session.say(reply1_text, audio=_two_sentence_audio(), allow_interruptions=False)
+        await asyncio.wait_for(first_chunk_ev.wait(), timeout=5.0)
+        await _wait_until(
+            lambda: (
+                avatar.audio_output is not None
+                and avatar.audio_output._active_clip is not None
+                and avatar.audio_output._active_clip.on_air_at is not None
+            )
+        )
+        await _wait_until(lambda: len(writers) > 0 and len(writers[-1].chunks) >= 2)
+        clock.advance(0.5)
+
+        await server._ws_connections[0].close(code=1011, message=b"drop mid-reply")
+        await _wait_until(
+            lambda: avatar._controller is not None and not avatar._controller.is_ready
+        )
+        release_frame2.set()
+
+        await asyncio.wait_for(reply1.wait_for_playout(), timeout=5.0)
+        assert reply1.interrupted is True
+        assert len(history_items) == 1
+        assert history_items[0][1] is True
+        assert history_items[0][0] and reply1_text.startswith(history_items[0][0])
+        assert len(history_items[0][0]) < len(reply1_text)
+
+        # Part B: a reply started while WS is still offline (no fallback) must NOT silently succeed
+        reply2 = session.say("unheard offline reply", audio=_short_audio())
+        await asyncio.wait_for(reply2.wait_for_playout(), timeout=5.0)
+        assert reply2.interrupted is True
+        assert ("unheard offline reply", False) not in history_items
+
+        # Part C: after WS reconnects, the next reply plays cleanly on avatar
+        reconnect_gate.set()
+        await asyncio.wait_for(reconnected_ev.wait(), timeout=5.0)
+        await _wait_until(lambda: avatar._controller is not None and avatar._controller.is_ready)
+
+        reply3 = session.say("reply after reconnect", audio=_short_audio())
+        await asyncio.wait_for(reply3.wait_for_playout(), timeout=5.0)
+        assert reply3.interrupted is False
+        assert ("reply after reconnect", False) in history_items
+    finally:
+        release_frame2.set()
+        reconnect_gate.set()
+        await avatar.aclose()
+        await session.aclose()
+        await server.stop()
+
+
+@pytest.mark.unit
+async def test_reopen_clip_failure_mid_speech_marks_speech_and_history_interrupted() -> None:
+    """If reopening a queue clip after mid-speech reconnect fails, the cut-off reply must be marked interrupted."""
+    first_chunk_ev = asyncio.Event()
+    reconnect_gate = asyncio.Event()
+    reconnected_ev = asyncio.Event()
+    release_frame2 = asyncio.Event()
+
+    def _on_ready(_ws: Any) -> None:
+        if len(server._ws_connections) >= 2:
+            reconnected_ev.set()
+
+    server = _MockIcosiaServer(
+        on_audio_chunk_received=first_chunk_ev.set,
+        on_air_delay_s=0.0,
+        reconnect_gate=reconnect_gate,
+        on_session_ready_sent=_on_ready,
+    )
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    room, _, writers = _make_publishable_room()
+
+    session = AgentSession[Any]()
+    history_items: list[tuple[str, bool]] = []
+
+    def _on_item_added(ev: Any) -> None:
+        if getattr(ev.item, "type", None) == "message":
+            history_items.append((ev.item.text_content, bool(ev.item.interrupted)))
+
+    session.on("conversation_item_added", _on_item_added)
+
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+
+    async def _streaming_reply() -> Any:
+        yield _pcm_frame(ms=1000)
+        await release_frame2.wait()
+        yield _pcm_frame(ms=1000)
+
+    try:
+        await avatar.start(
+            session,
+            cast(rtc.Room, room),
+            livekit_url="wss://example.livekit.cloud",
+            livekit_api_key=lk_key,
+            livekit_api_secret=lk_secret,
+        )
+        assert avatar._controller is not None
+        avatar._controller._reconnect_base_delay_s = 0.005
+        assert avatar.audio_output is not None
+        clock = _FakeClock(1000.0)
+        clock.install(avatar.audio_output)
+
+        await session.start(
+            Agent(instructions="test"),
+            room=cast(rtc.Room, room),
+            room_options=RoomOptions(audio_input=False, audio_output=False),
+        )
+
+        reply_text = "one two three four five six seven eight nine ten eleven twelve"
+        reply = session.say(reply_text, audio=_streaming_reply())
+        await asyncio.wait_for(first_chunk_ev.wait(), timeout=5.0)
+        await _wait_until(
+            lambda: (
+                avatar.audio_output is not None
+                and avatar.audio_output._active_clip is not None
+                and avatar.audio_output._active_clip.on_air_at is not None
+            )
+        )
+        await _wait_until(lambda: len(writers) > 0 and len(writers[-1].chunks) >= 2)
+        clock.advance(0.5)
+
+        await server._ws_connections[0].close(code=1011, message=b"drop before reopen")
+        await _wait_until(
+            lambda: avatar._controller is not None and not avatar._controller.is_ready
+        )
+
+        # Reconnect succeeds, but server rejects the reopened queue clip
+        server.reject_audio_start = True
+        reconnect_gate.set()
+        await asyncio.wait_for(reconnected_ev.wait(), timeout=5.0)
+        await _wait_until(lambda: avatar._controller is not None and avatar._controller.is_ready)
+
+        release_frame2.set()
+        await asyncio.wait_for(reply.wait_for_playout(), timeout=5.0)
+        assert reply.interrupted is True
+        assert len(history_items) == 1
+        assert history_items[0][1] is True
+        assert history_items[0][0] and reply_text.startswith(history_items[0][0])
+        assert len(history_items[0][0]) < len(reply_text)
+    finally:
+        release_frame2.set()
+        reconnect_gate.set()
+        await avatar.aclose()
+        await session.aclose()
+        await server.stop()
+
+
+@pytest.mark.unit
+async def test_capture_failure_truncating_history_queues_server_interrupt_before_next_reply() -> (
+    None
+):
+    """When capture failure truncates a reply offline, reconnect must send intervene.interrupt before the next reply."""
+    first_chunk_ev = asyncio.Event()
+    reconnect_gate = asyncio.Event()
+    reconnected_ev = asyncio.Event()
+    release_frame2 = asyncio.Event()
+
+    def _on_ready(_ws: Any) -> None:
+        if len(server._ws_connections) >= 2:
+            reconnected_ev.set()
+
+    server = _MockIcosiaServer(
+        on_audio_chunk_received=first_chunk_ev.set,
+        on_air_delay_s=0.0,
+        reconnect_gate=reconnect_gate,
+        on_session_ready_sent=_on_ready,
+    )
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    room, _, writers = _make_publishable_room()
+
+    session = AgentSession[Any]()
+    history_items: list[tuple[str, bool]] = []
+
+    def _on_item_added(ev: Any) -> None:
+        if getattr(ev.item, "type", None) == "message":
+            history_items.append((ev.item.text_content, bool(ev.item.interrupted)))
+
+    session.on("conversation_item_added", _on_item_added)
+
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+
+    async def _two_sentence_audio() -> Any:
+        yield _pcm_frame(ms=1000)
+        await release_frame2.wait()
+        yield _pcm_frame(ms=1000)
+
+    async def _reply2_audio() -> Any:
+        yield _pcm_frame(ms=40)
+
+    try:
+        await avatar.start(
+            session,
+            cast(rtc.Room, room),
+            livekit_url="wss://example.livekit.cloud",
+            livekit_api_key=lk_key,
+            livekit_api_secret=lk_secret,
+        )
+        assert avatar._controller is not None
+        avatar._controller._reconnect_base_delay_s = 0.005
+        assert avatar.audio_output is not None
+        clock = _FakeClock(1000.0)
+        clock.install(avatar.audio_output)
+
+        await session.start(
+            Agent(instructions="test"),
+            room=cast(rtc.Room, room),
+            room_options=RoomOptions(audio_input=False, audio_output=False),
+        )
+
+        reply1_text = "one two three four five six seven eight nine ten eleven twelve"
+        reply1 = session.say(reply1_text, audio=_two_sentence_audio())
+        await asyncio.wait_for(first_chunk_ev.wait(), timeout=5.0)
+        await _wait_until(
+            lambda: (
+                avatar.audio_output is not None
+                and avatar.audio_output._active_clip is not None
+                and avatar.audio_output._active_clip.on_air_at is not None
+            )
+        )
+        await _wait_until(lambda: len(writers) > 0 and len(writers[-1].chunks) >= 2)
+        clock.advance(0.3)
+
+        await server._ws_connections[0].close(code=1011, message=b"drop mid-reply")
+        await _wait_until(
+            lambda: avatar._controller is not None and not avatar._controller.is_ready
+        )
+        release_frame2.set()
+
+        await asyncio.wait_for(reply1.wait_for_playout(), timeout=5.0)
+        assert reply1.interrupted is True
+        assert len(history_items) == 1
+        assert history_items[0][1] is True
+
+        # Reconnect while clip 1's submitted audio would still be playing on server -> must send interrupt
+        reconnect_gate.set()
+        await asyncio.wait_for(reconnected_ev.wait(), timeout=5.0)
+        await _wait_until(lambda: avatar._controller is not None and avatar._controller.is_ready)
+
+        reply2 = session.say("reply 2", audio=_reply2_audio())
+        await asyncio.wait_for(reply2.wait_for_playout(), timeout=5.0)
+        assert reply2.interrupted is False
+        assert ("reply 2", False) in history_items
+
+        ws1_text_events = [
+            entry.split(":", 2)[1]
+            for entry in server.ws_connection_logs[1]
+            if entry.startswith("TEXT:")
+        ]
+        assert ws1_text_events == [
+            "session.start",
+            "intervene.interrupt",
+            "drive.speech.audio.start",
+            "drive.speech.audio.end",
+        ]
+    finally:
+        release_frame2.set()
+        reconnect_gate.set()
+        await avatar.aclose()
+        await session.aclose()
+        await server.stop()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("had_on_air", [False, True])
+async def test_online_done_timeout_interrupts_speech_truncates_history_and_stops_avatar(
+    had_on_air: bool,
+) -> None:
+    """When command.done times out while the control WS stays online, interrupt speech, keep only heard history, and stop the avatar."""
+    _FakeRoomAudioSource.instances.clear()
+    on_air_gate = asyncio.Event()
+    if had_on_air:
+        on_air_gate.set()
+    server = _MockIcosiaServer(
+        on_air_gate=on_air_gate,
+        hold_speech_done=True,
+    )
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    room, _, writers = _make_publishable_room()
+
+    session = AgentSession[Any]()
+    history_items: list[tuple[str, bool]] = []
+
+    def _on_item_added(ev: Any) -> None:
+        if getattr(ev.item, "type", None) == "message":
+            history_items.append((ev.item.text_content, bool(ev.item.interrupted)))
+
+    session.on("conversation_item_added", _on_item_added)
+
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+
+    async def _audio_ms(ms: int) -> Any:
+        yield _pcm_frame(ms=ms)
+
+    with (
+        patch("livekit.rtc.AudioSource", _FakeRoomAudioSource),
+        patch(
+            "livekit.rtc.LocalAudioTrack.create_audio_track", side_effect=_fake_create_audio_track
+        ),
+    ):
+        try:
+            await session.start(
+                Agent(instructions="test"),
+                room=cast(rtc.Room, room),
+                room_options=RoomOptions(audio_input=False, audio_output=True),
+            )
+            await avatar.start(
+                session,
+                cast(rtc.Room, room),
+                livekit_url="wss://example.livekit.cloud",
+                livekit_api_key=lk_key,
+                livekit_api_secret=lk_secret,
+            )
+            assert avatar.audio_output is not None
+            clock = _FakeClock(1000.0)
+            clock.install(avatar.audio_output)
+
+            finished_events: list[Any] = []
+            avatar.audio_output.on("playback_finished", finished_events.append)
+
+            reply1_text = "one two three four five six seven eight nine ten eleven twelve"
+            reply1 = session.say(
+                reply1_text,
+                audio=_audio_ms(1000),
+                allow_interruptions=False,
+            )
+            await clock.wait_for_future_waiter()
+            if had_on_air:
+                await _wait_until(
+                    lambda: (
+                        avatar.audio_output is not None
+                        and avatar.audio_output._active_clip is not None
+                        and avatar.audio_output._active_clip.on_air_at is not None
+                    )
+                )
+                await _wait_until(lambda: len(writers) > 0 and len(writers[-1].chunks) >= 2)
+
+            # Advance clock past the online done timeout while WS remains connected at same generation
+            clock.advance(60.0)
+            await asyncio.wait_for(reply1.wait_for_playout(), timeout=5.0)
+
+            assert reply1.interrupted is True
+            assert len(finished_events) == 1
+            assert finished_events[0].interrupted is True
+            if had_on_air:
+                assert len(history_items) == 1
+                assert history_items[0][1] is True
+            else:
+                assert finished_events[0].playback_position == pytest.approx(0.0)
+                assert history_items == []
+
+            # Server must receive an intervene.interrupt to stop the stuck avatar
+            await _wait_until(
+                lambda: any(e.get("event") == "intervene.interrupt" for e in server.ws_json_events)
+            )
+            interrupt_count = sum(
+                1 for e in server.ws_json_events if e.get("event") == "intervene.interrupt"
+            )
+            assert interrupt_count == 1
+
+            # Subsequent reply completes cleanly once server responds normally again
+            server.hold_speech_done = False
+            on_air_gate.set()
+            reply2 = session.say("reply after timeout", audio=_audio_ms(40))
+            await asyncio.wait_for(reply2.wait_for_playout(), timeout=5.0)
+            assert reply2.interrupted is False
+            assert ("reply after timeout", False) in history_items
+        finally:
+            on_air_gate.set()
+            await avatar.aclose()
+            await session.aclose()
+            await server.stop()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("wrapped", [True, False])
+async def test_ws_loss_drain_close_winning_same_tick_race_completes_flushed_clip_non_interrupted(
+    wrapped: bool,
+) -> None:
+    """When drain timeout and close task expire on the same tick and close runs first, a fully-played flushed clip still finishes non-interrupted and FlushSentinel continues on room audio."""
+    from livekit.agents import FlushSentinel, llm as lk_llm, tts as lk_tts
+
+    _FakeRoomAudioSource.instances.clear()
+    first_chunk_ev = asyncio.Event()
+    seg1_release_end = asyncio.Event()
+    server = _MockIcosiaServer(
+        on_audio_chunk_received=first_chunk_ev.set,
+        on_air_delay_s=0.0,
+        hold_speech_done=True,
+    )
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    room, _, _ = _make_publishable_room()
+
+    class _FlushSentinelAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="test")
+            self.segment_idx = 0
+
+        async def llm_node(self, chat_ctx: Any, tools: Any, model_settings: Any) -> Any:
+            yield "first part. "
+            yield FlushSentinel()
+            yield "second part."
+
+        async def tts_node(self, text: Any, model_settings: Any) -> Any:
+            idx = self.segment_idx
+            self.segment_idx += 1
+            async for _ in text:
+                pass
+            if idx == 0:
+                yield _pcm_frame(ms=1000)
+                await seg1_release_end.wait()
+            else:
+                yield _pcm_frame(ms=40)
+
+    class _StubLLM(lk_llm.LLM):
+        def chat(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+    class _StubTTS(lk_tts.TTS):
+        def __init__(self) -> None:
+            super().__init__(
+                capabilities=lk_tts.TTSCapabilities(streaming=False),
+                sample_rate=24_000,
+                num_channels=1,
+            )
+
+        def synthesize(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+    session = AgentSession[Any](llm=_StubLLM(), tts=_StubTTS())
+    history_items: list[tuple[str, bool]] = []
+
+    def _on_item_added(ev: Any) -> None:
+        if getattr(ev.item, "type", None) == "message":
+            history_items.append((ev.item.text_content, bool(ev.item.interrupted)))
+
+    session.on("conversation_item_added", _on_item_added)
+    session_errors: list[ErrorEvent] = []
+    session.on("error", session_errors.append)
+
+    prev_sink = _DummyAudioOutput()
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+
+    with (
+        patch("livekit.rtc.AudioSource", _FakeRoomAudioSource),
+        patch(
+            "livekit.rtc.LocalAudioTrack.create_audio_track", side_effect=_fake_create_audio_track
+        ),
+    ):
+        try:
+            if wrapped:
+                await session.start(
+                    _FlushSentinelAgent(),
+                    room=cast(rtc.Room, room),
+                    room_options=RoomOptions(audio_input=False, audio_output=True),
+                )
+            else:
+                session.output.audio = prev_sink
+                await session.start(_FlushSentinelAgent())
+
+            await avatar.start(
+                session,
+                cast(rtc.Room, room),
+                livekit_url="wss://example.livekit.cloud",
+                livekit_api_key=lk_key,
+                livekit_api_secret=lk_secret,
+            )
+            assert avatar._controller is not None
+            avatar._controller._reconnect_base_delay_s = 0.005
+            assert avatar.audio_output is not None
+            clock = _FakeClock(1000.0)
+            clock.install(avatar.audio_output)
+
+            assert session.output.audio is not None
+            finished_events: list[Any] = []
+            session.output.audio.on("playback_finished", finished_events.append)
+
+            async def _seg1_audio() -> Any:
+                yield _pcm_frame(ms=1000)
+                await seg1_release_end.wait()
+
+            async def _seg2_audio() -> Any:
+                yield _pcm_frame(ms=40)
+
+            reply = (
+                session.generate_reply()
+                if wrapped
+                else session.say("first part.", audio=_seg1_audio())
+            )
+            await asyncio.wait_for(first_chunk_ev.wait(), timeout=5.0)
+            await _wait_until(
+                lambda: (
+                    avatar.audio_output is not None
+                    and avatar.audio_output._active_clip is not None
+                    and avatar.audio_output._active_clip.on_air_at is not None
+                )
+            )
+
+            # Drop WS permanently before segment 1 flushes; segment 1 flushes and both
+            # _drain_post_audio_end (waiter 0) and _drain_and_close_after_ws_loss (waiter 1) park on clock
+            clock.advance(0.2)
+            server.reject_ws_handshake = True
+            await server._ws_connections[0].close(code=1011, message=b"ws permanently lost")
+            await _wait_until(
+                lambda: avatar._controller is not None and not avatar._controller.is_ready
+            )
+            seg1_release_end.set()
+            await _wait_until(lambda: len(session_errors) == 1)
+            await clock.wait_for_waiter(count=2)
+
+            # Deterministically expire both waiters on the same advance, waking close task (waiter 1) FIRST
+            # so AvatarSession.aclose() runs before finish_task wakes up
+            finish_waiter_deadline, finish_waiter_ev = clock._event_waiters[0]
+            close_waiter_deadline, close_waiter_ev = clock._event_waiters[1]
+            clock._now = max(finish_waiter_deadline, close_waiter_deadline) + 1.0
+            close_waiter_ev.set()
+            await _wait_until(lambda: avatar._closed)
+            finish_waiter_ev.set()
+
+            await asyncio.wait_for(reply.wait_for_playout(), timeout=5.0)
+            assert reply.interrupted is False
+            assert len(finished_events) >= 1
+            assert finished_events[0].interrupted is False
+            assert finished_events[0].playback_position == pytest.approx(1.0, abs=0.05)
+            if wrapped:
+                assert len(finished_events) == 2
+                assert finished_events[1].interrupted is False
+                assert history_items == [("first part. second part.", False)]
+                assert len(_FakeRoomAudioSource.instances[0].captured_frames) > 0
+            else:
+                assert history_items == [("first part.", False)]
+                reply2 = session.say("second part.", audio=_seg2_audio())
+                await asyncio.wait_for(reply2.wait_for_playout(), timeout=5.0)
+                assert reply2.interrupted is False
+                assert prev_sink.captured_frames == 1
+                assert history_items == [("first part.", False), ("second part.", False)]
+        finally:
+            seg1_release_end.set()
+            await avatar.aclose()
+            await session.aclose()
+            await server.stop()
+
+
+@pytest.mark.unit
+async def test_online_aclose_before_on_air_after_estimated_duration_still_interrupts_unheard_reply() -> (
+    None
+):
+    """When WS is still online at the same generation and command.on_air never arrived, avatar.aclose() after estimated duration must still interrupt the unheard reply."""
+    _FakeRoomAudioSource.instances.clear()
+    on_air_gate = asyncio.Event()
+    server = _MockIcosiaServer(
+        on_air_gate=on_air_gate,
+        hold_speech_done=True,
+    )
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    room, _, _ = _make_publishable_room()
+
+    session = AgentSession[Any]()
+    history_items: list[tuple[str, bool]] = []
+
+    def _on_item_added(ev: Any) -> None:
+        if getattr(ev.item, "type", None) == "message":
+            history_items.append((ev.item.text_content, bool(ev.item.interrupted)))
+
+    session.on("conversation_item_added", _on_item_added)
+
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+
+    async def _audio_ms(ms: int) -> Any:
+        yield _pcm_frame(ms=ms)
+
+    with (
+        patch("livekit.rtc.AudioSource", _FakeRoomAudioSource),
+        patch(
+            "livekit.rtc.LocalAudioTrack.create_audio_track", side_effect=_fake_create_audio_track
+        ),
+    ):
+        try:
+            await session.start(
+                Agent(instructions="test"),
+                room=cast(rtc.Room, room),
+                room_options=RoomOptions(audio_input=False, audio_output=True),
+            )
+            await avatar.start(
+                session,
+                cast(rtc.Room, room),
+                livekit_url="wss://example.livekit.cloud",
+                livekit_api_key=lk_key,
+                livekit_api_secret=lk_secret,
+            )
+            assert avatar.audio_output is not None
+            clock = _FakeClock(1000.0)
+            clock.install(avatar.audio_output)
+
+            assert session.output.audio is not None
+            finished_events: list[Any] = []
+            session.output.audio.on("playback_finished", finished_events.append)
+
+            reply1 = session.say(
+                "never went on air",
+                audio=_audio_ms(1000),
+                allow_interruptions=False,
+            )
+            await clock.wait_for_future_waiter()
+            assert avatar.audio_output._active_clip is not None
+            assert avatar.audio_output._active_clip.on_air_at is None
+
+            # Advance past expected_on_air (5s) + duration (1s) + margin (0.5s), while WS stays online
+            clock.advance(10.0)
+            assert avatar.audio_output.active_clip_played_completely is False
+
+            await avatar.aclose()
+            await asyncio.wait_for(reply1.wait_for_playout(), timeout=5.0)
+            assert reply1.interrupted is True
+            assert len(finished_events) == 1
+            assert finished_events[0].interrupted is True
+            assert finished_events[0].playback_position == pytest.approx(0.0)
+            assert history_items == []
+
+            # Next reply plays cleanly on fallback room audio
+            reply2 = session.say("reply 2 on room audio", audio=_audio_ms(40))
+            await asyncio.wait_for(reply2.wait_for_playout(), timeout=5.0)
+            assert reply2.interrupted is False
+            assert history_items == [("reply 2 on room audio", False)]
+        finally:
+            on_air_gate.set()
+            await avatar.aclose()
+            await session.aclose()
+            await server.stop()
+
+
+@pytest.mark.unit
+async def test_ws_loss_drain_close_winning_same_tick_race_preserves_mid_speech_fallback() -> None:
+    """When _drain_and_close_after_ws_loss wakes before _wait_for_reconnect_grace on the same tick with keepalive active, remaining mid-speech frames still route to room audio."""
+    _FakeRoomAudioSource.instances.clear()
+    first_chunk_ev = asyncio.Event()
+    on_air_gate = asyncio.Event()
+    release_frame2 = asyncio.Event()
+    server = _MockIcosiaServer(
+        on_audio_chunk_received=first_chunk_ev.set,
+        on_air_gate=on_air_gate,
+        hold_speech_done=True,
+    )
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    room, _, _ = _make_publishable_room()
+
+    session = AgentSession[Any]()
+    history_items: list[tuple[str, bool]] = []
+
+    def _on_item_added(ev: Any) -> None:
+        if getattr(ev.item, "type", None) == "message":
+            history_items.append((ev.item.text_content, bool(ev.item.interrupted)))
+
+    session.on("conversation_item_added", _on_item_added)
+    session_errors: list[ErrorEvent] = []
+    session.on("error", session_errors.append)
+
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0.01,
+    )
+
+    async def _reply1_audio() -> Any:
+        yield _pcm_frame(ms=100)
+        await release_frame2.wait()
+        yield _pcm_frame(ms=40)
+
+    async def _reply2_audio() -> Any:
+        yield _pcm_frame(ms=40)
+
+    with (
+        patch("livekit.rtc.AudioSource", _FakeRoomAudioSource),
+        patch(
+            "livekit.rtc.LocalAudioTrack.create_audio_track", side_effect=_fake_create_audio_track
+        ),
+    ):
+        try:
+            await session.start(
+                Agent(instructions="test"),
+                room=cast(rtc.Room, room),
+                room_options=RoomOptions(audio_input=False, audio_output=True),
+            )
+            await avatar.start(
+                session,
+                cast(rtc.Room, room),
+                livekit_url="wss://example.livekit.cloud",
+                livekit_api_key=lk_key,
+                livekit_api_secret=lk_secret,
+            )
+            assert avatar._controller is not None
+            avatar._controller._reconnect_base_delay_s = 0.005
+            assert avatar.audio_output is not None
+            clock = _FakeClock(1000.0)
+            clock.install(avatar.audio_output)
+
+            finished_events: list[Any] = []
+            avatar.audio_output.on("playback_finished", finished_events.append)
+
+            reply1 = session.say("mid speech reply", audio=_reply1_audio())
+            await asyncio.wait_for(first_chunk_ev.wait(), timeout=5.0)
+
+            server.reject_ws_handshake = True
+            await server._ws_connections[0].close(code=1011, message=b"ws permanently lost")
+            await _wait_until(
+                lambda: avatar._controller is not None and not avatar._controller.is_ready
+            )
+            # Wait until close drain task registers first, then release frame 2 so
+            # _drain_and_close_after_ws_loss is waiter 0 and _wait_for_reconnect_grace is waiter 1.
+            await _wait_until(lambda: len(session_errors) == 1)
+            await clock.wait_for_waiter(count=1)
+            release_frame2.set()
+            await clock.wait_for_waiter(count=2)
+
+            # Deterministically expire both waiters on the same tick with close task (waiter 0) first,
+            # while _keepalive_task takes an extra turn to cancel (e.g. mid HTTP request).
+            assert avatar._keepalive_task is not None
+            orig_keepalive = avatar._keepalive_task
+            keepalive_release = asyncio.Event()
+
+            async def _slow_cancelling_keepalive() -> None:
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                    keepalive_release.set()
+                    raise
+
+            orig_keepalive.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await orig_keepalive
+            avatar._keepalive_task = asyncio.create_task(_slow_cancelling_keepalive())
+            await _yield_loop()
+
+            close_deadline, close_ev = clock._event_waiters[0]
+            grace_deadline, grace_ev = clock._event_waiters[1]
+            clock._now = max(close_deadline, grace_deadline) + 1.0
+            close_ev.set()
+            grace_ev.set()
+
+            await asyncio.wait_for(reply1.wait_for_playout(), timeout=5.0)
+            assert reply1.interrupted is False
+            assert len(finished_events) == 1
+            assert finished_events[0].interrupted is False
+            assert len(_FakeRoomAudioSource.instances[0].captured_frames) > 0
+            assert history_items == [("mid speech reply", False)]
+
+            await _wait_until(lambda: "sess_1" not in server.active_sessions)
+            frames_before = len(_FakeRoomAudioSource.instances[0].captured_frames)
+            reply2 = session.say("next reply", audio=_reply2_audio())
+            await asyncio.wait_for(reply2.wait_for_playout(), timeout=5.0)
+            assert reply2.interrupted is False
+            assert len(_FakeRoomAudioSource.instances[0].captured_frames) > frames_before
+        finally:
+            release_frame2.set()
+            on_air_gate.set()
             await avatar.aclose()
             await session.aclose()
             await server.stop()
