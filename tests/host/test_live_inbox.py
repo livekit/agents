@@ -750,19 +750,21 @@ async def test_an_overtaken_agent_turns_text_is_not_in_the_live_tasks_answer(
     """The first caller's reply holds only the answer of the turn that ended the task."""
     service = BookingService()
     agent = front_desk(service)
-    tasks: list[str] = []
+    joined: list[str] = []
 
     async def handler(ctx: A2ASessionContext) -> object:
-        tasks.append(ctx.task_id)
-        return await agent.run(ctx.message, context=ctx.store.bind())
+        async with agent.run_stream(ctx.message, context=ctx.store.bind()) as run:
+            joined.append(ctx.task_id)  # the running conversation has its message
+            return await run.result()
 
     async with a2a_door(handler, inbox="live") as door:
         client = AgentClient(str(door.base_url).rstrip("/"), token="t")
         first = await client.send("Is breakfast included?")
         await until(service.pause.started.is_set, "the first turn did not start")
-        change = await client.send("When is check-in?", thread_id=first.thread_id, task_id=tasks[0])
-        await until(lambda: len(tasks) == 2, "the follow-up's handler did not start")
-        await asyncio.sleep(0.2)  # its `agent.run` queues behind the first turn
+        change = await client.send(
+            "When is check-in?", thread_id=first.thread_id, task_id=joined[0]
+        )
+        await until(lambda: len(joined) == 2, "the follow-up did not join the conversation")
         service.pause.release()
         for reply in (first, change):
             update = [update async for update in reply][-1]
