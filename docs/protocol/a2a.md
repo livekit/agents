@@ -130,8 +130,10 @@ from the proposed Message/Task distinction. Closing an observer does not cancel 
 
 A task stream starts with its durable Task record, then zero or more working status updates,
 answer artifact chunks and the outcome update. Existing `answer` artifact and metadata
-conventions remain. A task can finish the current exchange in `input-required` or `working`
-without being terminal. Later input or completion events continue the same logical work.
+conventions remain. Streamed text is provisional until the final answer: an answer that
+differs from it replaces it, under the same `artifactId` with `append: false`. A task can
+finish the current exchange in `input-required` or `working` without being terminal. Later
+input or completion events continue the same logical work.
 
 ```json
 {"jsonrpc": "2.0", "id": 1, "result": {"task": {"id": "AST_1", "contextId": "AT_x", "status": {"state": "TASK_STATE_SUBMITTED"}}}}
@@ -177,10 +179,10 @@ a Message. Task completion is the execution owner's decision, not an arbitrary n
 return. See [response routing](../text-session.md#responses-to-requests-for-input).
 
 Under the `queue` request policy, a message to a working task is that task's next turn: the
-running turn's answer, question or failure is not published, and both requests end with the
-next turn's outcome on the one task. A new message with `taskId` on a terminal task is
-rejected, while a resend gets the saved result; create new work in the same context,
-optionally using `referenceTaskIds`, rather than reopening it.
+running turn's answer, question or failure is not the task's outcome, and both requests end
+with the next turn's outcome on the one task. A new message with
+`taskId` on a terminal task is rejected, while a resend gets the saved result; create new
+work in the same context, optionally using `referenceTaskIds`, rather than reopening it.
 
 ## Metadata keys
 
