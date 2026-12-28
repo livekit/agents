@@ -124,6 +124,25 @@ CerebrasChatModels = Literal[
     "gemma-4-31b",
 ]
 
+# https://pass.wafer.ai/v1/models
+WaferChatModels = Literal[
+    "DeepSeek-V4.1-Flash",
+    "DeepSeek-V4.1-Flash-1017",
+    "DeepSeek-V4.1-Flash-1214",
+    "DeepSeek-V4-Flash-0731-Fast",
+    "DeepSeek-V4-Pro",
+    "Ergo",
+    "GLM-5.2",
+    "GLM-5.3",
+    "GLM-5.3-Flash",
+    "GLM-5.4",
+    "Kimi-K3",
+    "Kimi-K3.1-Pro",
+    "Kimi-K3.1-Pro-US",
+    "Qwen3.8-27B",
+    "Qwen4-35B-A3B",
+]
+
 PerplexityChatModels = Literal[
     "llama-3.1-sonar-small-128k-online",
     "llama-3.1-sonar-small-128k-chat",

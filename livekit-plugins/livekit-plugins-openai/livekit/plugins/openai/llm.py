@@ -63,6 +63,7 @@ from .models import (
     TelnyxChatModels,
     TogetherChatModels,
     VLMRunChatModels,
+    WaferChatModels,
     XAIChatModels,
     _supports_reasoning_effort,
 )
@@ -339,6 +340,46 @@ class LLM(llm.LLM):
             prompt_cache_key=prompt_cache_key,
             top_p=top_p,
             _strict_tool_schema=False,
+        )
+
+    @staticmethod
+    def with_wafer(
+        *,
+        model: str | WaferChatModels = "DeepSeek-V4.1-Flash",
+        api_key: str | None = None,
+        base_url: str = "https://pass.wafer.ai/v1",
+        client: openai.AsyncClient | None = None,
+        user: NotGivenOr[str] = NOT_GIVEN,
+        temperature: NotGivenOr[float] = NOT_GIVEN,
+        parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
+        tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
+        reasoning_effort: NotGivenOr[ReasoningEffort] = NOT_GIVEN,
+        safety_identifier: NotGivenOr[str] = NOT_GIVEN,
+        prompt_cache_key: NotGivenOr[str] = NOT_GIVEN,
+        top_p: NotGivenOr[float] = NOT_GIVEN,
+    ) -> LLM:
+        """Create a Wafer LLM using the OpenAI-compatible Chat Completions API.
+
+        Pass your Wafer API key via ``api_key`` or the ``WAFER_API_KEY`` environment
+        variable, or supply a preconfigured ``client``.
+        """
+        api_key = api_key or os.environ.get("WAFER_API_KEY")
+        if not api_key and client is None:
+            raise ValueError("Pass a Wafer API key via api_key or set WAFER_API_KEY")
+
+        return LLM(
+            model=model,
+            api_key=api_key or NOT_GIVEN,
+            base_url=base_url,
+            client=client,
+            user=user,
+            temperature=temperature,
+            parallel_tool_calls=parallel_tool_calls,
+            tool_choice=tool_choice,
+            reasoning_effort=reasoning_effort,
+            safety_identifier=safety_identifier,
+            prompt_cache_key=prompt_cache_key,
+            top_p=top_p,
         )
 
     @staticmethod

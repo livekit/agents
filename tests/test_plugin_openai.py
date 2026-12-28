@@ -554,6 +554,45 @@ async def test_realtime_unheard_results_note_keeps_items_only_the_model_has() ->
     assert synced.items[-1].text_content == "note"
 
 
+@pytest.mark.parametrize("api_key", [None, "explicit-key"])
+async def test_with_wafer_defaults_and_key_precedence(
+    monkeypatch: pytest.MonkeyPatch, api_key: str | None
+) -> None:
+    monkeypatch.setenv("WAFER_API_KEY", "env-key")
+    llm = LLM.with_wafer(api_key=api_key)
+    try:
+        assert llm.model == "DeepSeek-V4.1-Flash"
+        assert str(llm._client.base_url) == "https://pass.wafer.ai/v1/"
+        assert llm._client.api_key == (api_key or "env-key")
+    finally:
+        await llm.aclose()
+
+
+def test_with_wafer_requires_its_own_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("WAFER_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
+    with pytest.raises(ValueError, match="WAFER_API_KEY"):
+        LLM.with_wafer()
+
+
+async def test_with_wafer_uses_preconfigured_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("WAFER_API_KEY", raising=False)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == "Bearer client-key"
+        assert json.loads(request.content)["model"] == "GLM-5.3"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_SSE)
+
+    async with openai.AsyncClient(
+        api_key="client-key", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    ) as client:
+        async with LLM.with_wafer(client=client, model="GLM-5.3") as llm:
+            async with llm.chat(chat_ctx=_user_ctx()) as stream:
+                assert [c.delta.content async for c in stream if c.delta and c.delta.content] == [
+                    "Hi"
+                ]
+
+
 class _VLMRunTransport(httpx2.AsyncBaseTransport):
     def __init__(self) -> None:
         self.requests: list[httpx2.Request] = []
