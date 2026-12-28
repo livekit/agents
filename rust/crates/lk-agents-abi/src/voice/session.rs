@@ -186,6 +186,9 @@ pub enum VoiceTaskEnded {
     NotInTool,
     #[error("VoiceTask.run() cannot start while the session's agent is changing or draining")]
     AgentChanging,
+    /// AMD owns replies while it runs, so no agent takes the floor.
+    #[error("agent handoffs are not supported while AMD is running")]
+    AmdAttached,
     /// The task's agent runs another realtime model: a task borrows the floor of the agent it
     /// interrupts, connection included.
     #[error(

@@ -30,8 +30,8 @@ pub const SIP_CALL_ACTIVE: &str = "active";
 /// Where the callee leg's progress goes. A `false` return means nobody listens any more.
 pub type Report = Box<dyn Fn(Callee) -> bool + Send + Sync>;
 
-/// The participant the session's room I/O links now, or the next one it links; `None` once no
-/// link can come.
+/// Links the participant given to the session's room I/O, or waits for the one it links when
+/// none is given; `None` once no link can come.
 pub type LinkedWait = Arc<dyn Fn() -> BoxFuture<'static, Option<String>> + Send + Sync>;
 
 /// Whom the leg waits for.
@@ -40,8 +40,8 @@ pub struct CalleeSetup {
     pub room: Option<Arc<dyn RtcRoom>>,
     /// The participant to wait for; the linked one when `None`.
     pub participant: Option<String>,
-    /// The room I/O's link, waited for when no participant is given. `None` (no room I/O)
-    /// waits for any audio publisher.
+    /// The room I/O's link. `None` (no room I/O) waits for the participant given, or for any
+    /// audio publisher.
     pub linked: Option<LinkedWait>,
     pub wait_until_answered: bool,
 }
@@ -147,10 +147,9 @@ async fn listen(
     // The participant AgentSession hears, not any other audio publisher; the link and the track
     // share one limit, as `asyncio.wait_for(_wait_for_audio(), ...)` does.
     let audio = async {
-        let identity = match (setup.participant.clone(), &setup.linked) {
-            (Some(identity), _) => Some(identity),
-            (None, Some(linked)) => Some(linked().await.ok_or(())?),
-            (None, None) => None,
+        let identity = match &setup.linked {
+            Some(linked) => Some(linked().await.ok_or(())?),
+            None => setup.participant.clone(),
         };
         let track = wait::track_publication(
             room.as_ref(),

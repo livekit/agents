@@ -136,6 +136,8 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
     # the running AMD, and its DTMF tool: kept after detach, so a reply AMD allowed still runs it
     _amd: AMD | None = None
     _amd_tools: list[Tool] = []  # noqa: RUF012 - replaced, never mutated
+    # each AMD run's delivery, until its completion and the close of the models it created
+    _amd_runs: set[asyncio.Task[None]]
 
     def __init__(
         self,

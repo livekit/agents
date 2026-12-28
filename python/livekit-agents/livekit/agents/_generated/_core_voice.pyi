@@ -75,7 +75,7 @@ from .voice_session import (
 from .workflows import CapturePlan, DtmfEvent, InstructionsArg, TwilioDial
 
 class AmdRun:
-    """One AMD run, from its attach to its outcome. Dropping it does not cancel the run."""
+    """One AMD run, from its attach to its outcome. Dropping it closes the run."""
     @property
     def lifecycle(self) -> AMDLifecycle:
         """Where the run is: `pending` until it listens, then `active`, then `finished`."""

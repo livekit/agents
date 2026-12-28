@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 // Declared in rust/crates/lk-agents-abi/src/voice/amd.rs.
 type AmdRunImpl = <crate::generated::implementations::Selected as super::Implementations>::AmdRun;
 
-/// One AMD run, from its attach to its outcome. Dropping it does not cancel the run.
+/// One AMD run, from its attach to its outcome. Dropping it closes the run.
 #[pyclass(frozen, name = "AmdRun", module = "livekit.agents._core")]
 pub struct AmdRun(pub(crate) ::std::sync::Arc<AmdRunImpl>);
 

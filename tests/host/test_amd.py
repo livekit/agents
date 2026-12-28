@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import traceback
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
@@ -710,6 +711,32 @@ async def test_nonterminal_finish_releases_a_waiter_without_a_prediction(reason:
         assert not any("Call state:" in text for text in message_texts(reply))
 
 
+async def test_cancelled_entry_leaves_the_session_free() -> None:
+    """``__aenter__`` cancelled in the pass that delivers the accepted attach closes the run: a
+    new AMD can enter."""
+    session, _ = voice_session([])
+    async with session:
+        await session.start(Agent(instructions=AGENT_INSTRUCTIONS))
+        amd = AMD(session, llm=Classifier(), stt=None)
+        entering = asyncio.ensure_future(amd.__aenter__())
+        while amd.lifecycle is AMDLifecycle.INITIALIZED:
+            await asyncio.sleep(0)
+        time.sleep(0.05)  # the core accepts the attach while this loop is busy
+        entering.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await entering
+        assert session.amd is None
+
+        async def enter_again() -> AMD:
+            while True:
+                try:
+                    return await AMD(session, llm=Classifier(), stt=None).__aenter__()
+                except RuntimeError:  # the abandoned run is still detaching
+                    await asyncio.sleep(0.01)
+
+        await (await asyncio.wait_for(enter_again(), 2)).aclose()
+
+
 async def test_session_close_completes_amd_and_releases_resources() -> None:
     async with calling([]) as call:
         await call.session.aclose()
@@ -717,6 +744,29 @@ async def test_session_close_completes_amd_and_releases_resources() -> None:
         assert result.reason == AMDReason.CANCELLED
         assert call.amd.lifecycle is AMDLifecycle.FINISHED
         assert call.session.amd is None
+
+
+async def test_session_close_waits_for_the_models_amd_created(model_factories: Factories) -> None:
+    """``session.aclose()`` returns only once AMD closed its own models, as on ``main``."""
+    close_started, release_close = asyncio.Event(), asyncio.Event()
+    model = model_factories.llm_model
+    original_close = model.aclose
+
+    async def slow_close() -> None:
+        close_started.set()
+        await release_close.wait()
+        await original_close()
+
+    model.aclose = slow_close  # type: ignore[method-assign]
+    async with started([]) as (session, _):
+        await AMD(session, llm="google/gemma-4-31b-it", stt=None).__aenter__()
+        closing = asyncio.ensure_future(session.aclose())
+        await until(close_started.is_set, "the owned model's close never started")
+        await asyncio.sleep(0.2)  # real wait: a close that does not wait for AMD ends within it
+        assert not closing.done()
+        release_close.set()
+        await asyncio.wait_for(closing, 2)
+        assert model.closes == 1
 
 
 async def test_failing_completion_listener_does_not_block_session_close() -> None:
@@ -1087,6 +1137,20 @@ async def test_default_models_are_auto_selected_and_closed(
                 assert amd_stt.streams, "the default STT heard the call"
         assert (model.closes, amd_stt.closes) == (1, 1)
         assert session.amd is None
+
+
+async def test_auto_selection_accepts_a_worker_token(
+    monkeypatch: pytest.MonkeyPatch, cloud_credentials: None, model_factories: Factories
+) -> None:
+    """A worker in token mode has ``LIVEKIT_TOKEN`` and no key pair, and still reaches
+    Inference."""
+    monkeypatch.delenv("LIVEKIT_API_KEY")
+    monkeypatch.delenv("LIVEKIT_API_SECRET")
+    monkeypatch.setenv("LIVEKIT_TOKEN", "worker-token")
+    async with started([]) as (session, _):
+        async with AMD(session):
+            assert model_factories.llm_calls == [DEFAULT_LLM]
+            assert model_factories.stt_calls == [DEFAULT_STT]
 
 
 @pytest.mark.parametrize("missing", ["LIVEKIT_API_KEY", "LIVEKIT_API_SECRET", "LIVEKIT_URL"])
@@ -1537,6 +1601,80 @@ async def test_agent_handoff_is_rejected_until_amd_finishes() -> None:
         assert call.session.current_agent is replacement
 
 
+async def test_voice_task_is_rejected_while_amd_runs() -> None:
+    """A ``VoiceTask`` a gated reply's tool starts raises in the tool, and the agent keeps the
+    floor."""
+    collector = Agent(instructions="Collect.", name="collector", output_type=str)
+    front = Agent(instructions="Help.", name="front", llm=FakeLLM(lambda _: tool_call("collect")))
+    errors: list[str] = []
+
+    @front.tool
+    async def collect(ctx: RunContext) -> str:
+        """Collect the reference."""
+        try:
+            return await VoiceTask(agent=collector).run()
+        except RuntimeError as error:
+            errors.append(str(error))
+            raise
+
+    async with calling(["Press 1."], {"Press 1.": "machine-ivr"}, agent=front) as call:
+        call.speak()
+        await until(lambda: errors, "the task was not refused")
+        assert errors[0] == "agent handoffs are not supported while AMD is running"
+        assert call.session.current_agent is front
+
+
+async def test_typed_input_is_rejected_while_amd_runs() -> None:
+    """A run's typed input is refused like ``generate_reply()``, and nothing is said for it once
+    AMD ends."""
+    async with calling([]) as call:
+        with refused(RuntimeError, "amd_attached"):
+            await asyncio.wait_for(call.session._run(user_input="typed"), 2)
+        await call.amd.aclose()
+        await call.session.wait_for_idle()
+        assert not call.agent_model.requests
+
+
+async def test_a_newer_turn_cancels_a_menu_reply_still_in_its_tool() -> None:
+    """A menu reply waits on a tool when the person answers: the tool's late result is recorded,
+    and nothing is said for it. ``main`` interrupts such a speech at the next turn."""
+    looking, release = asyncio.Event(), asyncio.Event()
+
+    def answer(ctx: llm.ChatContext) -> Reply:
+        if any(i.type == "function_call_output" and i.output == "found" for i in ctx.items):
+            return "Press 2."
+        return "Hello Sam." if last_user_words(ctx) == "This is Sam." else tool_call("lookup")
+
+    model = FakeLLM(answer)
+    agent = Agent(instructions=AGENT_INSTRUCTIONS, llm=model)
+
+    @agent.tool
+    async def lookup(ctx: RunContext) -> str:
+        """Look the account up."""
+        looking.set()
+        await release.wait()
+        return "found"
+
+    answers = {"For sales, press 1.": "machine-ivr", "This is Sam.": "human"}
+    async with calling(list(answers), answers, agent=agent) as call:
+        call.speak()
+        await call.predicted(1)
+        await until(looking.is_set, "the menu reply never called its tool")
+        call.speak()
+        await until(lambda: "Hello Sam." in call.replies(), "the person got no reply")
+        requests = len(model.requests)
+        release.set()
+        await until(
+            lambda: any(
+                i.type == "function_call_output" and i.output == "found"
+                for i in call.session.history.items
+            ),
+            "the tool's result was lost",
+        )
+        await call.session.wait_for_idle()
+        assert len(model.requests) == requests and call.replies() == ["Hello Sam."]
+
+
 @pytest.mark.parametrize("session_enabled", [False, True])
 async def test_amd_restores_interruption_settings(session_enabled: bool) -> None:
     """AMD forces interruptions on while it runs, whatever the session says, and the session's
@@ -1739,6 +1877,32 @@ async def test_an_ivr_reply_runs_the_dtmf_tool() -> None:
 
 
 # -- replies the host shapes (§10.2, §11)
+
+
+async def test_an_ivr_reply_runs_the_dtmf_tool_after_amd_ends() -> None:
+    """AMD ends while a menu reply it allowed still generates: the reply's keypress runs, as on
+    ``main``."""
+    hang = Hang()
+
+    def answer(ctx: llm.ChatContext) -> Reply:
+        if any(item.type == "function_call_output" for item in ctx.items):
+            return "Okay."
+        return [hang, tool_call("send_dtmf_events", events=["1"])]
+
+    agent = Agent(instructions=AGENT_INSTRUCTIONS, llm=FakeLLM(answer))
+    async with calling(["Press 1."], {"Press 1.": "machine-ivr"}, agent=agent) as call:
+        outputs: list[str] = []
+        call.session.on(
+            "function_tools_executed",
+            lambda ev: outputs.extend(o.output for o in ev.function_call_outputs),
+        )
+        call.speak()
+        await until(hang.started.is_set, "no menu reply")
+        await call.amd.aclose()
+        hang.release()
+        await until(lambda: outputs, "no tool ran")
+        # the room-less session has no room to publish on: the body ran and raised
+        assert "unknown tool" not in outputs[0]
 
 
 async def test_menu_is_observability_only_and_dtmf_tool_is_temporary() -> None:

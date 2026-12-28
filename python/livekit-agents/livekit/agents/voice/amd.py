@@ -250,6 +250,8 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
             session._amd_tools = _amd_tools()
             # the pump ends with the run's completion, which the session's close also brings
             self._pump = self._tasks.spawn(self._deliver(run), name="amd_events")
+            session._amd_runs.add(self._pump)
+            self._pump.add_done_callback(session._amd_runs.discard)
         except BaseException:
             # the run is accepted: close it, so the session is not left gated
             self._detach()
@@ -390,10 +392,9 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
             logger.exception("amd_completed listener failed")
 
     def _detach(self) -> None:
-        """Clears ``session.amd`` and the DTMF tool, if this run still holds them."""
+        """Clears ``session.amd``, if this run still holds it."""
         if self._session._amd is self:
             self._session._amd = None
-            self._session._amd_tools = []
 
     async def _close_owned(self) -> None:
         """Closes the models AMD created from strings. The host owns them: the core's

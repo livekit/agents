@@ -47,7 +47,7 @@ use lk_agents_voice::amd::{AmdAttachRefused, AmdCommand, AmdObservation, AmdRunI
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::mpsc::{Receiver, UnboundedSender, unbounded_channel};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 /// Closes a model AMD created; run once, when the run's legs close, bounded by the teardown
 /// bound.
@@ -169,7 +169,8 @@ pub enum AmdEnterError {
 /// host that never reads them fills it. `execute()` still returns the outcome.
 pub const EVENTS_CAPACITY: usize = 128;
 
-/// One run, from its attach to its outcome. Dropping it does not cancel the run.
+/// One run, from its attach to its outcome. Dropping it closes the run, so an entry cancelled
+/// after the session accepted the attach leaves nothing attached.
 pub struct AmdRun {
     run: AmdRunId,
     close: CancellationToken,
@@ -180,6 +181,7 @@ pub struct AmdRun {
     /// Shared with the host's reader, which polls it without holding the lock across a wait.
     events: Arc<parking_lot::Mutex<Option<Receiver<AmdEvent>>>>,
     phase: Arc<parking_lot::Mutex<lk_agents_abi::voice::amd::AmdLifecycle>>,
+    _close_on_drop: DropGuard,
 }
 
 impl AmdRun {
@@ -377,12 +379,19 @@ async fn enter_with(
     }
     // A caller that stops waiting from here closes the run: before the answer, the run's task
     // closes it once the session accepts; after, nobody would hold it.
-    let abandoned = close.clone().drop_guard();
+    let close_on_drop = close.clone().drop_guard();
     match entered.await {
         Ok(Ok(())) => {
-            abandoned.disarm();
             let events = Arc::new(parking_lot::Mutex::new(Some(events)));
-            Ok(AmdRun { run, close, host_failed, outcome, events, phase })
+            Ok(AmdRun {
+                run,
+                close,
+                host_failed,
+                outcome,
+                events,
+                phase,
+                _close_on_drop: close_on_drop,
+            })
         }
         Ok(Err(refused)) => Err(refused),
         // The run's task ended before the session answered: the session is gone.
@@ -438,14 +447,22 @@ fn prepare(
     };
     let callee = callee.unwrap_or_else(|| {
         let room = session.amd_room();
-        // The participant the session's room I/O links, waited for when none is given
+        // The session's room I/O links the participant given, so the session and AMD hear the
+        // one AMD waits for; with none given, the one it links is waited for
         // (`_wait_for_linked_participant`).
         let linked = room.as_ref().map(|(_, room_io)| {
             let room_io = Arc::clone(room_io);
+            let given = participant.clone();
             Arc::new(move || {
-                let room_io = Arc::clone(&room_io);
-                Box::pin(async move { room_io.wait_linked_participant().await.map(|id| id.0) })
-                    as BoxFuture<'static, Option<String>>
+                let (room_io, given) = (Arc::clone(&room_io), given.clone());
+                Box::pin(async move {
+                    let Some(identity) = given else {
+                        return room_io.wait_linked_participant().await.map(|id| id.0);
+                    };
+                    // Refused: the run ends with the participant missing.
+                    room_io.set_participant(Some(identity.clone().into())).await.ok()?;
+                    Some(identity)
+                }) as BoxFuture<'static, Option<String>>
             }) as callee::LinkedWait
         });
         CalleeSetup {

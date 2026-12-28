@@ -577,6 +577,8 @@ pub enum RunRefusal {
     /// A run is open: `RuntimeError("nested runs are not supported")`.
     Nested,
     Closing,
+    /// The run asks for a reply while AMD, which owns replies, is attached.
+    AmdAttached,
 }
 
 /// `run_refused`'s payload.

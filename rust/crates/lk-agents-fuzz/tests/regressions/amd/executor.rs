@@ -8,14 +8,14 @@ use lk_agents_fuzz::fakes::amd::{
     AmdSetup, HUMAN_AFTER_MACHINE, IVR, MENU, SCREENING, SEND_DTMF_TOOL, VOICEMAIL,
 };
 use lk_agents_fuzz::input::{
-    AgentText, AmdSays, Count, Input, Millis, Ref, RoomIn, SayInput, UserText,
+    AgentText, AmdSays, Count, DtmfInput, DtmfKey, Input, Millis, Ref, RoomIn, SayInput, UserText,
 };
 use lk_agents_fuzz::record::amd_run::AskKind;
 use lk_agents_fuzz::record::{Detail, Kind, Tag};
 use lk_agents_runtime::voice::amd::classifier::{CLASSIFY_PROMPT, MENU_PROMPT, RECORD_RESULT};
 use lk_agents_voice::amd::events::{AmdEvent, AmdReason, Category, Stage};
 use lk_agents_voice::amd::options::AmdOptions;
-use lk_agents_voice::trace::{AmdStep, GateStep};
+use lk_agents_voice::trace::{AmdStep, GateStep, RoomLinkStep, RoomStep, Step};
 use std::time::Duration;
 
 const LINE: &str = "Hi, this is the clinic calling.";
@@ -682,6 +682,34 @@ fn the_participant_leaving_is_participant_disconnected() {
     assert_eq!(outcome.reason, AmdReason::ParticipantDisconnected);
     assert!(!outcome.is_error(), "a disconnect is a normal outcome");
     assert_eq!(outcome.last_prediction.map(|p| p.category), Some(Category::Uncertain));
+}
+
+/// AMD given a participant other than the one linked: the session links that one and hears their
+/// keys, and their leaving ends the run. Python: `test_sip_answer_gating_and_early_media`
+/// (`room_io.set_participant`).
+#[test]
+fn a_given_participant_becomes_the_sessions() {
+    let setup = AmdSetup { participant: Some("guest".into()), ..amd() };
+    let press = Input::Dtmf {
+        input: DtmfInput::GuestDigit,
+        key: DtmfKey::One,
+        num_digits: Count(1),
+        confirm: false,
+        timeout: Millis(0),
+    };
+    let call = Call::run(detecting(setup), async |call| {
+        call.send(Input::Room { event: RoomIn::GuestJoined }).await;
+        call.enter().await;
+        call.send(press).await;
+        call.advance(1_000).await;
+        call.send(Input::Room { event: RoomIn::GuestLeft }).await;
+        call.advance(1_000).await;
+    });
+    let heard = call.run.record.journal_where(|step| {
+        matches!(step, Step::Room(RoomStep::Link(RoomLinkStep::KeyPressed { .. }))).then_some(())
+    });
+    assert_eq!(heard.count(), 1, "the session hears the participant AMD was given");
+    assert_eq!(call.the_outcome().reason, AmdReason::ParticipantDisconnected);
 }
 
 // Completion and cancellation (spec §12).

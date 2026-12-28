@@ -232,7 +232,7 @@ impl VoiceDriver {
 
     /// The task's agent takes the floor: the parent's frame is kept, the task's installed, and the
     /// task opens with its `on_enter` or, without one, a reply. Refused outside a tool of the
-    /// driving agent and while the agent changes, drains or the session closes.
+    /// driving agent and while the agent changes, drains, AMD runs or the session closes.
     fn enter_voice_task(&mut self, now: Ts, run: VoiceTaskRun) {
         let VoiceTaskRun { mut update, opens_with_reply, call, dtmf } = run;
         let driving = self.activity.agent.as_str();
@@ -244,6 +244,8 @@ impl VoiceDriver {
             Some(VoiceTaskEnded::Closing)
         } else if self.activity.in_window() || self.activity.drain.active() {
             Some(VoiceTaskEnded::AgentChanging)
+        } else if self.activity.amd_attached() {
+            Some(VoiceTaskEnded::AmdAttached)
         } else if awaiting.is_none() {
             Some(VoiceTaskEnded::NotInTool)
         } else if self.realtime_model_changes(update.realtime.as_ref()) {

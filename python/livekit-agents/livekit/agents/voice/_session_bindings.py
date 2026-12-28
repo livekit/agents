@@ -176,6 +176,7 @@ def initialize(
     session._steps = {}
     session._audio_input_options = None
     session._tasks = aio.TaskSet()
+    session._amd_runs = set()
 
 
 class SessionAdapter:
@@ -493,6 +494,8 @@ class SessionHost:
 
     async def closed(self) -> None:
         session = self.session
+        # shielded: a close cut short leaves AMD to finish closing its models
+        await asyncio.shield(asyncio.gather(*session._amd_runs, return_exceptions=True))
         await session._tasks.aclose()
         if self._owns_io:
             assert self.io is not None

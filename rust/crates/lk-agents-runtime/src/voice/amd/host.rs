@@ -278,7 +278,9 @@ impl abi::AmdRules for Rules {
         let url = lk_agents_net::env::server_setting("LIVEKIT_URL").unwrap_or_default();
         let key = lk_agents_inference::credentials::Credentials::inference_api_key(None);
         let secret = lk_agents_inference::credentials::Credentials::inference_api_secret(None);
-        lk_agents_net::strings::is_cloud_url(&url) && !key.is_empty() && !secret.is_empty()
+        let keys = !key.is_empty() && !secret.is_empty();
+        lk_agents_net::strings::is_cloud_url(&url)
+            && (keys || lk_agents_net::token::uses_job_token(&key, &secret))
     }
 }
 

@@ -513,22 +513,34 @@ impl VoiceDriver {
         let speaking = self.session.states.user_speaking();
         let Some(gate) = self.activity.gate.as_mut() else { return };
         let (run, turn) = (gate.run, info.turn_id);
-        // A parked turn is denied, and this run's reply not yet authorized is cancelled.
+        // A parked turn is denied, and this run's reply not yet authorized is cancelled. So is one
+        // whose tools run: their results land with no follow-up.
         let parked = gate.take_parked(TurnReply::Ended);
-        let held = self.activity.gated_reply.take_if(|reply| {
+        let mut cause = InterruptCause::Superseded;
+        let older = self.activity.gated_reply.take_if(|reply| {
             let s = &self.activity.speech_scheduler;
+            let Some(handle) = s.speech(reply.speech).filter(|h| !h.done() && !h.interrupted())
+            else {
+                return false;
+            };
             reply.run == run
-                && s.status(reply.speech) == Some(Status::Queued)
-                && s.speech(reply.speech).is_some_and(|h| !h.done() && !h.interrupted())
+                && match s.status(reply.speech) {
+                    Some(Status::Queued) => true,
+                    Some(Status::Working) => {
+                        cause = InterruptCause::UserTurn;
+                        handle.interruptible()
+                    }
+                    _ => false,
+                }
         });
         if let Some(ParkedTurn { info: older, edits }) = parked {
             self.record_trace(GateStep::Superseded { turn: older.turn_id, speech: None });
             self.deny_turn(now, older, edits, TurnEnd::Superseded);
         }
-        if let Some(reply) = held {
+        if let Some(reply) = older {
             let speech = Some(reply.speech);
             self.record_trace(GateStep::Superseded { turn: reply.turn, speech });
-            self.force_interrupt_speech(now, reply.speech, InterruptCause::Superseded);
+            self.force_interrupt_speech(now, reply.speech, cause);
         }
         let Some(gate) = self.activity.gate.as_mut() else { return };
         // The silence hold measures from the speech's end; with no edge since the last commit,

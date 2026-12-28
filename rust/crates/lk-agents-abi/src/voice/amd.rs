@@ -432,7 +432,7 @@ pub trait AmdDecisionModel: Send + Sync {
     fn label(&self) -> Result<String, crate::errors::HostError>;
 }
 
-/// One AMD run, from its attach to its outcome. Dropping it does not cancel the run.
+/// One AMD run, from its attach to its outcome. Dropping it closes the run.
 #[crate::host(class(name = "AmdRun"))]
 pub trait AmdRun: Send + Sync + Sized + 'static {
     /// Where the run is: `pending` until it listens, then `active`, then `finished`.
