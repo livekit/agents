@@ -740,7 +740,7 @@ async fn an_outbound_sip_call_has_no_aec_warmup_unless_the_application_set_one()
             .unwrap()
             .send(RoomIoEvent::ParticipantLinked {
                 participant,
-                sip: Some(lk_agents_abi::voice::room_owner::SipLeg::Outbound),
+                sip: Some(lk_agents_abi::voice::room_owner::SipCallDirection::Outbound),
             })
             .unwrap();
         let (call, answer) = api.call(Answer::idle).unwrap();

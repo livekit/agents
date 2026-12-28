@@ -26,7 +26,7 @@ use lk_agents_abi::{
 use lk_agents_net::signal;
 use lk_agents_net::task::TaskSet;
 use lk_agents_voice::room_io::{RoomIo as RoomIoState, RoomView};
-use lk_agents_voice::room_io::{accepted_kinds, publishes_on_behalf_of, sip_leg};
+use lk_agents_voice::room_io::{accepted_kinds, publishes_on_behalf_of, sip_call_direction};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -351,7 +351,7 @@ impl RoomIo {
         }) {
             self.announce_participant(candidate, sid, kind)?;
             let participant = ParticipantLinked { identity: candidate.clone() };
-            let sip = sip_leg(kind, attrs);
+            let sip = sip_call_direction(kind, attrs);
             self.emit(RoomIoEvent::ParticipantLinked { participant, sip })?;
             self.linked_at_startup(candidate, sid, kind);
             self.attach_participant(None).await?;
@@ -467,7 +467,7 @@ impl RoomIo {
         participant: Option<&dyn RemoteParticipant>,
     ) -> Result<()> {
         let sip = match participant {
-            Some(p) => sip_leg(p.kind(), &p.attributes()?),
+            Some(p) => sip_call_direction(p.kind(), &p.attributes()?),
             None => None,
         };
         if let Some(p) = participant {

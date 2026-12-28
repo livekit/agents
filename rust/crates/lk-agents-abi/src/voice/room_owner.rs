@@ -11,9 +11,9 @@ use crate::{AudioFrame, Clock, Closed, Spawner, VirtualClock};
 use std::any::Any;
 use std::sync::Arc;
 
-/// The call a linked SIP participant is the leg of.
+/// The direction of a linked SIP participant's call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SipLeg {
+pub enum SipCallDirection {
     /// A dispatch rule admitted the call.
     Inbound,
     /// The agent dialed it: no dispatch rule admitted it.
@@ -22,10 +22,10 @@ pub enum SipLeg {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoomIoEvent {
-    /// `sip`: the call the participant is the leg of, when it is a SIP participant.
+    /// `sip`: the direction of the participant's call, when it is a SIP participant.
     ParticipantLinked {
         participant: ParticipantLinked,
-        sip: Option<SipLeg>,
+        sip: Option<SipCallDirection>,
     },
     ParticipantUnlinked(ParticipantUnlinked),
     TextInput(TextInput),

@@ -597,7 +597,7 @@ impl lk_agents_abi::worker::ipc_host::JobExecution for Links {
 #[test]
 fn a_primary_sessions_links_reach_its_job_and_an_unlink_does_not() {
     use lk_agents_abi::voice::room_io::{ParticipantLinked, ParticipantUnlinked};
-    use lk_agents_abi::voice::room_owner::{RoomIoEvent, SipLeg};
+    use lk_agents_abi::voice::room_owner::{RoomIoEvent, SipCallDirection};
     let (links, mut linked) = tokio::sync::mpsc::unbounded_channel();
     let run = Links(links);
     let link = |sip| {
@@ -608,7 +608,12 @@ fn a_primary_sessions_links_reach_its_job_and_an_unlink_does_not() {
     let unlinked = ParticipantUnlinked { identity: "caller".into(), reason };
     let unlink = super::VoiceHostEvent::Room(RoomIoEvent::ParticipantUnlinked(unlinked));
 
-    for event in [link(Some(SipLeg::Inbound)), unlink, link(Some(SipLeg::Outbound)), link(None)] {
+    for event in [
+        link(Some(SipCallDirection::Inbound)),
+        unlink,
+        link(Some(SipCallDirection::Outbound)),
+        link(None),
+    ] {
         super::report_link(Some(&run), &event);
         super::report_link(None, &event);
     }

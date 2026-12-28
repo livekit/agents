@@ -284,12 +284,12 @@ The channel sent is the `Cx`'s, mapped by name to the protocol's enum
 sent as unspecified. One value is decided for the job update alone: room IO marks
 `RoomIoEvent::ParticipantLinked` with `sip`, the primary session passes it to
 `JobExecution::participant_linked` from its host drain, and once that session links a SIP
-participant and the dispatch names no channel, the job update says `phone`. `sip` is one value:
-the inbound or outbound leg, or none. A later link to another kind restores the session's
-channel. An unlink does not: a caller's hang-up unlinks too, and that job was still a phone call.
-A dispatch that names a channel wins over the link. `Cx` does not follow the link: for that call
-`lk.channel` stays `voice` in logs, spans and Cloud metrics while the job update says `phone`.
-This difference is known and accepted.
+participant and the dispatch names no channel, the job update says `phone`. `sip` is the call's
+direction, inbound or outbound, or none. A later link to another kind restores the session's
+channel. An unlink does not: a caller's hang-up unlinks too, and that job was still a phone
+call. A dispatch that names a channel wins over the link. `Cx` does not follow the link: for
+that call `lk.channel` stays `voice` in logs, spans and Cloud metrics while the job update says
+`phone`. This difference is known and accepted.
 
 **The channel travels the same way.** `lk.channel` is one more field next to the thread: on
 `Cx` (`channel()`, `with_channel()`), in the context variable, in the log scope and in the

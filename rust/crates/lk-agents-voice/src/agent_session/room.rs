@@ -126,7 +126,8 @@ impl VoiceDriver {
                     self.apply_user_state_updates(updates);
                 };
                 // An outbound SIP call has no warmup, unless the application set one itself.
-                let outbound_sip = *sip == Some(lk_agents_abi::voice::room_owner::SipLeg::Outbound);
+                let outbound_sip =
+                    *sip == Some(lk_agents_abi::voice::room_owner::SipCallDirection::Outbound);
                 if outbound_sip && !self.session.config.aec_warmup_given() {
                     let patch = crate::agent_session::options::aec_warmup_layer(None);
                     let diff = self.session.config.configure(&patch);
