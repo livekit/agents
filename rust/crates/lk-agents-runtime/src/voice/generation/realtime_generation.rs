@@ -304,7 +304,11 @@ impl Generation<'_> {
     async fn end_message(&mut self) {
         let tail = self.segment.take().map(|mut segment| segment.finish());
         if let Some(leg) = self.leg.take() {
-            if let Some(tail) = tail {
+            // After a cut, forwarding buffered text would open a transcript for
+            // the next playback segment with words from the interrupted one.
+            if let Some(tail) = tail
+                && !self.handle.interrupted()
+            {
                 capture(Some(&leg), &tail.shown).await;
             }
             leg.flush();
