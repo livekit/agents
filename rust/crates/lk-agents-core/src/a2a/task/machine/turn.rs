@@ -308,6 +308,7 @@ impl TaskMachine {
         let partition_question = self.policy != Policy::Concurrent;
         let live = self.policy == Policy::Live;
         let own_task = self.task_id.clone();
+        let announced = self.accepted_task();
         let working = self.live.report.as_ref().is_some_and(|report| report.working);
         let turn = self.turning();
         let out = turn.output.take().unwrap_or_default();
@@ -358,13 +359,14 @@ impl TaskMachine {
         // drained its own message: the receipt only points there.
         let own_continuation =
             live && turn.answer_task != own_task && turn.task_ids.contains(&own_task);
+        // this request ran the turn under the task it announced: its stream carried the reply
+        let streamed = own_continuation
+            && turn.answer_task == announced
+            && settled.transitions.iter().any(|t| !t.patch.replies.is_empty());
         if !turn.drain || own_continuation {
             self.answer = Some((turn.answer_task.clone(), settled.output));
         }
-        if own_continuation && settled.transitions.iter().any(|t| !t.patch.replies.is_empty()) {
-            // this request ran the turn, so its stream already carried the reply
-            self.replied += 1;
-        }
+        self.replied += usize::from(streamed);
         // the last handler, or a client's cancel, can end the task otherwise than its model did
         if let Some(LiveTurnReport { working: false, result, .. }) = &self.live.report
             && matches!(&**result, Ok(native) if !native.result.interrupted)

@@ -58,6 +58,7 @@ def front_desk(service: BookingService) -> Agent:
         if last.type == "message" and last.role == "user":
             return {
                 "Reserve a room.": tool_call("reserve"),
+                "Hello.\nReserve a room.": tool_call("reserve"),
                 "When is check-in?": "Check-in is at 3pm.",
                 "Make it two nights.": tool_call("stay", nights=2),
                 "Book a taxi.": tool_call("taxi"),
@@ -428,6 +429,46 @@ async def test_a_picked_up_change_gives_its_task_the_outcome(
         assert changed.answer() == answer
         saved = await get_task(door, task, thread)
         assert saved["status"]["state"] == state  # type: ignore[index]
+
+
+async def test_canceling_a_task_ends_the_request_of_a_picked_up_change(a2a_door: Door) -> None:
+    """The change's request ends canceled while its handler still loads, and its run is refused."""
+    service = BookingService()
+    agent = front_desk(service)
+    entered, go = asyncio.Event(), asyncio.Event()
+    refused: list[bool] = []
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        change = ctx.messages[0].message_id == "m-change"
+        if change:
+            entered.set()
+            await go.wait()
+        try:
+            return await agent.run(ctx.message, context=ctx.store.bind())
+        except asyncio.CancelledError:
+            refused.append(change)
+            raise
+
+    async with (
+        a2a_door(handler, inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(service.acknowledged.is_set, "the booking's first turn did not reply")
+        task, thread = booking.task["id"], booking.task["contextId"]
+        change = send("Make it two nights.", "m-change", context_id=thread, task_id=task)
+        async with streaming(door, change) as changed:
+            await until(entered.is_set, "the change was not picked up")
+            params = {"id": task, "contextId": thread}
+            cancel = {"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": params}
+            assert "result" in (await door.post("/v1", json=cancel)).json()
+            await asyncio.wait_for(changed.reader, timeout=5)
+            assert refused == [False], "the change's handler still loads"
+            go.set()
+            await asyncio.wait_for(booking.reader, timeout=5)
+    assert refused == [False, True] and service.effects == []
+    for stream in (booking, changed):
+        assert stream.final()["taskId"] == task
+        assert stream.final()["status"]["state"] == "TASK_STATE_CANCELED"  # type: ignore[index]
 
 
 async def test_a_running_tool_does_not_hold_back_a_changes_own_answer(a2a_door: Door) -> None:
@@ -1186,6 +1227,55 @@ async def test_direct_messages_to_a_delegated_live_task_each_stream_their_reply(
             assert stream.task["id"] == stream.final()["taskId"] == task
             assert stream.progress() == ["Your taxi is booked and check-in is at 3pm."]
             assert stream.answer() == ["Booked reservation R1."]
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["beside-the-tool", "after-the-tool"])
+async def test_a_change_of_a_merged_task_on_a_live_owner_is_the_owners(
+    a2a_door: Door, late: bool
+) -> None:
+    """A change that names a merged task gets its own reply while the owner's tool runs, and gives
+    the owner its outcome when the tool ends before the change's handler calls `agent.run`."""
+    service = BookingService()
+    agent = front_desk(service)
+    entered, answered = asyncio.Event(), asyncio.Event()
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        if late and ctx.messages[0].message_id == "m-change":
+            entered.set()
+            await answered.wait()
+        result = await agent.run(ctx.message, context=ctx.store.bind())
+        if ctx.messages[-1].message_id == "m-2":
+            answered.set()
+        return result
+
+    inbox = {"delegation": "live", "a2a": "batch"}
+    side = send("Is breakfast included?", "m-side", kind="delegation")
+    async with a2a_door(handler, inbox=inbox) as door, streaming(door, side) as live:
+        await until(service.pause.started.is_set, "the live turn did not start")
+        thread = live.task["contextId"]
+        shared = [send("Hello.", "m-1", context_id=thread)]
+        shared.append(send("Reserve a room.", "m-2", context_id=thread))
+        async with streaming(door, shared[0]) as first:
+            await until(lambda: first.events, "the first message was not admitted")
+            async with streaming(door, shared[1]) as owner:
+                await until(lambda: owner.events, "the second message was not admitted")
+                merged = first.task["id"]
+                change = send("When is check-in?", "m-change", context_id=thread, task_id=merged)
+                async with streaming(door, change) as changed:
+                    await until(lambda: changed.events, "the change was not admitted")
+                    service.pause.release()
+                    await until(entered.is_set if late else changed.progress, "no change", 5)
+                    service.gate.set()
+                    readers = (first.reader, owner.reader, changed.reader)
+                    await asyncio.wait_for(asyncio.gather(*readers), timeout=5)
+        async with streaming(door, change) as resend:
+            await asyncio.wait_for(resend.reader, timeout=5)
+    reply = "Check-in is at 3pm."
+    assert owner.answer()[-1] == (reply if late else "Booked reservation R1.")
+    for stream in (changed, resend):
+        assert stream.progress() == ([] if late else [reply])
+        assert stream.task["id"] == stream.final()["taskId"] == merged
+        assert stream.final()["metadata"][MERGED_INTO] == owner.task["id"]
 
 
 async def test_a_standalone_bound_run_settles_its_held_tool_before_returning() -> None:

@@ -712,6 +712,27 @@ fn a_follow_up_publishes_the_reply_to_its_message_once() {
     assert!(matches!(effects.as_slice(), [A2aTaskEffect::Finished(Ok(_))]), "{effects:?}");
 }
 
+/// A reply that the owner of a merged task stores is sent under the task the request named, also
+/// when the owner is answered first.
+#[test]
+fn a_reply_on_the_owner_of_a_merged_task_is_sent_under_the_named_task() {
+    let mut m = continuing(Policy::Live, Some("merged"));
+    m.phase = Phase::Observe;
+    m.pending = Some(1);
+    let reply = TaskReply { message_id: "m".into(), text: "Noted.".into() };
+    let owner = TaskRow {
+        task_id: "owner".into(),
+        message_id: Some("asked".into()),
+        internal: Some(TaskInternal { replies: vec![reply], ..Default::default() }),
+        ..row(TaskState::Completed)
+    };
+    let sent = step(&mut m, Completion::Task(Some(owner.clone())));
+    assert_eq!(sent, Operation::Reply { task_id: "merged".into(), text: "Noted.".into() });
+    step(&mut m, Completion::Done);
+    let next = step(&mut m, Completion::Task(Some(owner)));
+    assert_eq!(next, Operation::ReadTask("merged".into()));
+}
+
 /// A run that raises writes only its `run_ended`;
 /// the context it saved and its managed transactions roll back with the turn.
 #[test]

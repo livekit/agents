@@ -1084,10 +1084,6 @@ impl TaskMachine {
             Completion::Done => return Ok(Some(self.observe())),
             other => return Err(self.unexpected(other)),
         };
-        if let Some(target) = row.as_ref().and_then(|row| self.continuation(row)) {
-            self.task_id = target;
-            return Ok(Some(self.observe()));
-        }
         // a turn of this message replied while the task's other work ran
         if let Some(task) = &row
             && let Some(internal) = &task.internal
@@ -1098,10 +1094,12 @@ impl TaskMachine {
                 .nth(self.replied)
         {
             self.replied += 1;
-            return Ok(Some(Operation::Reply {
-                task_id: task.task_id.clone(),
-                text: reply.text.clone(),
-            }));
+            let text = reply.text.clone();
+            return Ok(Some(Operation::Reply { task_id: self.accepted_task(), text }));
+        }
+        if let Some(target) = row.as_ref().and_then(|row| self.continuation(row)) {
+            self.task_id = target;
+            return Ok(Some(self.observe()));
         }
         if let Some(ref task) = row
             && answered(task)
