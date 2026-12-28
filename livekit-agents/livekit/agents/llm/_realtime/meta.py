@@ -1283,9 +1283,6 @@ class RealtimeSession(llm.RealtimeSession):
             if not request.discarded and not request.fut.done():
                 self._reply_queue.appendleft(request)
         self._drop_queued_events()
-        if self._unheard_note is not None:
-            # not said yet: the next session gets it too
-            self._send(proto.build_developer_instruction(self._unheard_note))
 
     def _drop_queued_events(self) -> None:
         # events queued for an ended (or never opened) session refer to its responses, items
@@ -1298,6 +1295,9 @@ class RealtimeSession(llm.RealtimeSession):
                     audio.append(event)
         for event in audio:
             self._send(event)
+        if self._unheard_note is not None:
+            # not said yet: the next session gets it too
+            self._send(proto.build_developer_instruction(self._unheard_note))
 
     async def _send_task(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         async for event in self._msg_ch:

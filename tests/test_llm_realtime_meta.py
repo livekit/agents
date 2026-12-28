@@ -2077,6 +2077,28 @@ async def test_unheard_results_note_reaches_muse_until_a_reply_says_it() -> None
     await session.aclose()
 
 
+async def test_unheard_results_note_survives_a_failed_reconnect_attempt() -> None:
+    server = FakeMuse()
+    session, rec = await start(server)
+    await session._send_unheard_results_note(
+        llm.ChatContext.empty(), "the user didn't hear: booking ABC123"
+    )
+    await settle()
+
+    server.connect_errors.append(aiohttp.ClientConnectionError("connection reset"))
+    server.ws.server_close(1011)
+    await asyncio.sleep(1)
+    assert [e.recoverable for e in rec.errors] == [True] and len(server.sockets) == 2
+    reply(server.ws, "resp_1", "Sure, what else can I help with?")
+    await settle()
+    assert [
+        m["item"]["content"][0]["text"]
+        for m in server.ws.of_type("conversation.item.create")
+        if m["item"].get("role") == "developer"
+    ] == ["the user didn't hear: booking ABC123", proto.UNHEARD_RESULTS_HEARD_INSTRUCTION]
+    await session.aclose()
+
+
 async def test_delegation_mode_can_be_forced_or_turned_off() -> None:
     server = FakeMuse()
     off, _ = await start(server, tools=[get_weather], delegation=None)
