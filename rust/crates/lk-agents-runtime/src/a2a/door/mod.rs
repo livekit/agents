@@ -544,10 +544,11 @@ impl Inner {
     /// the stream as its first read found it, folded into one task, sent with the cursor of the
     /// last; later records follow as events. The stream is not the only word on the task: a
     /// task that ended without its stream saying so (a cancel, a lost worker, a failed turn), or
-    /// that waits on a question the stream lacks, takes its stored status. One that ended has
-    /// its turn's last events, still on their way, waited for through [`SETTLE`] and folded in
-    /// first; nothing follows it, so the subscription ends. Whether it ended, and the task's
-    /// stored state.
+    /// that waits on a question the stream lacks, or whose stream was closed early at a gap,
+    /// takes its stored status. One that ended has its turn's last events, still on their way,
+    /// waited for through [`SETTLE`] and folded in first. Nothing follows a task that ended or a
+    /// closed stream, so the subscription ends there. Whether it ended, and the task's stored
+    /// state.
     #[allow(clippy::too_many_arguments, reason = "the subscription's state it carries on with")]
     async fn begin_with_task(
         &self,
@@ -623,6 +624,9 @@ impl Inner {
             }
             now.status = stored.status;
             *last = Last::Terminal;
+        } else if closed {
+            // Closed early, at a gap: nothing follows, and the row has what came after it.
+            now.status = stored.status;
         } else if row.status == TaskState::InputRequired
             && matches!(&*last, Last::Question(question) if question.as_ref() != asked)
         {
@@ -636,7 +640,7 @@ impl Inner {
         }
         let event = a2a::StreamResponse::Task(now);
         sender.send(Ok(wire::success(id.clone(), event, tail.as_deref()))).await;
-        Ok((ended, Some(row.status)))
+        Ok((ended || closed, Some(row.status)))
     }
 
     /// Whether `task_id`'s stream has nothing after `offset`: now, for a question; for a

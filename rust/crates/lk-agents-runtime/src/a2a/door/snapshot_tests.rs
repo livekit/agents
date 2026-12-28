@@ -352,3 +352,28 @@ async fn a_task_streaming_its_answer_without_progress_begins_working() {
     door.aclose().await;
     store.close().await;
 }
+
+/// A stream closed at a gap before its question was kept begins with the stored question, and
+/// that is the subscription: no second task follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_closed_before_its_question_begins_with_the_stored_question() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(AskingHost));
+    let sent = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    assert_eq!(state(&sent.last().unwrap().1), Some("TASK_STATE_INPUT_REQUIRED"));
+    let task = sent[0].1["task"].clone();
+    let (id, context) = (task["id"].as_str().unwrap(), task["contextId"].as_str().unwrap());
+    // The stream's last record is not the question, and it is closed there, as at a gap.
+    let working = json!({"statusUpdate": {"taskId": id, "contextId": context, "status": {"state": "TASK_STATE_WORKING"}}});
+    let streams = store.namespace.task_streams().await.unwrap().unwrap();
+    let cursors =
+        streams.writer(id, context, shortuuid("prd_")).append(&[working], true).await.unwrap();
+
+    let replay = frames(&door, "SubscribeToTask", json!({"id": id, "contextId": context})).await;
+    assert_eq!(replay.len(), 1, "{replay:?}");
+    let (cursor, first) = &replay[0];
+    assert_eq!(cursor.as_deref(), cursors.last().map(String::as_str));
+    assert_eq!(first["task"]["status"]["state"], "TASK_STATE_INPUT_REQUIRED");
+    door.aclose().await;
+    store.close().await;
+}

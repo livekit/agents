@@ -164,7 +164,8 @@ thread. An event the stream failed to
 keep is still sent, without an `id:`, and the stream is closed there, so a reader never resumes
 across a gap. A task can also end without its stream closing, when it is canceled or its worker
 is lost. Either way a subscription from a cursor ends with the task's stored status, without an
-`id:` (one without a cursor has it in the `Task` it begins with); a
+`id:` (one without a cursor to a task that had already ended, or whose stream is closed, has it in
+the `Task` it begins with); a
 task that ended while the stream was open is noticed within one long-poll, and ends it after five
 more seconds with nothing new, so a turn's last events are not cut off. A caller whose events are kept
 and whose response falls behind is sent each event as it makes room, rather than detached at
