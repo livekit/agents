@@ -784,7 +784,7 @@ pub fn decode_response(
 }
 
 /// An appended chunk adds its parts and replaces only the descriptive fields it carries.
-pub(crate) fn append_artifact(into: &mut Artifact, update: Artifact) {
+pub fn append_artifact(into: &mut Artifact, update: Artifact) {
     into.parts.extend(update.parts);
     if update.name.is_some() {
         into.name = update.name;
