@@ -755,6 +755,7 @@ async def test_an_overtaken_agent_turns_text_is_not_in_the_live_tasks_answer(
     async def handler(ctx: A2ASessionContext) -> object:
         async with agent.run_stream(ctx.message, context=ctx.store.bind()) as run:
             joined.append(ctx.task_id)  # the running conversation has its message
+            await ctx.stream(run.stream_text(delta=True))
             return await run.result()
 
     async with a2a_door(handler, inbox="live") as door:
