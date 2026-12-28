@@ -1,0 +1,19 @@
+docs/tools.md
+  s_92fe13e335b003::t_feeafa513aef6b 578
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7acfc419b0bbfa553bdd3eb8ad23d29e492c9687",
+  "prompts": {},
+  "sessions": {
+    "s_92fe13e335b003": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8548812f-8f43-4e65-bb36-cf76eece44e2",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
