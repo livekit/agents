@@ -9,6 +9,12 @@ from pydantic_core import CoreSchema, core_schema
 ATTRIBUTE_TRANSCRIPTION_SEGMENT_ID = "lk.segment_id"
 ATTRIBUTE_TRANSCRIPTION_TRACK_ID = "lk.transcribed_track_id"
 ATTRIBUTE_TRANSCRIPTION_FINAL = "lk.transcription_final"
+ATTRIBUTE_TRANSCRIPTION_LANGUAGE = "lk.transcription_language"
+"""
+The language a transcription segment is in, as a code such as ``"es"``, when it is known.
+Set where one track carries transcripts in more than one language, such as a speaker's own
+words and their translation.
+"""
 ATTRIBUTE_TRANSCRIPTION_EXPRESSION = "lk.expression"
 """
 The expression (delivery/emotion) the agent used for a transcription segment, surfaced so
@@ -153,6 +159,12 @@ class APIConnectOptions:
     Supported by streaming STT providers that use the framework WebSocket monitor.
     """
 
+    final_response_timeout: float = 10.0
+    """
+    Maximum time, in seconds, for streaming STT final responses after audio sending
+    finishes. This is independent of connection and transport liveness timeouts.
+    """
+
     def __post_init__(self) -> None:
         if self.max_retry < 0:
             raise ValueError("max_retry must be greater than or equal to 0")
@@ -162,6 +174,9 @@ class APIConnectOptions:
 
         if self.timeout < 0:
             raise ValueError("timeout must be greater than or equal to 0")
+
+        if not math.isfinite(self.final_response_timeout) or self.final_response_timeout <= 0:
+            raise ValueError("final_response_timeout must be a finite number greater than 0")
 
         if not math.isfinite(self.liveness_timeout) or self.liveness_timeout <= 0:
             raise ValueError("liveness_timeout must be a finite number greater than 0")

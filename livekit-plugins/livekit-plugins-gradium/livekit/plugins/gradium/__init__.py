@@ -10,12 +10,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from .full_duplex_tts import FullDuplexTTS, speaker_tag
 from .log import logger
-from .stt import STT, SpeechStream
+from .models import FullDuplexTTSJsonConfig
+from .stt import STT, PreflightTrigger, SpeechStream
 from .tts import TTS
 from .version import __version__
 
 __all__ = [
+    "FullDuplexTTS",
+    "FullDuplexTTSJsonConfig",
+    "speaker_tag",
+    "PreflightTrigger",
     "STT",
     "SpeechStream",
     "logger",

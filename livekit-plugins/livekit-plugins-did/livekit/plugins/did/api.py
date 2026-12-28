@@ -13,6 +13,7 @@ from livekit.agents import (
     NotGivenOr,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 
 from .errors import DIDException
 from .log import logger
@@ -82,8 +83,13 @@ class DIDAPI:
                 raise
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                 logger.warning(
-                    f"D-ID API request failed (attempt {attempt + 1}/{num_attempts})",
-                    extra={"error": str(e)},
+                    "D-ID API request failed",
+                    extra={
+                        "lk.pii.error": str(e),
+                        ATTR_ERROR_TYPE: type(e).__name__,
+                        "attempt": attempt + 1,
+                        "max_attempts": num_attempts,
+                    },
                 )
                 if attempt == num_attempts - 1:
                     raise APIConnectionError(f"Failed to connect to D-ID API at {url}") from e

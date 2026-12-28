@@ -14,15 +14,17 @@
 # limitations under the License.
 from __future__ import annotations
 
+import asyncio
 import os
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from aiobotocore.config import AioConfig  # type: ignore
 from aiobotocore.session import AioSession  # type: ignore
-from botocore.config import Config  # type: ignore
 from botocore.exceptions import ClientError  # type: ignore
 
-from livekit.agents import APIConnectionError, APIStatusError, llm
+from livekit.agents import APIConnectionError, APIStatusError, get_job_context, llm
 from livekit.agents.llm import ChatContext, FunctionToolCall, ToolChoice
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
@@ -61,6 +63,7 @@ _MODELS_REJECTING_SAMPLING_PARAMS = (
 # this model.'). Matched the same way as the list above.
 _MODELS_REJECTING_FORCED_TOOL_CHOICE = (
     "claude-opus-5-5",
+    "claude-sonnet-5-5",
     "claude-fable-5-1",
 )
 
@@ -91,6 +94,7 @@ class _LLMOptions:
     additional_request_fields: NotGivenOr[dict[str, Any]]
     cache_system: bool
     cache_tools: bool
+    cache_messages: bool
 
 
 class LLM(llm.LLM):
@@ -108,6 +112,7 @@ class LLM(llm.LLM):
         additional_request_fields: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
         cache_system: bool = False,
         cache_tools: bool = False,
+        cache_messages: bool = False,
         supports_sampling_params: NotGivenOr[bool] = NOT_GIVEN,
         session: AioSession | aioboto3.Session | None = None,
     ) -> None:
@@ -118,6 +123,9 @@ class LLM(llm.LLM):
         ``AWS_ACCESS_KEY_ID`` and ``AWS_SECRET_ACCESS_KEY`` environmental variables.
 
         See https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/bedrock-runtime/client/converse_stream.html for more details on the AWS Bedrock Runtime API.
+
+        The runtime client opens on the first turn and is reused across turns, one per event
+        loop. Inside a job it closes at job shutdown; outside one, call ``aclose()`` when finished.
 
         Args:
             model (str, optional): model or inference profile arn to use(https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-use.html).
@@ -136,6 +144,11 @@ class LLM(llm.LLM):
             additional_request_fields (dict[str, Any], optional): Additional request fields to send to the AWS Bedrock Converse API. Defaults to None.
             cache_system (bool, optional): Caches system messages to reduce token usage. Defaults to False.
             cache_tools (bool, optional): Caches tool definitions to reduce token usage. Defaults to False.
+            cache_messages (bool, optional): Caches the conversation so far by ending it with a cache
+                point (after the latest user message, tool call or tool result, before per-turn
+                instructions), so each turn reads earlier turns from the cache instead of processing
+                them again. Uses one of Bedrock's 4 cache points per request. Like cache_system, only
+                for models that support prompt caching. Defaults to False.
             supports_sampling_params (bool, optional): Explicit override for whether the model accepts
                 'temperature'/'top_p'. By default the plugin detects known-rejecting models from the
                 model ID, which cannot cover application inference-profile ARNs that hide the
@@ -149,6 +162,11 @@ class LLM(llm.LLM):
         self._sampling_params_warned = False
         self._forced_tool_choice_warned = False
         self._session = _resolve_session(session)
+        # aiobotocore clients belong to one event loop, and threaded jobs each run their own
+        self._clients: dict[
+            asyncio.AbstractEventLoop, tuple[AbstractAsyncContextManager[Any], Any]
+        ] = {}
+        self._client_locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
         if session is None:
             if is_given(api_key) and api_key and is_given(api_secret) and api_secret:
                 self._session.set_credentials(api_key, api_secret)
@@ -171,6 +189,7 @@ class LLM(llm.LLM):
             additional_request_fields=additional_request_fields,
             cache_system=cache_system,
             cache_tools=cache_tools,
+            cache_messages=cache_messages,
         )
         self._supports_sampling_params = (
             supports_sampling_params
@@ -185,6 +204,36 @@ class LLM(llm.LLM):
     @property
     def provider(self) -> str:
         return "AWS Bedrock"
+
+    async def _get_client(self, connect_timeout: float) -> Any:
+        loop = asyncio.get_running_loop()
+        async with self._client_locks.setdefault(loop, asyncio.Lock()):
+            if loop not in self._clients:
+                config = AioConfig(
+                    user_agent_extra="x-client-framework:livekit-plugins-aws",
+                    # aiobotocore drops idle connections after 12 s by default, shorter than
+                    # a typical pause between turns
+                    connector_args={"keepalive_timeout": 120},
+                    # the stream retries through `conn_options`, so boto's own retries would
+                    # multiply them; connect within the caller's timeout, as the Polly TTS does
+                    connect_timeout=connect_timeout,
+                    retries={"mode": "standard", "total_max_attempts": 1},
+                )
+                context = self._session.create_client("bedrock-runtime", config=config)
+                self._clients[loop] = (context, await context.__aenter__())
+                if job_ctx := get_job_context(required=False):
+                    job_ctx.add_shutdown_callback(self.aclose)
+            return self._clients[loop][1]
+
+    async def aclose(self) -> None:
+        """Close the client of the running event loop; other loops keep theirs."""
+        await super().aclose()
+        loop = asyncio.get_running_loop()
+        async with self._client_locks.setdefault(loop, asyncio.Lock()):
+            entry = self._clients.pop(loop, None)
+        self._client_locks.pop(loop, None)
+        if entry is not None:
+            await entry[0].__aexit__(None, None, None)
 
     def chat(
         self,
@@ -254,7 +303,9 @@ class LLM(llm.LLM):
             opts["toolConfig"] = tool_config
         else:
             chat_ctx = chat_ctx.copy(exclude_function_call=True)
-        messages, extra_data = chat_ctx.to_provider_format(format="aws")
+        messages, extra_data = chat_ctx.to_provider_format(
+            format="aws", cache_messages=self._opts.cache_messages
+        )
         opts["messages"] = messages
         if extra_data.system_messages:
             system_messages: list[dict[str, str | dict]] = [
@@ -296,7 +347,6 @@ class LLM(llm.LLM):
             self,
             chat_ctx=chat_ctx,
             tools=tools or [],
-            session=self._session,
             conn_options=conn_options,
             extra_kwargs=opts,
         )
@@ -308,7 +358,6 @@ class LLMStream(llm.LLMStream):
         llm: LLM,
         *,
         chat_ctx: ChatContext,
-        session: AioSession,
         conn_options: APIConnectOptions,
         tools: list[llm.Tool],
         extra_kwargs: dict[str, Any],
@@ -316,7 +365,6 @@ class LLMStream(llm.LLMStream):
         super().__init__(llm, chat_ctx=chat_ctx, tools=tools, conn_options=conn_options)
         self._llm: LLM = llm
         self._opts = extra_kwargs
-        self._session = session
         self._tool_call_id: str | None = None
         self._fnc_name: str | None = None
         self._fnc_raw_arguments: str | None = None
@@ -325,20 +373,20 @@ class LLMStream(llm.LLMStream):
     async def _run(self) -> None:
         retryable = True
         try:
-            config = Config(user_agent_extra="x-client-framework:livekit-plugins-aws")
-            async with self._session.create_client("bedrock-runtime", config=config) as client:
-                try:
-                    response = await client.converse_stream(**self._opts)
-                except ClientError as e:
-                    # Bedrock rejected the request itself, e.g. a ValidationException
-                    # ("This model doesn't support the temperature field."). Keep the HTTP
-                    # status so a 4xx is not retried; throttling and 5xx still are.
-                    meta = e.response.get("ResponseMetadata", {})
-                    raise APIStatusError(
-                        f"aws bedrock llm: error generating content: {e}",
-                        status_code=meta.get("HTTPStatusCode", -1),
-                        request_id=meta.get("RequestId"),
-                    ) from e
+            client = await self._llm._get_client(self._conn_options.timeout)
+            try:
+                response = await client.converse_stream(**self._opts)
+            except ClientError as e:
+                # Bedrock rejected the request itself, e.g. a ValidationException
+                # ("This model doesn't support the temperature field."). Keep the HTTP
+                # status so a 4xx is not retried; throttling and 5xx still are.
+                meta = e.response.get("ResponseMetadata", {})
+                raise APIStatusError(
+                    f"aws bedrock llm: error generating content: {e}",
+                    status_code=meta.get("HTTPStatusCode", -1),
+                    request_id=meta.get("RequestId"),
+                ) from e
+            try:
                 request_id = response["ResponseMetadata"]["RequestId"]
                 if response["ResponseMetadata"]["HTTPStatusCode"] != 200:
                     raise APIStatusError(
@@ -355,6 +403,8 @@ class LLMStream(llm.LLMStream):
                     if chat_chunk is not None:
                         retryable = False
                         self._event_ch.send_nowait(chat_chunk)
+            finally:
+                response["stream"].close()
 
         except APIStatusError:
             raise

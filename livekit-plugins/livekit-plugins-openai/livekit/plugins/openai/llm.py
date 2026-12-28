@@ -22,7 +22,7 @@ from urllib.parse import urlparse
 import httpx2 as httpx
 
 import openai
-from livekit.agents import llm
+from livekit.agents import APIError, llm
 from livekit.agents.inference.llm import (
     LLMStream as _LLMStream,
     PromptCacheOptions,
@@ -33,6 +33,7 @@ from livekit.agents.llm import (
     ToolChoice,
     utils as llm_utils,
 )
+from livekit.agents.llm._provider_format.utils import convert_mid_conversation_instructions
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -43,7 +44,12 @@ from livekit.agents.utils import is_given, resolve_env_int
 from openai.types import ReasoningEffort
 from openai.types.chat import ChatCompletionToolChoiceOptionParam, completion_create_params
 
+from .log import logger
 from .models import (
+    _REASONING_EFFORT_LOW_MODELS,
+    _REASONING_EFFORT_NONE_MODELS,
+    _REASONING_EFFORT_TOOL_REQUIRES_NONE_MODELS,
+    _TOOLS_REQUIRE_RESPONSES_API_MODELS,
     CerebrasChatModels,
     ChatModels,
     CometAPIChatModels,
@@ -56,10 +62,12 @@ from .models import (
     SambaNovaChatModels,
     TelnyxChatModels,
     TogetherChatModels,
+    VLMRunChatModels,
     XAIChatModels,
     _supports_reasoning_effort,
 )
 from .utils import AsyncAzureADTokenProvider
+from .version import __version__
 
 lk_oai_debug = resolve_env_int("LK_OPENAI_DEBUG")
 
@@ -137,17 +145,10 @@ class LLM(llm.LLM):
         super().__init__()
 
         if not is_given(reasoning_effort) and _supports_reasoning_effort(model):
-            if model in [
-                "gpt-5.1",
-                "gpt-5.2",
-                "gpt-5.4",
-                "gpt-5.4-mini",
-                "gpt-5.5",
-                "gpt-5.6-luna",
-                "gpt-5.6-sol",
-                "gpt-5.6-terra",
-            ]:
+            if model in _REASONING_EFFORT_NONE_MODELS:
                 reasoning_effort = "none"
+            elif model in _REASONING_EFFORT_LOW_MODELS:
+                reasoning_effort = "low"
             else:
                 reasoning_effort = "minimal"
 
@@ -253,6 +254,7 @@ class LLM(llm.LLM):
         - `azure_endpoint` from `AZURE_OPENAI_ENDPOINT`
         """  # noqa: E501
 
+        timeout = timeout or httpx.Timeout(connect=15.0, read=5.0, write=5.0, pool=5.0)
         azure_client = openai.AsyncAzureOpenAI(
             max_retries=0,
             azure_endpoint=azure_endpoint,
@@ -264,9 +266,16 @@ class LLM(llm.LLM):
             organization=organization,
             project=project,
             base_url=base_url,
-            timeout=timeout
-            if timeout
-            else httpx.Timeout(connect=15.0, read=5.0, write=5.0, pool=5.0),
+            timeout=timeout,
+            http_client=httpx.AsyncClient(
+                timeout=timeout,
+                follow_redirects=True,
+                limits=httpx.Limits(
+                    max_connections=50,
+                    max_keepalive_connections=50,
+                    keepalive_expiry=120,
+                ),
+            ),
         )  # type: ignore
 
         llm = LLM(
@@ -970,6 +979,108 @@ class LLM(llm.LLM):
             tool_choice=NOT_GIVEN,
         )
 
+    @staticmethod
+    def with_modal(
+        *,
+        model: str,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        client: openai.AsyncClient | None = None,
+        user: NotGivenOr[str] = NOT_GIVEN,
+        temperature: NotGivenOr[float] = NOT_GIVEN,
+        parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
+        tool_choice: ToolChoice = "auto",
+        reasoning_effort: NotGivenOr[ReasoningEffort] = NOT_GIVEN,
+        safety_identifier: NotGivenOr[str] = NOT_GIVEN,
+        prompt_cache_key: NotGivenOr[str] = NOT_GIVEN,
+        top_p: NotGivenOr[float] = NOT_GIVEN,
+    ) -> LLM:
+        """
+        Create a new instance of a Modal LLM.
+
+        ``model`` is the endpoint hostname, e.g. ``my-endpoint.us-west.modal.direct``.
+        ``base_url`` defaults to the shared inference gateway in the hostname's region
+        and can be set to a dedicated Endpoint or self-hosted server URL.
+
+        ``api_key`` must be set to your Modal proxy token, either using the argument or
+        by setting the ``MODAL_PROXY_TOKEN`` environmental variable (or the
+        ``MODAL_PROXY_TOKEN_ID`` and ``MODAL_PROXY_TOKEN_SECRET`` pair).
+        """
+
+        if not api_key:
+            api_key = os.environ.get("MODAL_PROXY_TOKEN")
+        if not api_key:
+            token_id = os.environ.get("MODAL_PROXY_TOKEN_ID")
+            token_secret = os.environ.get("MODAL_PROXY_TOKEN_SECRET")
+            if token_id and token_secret:
+                api_key = f"{token_id}.{token_secret}"
+
+        if base_url is None:
+            region = model.split(".")[-3] if model.endswith(".modal.direct") else "us-west"
+            base_url = f"https://inference.{region}.modal.direct/v1"
+
+        return LLM(
+            model=model,
+            api_key=api_key or "modal",
+            base_url=base_url,
+            client=client,
+            user=user,
+            temperature=temperature,
+            parallel_tool_calls=parallel_tool_calls,
+            tool_choice=tool_choice,
+            reasoning_effort=reasoning_effort,
+            safety_identifier=safety_identifier,
+            prompt_cache_key=prompt_cache_key,
+            top_p=top_p,
+        )
+
+    @staticmethod
+    def with_vlmrun(
+        *,
+        model: str | VLMRunChatModels = "qwen/qwen4-35b-a3b",
+        api_key: str | None = None,
+        base_url: str = "https://gateway.vlm.run/openai",
+        client: openai.AsyncClient | None = None,
+        temperature: NotGivenOr[float] = NOT_GIVEN,
+        top_p: NotGivenOr[float] = NOT_GIVEN,
+        parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
+        tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
+        max_completion_tokens: NotGivenOr[int] = NOT_GIVEN,
+        extra_body: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
+    ) -> LLM:
+        """
+        Create a new instance of a VLM Run gateway LLM.
+
+        The VLM Run gateway serves vision-language models through an OpenAI-compatible
+        Chat Completions API. Images in the chat context, including ``rtc.VideoFrame`` camera
+        frames, are sent to the model.
+
+        ``api_key`` must be set to your VLM Run API key, either using the argument or by setting
+        the ``VLMRUN_API_KEY`` environment variable.
+
+        Requests time out after 70 s by default, above the gateway's first-token deadline for
+        every model in ``VLMRunChatModels``: 30 s, and 60 s for ``qwen/qwen3.8-27b``. To change
+        it, pass ``conn_options`` to ``chat()``, or ``AgentSession(conn_options=...)``. Under a
+        ``FallbackAdapter``, the adapter's ``attempt_timeout`` applies instead. Every model in
+        ``VLMRunChatModels`` takes tools except ``qwen/qwen3.5-0.8b``. A ``temperature`` or ``top_p`` the model does
+        not take raises ``ValueError``.
+
+        For VLM Run's realtime WebSocket models, see ``livekit.plugins.vlmrun.LLM``.
+        """
+
+        return _VLMRunLLM(
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            client=client,
+            temperature=temperature,
+            top_p=top_p,
+            parallel_tool_calls=parallel_tool_calls,
+            tool_choice=tool_choice,
+            max_completion_tokens=max_completion_tokens,
+            extra_body=extra_body,
+        )
+
     def chat(
         self,
         *,
@@ -1054,6 +1165,18 @@ class LLM(llm.LLM):
         if is_given(response_format):
             extra["response_format"] = llm_utils.to_openai_response_format(response_format)  # type: ignore
 
+        # hosted tools are dropped on chat completions, so only function tools count
+        has_function_tools = bool(tools and llm.ToolContext(tools).function_tools)
+        if has_function_tools and self._opts.model in _REASONING_EFFORT_TOOL_REQUIRES_NONE_MODELS:
+            if self._opts.reasoning_effort != "none":
+                logger.warning(
+                    "%s only supports reasoning_effort='none' with function tools, "
+                    "overriding reasoning_effort=%r",
+                    self._opts.model,
+                    self._opts.reasoning_effort,
+                )
+            extra["reasoning_effort"] = "none"
+
         return LLMStream(
             self,
             model=self._opts.model,
@@ -1065,6 +1188,9 @@ class LLM(llm.LLM):
             conn_options=conn_options,
             extra_kwargs=extra,
             prompt_cache_breakpoints=self._resolve_prompt_cache_breakpoints(),
+            tools_require_responses_api=(
+                has_function_tools and self._opts.model in _TOOLS_REQUIRE_RESPONSES_API_MODELS
+            ),
         )
 
     def _resolve_prompt_cache_breakpoints(self) -> bool:
@@ -1093,7 +1219,9 @@ class LLMStream(_LLMStream):
         conn_options: APIConnectOptions,
         extra_kwargs: dict[str, Any],
         prompt_cache_breakpoints: bool = False,
+        tools_require_responses_api: bool = False,
     ) -> None:
+        self._tools_require_responses_api = tools_require_responses_api
         super().__init__(
             llm,
             model=model,
@@ -1105,4 +1233,121 @@ class LLMStream(_LLMStream):
             conn_options=conn_options,
             extra_kwargs=extra_kwargs,
             prompt_cache_breakpoints=prompt_cache_breakpoints,
+        )
+
+    async def _run(self) -> None:
+        # raised in the stream so AgentSession's error policy counts it like a provider error
+        if self._tools_require_responses_api:
+            raise APIError(
+                f"{self._model} does not support function tools on /v1/chat/completions; "
+                "use openai.responses.LLM instead",
+                retryable=False,
+            )
+        await super()._run()
+
+
+# Above the gateway's first-token deadline for every model in VLMRunChatModels, 30 s and 60 s for
+# qwen/qwen3.8-27b (https://docs.vlm.run/gateway/error-codes), so its 504 arrives before the
+# framework's 10 s default would cut the request off. Under a FallbackAdapter, the adapter's
+# attempt_timeout applies instead.
+_VLMRUN_CONN_OPTIONS = APIConnectOptions(timeout=70.0)
+# supported_parameters on GET https://gateway.vlm.run/openai/models; the gateway answers 400
+_VLMRUN_UNSUPPORTED_SAMPLING: dict[str, tuple[str, ...]] = {
+    "google/diffusiongemma-26b-a4b-it": ("temperature",),
+}
+
+
+class _VLMRunLLM(LLM):
+    """``LLM.with_vlmrun()``: the gateway's chat models reject two shapes the agent sends.
+
+    A system message anywhere but first fails with "System message must be at the beginning",
+    and a request with no user message with "No user query found in messages".
+    ``generate_reply(instructions=...)`` produces both. Later instructions become inline user
+    turns where they fall, and "(empty)" is added as the first user turn when there is none, as
+    the anthropic and aws formats do. The gateway also rejects the ``developer`` role, so it is
+    sent as ``system``.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str | VLMRunChatModels,
+        api_key: str | None = None,
+        base_url: str = "https://gateway.vlm.run/openai",
+        client: openai.AsyncClient | None = None,
+        temperature: NotGivenOr[float] = NOT_GIVEN,
+        top_p: NotGivenOr[float] = NOT_GIVEN,
+        parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
+        tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
+        max_completion_tokens: NotGivenOr[int] = NOT_GIVEN,
+        extra_body: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
+        max_retries: NotGivenOr[int] = NOT_GIVEN,
+    ) -> None:
+        for name, value in (("temperature", temperature), ("top_p", top_p)):
+            if is_given(value) and name in _VLMRUN_UNSUPPORTED_SAMPLING.get(model, ()):
+                raise ValueError(f"VLM Run model {model!r} does not accept {name!r}")
+
+        api_key = api_key or os.environ.get("VLMRUN_API_KEY")
+        if client is None and not api_key:
+            raise ValueError(
+                "VLM Run API key is required, either as argument or set VLMRUN_API_KEY "
+                "environment variable"
+            )
+
+        super().__init__(
+            model=model,
+            api_key=api_key or NOT_GIVEN,
+            base_url=base_url,
+            client=client,
+            temperature=temperature,
+            top_p=top_p,
+            parallel_tool_calls=parallel_tool_calls,
+            tool_choice=tool_choice,
+            max_completion_tokens=max_completion_tokens,
+            max_retries=max_retries,
+            extra_body=extra_body,
+            extra_headers={"X-VLMRun-Client": f"livekit-agents/{__version__}"},
+            _strict_tool_schema=False,
+        )
+
+    def chat(
+        self,
+        *,
+        chat_ctx: ChatContext,
+        tools: list[llm.Tool] | None = None,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
+        tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
+        response_format: NotGivenOr[
+            completion_create_params.ResponseFormat | type[llm_utils.ResponseFormatT]
+        ] = NOT_GIVEN,
+        extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
+    ) -> LLMStream:
+        shaped = convert_mid_conversation_instructions(chat_ctx)
+        shaped.items = [
+            item.model_copy(update={"role": "system"})
+            if item.type == "message" and item.role == "developer"
+            else item
+            for item in shaped.items
+        ]
+        if not any(item.type == "message" and item.role == "user" for item in shaped.items):
+            first = shaped.items[0] if shaped.items else None
+            after_system = first is not None and first.type == "message" and first.role == "system"
+            shaped.items.insert(
+                1 if after_system else 0, llm.ChatMessage(role="user", content=["(empty)"])
+            )
+        return super().chat(
+            chat_ctx=shaped,
+            tools=tools,
+            # identity, not equality: an AgentSession passes the framework's default object,
+            # and an explicit APIConnectOptions() is kept
+            conn_options=(
+                _VLMRUN_CONN_OPTIONS
+                if conn_options is DEFAULT_API_CONNECT_OPTIONS
+                else conn_options
+            ),
+            parallel_tool_calls=parallel_tool_calls,
+            tool_choice=tool_choice,
+            response_format=response_format,
+            extra_kwargs=extra_kwargs,
         )

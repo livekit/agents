@@ -893,6 +893,41 @@ delivery label instead.""")
     )
 
 
+# Gradium full-duplex controls: https://docs.gradium.ai/guides/conversation-tags
+_GRADIUM_EMOTIONS = (
+    "affectionate angry apologetic assertive bored calm confused curious disappointed disgusted "
+    "dramatic embarrassed encouraging excited flirtatious frustrated guilty happy hesitant "
+    "mumbling nostalgic playful proud relieved sad sarcastic screaming shouting soothing "
+    "surprised whispering none"
+).split()
+_GRADIUM_SOUND_LABELS = {
+    "laughing": ["laughter"],
+    "breathing": ["breath"],
+    "sighing": ["sigh"],
+    "reflex_sounds": ["throat_clear", "cough", "sneeze", "sniff"],
+}
+_GRADIUM_SOUNDS = [label for labels in _GRADIUM_SOUND_LABELS.values() for label in labels]
+_GRADIUM_SOUND_ALIASES = {"laugh": "laughter", "breathe": "breath", "clear throat": "throat_clear"}
+_GRADIUM_BREAK_DURATION = re.compile(r"([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(ms|s)")
+
+
+def _gradium_expr_llm_instructions(sounds: list[str]) -> str:
+    sections = [
+        'Emotion - <expr type="expression" label="dramatic"/> sets the delivery for what '
+        "follows. Use sparingly. The emotion lasts until another emotion or a speaker change. "
+        f"Labels: {', '.join(_GRADIUM_EMOTIONS)}. Use none to reset the delivery.",
+        'Pause - <expr type="break" label="500ms"/> inserts a pause. Use 0.1 to 2 seconds.',
+        'Stress - <expr type="prosody" label="emphasis">the key words</expr> stresses a short '
+        "span of words. Keep the span within one speaker's turn.",
+    ]
+    if sounds:
+        sections.append(
+            f'Sound - <expr type="sound" label="{sounds[0]}"/> inserts a nonverbal sound. '
+            f"Use sparingly. Labels: {', '.join(sounds)}."
+        )
+    return _EXPR_PREAMBLE + "\n\n" + _numbered_sections(sections)
+
+
 # Every provider's full expr sound vocabulary (the advertised labels before any
 # speech_steering filtering). Providers absent here have no non-verbal sounds.
 _PROVIDER_SOUNDS: dict[str, list[str]] = {
@@ -901,6 +936,7 @@ _PROVIDER_SOUNDS: dict[str, list[str]] = {
     "fishaudio": _FISHAUDIO_SOUNDS,
     "fishaudio_drama": _FISHAUDIO_SOUNDS,
     "gemini": _GEMINI_SOUNDS,
+    "gradium_full_duplex": _GRADIUM_SOUNDS,
 }
 
 
@@ -983,6 +1019,7 @@ _NONVERBAL_SOUND_LABELS: dict[str, dict[str, list[str]]] = {
     },
     "fishaudio": _FISHAUDIO_NONVERBAL_SOUND_LABELS,
     "fishaudio_drama": _FISHAUDIO_NONVERBAL_SOUND_LABELS,
+    "gradium_full_duplex": _GRADIUM_SOUND_LABELS,
     "gemini": {
         "laughing": ["laugh", "chuckle", "giggle"],
         "breathing": ["breath", "gasp"],
@@ -1149,9 +1186,12 @@ _EXPR_CLOSE_RE = re.compile(LEADING_WS + r"</expr\s*>")
 # any expr marker, opening or self-closing or closing; ``attrs`` is None for a closing one
 _EXPR_ANY_RE = re.compile(LEADING_WS + r"(?:<expr\b(?P<attrs>[^>]*?)/?\s*>|</expr\s*>)")
 _EXPR_SELF_RE = re.compile(LEADING_WS + r"<expr\b(?P<attrs>[^>]*?)/\s*>")
-# a wrapping marker (prosody/spell) and its span; non-greedy, instructed not to nest
+# a wrapping marker (prosody/spell) and its span; non-greedy, instructed not to nest.
+# the opening tag must not itself be self-closing, or a self-closing prosody point
+# control ahead of a later wrapping marker gets mistaken for that marker's opener,
+# swallowing everything up to the next </expr> into its span.
 _EXPR_WRAP_RE = re.compile(
-    LEADING_WS + r'<expr\b(?=[^>]*type="(?:prosody|spell)")(?P<attrs>[^>]*?)>'
+    LEADING_WS + r'<expr\b(?=[^>]*type="(?:prosody|spell)")(?P<attrs>[^>]*?)(?<!/)>'
     r"(?P<inner>.*?)</expr\s*>",
     re.DOTALL,
 )
@@ -1277,6 +1317,9 @@ def _convert_expr(provider: str, text: str) -> str:
         inner = m.group("inner")
         if marker_type == "spell":
             return f"<spell>{inner}</spell>" if provider == "cartesia" else inner
+        if provider == "gradium_full_duplex" and label == "emphasis" and (words := inner.strip()):
+            before, _, after = inner.partition(words)
+            return f"{before}**{words}**{after}"
         # prosody: native wrapping tags exist for xAI and Fish drama-3
         if provider == "xai":
             native = label.replace(" ", "-")
@@ -1313,6 +1356,17 @@ def _convert_expr(provider: str, text: str) -> str:
         attrs = _expr_attrs(m.group("attrs"))
         marker_type = attrs.get("type", "")
         label = attrs.get("label", "")
+        if provider == "gradium_full_duplex":
+            label = label.strip().lower()
+            if marker_type == "expression":
+                return f"[{label}]" if label in _GRADIUM_EMOTIONS else ""
+            if marker_type == "sound":
+                label = _GRADIUM_SOUND_ALIASES.get(label, label)
+                return f"[{label}]" if label in _GRADIUM_SOUNDS else ""
+            if marker_type == "break" and (duration := _GRADIUM_BREAK_DURATION.fullmatch(label)):
+                seconds = float(duration[1]) / (1000 if duration[2] == "ms" else 1)
+                return f'<break time="{min(2.0, max(0.1, seconds)):g}s"/>'
+            return ""
         if marker_type == "expression":
             if provider == "cartesia":
                 # Cartesia's discrete emotion vocabulary (instructions list it)
@@ -1374,6 +1428,8 @@ def llm_instructions(provider: str, steering: SpeechSteeringOptions | None = Non
         return _fishaudio_expr_llm_instructions(sounds, disfluencies=disfluencies)
     if provider == "gemini":
         return _gemini_expr_llm_instructions(_allowed_sounds(provider, steering))
+    if provider == "gradium_full_duplex":
+        return _gradium_expr_llm_instructions(_allowed_sounds(provider, steering))
     return None
 
 
@@ -1392,6 +1448,7 @@ _PROVIDER_MARKUP: dict[str, list[str]] = {
     # of the request); membership here is what marks it markup-capable for
     # normalize_markup, and what tells convert_markup to leave its markers in place
     "gemini": _GEMINI_TAGS,
+    "gradium_full_duplex": ["break"],
 }
 
 # Union of every provider's XML tag names — used by the transcript sinks to strip markup

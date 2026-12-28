@@ -94,9 +94,8 @@ def safe_render(template: str, data: dict[str, object]) -> str:
                 return super().get_field(field_name, args, kwargs)
             except (KeyError, IndexError, AttributeError, TypeError):
                 logger.error(
-                    "template placeholder '{%s}' has no value (available: %s)",
-                    field_name,
-                    available_paths,
+                    "template placeholder has no value",
+                    extra={"placeholder": field_name, "available_paths": available_paths},
                 )
                 # None renders empty in format_field and skips the format spec
                 return (None, field_name)

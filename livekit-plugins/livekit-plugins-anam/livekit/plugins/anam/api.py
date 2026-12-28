@@ -11,6 +11,7 @@ from livekit.agents import (
     APIConnectOptions,
     APIStatusError,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 
 from .log import logger
 from .types import PersonaConfig, SessionOptions
@@ -128,6 +129,16 @@ class AnamAPI:
                 session_options.show_ai_avatar_disclosure
             )
 
+        if session_options is not None and session_options.region is not None:
+            if "sessionOptions" not in payload:
+                payload["sessionOptions"] = {}
+            payload["sessionOptions"]["region"] = session_options.region
+
+        if session_options is not None and session_options.region_policy is not None:
+            if "sessionOptions" not in payload:
+                payload["sessionOptions"] = {}
+            payload["sessionOptions"]["regionPolicy"] = session_options.region_policy
+
         headers = {
             "Authorization": f"Bearer {self._api_key}",  # Use API Key here
             "Content-Type": "application/json",
@@ -163,16 +174,24 @@ class AnamAPI:
                     if not e.retryable:
                         raise
                     logger.warning(
-                        f"API request to {url} failed on attempt {attempt + 1}",
-                        extra={"error": str(e)},
+                        "Anam API request failed",
+                        extra={
+                            "lk.pii.error": str(e),
+                            ATTR_ERROR_TYPE: type(e).__name__,
+                            "attempt": attempt + 1,
+                        },
                     )
                     if attempt >= self._conn_options.max_retry:
                         raise
                     await asyncio.sleep(self._conn_options.retry_interval)
                 except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                     logger.warning(
-                        f"API request to {url} failed on attempt {attempt + 1}",
-                        extra={"error": str(e)},
+                        "Anam API request failed",
+                        extra={
+                            "lk.pii.error": str(e),
+                            ATTR_ERROR_TYPE: type(e).__name__,
+                            "attempt": attempt + 1,
+                        },
                     )
                     if attempt >= self._conn_options.max_retry:
                         raise APIConnectionError(f"Failed to connect to Anam API at {url}") from e
