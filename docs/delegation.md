@@ -351,8 +351,8 @@ in either step holds it back. When a desk attaches a message that names no task 
 an outcome that arrives at the same moment can stay on the earlier call. On a `live` desk, a change
 can be accepted when its task ends before the change's handler reaches the conversation. The task's
 last answer, made without the change, is then the output of the change's call. The application's
-`ToolCallEnded` still names the first call, whose body is what ended, while the history has the
-outcome on the newest one.
+`ToolCallEnded` still names the first call, whose body is what ended, and comes when the task ends,
+also while the history waits to write the outcome on the newest one.
 
 Beside the remote tool, `.as_tool()` offers a sibling `cancel_<tool name>` tool for the person's
 "stop that" requests:

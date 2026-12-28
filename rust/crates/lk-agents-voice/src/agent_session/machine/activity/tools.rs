@@ -369,7 +369,7 @@ impl VoiceDriver {
 
     /// The shared final lifecycle projection, after the exact live owner has been removed.
     /// Force-stopping a reply uses it without pretending that its host body reported back.
-    fn publish_tool_end(
+    pub(super) fn publish_tool_end(
         &mut self,
         now: Ts,
         id: String,

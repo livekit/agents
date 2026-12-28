@@ -30,6 +30,7 @@ from livekit.agents import (
 from livekit.agents.a2a import RemoteAgent
 from livekit.agents.llm import ChatContext, FunctionCallOutput, FunctionToolCall
 from livekit.agents.storage import ContextStore
+from livekit.agents.voice.events import ToolCallEnded, ToolExecutionUpdatedEvent
 from tests.fakes import (
     FakeAudioInput,
     FakeLLM,
@@ -1097,6 +1098,60 @@ async def test_a_change_with_a_lost_acknowledgement_is_credited_only_when_proved
         assert ("Booked for Sunday" in sunday.output, sunday.is_error) == (proved, not proved)
         assert ("Booked for Sunday" in saturday.output) == (not proved)
         assert peer.methods == ["SendStreamingMessage"] * 3 + ["GetTask"]
+
+
+async def test_a_continued_tasks_first_call_ends_while_the_changes_step_still_runs(
+    peer: Peer,
+) -> None:
+    """Its end is told when the task ends, and not again when the history has the outcome."""
+    ended, release = asyncio.Event(), asyncio.Event()
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        [done] = travel_task(message, "trip", "Booked for Saturday", completed=True)
+        working = {"task": {**done["task"], "status": {"state": "TASK_STATE_WORKING"}}}
+        return [working, ended, done] if "taskId" in message else [working, asyncio.Event()]
+
+    peer.events = events
+    change = [tool_call("travel", request="Saturday", call_id="change"), tool_call("slow")]
+    first = tool_call("travel", request="Friday", call_id="first")
+    agent = Agent(
+        name="desk",
+        instructions="Help with travel.",
+        tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+        llm=FakeLLM([first, "Okay.", change]),
+    )
+
+    @agent.tool
+    async def slow() -> None:
+        """Holds the change's step open."""
+        await release.wait()
+
+    told: list[tuple[str, str | None]] = []
+
+    def on_update(event: ToolExecutionUpdatedEvent) -> None:
+        if isinstance(event.update, ToolCallEnded):
+            told.append((event.update.call_id, event.update.message))
+
+    routing = FakeLLM(lambda history: call_route(routing_input(history), "continue", "trip"))
+    async with VoiceSession(
+        vad=None, delegation=DelegationOptions(routing_model=routing)
+    ) as session:
+        session.on("tool_execution_updated", on_update)
+        await session.start(agent)
+        await session.generate_reply(user_input="Friday")
+        session.generate_reply(user_input="Saturday")
+        await until(lambda: "change" in dict(told), "the change was not forwarded")
+        ended.set()
+        try:
+            await until(lambda: "first" in dict(told), "the first call's end was not told")
+        finally:
+            release.set()
+        await until(
+            lambda: any(o.output == "Booked for Saturday" for o in call_outputs(session)),
+            "the result was not recorded",
+        )
+    assert dict(told)["first"] == "Booked for Saturday"
+    assert [call_id for call_id, _ in told if call_id in ("first", "change")] == ["change", "first"]
 
 
 async def test_a_follow_up_refused_because_its_task_just_ended_says_so(

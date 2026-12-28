@@ -4,7 +4,7 @@ use crate::agent_session::machine::activity::scheduling::{
 };
 use crate::agent_session::machine::activity::speech::SpeechSpec;
 use crate::agent_session::{ToolUpdate, VoiceDriver};
-use crate::events::{SessionEvent, ToolEndStatus, ToolLifecycle};
+use crate::events::ToolEndStatus;
 use crate::experts::{ExpertTool, Floor, PendingRequest, Presentation};
 use crate::generation::ReplySource;
 use crate::tool_executor::{CallId, HostedTool, Pending, ToolOutcome, answer};
@@ -120,11 +120,15 @@ impl VoiceDriver {
                     else {
                         return true;
                     };
-                    let closing = self.session.closing_past_edge();
-                    {
-                        let updates = self.session.states.on_tool_call_ended(now, closing);
-                        self.apply_user_state_updates(updates);
-                    };
+                    // the call ends now, though the history may still wait for another step
+                    let ended = answer(&running.call, outcome.clone().into(), self.step.wall());
+                    self.publish_tool_end(
+                        now,
+                        format!("{}_final", running.call.id),
+                        running.call.call_id.clone(),
+                        Some(ended.output.output),
+                        ended.end.unwrap_or(ToolEndStatus::Done),
+                    );
                     self.close_body_inputs(&output_id);
                     self.session.experts.outcome(&output_id, outcome.clone());
                     self.activity.tools.ended.insert(output_id.clone(), running);
@@ -344,14 +348,6 @@ impl VoiceDriver {
         let Some(call) = self.call_of(&written_on).cloned() else { return };
         let verbatim = lk_agents_core::tool_outcome::verbatim(&outcome).is_some();
         let execution = answer(&call, outcome.into(), self.step.wall());
-        let status = execution.end.unwrap_or(ToolEndStatus::Done);
-        self.agent_turn_tool_ended(&first.call_id);
-        self.publish_event(SessionEvent::ToolExecutionUpdated(ToolLifecycle::Ended {
-            id: format!("{}_final", first.id),
-            call_id: first.call_id.clone(),
-            message: Some(execution.output.output.clone()),
-            status,
-        }));
         let mut outputs = vec![execution.output.clone()];
         if written_on != output_id
             && let Some(entry) = self.session.chat_ctx.entry(output_id)
