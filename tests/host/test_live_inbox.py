@@ -18,6 +18,7 @@ from livekit.agents import (
     APIStatusError,
     DelegationOptions,
     InputRequired,
+    Rejected,
     RunContext,
     SessionState,
     VoiceSession,
@@ -427,8 +428,56 @@ async def test_a_picked_up_change_gives_its_task_the_outcome(
             assert stream.final()["taskId"] == task
             assert stream.final()["status"]["state"] == state  # type: ignore[index]
         assert changed.answer() == answer
+        assert first.answer()[-1:] == (answer or [""]), "the old answer's text is replaced"
         saved = await get_task(door, task, thread)
         assert saved["status"]["state"] == state  # type: ignore[index]
+
+
+@pytest.mark.parametrize("ending", ["canceled", "rejected"])
+async def test_a_turn_that_ends_canceled_or_rejected_leaves_the_outcome_to_a_picked_up_change(
+    a2a_door: Door, ending: str
+) -> None:
+    """Another change's handler cancels or rejects before the first one calls `agent.run`."""
+    service = BookingService()
+    agent = front_desk(service)
+    entered, answered, go = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        message = ctx.messages[0].message_id
+        if message == "m-other":
+            if ending == "rejected":
+                return Rejected("no such stay")
+            raise asyncio.CancelledError
+        if message == "m-change":
+            entered.set()
+            await go.wait()
+        app = await ctx.store.load_context(Desk())
+        result = await agent.run(ctx.message, context=ctx.store.bind(app))
+        answered.set()
+        return result
+
+    async with (
+        a2a_door(handler, inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(lambda: booking.progress(), "the held tool's progress was not streamed")
+        task, thread = booking.task["id"], booking.task["contextId"]
+        change = send("Make it two nights.", "m-change", context_id=thread, task_id=task)
+        other = send("Never mind.", "m-other", context_id=thread, task_id=task)
+        async with streaming(door, change) as changed:
+            await until(entered.is_set, "the change was not picked up")
+            service.gate.set()
+            await until(answered.is_set, "the tool's turn did not end")
+            async with streaming(door, other) as ended, asyncio.timeout(5):
+                while len((await get_task(door, task, thread))["history"]) < 3:  # type: ignore[arg-type]
+                    await asyncio.sleep(0.01)
+                go.set()
+                await asyncio.gather(booking.reader, changed.reader, ended.reader)
+        saved = await get_task(door, task, thread)
+    for stream in (booking, changed, ended):
+        assert stream.final()["status"]["state"] == "TASK_STATE_COMPLETED"  # type: ignore[index]
+        assert stream.answer()[-1] == "Noted: two nights."
+    assert "interrupted" not in json.dumps(saved)
 
 
 async def test_canceling_a_task_ends_the_request_of_a_picked_up_change(a2a_door: Door) -> None:
