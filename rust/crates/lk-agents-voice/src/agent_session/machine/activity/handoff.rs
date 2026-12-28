@@ -318,8 +318,9 @@ impl VoiceDriver {
         self.dtmf_step(crate::workflows::machine::dtmf::DtmfTaskEvent::Stop);
         self.handoff_step(HandoffEvent::Closing);
         self.activity.on_exit.abandon();
-        self.activity.tools.pending.clear();
         let tools = &mut self.activity.tools;
+        tools.ended.clear();
+        tools.pending.clear();
         tools.reply.take_if(|r| matches!(r, crate::tool_executor::ToolReply::Rendering { .. }));
         self.abandon_hooks();
     }

@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 
 // Never call the host while holding a lock: an entry may wait for the GIL.
 
-/// Runs `call` through `entry` in a copy of the host context `scope` captured, with `cx`'s span
-/// and thread current; dropping the future cancels the host side, which still settles. A refused call
+/// Runs `call` through `entry` in a copy of the host context `scope` captured, with `cx`'s span,
+/// thread and channel current; dropping the future cancels the host side, which still settles. A refused call
 /// resolves to the entry's error for it, the host never entered.
 pub fn call<E: HostEntry>(
     entry: &E,
@@ -23,7 +23,7 @@ pub fn call<E: HostEntry>(
     call: E::Call,
 ) -> BoxFuture<'static, Result<E::Value, E::Error>> {
     match admit(scope, requires) {
-        Ok(context) => entry.enter(context, cx.span(), cx.thread(), call),
+        Ok(context) => entry.enter(context, cx, call),
         Err(refusal) => {
             let error = entry.refused(label, refusal);
             Box::pin(async move { Err(error) })
@@ -42,7 +42,7 @@ pub fn call_cancellable<E: HostEntry>(
     call: E::Call,
 ) -> BoxFuture<'static, Result<E::Value, E::Error>> {
     match admit(scope, requires) {
-        Ok(context) => entry.enter_cancellable(context, cx.span(), cx.thread(), call, cancel),
+        Ok(context) => entry.enter_cancellable(context, cx, call, cancel),
         Err(refusal) => {
             let error = entry.refused(label, refusal);
             Box::pin(async move { Err(error) })

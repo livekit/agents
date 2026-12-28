@@ -212,7 +212,6 @@ async def test_c4_a_change_for_one_backends_task_leaves_the_other_backend_workin
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
-        # progress first: a live turn held without it fails worker-lost on its own
         await flight.update("Searching flights to Lisbon.")
         assert await call.hear() == "Searching flights to Lisbon."
         await call.say("Book a hotel in Lisbon", starts=hotels)
