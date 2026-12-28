@@ -20381,26 +20381,6 @@ pub mod storage_class {
     }
 
     // Declared in rust/crates/lk-agents-abi/src/storage/rows.rs.
-    static TASK_REPLY: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
-        ::pyo3::sync::PyOnceLock::new();
-
-    pub fn task_reply_to_py<'py>(
-        py: Python<'py>,
-        value: ::lk_agents_abi::storage::TaskReply,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let ::lk_agents_abi::storage::TaskReply { message_id, text } = value;
-        let kwargs = ::pyo3::types::PyDict::new(py);
-        kwargs
-            .set_item("message_id", ::pyo3::IntoPyObjectExt::into_bound_py_any(message_id, py)?)?;
-        kwargs.set_item("text", ::pyo3::IntoPyObjectExt::into_bound_py_any(text, py)?)?;
-        crate::py_calls::call(
-            TASK_REPLY.import(py, "livekit.agents._generated.storage_class", "TaskReply")?.as_any(),
-            (),
-            Some(&kwargs),
-        )
-    }
-
-    // Declared in rust/crates/lk-agents-abi/src/storage/rows.rs.
     static TASK_INTERNAL: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
         ::pyo3::sync::PyOnceLock::new();
 
@@ -20408,7 +20388,7 @@ pub mod storage_class {
         py: Python<'py>,
         value: ::lk_agents_abi::storage::TaskInternal,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let ::lk_agents_abi::storage::TaskInternal { ask, answered, replies } = value;
+        let ::lk_agents_abi::storage::TaskInternal { ask, answered, replies: _ } = value;
         let kwargs = ::pyo3::types::PyDict::new(py);
         kwargs.set_item(
             "ask",
@@ -20418,17 +20398,6 @@ pub mod storage_class {
             },
         )?;
         kwargs.set_item("answered", ::pyo3::IntoPyObjectExt::into_bound_py_any(answered, py)?)?;
-        kwargs.set_item(
-            "replies",
-            ::pyo3::types::PyList::new(
-                py,
-                replies
-                    .into_iter()
-                    .map(|x| crate::generated::records::storage_class::task_reply_to_py(py, x))
-                    .collect::<PyResult<Vec<_>>>()?,
-            )?
-            .into_any(),
-        )?;
         crate::py_calls::call(
             TASK_INTERNAL
                 .import(py, "livekit.agents._generated.storage_class", "TaskInternal")?

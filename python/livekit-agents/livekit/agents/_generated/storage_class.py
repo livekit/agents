@@ -109,23 +109,12 @@ class Ask:
 
 
 @dataclass(kw_only=True, slots=True)
-class TaskReply:
-    """A reply to one message of a task whose other work still runs, for that message's request."""
-
-    message_id: str
-    """The A2A `messageId` it answers."""
-    text: str
-
-
-@dataclass(kw_only=True, slots=True)
 class TaskInternal:
-    """A task's pending question, handler settlement and replies to its follow-ups."""
+    """A task's pending question and handler settlement."""
 
     ask: Ask | None
     answered: bool
     """A turn answered the task `working` (its handler's `Working` outcome): no run holds it."""
-    replies: list[TaskReply]
-    """In the order they were made, kept after the task ends: a request reads its own late."""
 
 
 @dataclass(kw_only=True, slots=True)
@@ -170,9 +159,7 @@ class TaskRecord:
     """Unix milliseconds."""
     data: TaskData
     internal: TaskInternal | None
-    """What the framework keeps to resume the task: its pending question, handler
-    settlement and replies to follow-ups.
-    """
+    """What the framework keeps to resume the task: its pending question and handler settlement."""
 
 
 @dataclass(kw_only=True, slots=True)

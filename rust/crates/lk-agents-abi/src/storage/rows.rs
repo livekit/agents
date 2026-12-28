@@ -46,7 +46,6 @@ pub struct Ask {
 }
 
 /// A reply to one message of a task whose other work still runs, for that message's request.
-#[crate::host(record(module = "storage_class", emit))]
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TaskReply {
@@ -55,7 +54,7 @@ pub struct TaskReply {
     pub text: String,
 }
 
-/// A task's pending question, handler settlement and replies to its follow-ups.
+/// A task's pending question and handler settlement.
 #[crate::host(record(module = "storage_class", emit))]
 #[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -68,6 +67,7 @@ pub struct TaskInternal {
     pub answered: bool,
     /// In the order they were made, kept after the task ends: a request reads its own late.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Vec::is_empty"))]
+    #[host(skip)]
     pub replies: Vec<TaskReply>,
 }
 
@@ -110,8 +110,7 @@ pub struct TaskRecord {
     /// Unix milliseconds.
     pub updated_at_ms: i64,
     pub data: TaskData,
-    /// What the framework keeps to resume the task: its pending question, handler
-    /// settlement and replies to follow-ups.
+    /// What the framework keeps to resume the task: its pending question and handler settlement.
     pub internal: Option<TaskInternal>,
 }
 
