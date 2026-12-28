@@ -945,3 +945,25 @@ async def test_min_confidence_threshold_update_options(mock_google_adc):
 
     assert stt._config.min_confidence_threshold == 0.9
     assert stream.kwargs["min_confidence_threshold"] == 0.9
+
+
+async def test_stream_threshold_only_update_does_not_reconnect():
+    """Changing only min_confidence_threshold filters locally and must not reconnect the stream."""
+    stream = SpeechStream(
+        stt=_FakeSTT(),
+        conn_options=APIConnectOptions(max_retry=0, retry_interval=0),
+        pool=_FakeConnectionPool(object()),
+        recognizer_cb=lambda client: "",
+        config=_default_stt_options(),
+    )
+    try:
+        stream._reconnect_event.clear()
+        stream.update_options(min_confidence_threshold=0.9)
+        assert stream._config.min_confidence_threshold == 0.9
+        assert not stream._reconnect_event.is_set()
+
+        stream.update_options(min_confidence_threshold=0.8, punctuate=False)
+        assert stream._config.min_confidence_threshold == 0.8
+        assert stream._reconnect_event.is_set()
+    finally:
+        await stream.aclose()

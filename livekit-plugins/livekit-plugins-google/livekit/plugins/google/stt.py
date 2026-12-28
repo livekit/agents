@@ -771,7 +771,28 @@ class SpeechStream(stt.SpeechStream):
             # longer valid for the new model and must not be sent with it.
             self._config.custom_prompt_config = NOT_GIVEN
 
-        self._reconnect_event.set()
+        # min_confidence_threshold only filters responses locally, so changing it alone must
+        # not tear down the active recognition request (that would drop in-flight audio).
+        if any(
+            is_given(opt)
+            for opt in (
+                languages,
+                detect_language,
+                interim_results,
+                punctuate,
+                spoken_punctuation,
+                profanity_filter,
+                model,
+                denoiser_config,
+                adaptation,
+                keywords,
+                speech_start_timeout,
+                speech_end_timeout,
+                endpointing_sensitivity,
+                custom_prompt_config,
+            )
+        ):
+            self._reconnect_event.set()
 
     def _on_end_of_speech(self) -> None:
         if self._pending_keywords is not None:
