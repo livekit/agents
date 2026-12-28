@@ -1,21 +1,6 @@
 use super::*;
-use lk_agents_abi::storage::TaskState;
 use lk_agents_abi::{ChatMessage, Role};
 use lk_agents_net::outbox::outbox;
-
-fn task() -> TaskRow {
-    TaskRow {
-        task_id: "task".into(),
-        partition_key: "desk".into(),
-        pos: 1,
-        name: None,
-        message_id: Some("input".into()),
-        status: TaskState::Working,
-        updated_at_ms: 1000,
-        data: Default::default(),
-        internal: None,
-    }
-}
 
 fn exact() -> ChatMessage {
     ChatMessage::text(
@@ -30,7 +15,7 @@ fn exact() -> ChatMessage {
 async fn exact_handoff_keeps_the_source_identity_and_working_state() {
     let (sender, mut receiver) = outbox(8);
     let publisher = Publisher::new(JsonRpcId::Number(1), "trip".into(), None, Some(sender));
-    publisher.accepted(&task().task_id).await;
+    publisher.accepted("task").await;
     receiver.recv().await.unwrap().unwrap();
     publisher.exact("task", &exact()).await.unwrap();
     let frame = receiver.recv().await.unwrap().unwrap();
@@ -55,7 +40,7 @@ async fn a_closed_or_slow_observer_cannot_produce_a_successful_exact_handoff() {
     for slow in [false, true] {
         let (sender, mut receiver) = outbox(2);
         let publisher = Publisher::new(JsonRpcId::Number(1), "trip".into(), None, Some(sender));
-        publisher.accepted(&task().task_id).await;
+        publisher.accepted("task").await;
         if !slow {
             receiver.close();
         }
