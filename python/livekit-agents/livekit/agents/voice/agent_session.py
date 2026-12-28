@@ -20,7 +20,7 @@ from typing_extensions import Unpack
 
 from livekit import rtc
 
-from .. import _core, llm, stt, tts
+from .. import _core, inference, llm, stt, tts
 from .._generated import (
     facades_voice_agent_session as _facades,
     public_voice_agent_session as _public,
@@ -175,7 +175,12 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
                 ``session_close_transcript_timeout``.
         """
         super().__init__()
-        self._delegation = delegation
+        self._delegation = (
+            DelegationOptions(routing_model=inference.LLM(delegation.routing_model))
+            if isinstance(delegation, DelegationOptions)
+            and isinstance(delegation.routing_model, str)
+            else delegation
+        )
         self._adapter = SessionAdapter(self)
         initialize(
             self,

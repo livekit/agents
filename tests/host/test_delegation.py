@@ -567,3 +567,99 @@ def test_a_job_process_delegates_to_endpoints_its_worker_named_after_the_import(
 
     monkeypatch.setenv("LIVEKIT_AGENT_ENDPOINTS_URL", "http://127.0.0.1:9/agents/frontdesk/_")
     assert backend.delegation_url() == "http://127.0.0.1:9/agents/frontdesk/_/backend"
+
+
+async def test_delegation_options_accepts_a_model_string_for_voice_and_text(
+    monkeypatch: pytest.MonkeyPatch, peer: Peer
+) -> None:
+    """``DelegationOptions(routing_model="provider/model")`` resolves through ``inference.LLM``
+    in both ``VoiceSession`` and ``TextSession`` / ``Agent.run``."""
+    from livekit.agents import inference
+
+    requested: list[str] = []
+
+    def route(history: ChatContext) -> FunctionToolCall:
+        prompt = _routing_prompt(history)
+        if "proposed_call" in prompt:
+            [candidate] = prompt["candidates"]
+            [response] = candidate["responses"]
+            return tool_call(
+                "route_remote_call",
+                action="respond",
+                candidate=candidate["index"],
+                response=response["index"],
+            )
+        return tool_call("route_input_response", candidates=[0], unclear=False)
+
+    def make_llm(model: str) -> FakeLLM:
+        requested.append(model)
+        return FakeLLM(route)
+
+    monkeypatch.setattr(inference, "LLM", make_llm)
+    peer.question = "Which date?"
+    remote = RemoteAgent(
+        peer.url,
+        name="travel",
+        description="Books flights.",
+        conn_options=APIConnectOptions(max_retry=0),
+    )
+    delegation = DelegationOptions(routing_model="google/gemma-4-31b-it")
+
+    text_agent = Agent(
+        name="desk",
+        instructions="Help.",
+        llm=FakeLLM(
+            [
+                tool_call("travel", request="Book a flight"),
+                "Which date?",
+                tool_call("travel", request="Friday"),
+                "Done.",
+            ]
+        ),
+        tools=[remote.as_tool()],
+    )
+    text_store = ContextStore()
+    first = await text_agent.run("Book a flight", context=text_store.bind(), delegation=delegation)
+    assert first.status == "input_required"
+    done = await text_agent.run("Friday", context=text_store.bind(), delegation=delegation)
+    assert done.status == "completed"
+
+    voice_agent = Agent(
+        name="desk",
+        instructions="Help.",
+        llm=FakeLLM(
+            [
+                tool_call("travel", request="Book a flight"),
+                "Checking.",
+                "Which date?",
+                tool_call("travel", request="Friday"),
+                "Confirmed.",
+            ]
+        ),
+        tools=[remote.as_tool()],
+    )
+    voice_store = ContextStore()
+    async with VoiceSession(context=voice_store.bind(), vad=None, delegation=delegation) as session:
+        await session.start(voice_agent)
+        session.generate_reply(user_input="Book a flight")
+        await until(
+            lambda: any(
+                i.type == "message" and i.text_content == "Which date?"
+                for i in session.history.items
+            ),
+            "voice question was not presented",
+        )
+        session.generate_reply(user_input="Friday")
+        await until(
+            lambda: any(
+                i.type == "message" and i.text_content == "Confirmed."
+                for i in session.history.items
+            ),
+            "voice answer was not routed",
+        )
+
+    assert requested == [
+        "google/gemma-4-31b-it",
+        "google/gemma-4-31b-it",
+        "google/gemma-4-31b-it",
+    ]

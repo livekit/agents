@@ -12,15 +12,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from inspect import get_annotations
 
-from livekit.agents.llm import LLM
+from ..llm import LLM
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class DelegationOptions:
     """Conversation-wide delegation behavior, shared by every remote tool on an execution owner."""
 
-    routing_model: LLM | None = None
-    """Separate routing model; None disables automatic routing and requires explicit task selection."""
+    routing_model: LLM | str | None = None
+    """Separate routing model, or a LiveKit Inference model string; None disables automatic routing and requires explicit task selection."""
 
 
 DelegationOptions.__annotations__ = get_annotations(DelegationOptions, eval_str=True)

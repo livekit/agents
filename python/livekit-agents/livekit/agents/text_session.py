@@ -5,7 +5,7 @@ import contextvars
 from dataclasses import replace
 from typing import Any, Generic
 
-from . import _core, llm, utils
+from . import _core, inference, llm, utils
 from ._generated import public_text_session as _public, text_session as records
 from ._generated.delegation import DelegationOptions
 from ._generated.public_text_session import *  # noqa: F403
@@ -28,7 +28,12 @@ class TextSession(Generic[Context_T, Output_T]):
     ) -> None:
         self._agent = agent
         self._max_depth = max_depth
-        self._delegation = delegation
+        self._delegation = (
+            DelegationOptions(routing_model=inference.LLM(delegation.routing_model))
+            if isinstance(delegation, DelegationOptions)
+            and isinstance(delegation.routing_model, str)
+            else delegation
+        )
 
     async def run(
         self,
