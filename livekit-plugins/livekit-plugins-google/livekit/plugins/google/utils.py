@@ -24,8 +24,8 @@ __all__ = ["create_tools_config"]
 
 # websocket close codes for a setup the server refuses: invalid argument, policy violation
 _SETUP_REJECTED_CLOSE_CODES = (1007, 1008)
-# client errors a retry can get past: rate limiting, and a request cancelled in transit
-_RETRYABLE_CLIENT_CODES = frozenset({429, 499})
+# client errors a retry can get past: a timeout, rate limiting, and a request cancelled in transit
+_RETRYABLE_CLIENT_CODES = frozenset({408, 429, 499})
 _TRANSIENT_AUTH_ERRORS = (
     google.auth.exceptions.TransportError,
     google.auth.exceptions.TimeoutError,

@@ -1922,7 +1922,9 @@ async def _session_with_failing_connects(
         await session.aclose()
 
 
-@pytest.mark.parametrize("error", [_refused(503), ConnectionResetError(), TimeoutError()])
+@pytest.mark.parametrize(
+    "error", [_refused(503), _refused(408), ConnectionResetError(), TimeoutError()]
+)
 async def test_a_reconnect_that_fails_in_transit_is_retried(
     monkeypatch: pytest.MonkeyPatch, error: Exception
 ) -> None:
