@@ -427,8 +427,22 @@ impl Inner {
                 match rpc::follow_up(id.clone(), &task, row?.as_ref(), &self.partition_key) {
                     Ok(continuing) => continuing,
                     Err(refused) => {
-                        thread.close().await;
-                        return Ok(vec![refused]);
+                        // a resend of an admitted message still gets its task's saved result
+                        let receipt = thread
+                            .partition(&self.partition_key)
+                            .task_for_message(&message.message_id)
+                            .await?;
+                        let admitted = receipt.is_some_and(|row| {
+                            row.data.history.iter().any(|sent| {
+                                sent.message_id == message.message_id
+                                    && sent.task_id == message.task_id
+                            })
+                        });
+                        if !admitted {
+                            thread.close().await;
+                            return Ok(vec![refused]);
+                        }
+                        None
                     }
                 }
             }

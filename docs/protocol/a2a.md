@@ -178,9 +178,9 @@ return. See [response routing](../text-session.md#responses-to-requests-for-inpu
 
 Under the `queue` request policy, a message to a working task is that task's next turn: the
 running turn's answer, question or failure is not published, and both requests end with the
-next turn's outcome on the one task. A message with `taskId` on a terminal task is
-rejected; create new work in the same context, optionally using `referenceTaskIds`, rather
-than reopening it.
+next turn's outcome on the one task. A new message with `taskId` on a terminal task is
+rejected, while a resend gets the saved result; create new work in the same context,
+optionally using `referenceTaskIds`, rather than reopening it.
 
 ## Metadata keys
 
