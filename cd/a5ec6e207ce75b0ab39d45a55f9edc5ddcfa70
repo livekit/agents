@@ -1,0 +1,76 @@
+docs/proposals/amd.md
+  h_a827ab16c3c189 158-159,183,344-347,353,356-361,648
+rust/crates/lk-agents-fuzz/src/authored.rs
+  h_a827ab16c3c189 538,569-580
+rust/crates/lk-agents-fuzz/src/drive/apply/call.rs
+  h_a827ab16c3c189 617
+rust/crates/lk-agents-fuzz/src/drive/apply/mod.rs
+  h_a827ab16c3c189 457
+rust/crates/lk-agents-fuzz/src/drive/start.rs
+  h_a827ab16c3c189 141-142
+rust/crates/lk-agents-fuzz/src/fakes/realtime/client_tests.rs
+  h_a827ab16c3c189 33
+rust/crates/lk-agents-fuzz/src/fakes/realtime/mod.rs
+  h_a827ab16c3c189 151,155,177,192
+rust/crates/lk-agents-fuzz/src/record/amd.rs
+  h_a827ab16c3c189 138-139
+rust/crates/lk-agents-fuzz/src/record/mod.rs
+  h_a827ab16c3c189 458,483-501,782,1021,1051-1055
+rust/crates/lk-agents-fuzz/src/rules/amd/dtmf_only_when_allowed.rs
+  h_a827ab16c3c189 14,23-24
+rust/crates/lk-agents-fuzz/src/rules/amd/gate_settles.rs
+  h_a827ab16c3c189 114-119,136,138-141,154-158,216-218,262-263
+rust/crates/lk-agents-fuzz/src/rules/amd/machine_reply_waits_for_silence.rs
+  h_a827ab16c3c189 16,25-26
+rust/crates/lk-agents-fuzz/src/rules/amd/only_the_opening_plays_first.rs
+  h_a827ab16c3c189 15-16,30,89,111-112
+rust/crates/lk-agents-fuzz/src/rules/amd/reply_follows_decision.rs
+  h_a827ab16c3c189 14-15,24-25,65-67
+rust/crates/lk-agents-fuzz/src/rules/amd/stage_instructions_never_saved.rs
+  h_a827ab16c3c189 13,22-23
+rust/crates/lk-agents-fuzz/src/rules/turns/forwarded_while_enabled.rs
+  h_a827ab16c3c189 27,117,169,228
+rust/crates/lk-agents-fuzz/src/search/conversation/answerer.rs
+  h_a827ab16c3c189 107,109
+rust/crates/lk-agents-fuzz/src/search/conversation/mod.rs
+  h_a827ab16c3c189 512-513,544
+rust/crates/lk-agents-fuzz/src/search/setup.rs
+  h_a827ab16c3c189 255-256,266-267,282
+rust/crates/lk-agents-runtime/src/voice/amd/executor_tests.rs
+  h_a827ab16c3c189 583-584,586,593,599
+rust/crates/lk-agents-runtime/src/voice/amd/mod.rs
+  h_a827ab16c3c189 279,283,323,418-419,421-422,468,505
+rust/crates/lk-agents-voice/src/agent.rs
+  h_a827ab16c3c189 525-526
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate.rs
+  h_a827ab16c3c189 16,19,217-218,220-221,228,237-239,241,245-246,298-304,328,334,337-343,345,347,349,535,618,654-655
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_rule_tests.rs
+  h_a827ab16c3c189 36,144
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/realtime/mod.rs
+  h_a827ab16c3c189 247-251,285,309,313,315,318,341,348,350,389,400,798,1051-1131
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/realtime/realtime_state.rs
+  h_a827ab16c3c189 138,150
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/recognition.rs
+  h_a827ab16c3c189 98-99,439,442,686-687,724,823-826,837
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/speech.rs
+  h_a827ab16c3c189 328,332
+rust/crates/lk-agents-voice/src/amd/machine/mod.rs
+  h_a827ab16c3c189 67-68
+rust/crates/lk-agents-voice/src/amd/machine/turns_tests.rs
+  h_a827ab16c3c189 989
+rust/crates/lk-agents-voice/src/amd/mod.rs
+  h_a827ab16c3c189 143,213-214,218,230-232
+rust/crates/lk-agents-voice/src/trace.rs
+  h_a827ab16c3c189 327-328,1095
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cda5ec6e207ce75b0ab39d45a55f9edc5ddcfa70",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
