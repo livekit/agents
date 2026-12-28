@@ -830,10 +830,10 @@ def said(session: VoiceSession, text: str) -> bool:
 
 
 @pytest.mark.parametrize("asks", [False, True], ids=["work-finishes", "work-asks"])
-@pytest.mark.parametrize("inbox", ["queue", "live"])
+@pytest.mark.parametrize("inbox", ["queue", "live", "batch"])
 async def test_a_follow_up_to_a_working_task_loses_no_result(
     a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]],
-    inbox: Literal["queue", "live"],
+    inbox: Literal["queue", "live", "batch"],
     asks: bool,
 ) -> None:
     """An accepted correction and its result belong to the original task."""
@@ -894,8 +894,9 @@ async def test_a_follow_up_to_a_working_task_loses_no_result(
             await session.wait_for_idle()
             assert not [o.output for o in outputs() if o.is_error]
             assert received == [(task_ids[0], "Book Friday"), (task_ids[0], "Actually Saturday")]
-            assert "Changed to Saturday" in outputs()[0].output
-            assert sum("Changed to Saturday" in o.output for o in outputs()) == 1
+            original, change = (o.output for o in outputs())
+            assert "Changed to Saturday" in original
+            assert change == "Follow-up forwarded to the existing task."
 
 
 async def test_a_working_task_correction_keeps_the_original_call_as_the_only_result_owner(
