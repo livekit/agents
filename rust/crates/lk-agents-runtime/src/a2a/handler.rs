@@ -1,5 +1,6 @@
 use lk_agents_abi::a2a::turn::{HandlerOutput, HandlerPort, TurnEvent, TurnHost};
 use lk_agents_abi::errors::ProviderError;
+use lk_agents_abi::invoke::Cancellation as _;
 use lk_agents_abi::{BoxFuture, Clock, Ts};
 use lk_agents_net::outbox::{Outbox, outbox};
 use lk_agents_net::task::Cancellation;
@@ -364,13 +365,22 @@ impl Handler {
         let cancel = Arc::new(Cancellation::default());
         let signal = cancel.clone();
         let admitted = turn.clone();
-        let call = Box::pin(async move {
-            let result = host.handle(&cx, &ctx, turn, signal).await;
+        // The handler's own scope: its channel can differ from the turn's first message's.
+        let scope = crate::net::task::LogScope::of(&cx);
+        let call = Box::pin(crate::net::task::in_log_scope(scope, async move {
+            let result = host.handle(&cx, &ctx, turn, signal.clone()).await;
             // Unawaited exact outputs were still enqueued by this callback. Read them before
             // its final output, including admissions waiting for bounded report capacity.
             admitted.wait_output_admissions().await;
+            // Closing a cancelled handler polls it to completion but discards its output.
+            if !signal.is_cancelled()
+                && let Ok(output) = &result
+                && let Some(err) = &output.error
+            {
+                log::error!(target: lk_agents_abi::LOG_TARGET, partition_key = ctx.partition_key.as_str(); "the a2a_session handler raised; the task fails: {err}");
+            }
             result
-        });
+        }));
         Self {
             call: Some(call),
             output: None,
