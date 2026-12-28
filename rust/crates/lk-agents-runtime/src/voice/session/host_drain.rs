@@ -271,18 +271,18 @@ fn turn_edits(
     edits
 }
 
-/// Tells the job of a primary session whether the participant it links is a SIP one; an unlink
-/// leaves none linked. A session that is not its job's primary holds no run.
+/// Tells the job of a primary session whether the participant it links is a SIP one. An unlink
+/// tells it nothing: a caller who hung up was still on a phone call. A session that is not its
+/// job's primary holds no run.
 pub(super) fn report_link(
     job_run: Option<&dyn lk_agents_abi::worker::ipc_host::JobExecution>,
     event: &VoiceHostEvent,
 ) {
     use lk_agents_abi::voice::room_owner::RoomIoEvent;
-    let (Some(run), VoiceHostEvent::Room(event)) = (job_run, event) else { return };
-    match event {
-        RoomIoEvent::ParticipantLinked { sip, .. } => run.participant_linked(sip.is_some()),
-        RoomIoEvent::ParticipantUnlinked(_) => run.participant_linked(false),
-        _ => {}
+    if let (Some(run), VoiceHostEvent::Room(RoomIoEvent::ParticipantLinked { sip, .. })) =
+        (job_run, event)
+    {
+        run.participant_linked(sip.is_some());
     }
 }
 

@@ -349,9 +349,12 @@ the job's record and `lk.channel` agree.
 Known difference: when the dispatch names no channel and the job's primary session
 links a SIP participant, the job reports the channel `phone` to the server.
 `lk.channel` in logs, spans and Cloud metrics stays `voice` for that call. A SIP
-participant that the session does not link leaves the reported channel at `voice`,
-and so does one the session unlinks. The report is best effort: a job that exits
-early, or a full queue, can lose it.
+participant that the session does not link leaves the reported channel at `voice`.
+The channel stays `phone` after the caller hangs up, until the session links a
+participant that is not SIP. When the dispatch names the job's thread but no
+channel, and the session links no SIP participant, the job sends no update and
+the server records no channel. The report is best effort: a job that exits early,
+or a full queue, can lose it.
 
 ## Prometheus
 

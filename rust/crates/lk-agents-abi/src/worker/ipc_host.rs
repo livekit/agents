@@ -359,7 +359,7 @@ pub trait JobExecution: Any + Send + Sync {
         let _ = trace;
     }
     /// The job's primary session linked a participant: a SIP one (`sip`), or another. An
-    /// unlink reports none (`false`).
+    /// unlink is not reported.
     fn participant_linked(&self, sip: bool) {
         let _ = sip;
     }

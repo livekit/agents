@@ -128,7 +128,7 @@ const PHONE_CHANNEL: &str = "phone";
 #[derive(Default)]
 struct ThreadReport {
     resolved: Option<ResolvedThread>,
-    /// The primary session's linked participant is a SIP one: the worker hears `phone` for the
+    /// The participant the primary session linked last is a SIP one: the worker hears `phone` for the
     /// channel, which the job's telemetry does not follow.
     sip_linked: bool,
     /// The dispatch names the channel: the worker hears that one whoever is linked.

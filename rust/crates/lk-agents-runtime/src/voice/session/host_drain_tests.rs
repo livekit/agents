@@ -592,9 +592,10 @@ impl lk_agents_abi::worker::ipc_host::JobExecution for Links {
 // What the session's host drain tells its job for each room event. A job's primary session holds
 // the job's run; a later session of the job holds none
 // (`the_first_session_claimed_is_the_jobs_primary_and_every_one_closes_with_the_job`).
-// Catches: a SIP link or an unlink of the primary session that its job never hears.
+// Catches: a link of the primary session that its job never hears, and a caller's hang-up that
+// tells the job its phone call is not one.
 #[test]
-fn a_primary_sessions_sip_link_and_unlink_reach_its_job() {
+fn a_primary_sessions_links_reach_its_job_and_an_unlink_does_not() {
     use lk_agents_abi::voice::room_io::{ParticipantLinked, ParticipantUnlinked};
     use lk_agents_abi::voice::room_owner::{RoomIoEvent, SipLeg};
     let (links, mut linked) = tokio::sync::mpsc::unbounded_channel();
@@ -612,5 +613,5 @@ fn a_primary_sessions_sip_link_and_unlink_reach_its_job() {
         super::report_link(None, &event);
     }
     let heard: Vec<bool> = std::iter::from_fn(|| linked.try_recv().ok()).collect();
-    assert_eq!(heard, [true, false, true, false]);
+    assert_eq!(heard, [true, true, false]);
 }
