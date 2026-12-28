@@ -36,6 +36,8 @@ pub(crate) struct PendingTurn {
     pub(crate) edits: Vec<crate::agent::TurnEdit>,
     /// `on_user_turn_completed_delay` is measured from here.
     pub(crate) issued_at: Ts,
+    /// Outputs that changed while the host edited its snapshot, before the first change.
+    pub(crate) previous_outputs: std::collections::BTreeMap<String, String>,
     /// Set when the turn is parked on a host call.
     pub(crate) hook: crate::agent_session::HookId,
 }

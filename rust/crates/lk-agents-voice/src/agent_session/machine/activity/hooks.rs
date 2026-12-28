@@ -6,8 +6,8 @@ use crate::agent_session::{HookCall, HookId, HookKind, HookOutcome, VoiceDriver,
 use crate::telemetry;
 use crate::trace::{CoreStep, HandoffStep, HookEnd, TurnStep};
 use lk_agents_abi::HOST_TEARDOWN_TIMEOUT;
-use lk_agents_abi::Ts;
 use lk_agents_abi::voice::events::AgentState;
+use lk_agents_abi::{ChatItem, Ts};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -165,12 +165,13 @@ impl VoiceDriver {
             hook: id,
             corrected: false,
             edits: Vec::new(),
+            previous_outputs: BTreeMap::new(),
         };
         self.park_turn(now, pending);
     }
 
     fn park_turn(&mut self, now: Ts, mut pending: PendingTurn) {
-        let chat_ctx = pending
+        let mut chat_ctx = pending
             .edits
             .iter()
             .rev()
@@ -179,6 +180,7 @@ impl VoiceDriver {
                 _ => None,
             })
             .unwrap_or_else(|| self.session.chat_ctx.agent_chat_ctx().items);
+        self.refresh_turn_outputs(&pending, &mut chat_ctx);
         let call = HookCall::OnUserTurnCompleted {
             id: pending.hook,
             agent: self.activity.agent.clone(),
@@ -193,6 +195,21 @@ impl VoiceDriver {
         pending.corrected = false;
         self.activity.pending_turn = Some(pending);
         self.issue_hook(now, call, None);
+    }
+
+    /// Refresh retained outputs without undoing a hook's redactions or removals.
+    fn refresh_turn_outputs(&self, pending: &PendingTurn, items: &mut [ChatItem]) {
+        if pending.previous_outputs.is_empty() {
+            return;
+        }
+        for item in items {
+            if let ChatItem::FunctionCallOutput(output) = item
+                && pending.previous_outputs.get(&output.id) == Some(&output.output)
+                && let Some(entry) = self.session.chat_ctx.entry(&output.id)
+            {
+                *item = entry.item.clone();
+            }
+        }
     }
 
     /// Realtime can answer as soon as it sees a typed item or a commit, so await the
@@ -407,7 +424,7 @@ impl VoiceDriver {
             }
             // A failed `on_user_turn_completed` stops the reply.
             HookKind::OnUserTurnCompleted => {
-                let edits = match outcome {
+                let mut edits = match outcome {
                     Turn(edits) => edits,
                     Failed | Raised(_) => vec![TurnEdit::StopResponse],
                     Returned | Filler(_) | FunctionToolsExecuted { .. } => Vec::new(),
@@ -439,8 +456,12 @@ impl VoiceDriver {
                         pending.hook = self.activity.hooks.mint();
                         return self.park_turn(now, pending);
                     }
-                    let mut edits = edits;
-                    edits.extend(std::mem::take(&mut pending.edits));
+                    edits.append(&mut pending.edits);
+                    for edit in &mut edits {
+                        if let TurnEdit::ReplaceItems(items) = edit {
+                            self.refresh_turn_outputs(&pending, items);
+                        }
+                    }
                     let info = if local { pending.info } else { pending.finished(now) };
                     self.finish_turn(now, info, edits);
                     if !local {

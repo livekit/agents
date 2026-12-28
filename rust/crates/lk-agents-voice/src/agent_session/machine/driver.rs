@@ -92,8 +92,8 @@ pub enum VoiceEvent {
     },
     LocalInputDelivered(Box<crate::agent_session::LocalInputDelivery>),
     LocalInputCandidates(std::collections::BTreeSet<lk_agents_abi::session::InputRequestRef>),
-    /// A checkpointed outgoing response owns this exact occurrence; stop prompting it.
-    RemoteResponseQueued {
+    /// A checkpointed outgoing response or peer update retired this exact question.
+    RemoteInputRetired {
         request: lk_agents_abi::session::InputRequestRef,
     },
     /// The partition storage gave back for a speech, and the request items it was read with.
@@ -526,7 +526,7 @@ impl VoiceDriver {
             Some(VoiceEvent::LocalInputCandidates(requests)) => {
                 self.local_input_candidates(requests)
             }
-            Some(VoiceEvent::RemoteResponseQueued { request }) => {
+            Some(VoiceEvent::RemoteInputRetired { request }) => {
                 self.expert_response_queued(&request);
             }
             Some(VoiceEvent::StorageReloaded { read, history }) => {
