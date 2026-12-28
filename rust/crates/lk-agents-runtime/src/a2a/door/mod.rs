@@ -41,6 +41,9 @@ const RESPONSE_CAPACITY: usize = 64;
 const SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
 /// An SSE comment: a client ignores it, and writing it tells whether the client is still there.
 const KEEP_ALIVE_COMMENT: &str = ": keep-alive\n\n";
+/// How long a subscription without a cursor reads on to its stream's end before it begins with
+/// the task as it stands, for a stream that grows as fast as it is read.
+const SNAPSHOT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// How often a subscription to an open task looks again for a stream not created yet, for up to
 /// `SETTLE`.
 const CREATE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
@@ -570,6 +573,19 @@ impl Inner {
             }
         };
         fold(records, last);
+        // The rest of the stream as it stands, read on without waiting: a long one is more than
+        // one read. One that grows as fast as it is read is caught up with for `SNAPSHOT_WAIT`
+        // at most, so the subscription begins; what it did not fold follows as events.
+        let by = self.clock.now().saturating_add(SNAPSHOT_WAIT);
+        while !closed && self.clock.now() < by {
+            let batch = streams.read(&task.id, offset, false).await?;
+            closed = batch.closed;
+            *offset = batch.next;
+            if batch.records.is_empty() {
+                break;
+            }
+            fold(batch.records, last);
+        }
         let row = self.task_row(principal, task).await?;
         let ended = row.as_ref().is_some_and(TaskRow::terminal);
         if ended && *last != Last::Terminal && !closed {
@@ -584,7 +600,8 @@ impl Inner {
                         *offset = batch.next;
                         fold(batch.records, last);
                     }
-                    // Nothing more within it, or a read that failed: the row has the rest.
+                    Ok(Err(error)) => return Err(error.into()),
+                    // Nothing more within it: the row has the rest.
                     _ => break,
                 }
             }

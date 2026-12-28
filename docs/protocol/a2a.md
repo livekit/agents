@@ -154,7 +154,7 @@ after that cursor, then follows the task until its terminal status, or until it 
 question with nothing after it; `offset` `-1` replays from the first event. Without a cursor it
 begins, as A2A asks, with the task as it stands, at the cursor of its last event; a task that
 ended, or waits on a question, without its stream saying so, has its stored status there. A
-terminal task gets its `Task` rather than `UnsupportedOperationError`. A question
+terminal task whose stream exists gets its `Task` rather than `UnsupportedOperationError`. A question
 leaves the stream open, so after the answer a replay goes on with the answer's turn. A resent
 message is answered from its task and adds nothing to the stream, and of two answers to one
 question only the first to write keeps its events there; the other's are sent without an `id:`
@@ -173,7 +173,7 @@ an error, and resumes from its last cursor. A resent message's caller has no cur
 detached at once, as without durable streams. An answer another answer beat is paced the same
 way, but its events have no cursor either: once detached, it recovers with `GetTask`. An event stream with nothing to send for 15 seconds sends an SSE comment
 (`: keep-alive`), so a subscription whose caller left ends even while its task is quiet; a
-subscription resuming with nothing to replay begins with one, once the task, the
+subscription with nothing to send yet begins with one, once the task, the
 stream and the offset are known good, so a refusal is still one JSON body. Without durable streams, events have no cursor: reconnect with
 `GetTask` to recover the current state/output, not past chunks. A public tool feed needs its own authorization,
 filtering and reconnect contract; the admin journal is not that feed.

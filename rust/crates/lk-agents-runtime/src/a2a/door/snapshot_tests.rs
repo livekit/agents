@@ -222,3 +222,52 @@ async fn a_finished_task_whose_stream_is_empty_begins_with_its_stored_task() {
     door.aclose().await;
     store.close().await;
 }
+
+static LONG_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+host!(LongHost, |_ctx, turn| {
+    for n in 0..1100 {
+        turn.progress(format!("step {n}")).await;
+    }
+    LONG_GATE.acquire().await.unwrap().forget();
+    HandlerOutput { output: Some(json!("done")), ..Default::default() }
+});
+
+/// A running task whose stream is longer than one read begins with all of it: the task as it
+/// stands is the stream to its end, not to the end of the first read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_running_task_begins_with_all_of_its_stream() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(LongHost));
+    let response = door.dispatch(body("SendStreamingMessage", json!({"message": {"messageId": "go", "role": "ROLE_USER", "parts": [{"text": "go"}]}})), principal(true), None, None, None, None, None).await;
+    let mut sent = Vec::new();
+    while !sent
+        .last()
+        .is_some_and(|(_, event): &(Option<String>, Value)| event.to_string().contains("step 1099"))
+    {
+        sent.push(frame_of(&response.next().await.unwrap().unwrap()));
+    }
+    assert!(sent.len() > 1100);
+    let task = sent[0].1["task"].clone();
+
+    let subscription = door
+        .dispatch(
+            body("SubscribeToTask", json!({"id": task["id"], "contextId": task["contextId"]})),
+            principal(true),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+    let (cursor, first) = frame_of(&subscription.next().await.unwrap().unwrap());
+    assert_eq!(cursor, sent.last().unwrap().0);
+    assert_eq!(first["task"], folded(&sent));
+
+    LONG_GATE.add_permits(1);
+    while response.next().await.unwrap().is_some() {}
+    while subscription.next().await.unwrap().is_some() {}
+    door.aclose().await;
+    store.close().await;
+}
