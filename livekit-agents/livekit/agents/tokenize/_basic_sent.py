@@ -9,7 +9,9 @@ def split_sentences(
     the text may not contain substrings "<prd>" or "<stop>"
     """
     alphabets = r"([A-Za-z])"
-    prefixes = r"(Mr|St|Mrs|Ms|Dr)[.]"
+    # a title is not the end of a longer word, e.g. "ATMs." or "LLMs."; \b would miss a
+    # title that follows CJK text, which has no spaces
+    prefixes = r"(?<![A-Za-z])(Mr|St|Mrs|Ms|Dr)[.]"
     suffixes = r"(Inc|Ltd|Jr|Sr|Co)"
     starters = r"(Mr|Mrs|Ms|Dr|Prof|Capt|Cpt|Lt|He\s|She\s|It\s|They\s|Their\s|Our\s|We\s|But\s|However\s|That\s|This\s|Wherever)"  # noqa: E501
     acronyms = r"([A-Z][.][A-Z][.](?:[A-Z][.])?)"
