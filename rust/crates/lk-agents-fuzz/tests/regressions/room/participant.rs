@@ -56,11 +56,12 @@ async fn same_sid_microphone_replacement_retires_the_old_reader() {
 
 /// The next link the room input announces, as `(identity, sip)`.
 async fn next_link(events: &mut tokio::sync::mpsc::Receiver<RoomIoEvent>) -> (String, bool) {
-    loop {
-        if let Some(RoomIoEvent::ParticipantLinked { participant, sip, .. }) = events.recv().await {
+    while let Some(event) = events.recv().await {
+        if let RoomIoEvent::ParticipantLinked { participant, sip, .. } = event {
             return (participant.identity.to_string(), sip.is_some());
         }
     }
+    panic!("the room closed before a link");
 }
 
 /// A link says SIP only for a linked SIP participant: a SIP leg elsewhere in the room, such as a

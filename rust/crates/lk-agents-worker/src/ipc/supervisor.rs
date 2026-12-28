@@ -208,9 +208,9 @@ pub trait SupervisorCallbacks: Send + Sync + 'static {
         let refused = ApiError::new(ErrorKind::Auth, "the worker is not in token mode");
         Box::pin(std::future::ready(Err(refused)))
     }
-    /// The runner's job resolved `thread`.
-    fn resolved_thread(&self, thread: ResolvedThread) {
-        let _ = thread;
+    /// The runner's job `job_id` resolved `thread`.
+    fn resolved_thread(&self, job_id: &str, thread: ResolvedThread) {
+        let _ = (job_id, thread);
     }
 }
 
@@ -893,7 +893,12 @@ impl Driver {
             ToParent::CreateJobToken { request_id, claims } => {
                 self.create_job_token(request_id, claims)
             }
-            ToParent::ResolvedThread(thread) => self.host.resolved_thread(thread),
+            ToParent::ResolvedThread(thread) => {
+                // Known from before the job is sent: a job can resolve its thread as it starts.
+                if let Some(job_id) = &self.job_id {
+                    self.host.resolved_thread(job_id, thread);
+                }
+            }
             ToParent::Ready { .. } => {
                 self.fail_protocol(Arc::new(ProtocolError::Unexpected("unsolicited Ready".into())))
             }

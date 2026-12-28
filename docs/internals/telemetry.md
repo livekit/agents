@@ -257,7 +257,7 @@ setup and close use the thread and channel from the owner’s log scope without 
 `Toolset.for_run` runs in the caller's own code before the run opens its store, so it sees the
 caller's thread.
 
-`Cx.thread` is telemetry only: no storage, routing or delegation code reads it.
+No storage, routing or delegation code reads `Cx.thread`; the job update does.
 
 **The job's thread reaches the server from the same `Cx`.** The server knows only the thread
 its dispatch names. The job process sends its worker `ToParent::ResolvedThread` with the thread
@@ -272,13 +272,12 @@ thread for a job that ended. A2A turns and standalone text runs have no worker j
 nothing.
 
 A job treats the thread and channel its dispatch names as already sent, so it reports only a
-value that differs. The supervisor associates a starting job with its runner before it sends
-`StartJob`, so a thread resolved during the start is delivered. Delivery is best effort: a full
-IPC or worker command queue, or a job process that exits, can lose a report, and two reports
-that arrive before the launch receipt collapse into the last one. A report unsent when the
-worker's connection drops is lost: the worker does not send it again, and the job reports only
-its next change. A job kept across a dev reload can lose a report sent before the new worker
-adopts it.
+value that differs. The supervisor holds the job's id before it sends `StartJob`, so a thread
+resolved during the start is delivered. Delivery is best effort: a full IPC or worker command
+queue, or a job process that exits, can lose a report, and two reports that arrive before the
+launch receipt collapse into the last one. A report unsent when the worker's connection drops is
+lost: the worker does not send it again, and the job reports only its next change. A job kept
+across a dev reload can lose a report sent before the new worker adopts it.
 
 The channel sent is the `Cx`'s, mapped by name to the protocol's enum
 (`worker::job::session_channel`); a name with no value there (`delegation`, a custom one) is

@@ -565,7 +565,7 @@ impl ServerRuntime {
         let launch = host::PoolLaunch {
             context: start.context.clone(),
             asyncio_debug: start.asyncio_debug,
-            observer: Arc::new(move |job, report| send_job_report(&snapshot, &job.job.id, report)),
+            observer: Arc::new(move |job_id, report| send_job_report(&snapshot, job_id, report)),
             job_tokens: settings.token_mode().then(|| job_token_issuer(Arc::clone(&self.snapshot))),
         };
         resources.server_settings = Some(lk_agents_net::env::serve_settings(settings.child_env()));

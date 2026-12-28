@@ -884,13 +884,11 @@ async fn a_thread_resolved_as_the_job_starts_reaches_the_worker_once() {
     let env = ProcessEnv::current_runtime();
     let sup = crate::ipc::JobSupervisor::new(&env, launcher, options, CallContext::default())
         .unwrap()
-        .with_observer(Some(Arc::new(
-            move |job: &lk_agents_abi::worker::job::RunningJobInfo, report| {
-                if let JobReport::Thread(thread) = report {
-                    seen.lock().push((job.job.id.clone(), thread));
-                }
-            },
-        )));
+        .with_observer(Some(Arc::new(move |job_id: &str, report| {
+            if let JobReport::Thread(thread) = report {
+                seen.lock().push((job_id.to_owned(), thread));
+            }
+        })));
     let limit = Duration::from_secs(10);
     tokio::time::timeout(limit, sup.start()).await.unwrap().unwrap();
     tokio::time::timeout(limit, sup.initialize()).await.unwrap().unwrap();

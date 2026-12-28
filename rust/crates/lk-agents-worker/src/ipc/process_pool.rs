@@ -49,8 +49,8 @@ pub enum JobReport {
     Thread(ResolvedThread),
 }
 
-/// Told each job's reports.
-pub type JobObserver = Arc<dyn Fn(&RunningJobInfo, JobReport) + Send + Sync>;
+/// Told each job's reports, with the job id.
+pub type JobObserver = Arc<dyn Fn(&str, JobReport) + Send + Sync>;
 
 /// Token mode: asks the server for a token for a job of this worker. Called with the job id and
 /// the claims (JSON, the payload of an access token).
@@ -125,7 +125,7 @@ impl Executors for HostExecutors {
         if matches!(event, ProcessEvent::Started | ProcessEvent::Closed | ProcessEvent::JobLaunched)
             && let (Some(job), Some(status)) = (proc.0.running_job(), proc.0.status())
         {
-            observer(&job, JobReport::Status(status));
+            observer(&job.job.id, JobReport::Status(status));
         }
     }
 }

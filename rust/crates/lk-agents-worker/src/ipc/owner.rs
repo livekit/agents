@@ -30,9 +30,6 @@ pub(crate) struct RunnerState {
     closing: bool,
     pub(crate) pid: Option<u32>,
     running_job: Option<RunningJobInfo>,
-    /// The job being started: its runner reports for it (a thread resolved at its start)
-    /// before the start is accepted.
-    starting_job: Option<RunningJobInfo>,
     /// Set once the supervision is over, before the launcher hears of it.
     completion: Option<JobCompletion>,
     initialize_time: Option<f64>,
@@ -291,13 +288,11 @@ impl ipc_host::JobSupervisor for JobSupervisor {
             traceparent: cx.span().map(telemetry::SpanContext::traceparent),
         };
         // The runner's own guard refuses a second job and a runner that is not ready.
-        self.state.lock().starting_job = Some(info.clone());
-        let started = self.spawner.run(async move { sup.start_job(job).await }).await;
-        let mut state = self.state.lock();
-        // A refused or failed start leaves no job to report for.
-        state.starting_job = None;
-        started.map_err(|error| WorkerError::Failed(error.to_string()))?;
-        state.running_job = Some(info);
+        self.spawner
+            .run(async move { sup.start_job(job).await })
+            .await
+            .map_err(|error| WorkerError::Failed(error.to_string()))?;
+        self.state.lock().running_job = Some(info);
         Ok(())
     }
 
@@ -398,13 +393,9 @@ impl SupervisorCallbacks for JobLogger {
         }
     }
 
-    fn resolved_thread(&self, thread: ResolvedThread) {
-        let job = {
-            let state = self.state.lock();
-            state.running_job.clone().or_else(|| state.starting_job.clone())
-        };
-        if let (Some(observer), Some(job)) = (&self.observer, job) {
-            observer(&job, JobReport::Thread(thread));
+    fn resolved_thread(&self, job_id: &str, thread: ResolvedThread) {
+        if let Some(observer) = &self.observer {
+            observer(job_id, JobReport::Thread(thread));
         }
     }
 }
