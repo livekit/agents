@@ -392,10 +392,7 @@ class TTS(tts.TTS):
         # an Error frame in place of Begin
         try:
             try:
-                msg = await ws.receive(timeout=timeout)
-                while msg.type == aiohttp.WSMsgType.PING:  # autoping is off
-                    await ws.pong(msg.data)
-                    msg = await ws.receive(timeout=timeout)
+                msg = await _receive_first(ws, timeout)
             except asyncio.TimeoutError:
                 raise APITimeoutError("timed out waiting for AssemblyAI TTS Begin") from None
 
@@ -1122,6 +1119,19 @@ class _Connection:
             # the id instead of counting holds however the server numbers after a Cancel.
             listener.base_flush_id = flush_id
         listener.push(data)
+
+
+async def _receive_first(ws: aiohttp.ClientWebSocketResponse, timeout: float) -> aiohttp.WSMessage:
+    """The first message of a session. The socket is opened with autoping off, so the
+    pings and pongs that may come ahead of it are handled here."""
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        msg = await ws.receive(timeout=remaining)
+        if msg.type == aiohttp.WSMsgType.PING:
+            await ws.pong(msg.data)
+        elif msg.type != aiohttp.WSMsgType.PONG:
+            return msg
+    raise asyncio.TimeoutError
 
 
 def _parse_frame(msg: aiohttp.WSMessage) -> dict[str, Any] | None:
