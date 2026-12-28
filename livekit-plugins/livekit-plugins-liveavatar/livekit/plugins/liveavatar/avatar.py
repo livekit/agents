@@ -80,6 +80,7 @@ class AvatarSession(BaseAvatarSession):
         self._avatar_participant_name = avatar_participant_name or _AVATAR_AGENT_NAME
         self._tasks: set[asyncio.Task[Any]] = set()
         self._main_atask: asyncio.Task | None = None
+        self._stop_atask: asyncio.Task[None] | None = None
         self._audio_buffer: QueueAudioOutput | None = None
         self._audio_resampler: rtc.AudioResampler | None = None
         self._session_data = None
@@ -205,6 +206,15 @@ class AvatarSession(BaseAvatarSession):
         if self._tasks:
             await utils.aio.cancel_and_wait(*self._tasks)
 
+        if self._audio_playing and self._audio_buffer is not None:
+            self._audio_playing = False
+            self._avatar_speaking = False
+            self._audio_buffer.notify_playback_finished(
+                playback_position=self._playback_position,
+                interrupted=True,
+            )
+            self._playback_position = 0.0
+
         await self._stop_streaming_session()
 
         if self._audio_buffer is not None:
@@ -219,19 +229,38 @@ class AvatarSession(BaseAvatarSession):
     def _on_agent_session_close(self, ev: Any) -> None:
         self._msg_ch.close()
 
-    async def _stop_streaming_session(self) -> None:
+    def _ensure_stop_streaming_session_task(self) -> asyncio.Task[None] | None:
+        if self._stop_atask is not None:
+            return self._stop_atask
+
         session_id, session_token = self._session_id, self._session_token
         self._session_id = None
         self._session_token = None
         if not session_id or not session_token:
+            return None
+
+        async def _stop() -> None:
+            try:
+                data = await self._api.stop_streaming_session(session_id, session_token)
+                if data["code"] <= 200:
+                    logger.info("stopped a LiveAvatar session", extra={"session_id": session_id})
+            except Exception:
+                logger.warning("failed to stop LiveAvatar session", exc_info=True)
+
+        self._stop_atask = asyncio.create_task(
+            _stop(), name="AvatarSession._stop_streaming_session"
+        )
+        return self._stop_atask
+
+    async def _stop_streaming_session(self, *, shield: bool = False) -> None:
+        stop_task = self._ensure_stop_streaming_session_task()
+        if stop_task is None:
             return
 
-        try:
-            data = await self._api.stop_streaming_session(session_id, session_token)
-            if data["code"] <= 200:
-                logger.info("stopped a LiveAvatar session", extra={"session_id": session_id})
-        except Exception:
-            logger.warning("failed to stop LiveAvatar session", exc_info=True)
+        if shield:
+            await asyncio.shield(stop_task)
+        else:
+            await stop_task
 
     def _on_clear_buffer(self) -> None:
         @utils.log_exceptions(logger=logger)
@@ -399,11 +428,10 @@ class AvatarSession(BaseAvatarSession):
         finally:
             await utils.aio.cancel_and_wait(*io_tasks)
             await utils.aio.cancel_and_wait(*self._tasks)
-            await self._stop_streaming_session()
-
+            await ws_conn.close()
             if self._audio_buffer is not None:
                 await self._audio_buffer.aclose()
-            await ws_conn.close()
+            await self._stop_streaming_session(shield=True)
 
     def _handle_server_event(self, event: dict) -> None:
         event_type = event.get("type")

@@ -348,3 +348,100 @@ async def test_aclose_before_start_is_noop(monkeypatch: pytest.MonkeyPatch) -> N
     await session.aclose()
 
     assert api.stopped == []
+
+
+async def test_aclose_waits_for_in_flight_remote_stop_from_agent_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = _FakeWebSocket()
+    http = _FakeHttpSession(ws=ws)
+    api = _FakeLiveAvatarAPI(http)
+    stop_started = asyncio.Event()
+    allow_stop_finish = asyncio.Event()
+    stop_cancelled = False
+
+    async def _slow_stop(session_id: str, session_token: str) -> dict[str, Any]:
+        nonlocal stop_cancelled
+        stop_started.set()
+        try:
+            await allow_stop_finish.wait()
+        except asyncio.CancelledError:
+            stop_cancelled = True
+            raise
+        api.stopped.append((session_id, session_token))
+        return {"code": 100}
+
+    monkeypatch.setattr(api, "stop_streaming_session", _slow_stop)
+    monkeypatch.setattr("livekit.plugins.liveavatar.avatar.LiveAvatarAPI", lambda *_, **__: api)
+
+    session = AvatarSession(api_key="test-key", avatar_id="av-1")
+    agent_session = _FakeAgentSession()
+    room = _FakeRoom()
+
+    await session.start(
+        agent_session,  # type: ignore[arg-type]
+        room,  # type: ignore[arg-type]
+        livekit_url="wss://livekit.invalid",
+        livekit_api_key="lk-key",
+        livekit_api_secret=_TEST_API_SECRET,
+    )
+    await asyncio.wait_for(http.connect_started.wait(), timeout=1.0)
+    await asyncio.sleep(0)
+
+    # agent_session closes first (as in job shutdown), starting the remote stop in _main_task
+    agent_session.emit("close", SimpleNamespace())
+    await asyncio.wait_for(stop_started.wait(), timeout=1.0)
+
+    # avatar.aclose() runs while the remote stop is still in flight
+    aclose_task = asyncio.create_task(session.aclose())
+    await asyncio.sleep(0)
+    assert not aclose_task.done()
+
+    allow_stop_finish.set()
+    await asyncio.wait_for(aclose_task, timeout=1.0)
+
+    assert stop_cancelled is False
+    assert ws.closed is True
+    assert api.stopped == [("sess-1", "tok-1")]
+
+
+async def test_aclose_completes_pending_playback_as_interrupted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = _FakeWebSocket()
+    http = _FakeHttpSession(ws=ws)
+    api = _FakeLiveAvatarAPI(http)
+    monkeypatch.setattr("livekit.plugins.liveavatar.avatar.LiveAvatarAPI", lambda *_, **__: api)
+
+    session = AvatarSession(api_key="test-key", avatar_id="av-1")
+    agent_session = _FakeAgentSession()
+    room = _FakeRoom()
+
+    await session.start(
+        agent_session,  # type: ignore[arg-type]
+        room,  # type: ignore[arg-type]
+        livekit_url="wss://livekit.invalid",
+        livekit_api_key="lk-key",
+        livekit_api_secret=_TEST_API_SECRET,
+    )
+    await asyncio.wait_for(http.connect_started.wait(), timeout=1.0)
+    await asyncio.sleep(0)
+
+    assert session._audio_buffer is not None
+    finished: list[tuple[float, bool]] = []
+    monkeypatch.setattr(
+        session._audio_buffer,
+        "notify_playback_finished",
+        lambda *, playback_position, interrupted: finished.append((playback_position, interrupted)),
+    )
+
+    session._audio_playing = True
+    session._avatar_speaking = True
+    session._playback_position = 0.75
+
+    await session.aclose()
+
+    assert session._audio_playing is False
+    assert session._avatar_speaking is False
+    assert session._playback_position == 0.0
+    assert finished == [(0.75, True)]
