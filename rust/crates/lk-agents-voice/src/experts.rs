@@ -251,6 +251,18 @@ impl Experts {
         })
     }
 
+    /// The reply that made a call is over and its output is not on the record, so nothing waits for
+    /// it: a lost newest call leaves the outcome to the first one. The delegation to write now.
+    pub fn never_recorded(&mut self, output_id: &str) -> Option<String> {
+        if self.delegations.contains_key(output_id) {
+            return self.recorded(output_id);
+        }
+        self.delegations.iter_mut().find_map(|(id, d)| {
+            d.newest.take_if(|newest| newest.output_id == output_id && !newest.recorded)?;
+            d.settled.then(|| id.clone())
+        })
+    }
+
     /// The output a delegation's event is written on, and whether it can be written: an outcome on
     /// the newest call whose message the task took, once the first call's output is on the record
     /// too, a question on the first call.

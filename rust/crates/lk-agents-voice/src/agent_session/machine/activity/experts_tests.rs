@@ -64,10 +64,10 @@ fn delegate(driver: &mut VoiceDriver, id: &str) {
     let mut body = running(id, 1);
     (body.call.id, body.call.call_id) = (id.into(), id.into());
     (body.output_id, body.updates) = (body.call.output_id(), 1);
-    let tool = ExpertTool::remote("https://expert.test", "lookup");
-    driver.session.experts.open(&body.output_id, tool);
+    let (speech, call) = (body.speech, body.run_call);
     driver.commit_item(body.call.clone().into(), Source::HostCtx, Visibility::Both);
     driver.activity.tools.running.push(body);
+    driver.open_expert(speech, call, id);
 }
 
 fn record_running(driver: &mut VoiceDriver, id: &str) {
@@ -442,6 +442,34 @@ fn an_outcome_before_the_first_calls_own_output_is_written_after_it() {
     record_running(&mut driver, "a");
     assert!(output(&driver, "a").contains(ENDED), "{}", output(&driver, "a"));
     assert_eq!(output(&driver, "b"), "Table at seven.");
+}
+
+/// An outcome is never lost with a step that is not recorded: the call that has an output takes it.
+#[test]
+fn an_outcome_whose_awaited_output_never_comes_is_on_the_other_call() {
+    for (lost, kept) in [("b", "a"), ("a", "b")] {
+        for ends_first in [true, false] {
+            let mut driver = delegating(&[]);
+            delegate(&mut driver, "a");
+            start_change(&mut driver, "a", "b");
+            if kept == "a" {
+                record_running(&mut driver, "a");
+            } else {
+                end_change(&mut driver, "b");
+            }
+            let speech = driver.activity.tools.awaited[&format!("{lost}_out")];
+            if ends_first {
+                finish(&mut driver, "a", value("Table at seven.", false));
+                assert_ne!(output(&driver, kept), "Table at seven.");
+            }
+            driver.release_speech(Ts::ZERO, speech);
+            if !ends_first {
+                finish(&mut driver, "a", value("Table at seven.", false));
+            }
+            assert_eq!(output(&driver, kept), "Table at seven.");
+            assert_eq!(replies(&mut driver).len(), 1);
+        }
+    }
 }
 
 /// A verbatim result is not said before the change it is written on has an output, also when

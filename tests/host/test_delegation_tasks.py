@@ -1100,10 +1100,17 @@ async def test_a_change_with_a_lost_acknowledgement_is_credited_only_when_proved
         assert peer.methods == ["SendStreamingMessage"] * 3 + ["GetTask"]
 
 
-async def test_a_continued_tasks_first_call_ends_while_the_changes_step_still_runs(
-    peer: Peer,
-) -> None:
-    """Its end is told when the task ends, and not again when the history has the outcome."""
+@dataclass
+class HeldChange:
+    """A task that ended after a change, whose step a slow local tool still holds open."""
+
+    session: VoiceSession
+    release: asyncio.Event
+    told: list[tuple[str, str | None]]
+
+
+@contextlib.asynccontextmanager
+async def held_change(peer: Peer) -> AsyncIterator[HeldChange]:
     ended, release = asyncio.Event(), asyncio.Event()
 
     def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
@@ -1144,14 +1151,43 @@ async def test_a_continued_tasks_first_call_ends_while_the_changes_step_still_ru
         ended.set()
         try:
             await until(lambda: "first" in dict(told), "the first call's end was not told")
+            yield HeldChange(session, release, told)
         finally:
             release.set()
+
+
+async def test_a_continued_tasks_first_call_ends_while_the_changes_step_still_runs(
+    peer: Peer,
+) -> None:
+    """Its end is told when the task ends, and not again when the history has the outcome."""
+    async with held_change(peer) as held:
+        held.release.set()
         await until(
-            lambda: any(o.output == "Booked for Saturday" for o in call_outputs(session)),
+            lambda: any(o.output == "Booked for Saturday" for o in call_outputs(held.session)),
             "the result was not recorded",
         )
-    assert dict(told)["first"] == "Booked for Saturday"
-    assert [call_id for call_id, _ in told if call_id in ("first", "change")] == ["change", "first"]
+    assert dict(held.told)["first"] == "Booked for Saturday"
+    ends = [call_id for call_id, _ in held.told if call_id in ("first", "change")]
+    assert ends == ["change", "first"]
+
+
+@pytest.mark.parametrize("cut", [False, True])
+async def test_a_result_held_by_the_changes_step_is_recorded_when_the_session_closes(
+    peer: Peer, cut: bool
+) -> None:
+    """The slow tool never ends, and the person may have cut its reply before the close."""
+    async with held_change(peer) as held:
+        if cut:
+            await held.session.interrupt()
+        closing = asyncio.ensure_future(held.session.aclose())
+
+        def closed() -> bool:
+            _core.skip_host_time(1)
+            return closing.done()
+
+        await until(closed, "the session did not close")
+        await closing
+        assert call_outputs(held.session)[0].output == "Booked for Saturday"
 
 
 async def test_a_follow_up_refused_because_its_task_just_ended_says_so(

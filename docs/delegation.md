@@ -347,7 +347,8 @@ output of the newest call that sent one, so it never reads as the answer to an o
 
 Until the task ends, its first call keeps the running fact or the open question. The outcome is
 written when the steps that made the first and the newest call are recorded, so a slow local tool
-in either step holds it back. When a desk attaches a message that names no task to a running task,
+in either step holds it back. If one of them never is, as when the session closes first, the other
+call takes the outcome. When a desk attaches a message that names no task to a running task,
 an outcome that arrives at the same moment can stay on the earlier call. On a `live` desk, a change
 can be accepted when its task ends before the change's handler reaches the conversation. The task's
 last answer, made without the change, is then the output of the change's call. The application's

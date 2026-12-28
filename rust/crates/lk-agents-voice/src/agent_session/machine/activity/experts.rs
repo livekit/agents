@@ -47,8 +47,10 @@ impl VoiceDriver {
         else {
             return;
         };
-        if let Some(tool) = self.activity.expert_tools().into_iter().find(|t| t.name == name) {
-            self.session.experts.open(&output_id, tool);
+        if let Some(tool) = self.activity.expert_tools().into_iter().find(|t| t.name == name)
+            && self.session.experts.open(&output_id, tool)
+        {
+            self.activity.tools.awaited.insert(output_id, speech);
         }
     }
 
@@ -59,10 +61,26 @@ impl VoiceDriver {
         let (Some(newest), Some(first)) = (running(call_id), running(first_call_id)) else {
             return;
         };
-        let (newest, first) = (newest.output_id.clone(), first.clone());
+        let (speech, newest, first) = (newest.speech, newest.output_id.clone(), first.clone());
         // the peer can take both calls of one step before the first is heard to detach
         self.open_expert(first.speech, first.run_call, &first.call.call_id);
+        self.activity.tools.awaited.insert(newest.clone(), speech);
         self.session.experts.forwarded(&first.output_id, newest);
+    }
+
+    /// The reply is over: an outcome that waited for one of its outputs is written without it.
+    pub(crate) fn release_held_outcomes(&mut self, speech: SpeechId) {
+        // a step at the host's handler still goes on the record
+        if self.activity.tools.handling.values().any(|step| step.speech == speech) {
+            return;
+        }
+        let awaited = &mut self.activity.tools.awaited;
+        let over: Vec<_> = awaited.extract_if(.., |_, of| *of == speech).collect();
+        for (output_id, _) in over {
+            if let Some(id) = self.session.experts.never_recorded(&output_id) {
+                self.record_expert_output(&id);
+            }
+        }
     }
 
     /// A delegated call's update is its expert's event: `false` when the call is not one.
@@ -344,12 +362,12 @@ impl VoiceDriver {
             self.replace_expert_outputs(vec![output]);
             return;
         }
-        let Some(first) = self.call_of(output_id).cloned() else { return };
         let Some(call) = self.call_of(&written_on).cloned() else { return };
         let verbatim = lk_agents_core::tool_outcome::verbatim(&outcome).is_some();
         let execution = answer(&call, outcome.into(), self.step.wall());
         let mut outputs = vec![execution.output.clone()];
         if written_on != output_id
+            && let Some(first) = self.call_of(output_id)
             && let Some(entry) = self.session.chat_ctx.entry(output_id)
             && let ChatItem::FunctionCallOutput(output) = &entry.item
         {
