@@ -1056,7 +1056,11 @@ async def test_a_change_whose_reply_was_cut_carries_the_result(peer: Peer) -> No
         await session.interrupt()
         assert reply.interrupted
         taken.set()
-        await until(lambda: len(call_outputs(session)) == 2, "the change's call never ended")
+        # the change's call can end as forwarded before the result arrives
+        await until(
+            lambda: any("Booked for Saturday" in o.output for o in call_outputs(session)),
+            "the result never arrived",
+        )
         first, change = call_outputs(session)
         assert first.output == ENDED.format("Book Friday")
         assert change.output == "Booked for Saturday"
