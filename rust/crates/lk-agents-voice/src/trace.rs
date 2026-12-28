@@ -324,8 +324,9 @@ pub enum AnswerDrop {
     TurnEnded,
     /// `Activated` arrived twice.
     AlreadyActive,
-    /// The session does not take this answer yet: realtime sessions are refused at attach.
-    Unsupported,
+    /// The session has the turn's words already: from the realtime server's transcript or its
+    /// own STT. Only a realtime model with neither takes AMD's `InsertUserItem`.
+    NotNeeded,
 }
 
 /// Why the gate did not create the opening (spec §10.6).
@@ -724,6 +725,12 @@ pub enum RealtimeStep {
         speech: SpeechId,
         status: String,
     },
+    /// A response request leaves for the socket. `speech` is the speech its answer plays into: a
+    /// tool follow-up's is the speech it continues. `None` when no speech was announced for it.
+    Requested {
+        req_id: String,
+        speech: Option<SpeechId>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, lk_agents_abi::Vocabulary)]
@@ -1092,7 +1099,9 @@ impl Step {
             Step::Input(_) => None,
             Step::Realtime(step) => match step {
                 RealtimeStep::GenerationStatus { speech, .. } => Some(*speech),
-                RealtimeStep::Opened { .. } | RealtimeStep::Sent { .. } => None,
+                RealtimeStep::Opened { .. }
+                | RealtimeStep::Sent { .. }
+                | RealtimeStep::Requested { .. } => None,
             },
             Step::Handoff(step) => match step {
                 HandoffStep::HookIssued { speech, .. } => *speech,

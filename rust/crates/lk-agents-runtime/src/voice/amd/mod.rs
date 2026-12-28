@@ -276,11 +276,11 @@ async fn close_models(closers: Vec<ModelCloser>, time: &Timebase) {
 /// would get now. The host runs them before it creates the models it names by string, so a
 /// refused instance creates none and can enter later. A handoff asked before this call is seen
 /// in flight.
-pub async fn check(session: &VoiceSession) -> Result<(), AmdEnterError> {
+pub async fn check(session: &VoiceSession, amd_stt: bool) -> Result<(), AmdEnterError> {
     let turn = session.handoff_turn().await;
     let (peer, _) = session.amd_peer()?;
     let (call, checked) = session.call(pick_attach)?;
-    let command = Command::Amd(AmdCommand::Check { call: Some(call.id) });
+    let command = Command::Amd(AmdCommand::Check { amd_stt, call: Some(call.id) });
     let sent = send_command(&peer.api, VoiceCommandOrigin::Host, command, Some(call));
     drop(turn);
     match sent.ok().map(|()| checked) {
@@ -320,7 +320,7 @@ async fn enter_with(
             return Err(refused);
         }
     };
-    let Prepared { peer, run, machine, legs, dtmf_tool } = prepared;
+    let Prepared { peer, run, machine, legs, dtmf_tool, amd_stt } = prepared;
     // A handoff asked before the attach reaches the loop first, which then refuses the attach.
     let handoff_turn = session.handoff_turn().await;
     let tasks = Arc::clone(peer.route.tasks());
@@ -350,6 +350,7 @@ async fn enter_with(
         peer: peer.clone(),
         observed,
         dtmf_tool,
+        amd_stt,
         call,
         attached,
         executor,
@@ -388,6 +389,9 @@ struct Prepared {
     machine: Amd,
     legs: Legs,
     dtmf_tool: ToolSpec,
+    /// The run has its own STT: the session refuses a realtime model with neither session STT
+    /// nor AMD's (spec §5.1).
+    amd_stt: bool,
 }
 
 fn prepare(
@@ -409,17 +413,20 @@ fn prepare(
     if stt.as_ref().is_some_and(|stt| !stt.model.capabilities().streaming) {
         return Err(AmdEnterError::NotStreaming);
     }
+    let (session_stt, realtime, amd_stt) =
+        (session.legs().stt, session.amd_realtime(), stt.is_some());
     let (peer, agent) = session.amd_peer()?;
     let run = peer.route.next_run();
     let setup = AmdSetup {
         agent,
         session_id: format!("amd_{}", run.0),
         entered_at: peer.time.wall(),
-        session_stt: session.legs().stt,
-        amd_stt: stt.is_some(),
+        session_stt,
+        amd_stt,
         extract_menus: classifier.extracts_menus(),
-        // Realtime models are refused at attach.
-        insert_user_items: false,
+        // The session decides on its live model and STT whether it needs the words (spec §7.2):
+        // a fallback swap can change the model's transcription after entry.
+        insert_user_items: realtime,
     };
     let callee = callee.unwrap_or_else(|| {
         let room = session.amd_room();
@@ -465,7 +472,7 @@ fn prepare(
         callee,
         models: OwnedModels { closers: Vec::new(), time: peer.time.clone(), cleanup: None },
     };
-    Ok(Prepared { peer, run, machine, legs, dtmf_tool })
+    Ok(Prepared { peer, run, machine, legs, dtmf_tool, amd_stt })
 }
 
 /// The run's task: everything one run owns, from its attach to its outcome.
@@ -474,6 +481,8 @@ struct Entry {
     peer: AmdPeer,
     observed: UnboundedSender<AmdObservation>,
     dtmf_tool: ToolSpec,
+    /// The run has its own STT.
+    amd_stt: bool,
     call: Call,
     attached: Awaited<Result<(), AmdAttachRefused>>,
     executor: Executor,
@@ -491,6 +500,7 @@ impl Entry {
             peer,
             observed,
             dtmf_tool,
+            amd_stt,
             call,
             attached,
             executor,
@@ -502,7 +512,8 @@ impl Entry {
         // Routed before the attach, so the observations the gate sends at attach are heard.
         // Routes are keyed by run: a refused run never displaces the one attached.
         peer.route.attach(run, observed);
-        let attach = Command::Amd(AmdCommand::Attach { run, dtmf_tool, call: Some(call.id) });
+        let attach =
+            Command::Amd(AmdCommand::Attach { run, dtmf_tool, amd_stt, call: Some(call.id) });
         let sent = send_command(&peer.api, VoiceCommandOrigin::Host, attach, Some(call));
         drop(handoff_turn);
         let answer = match sent {

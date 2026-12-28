@@ -118,6 +118,28 @@ impl Request<'_> {
     }
 }
 
+/// One response request the session sent a realtime socket (`GenerateReply`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RtResponse {
+    pub socket: u32,
+    pub at: Observed,
+    pub req_id: String,
+    /// The speech the session dispatched it for (its journal's `Requested`): a reply's own, or
+    /// the speech a tool follow-up continues.
+    pub speech: Option<u64>,
+    /// The per-response instructions it carried.
+    pub instructions: Option<String>,
+    /// The session's tools on the socket when it was sent: the last `UpdateTools` before it, or
+    /// `None` when none was sent.
+    pub tools: Option<Vec<String>>,
+}
+
+impl RtResponse {
+    pub fn offers(&self, tool: &str) -> bool {
+        self.tools.as_ref().is_some_and(|tools| tools.iter().any(|t| t == tool))
+    }
+}
+
 pub struct AmdView<'a>(&'a Recording);
 
 impl Recording {
@@ -135,8 +157,8 @@ impl<'a> AmdView<'a> {
             match &applied.input {
                 Input::AmdAttach {} => {
                     run += 1;
-                    // A refused attach (a handoff in flight, a task running, a realtime model,
-                    // the close) installs no gate (spec §5.1 entry checks).
+                    // A refused attach (a handoff in flight, a task running, a realtime model the
+                    // gate cannot hold, the close) installs no gate (spec §5.1 entry checks).
                     if applied.accepted && !self.attach_refused(run) {
                         let detached = self.0.amd().iter().find_map(|(at, _, o)| match o {
                             AmdObservation::Detached { run: r } if r.0 == run => Some(*at),
@@ -247,6 +269,291 @@ impl<'a> AmdView<'a> {
             }
         }
         out
+    }
+
+    /// The decision an answer stands for: the executor's own, or the one the scripted answerer
+    /// builds from its verdict (`fakes::amd`).
+    pub fn decision(&self, answer: &Answer) -> lk_agents_voice::amd::ReplyDecision {
+        use lk_agents_voice::amd::AmdAnswer;
+        let view = self.0.amd_run();
+        for (_, run) in view.entered() {
+            for (at, sent) in view.answers(run) {
+                if at != answer.at() {
+                    continue;
+                }
+                match (sent, answer) {
+                    (
+                        AmdAnswer::ReplyDecided { turn, decision, .. },
+                        Answer::Decide { turn: t, .. },
+                    ) if turn.0 == *t => {
+                        return decision;
+                    }
+                    (AmdAnswer::Detach { pending, .. }, Answer::Detach { .. }) => return pending,
+                    _ => {}
+                }
+            }
+        }
+        match *answer {
+            Answer::Decide { verdict, .. } => crate::fakes::amd::decision(verdict),
+            Answer::Detach { category, forbid, .. } => crate::fakes::amd::pending(category, forbid),
+        }
+    }
+
+    /// Every `InsertUserItem` AMD sent, with its run, turn and words. AMD sends one for each turn
+    /// of a realtime run; the session decides whether it needs it.
+    pub fn sent_items(&self) -> Vec<(Observed, u64, u64, String)> {
+        use lk_agents_voice::amd::AmdAnswer;
+        let view = self.0.amd_run();
+        let mut out = Vec::new();
+        for (_, run) in view.entered() {
+            for (at, answer) in view.answers(run) {
+                if let AmdAnswer::InsertUserItem { run, turn, text } = answer {
+                    out.push((at, run.0, turn.0, text));
+                }
+            }
+        }
+        out.sort_by_key(|(at, ..)| *at);
+        out
+    }
+
+    /// The `InsertUserItem`s the session took: every one sent but those it dropped as not needed
+    /// (only an insertion is), each drop matched to the oldest insertion before it for the same
+    /// run and turn. Whether the session needed the words is judged on its own, by
+    /// `gated_turn_has_one_user_item`.
+    pub fn inserted_items(&self) -> Vec<(Observed, u64, u64, String)> {
+        use lk_agents_voice::trace::{AnswerDrop, GateStep};
+        let mut sent = self.sent_items();
+        for (at, step) in self.0.journal() {
+            let Step::Gate(GateStep::AnswerDropped {
+                run,
+                turn: Some(turn),
+                why: AnswerDrop::NotNeeded,
+            }) = step
+            else {
+                continue;
+            };
+            if let Some(i) = sent
+                .iter()
+                .position(|(sent_at, r, t, _)| sent_at <= at && *r == run.0 && *t == turn.0)
+            {
+                sent.remove(i);
+            }
+        }
+        sent
+    }
+
+    /// The speech the session dispatched each realtime request for, by request id: the last
+    /// `Requested` step its journal holds for the id.
+    fn requested_speeches(&self) -> std::collections::BTreeMap<String, Option<u64>> {
+        use lk_agents_voice::trace::RealtimeStep;
+        (self.0.journal().iter())
+            .filter_map(|(_, step)| match step {
+                Step::Realtime(RealtimeStep::Requested { req_id, speech }) => {
+                    Some((req_id.clone(), speech.map(|s| s.0)))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every response request the session sent a realtime socket, in order, with the speech it
+    /// was dispatched for and the tools the socket held when it arrived.
+    pub fn rt_responses(&self) -> Vec<RtResponse> {
+        use super::RtSent;
+        let speeches = self.requested_speeches();
+        let mut tools: std::collections::BTreeMap<u32, Vec<String>> = Default::default();
+        let mut out = Vec::new();
+        for (at, socket, sent) in self.0.rt_sent() {
+            match sent {
+                RtSent::Tools(set) => {
+                    tools.insert(*socket, set.clone());
+                }
+                RtSent::Response { req_id, instructions } => out.push(RtResponse {
+                    socket: *socket,
+                    at: *at,
+                    req_id: req_id.clone(),
+                    speech: speeches.get(req_id).copied().flatten(),
+                    instructions: instructions.clone(),
+                    tools: tools.get(socket).cloned(),
+                }),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Whether the session asked a realtime socket to `say()` text for `speech`.
+    pub fn rt_says_for(&self, speech: u64) -> bool {
+        let speeches = self.requested_speeches();
+        self.0.rt_sent().iter().any(|(_, _, sent)| {
+            matches!(sent, super::RtSent::Say { req_id, .. }
+                if speeches.get(req_id).copied().flatten() == Some(speech))
+        })
+    }
+
+    /// The speeches that reply to `turn`: those the session reported to its run
+    /// (`ReplyCreated`), and the reply to a turn the detach settled in its hook, which no run is
+    /// left to hear of.
+    pub fn rt_reply_speeches(&self, turn: &GatedTurn) -> Vec<u64> {
+        (self.observed(turn.run).into_iter())
+            .filter_map(|(_, o)| match o {
+                AmdObservation::ReplyCreated { turn: t, speech } if t.0 == turn.turn => {
+                    Some(speech.0)
+                }
+                _ => None,
+            })
+            .chain(self.settled_reply(turn))
+            .collect()
+    }
+
+    /// The reply to a turn its run's detach allowed while it was in its customer hook: the first
+    /// one made in the instant the hook returned.
+    fn settled_reply(&self, turn: &GatedTurn) -> Option<u64> {
+        use lk_agents_voice::trace::SpeechStep;
+        let (answer, at) = self.applied(turn)?;
+        if !answer.allows() || !self.detached_before(turn.run, at) {
+            return None;
+        }
+        (self.0.journal().iter()).filter(|(made, _)| *made > at && made.at_ms == at.at_ms).find_map(
+            |(_, step)| match step {
+                Step::Speech(SpeechStep::ReplyCreated { speech }) => Some(speech.0),
+                _ => None,
+            },
+        )
+    }
+
+    /// Whether run `run` had detached by `at`: from then on, more than the gate's replies may ask
+    /// the model.
+    pub fn detached_before(&self, run: u64, at: Observed) -> bool {
+        self.attachments().into_iter().any(|a| a.run == run && a.until() < at)
+    }
+
+    /// The response requests the session dispatched for `turn`'s replies: each reply speech the
+    /// session reported for the turn, joined to the requests dispatched for that speech.
+    pub fn rt_responses_for(&self, turn: &GatedTurn) -> Vec<RtResponse> {
+        let speeches = self.rt_reply_speeches(turn);
+        (self.rt_responses().into_iter())
+            .filter(|q| q.speech.is_some_and(|s| speeches.contains(&s)))
+            .collect()
+    }
+
+    /// Responses asked in `turn`'s window for a speech that is no gated turn's reply and no
+    /// opening: under the gate nothing else may ask the server for a response.
+    pub fn rt_strays(&self, turn: &GatedTurn) -> Vec<RtResponse> {
+        use lk_agents_voice::trace::GateStep;
+        let replies: std::collections::BTreeSet<u64> =
+            self.gated_turns().iter().flat_map(|t| self.rt_reply_speeches(t)).collect();
+        let openings: std::collections::BTreeSet<u64> = (self.0.journal().iter())
+            .filter_map(|(_, step)| match step {
+                Step::Gate(GateStep::OpeningBypass { speech }) => Some(speech.0),
+                _ => None,
+            })
+            .collect();
+        (self.rt_responses_answering(turn).into_iter())
+            .filter(|q| q.speech.is_none_or(|s| !replies.contains(&s) && !openings.contains(&s)))
+            .collect()
+    }
+
+    /// Whether the model behind realtime socket `socket` transcribes the user.
+    pub fn rt_transcribes(&self, socket: u32) -> bool {
+        self.0.rt_sent().iter().any(|(_, s, sent)| {
+            *s == socket && *sent == super::RtSent::Opened { transcribes: true }
+        })
+    }
+
+    /// The socket whose buffer the session committed for `turn`, as the fake server received it:
+    /// the first commit from the turn's commit until the host hears another turn completed or a
+    /// newer gated turn supersedes it. The server's transcript of that audio is the turn's item
+    /// when the socket's model transcribes.
+    pub fn audio_committed(&self, turn: &GatedTurn) -> Option<u32> {
+        let next_turn = self.0.host_view().events().into_iter().find_map(|(at, e)| match e {
+            SessionEvent::UserTurnCompleted(done)
+                if at > turn.committed && done.turn.0 != turn.turn =>
+            {
+                Some(at)
+            }
+            _ => None,
+        });
+        let until = turn.superseded.into_iter().chain(next_turn).min().unwrap_or(Observed::END);
+        (self.rt_commits_on().into_iter())
+            .find(|(at, _)| *at >= turn.committed && *at < until)
+            .map(|(_, socket)| socket)
+    }
+
+    /// Whether AMD sent `turn`'s words while its run was attached.
+    pub fn amd_sent_words(&self, turn: &GatedTurn) -> bool {
+        let Some(attached) = self.attachments().into_iter().find(|a| a.run == turn.run) else {
+            return false;
+        };
+        (self.sent_items().iter()).any(|(at, run, t, text)| {
+            *run == turn.run && *t == turn.turn && *at < attached.until() && !text.trim().is_empty()
+        })
+    }
+
+    /// When the session committed a realtime socket's input buffer, in order.
+    pub fn rt_commits(&self) -> Vec<Observed> {
+        self.rt_commits_on().into_iter().map(|(at, _)| at).collect()
+    }
+
+    /// When, and on which socket, the session committed a realtime input buffer, in order.
+    pub fn rt_commits_on(&self) -> Vec<(Observed, u32)> {
+        (self.0.rt_sent().iter())
+            .filter(|(_, _, sent)| *sent == super::RtSent::CommitAudio)
+            .map(|(at, socket, _)| (*at, *socket))
+            .collect()
+    }
+
+    /// Where `turn`'s realtime reply may be asked for: from its commit to the next turn the host
+    /// heard committed, a newer gated turn, the next buffer commit past the turn's own (a newer
+    /// turn, gated or not), or a host `say()`, `generate_reply()` or `run()` made while no run is
+    /// attached (the gate refuses them, spec §5.3).
+    fn rt_window(&self, turn: &GatedTurn) -> Observed {
+        let next_commit = self.0.host_view().events().into_iter().find_map(|(at, e)| match e {
+            SessionEvent::UserTurnCompleted(done)
+                if at > turn.committed && done.turn.0 != turn.turn =>
+            {
+                Some(at)
+            }
+            _ => None,
+        });
+        let attachments = self.attachments();
+        let gated = |at: Observed| attachments.iter().any(|a| a.attached < at && at < a.until());
+        let host_speech = self.0.applied().iter().find_map(|a| {
+            (a.accepted
+                && a.at > turn.committed
+                && !gated(a.at)
+                && matches!(
+                    a.input,
+                    Input::Say { .. } | Input::GenerateReply { .. } | Input::Run { .. }
+                ))
+            .then_some(a.at)
+        });
+        let mut later = self.rt_commits().into_iter().filter(|c| *c > turn.committed).peekable();
+        // The turn's own commit goes out in its commit's transition (`audio_committed`).
+        if later.peek().is_some_and(|c| c.at_ms == turn.committed.at_ms) {
+            later.next();
+        }
+        [turn.superseded, next_commit, later.next(), host_speech]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(Observed::END)
+    }
+
+    /// The response requests that answer `turn` on a realtime model: every one asked in its
+    /// window, the opening's aside (a realtime response carries no turn of its own).
+    pub fn rt_responses_answering(&self, turn: &GatedTurn) -> Vec<RtResponse> {
+        let until = self.rt_window(turn);
+        self.rt_responses()
+            .into_iter()
+            .filter(|q| q.at > turn.committed && q.at < until)
+            .filter(|q| q.instructions.as_deref() != Some(crate::fakes::amd::OPENING_INSTRUCTIONS))
+            .collect()
+    }
+
+    /// Whether the session ran on a realtime model: it sent a realtime socket anything.
+    pub fn realtime(&self) -> bool {
+        !self.0.rt_sent().is_empty()
     }
 
     /// Whether the session refused run `run`'s attach.

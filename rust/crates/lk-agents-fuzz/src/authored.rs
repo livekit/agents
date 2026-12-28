@@ -380,6 +380,73 @@ impl Authored {
         self
     }
 
+    /// The session sent realtime socket 0 this command.
+    pub fn rt_sent(mut self, sent: crate::record::RtSent) -> Self {
+        let at = self.next();
+        self.recording.record_rt_sent(at, 0, sent);
+        self
+    }
+
+    /// The session asked realtime socket 0 for a response, with these per-response instructions.
+    pub fn rt_response(self, req_id: &str, instructions: Option<&str>) -> Self {
+        self.rt_sent(crate::record::RtSent::Response {
+            req_id: req_id.into(),
+            instructions: instructions.map(str::to_owned),
+        })
+    }
+
+    /// The session dispatched request `req_id` for `speech` (its journal's `Requested`), and
+    /// realtime socket 0 received it with these per-response instructions.
+    pub fn rt_request(self, req_id: &str, speech: u64, instructions: Option<&str>) -> Self {
+        use lk_agents_voice::agent_session::machine::activity::scheduling::SpeechId;
+        use lk_agents_voice::trace::RealtimeStep;
+        let requested =
+            RealtimeStep::Requested { req_id: req_id.into(), speech: Some(SpeechId(speech)) };
+        self.journal(Step::Realtime(requested)).rt_response(req_id, instructions)
+    }
+
+    /// The session reported to run `run` that `speech` replies to `turn` (`ReplyCreated`).
+    pub fn reply_created(self, run: u64, turn: u64, speech: u64) -> Self {
+        use lk_agents_voice::agent_session::machine::activity::scheduling::SpeechId;
+        use lk_agents_voice::audio_recognition::TurnId;
+        let created = lk_agents_voice::amd::AmdObservation::ReplyCreated {
+            turn: TurnId(turn),
+            speech: SpeechId(speech),
+        };
+        self.amd(run, created)
+    }
+
+    /// Run 1 detaches while `turn` is in its customer hook, settling it with `category`, and the
+    /// session makes `speech` its reply in the instant the hook returns.
+    pub fn settled_in_hook(
+        self,
+        turn: u64,
+        category: crate::input::AmdVerdict,
+        speech: u64,
+    ) -> Self {
+        use lk_agents_voice::agent_session::{HookId, HookKind};
+        use lk_agents_voice::amd::{AmdObservation, AmdRunId};
+        use lk_agents_voice::audio_recognition::TurnId;
+        use lk_agents_voice::trace::{HandoffStep, HookEnd, SpeechStep};
+        let (hook, kind) = (HookId(turn), HookKind::OnUserTurnCompleted);
+        let turn = Some(TurnId(turn));
+        self.journal(Step::Handoff(HandoffStep::HookIssued {
+            hook,
+            kind,
+            agent: None,
+            speech: None,
+            turn,
+        }))
+        .sent(Input::AmdDetach { category, forbid: false })
+        .amd(1, AmdObservation::Detached { run: AmdRunId(1) })
+        .journal(Step::Handoff(HandoffStep::HookFinished {
+            hook,
+            kind,
+            how: HookEnd::Returned { edits: 0 },
+        }))
+        .journal_at_once(Step::Speech(SpeechStep::ReplyCreated { speech: SpeechId(speech) }))
+    }
+
     /// The person heard `ms` of a realtime generation's audio.
     pub fn heard(mut self, generation: u32, ms: u64) -> Self {
         let at = self.next();
@@ -450,6 +517,13 @@ impl Authored {
     pub fn amd_entered(mut self, run: u64) -> Self {
         let at = self.next();
         self.recording.record_amd_entered(at, Ok(lk_agents_voice::amd::AmdRunId(run)));
+        self
+    }
+
+    /// The session took this answer from AMD's executor.
+    pub fn amd_answer(mut self, answer: lk_agents_voice::amd::AmdAnswer) -> Self {
+        let at = self.next();
+        self.recording.record_amd_answer(at, answer);
         self
     }
 
@@ -535,7 +609,29 @@ impl Authored {
 
     /// The session committed `turn` for a reply with these words: the end of turn, the host's
     /// `UserTurnCompleted`, its user item (`user_<turn>`) and, under a gate, its `AmdTurn`.
-    pub fn user_turn(mut self, run: Option<u64>, turn: u64, words: &str) -> Self {
+    pub fn user_turn(self, run: Option<u64>, turn: u64, words: &str) -> Self {
+        self.user_turn_unsaved(run, turn, words).user_item(turn, words)
+    }
+
+    /// The turn's user item, `user_<turn>`, as the session saves it.
+    pub fn user_item(self, turn: u64, words: &str) -> Self {
+        use lk_agents_voice::audio_recognition::TurnId;
+        self.session(SessionEvent::ConversationItemAdded {
+            item: Box::new(lk_agents_abi::ChatItem::Message(lk_agents_abi::ChatMessage::text(
+                format!("user_{turn}"),
+                lk_agents_abi::Role::User,
+                words,
+                std::time::UNIX_EPOCH,
+            ))),
+            agent: "agent".into(),
+            source: lk_agents_voice::agent::Source::UserTurn { turn: TurnId(turn) },
+            visibility: lk_agents_voice::agent::Visibility::Both,
+            presents: Vec::new(),
+        })
+    }
+
+    /// As [`Self::user_turn`], with no user item saved.
+    pub fn user_turn_unsaved(mut self, run: Option<u64>, turn: u64, words: &str) -> Self {
         use lk_agents_voice::audio_recognition::{TurnId, UserTurnCommitVerdict};
         use lk_agents_voice::trace::TurnStep;
         self = self.journal(Step::Turn(TurnStep::EndOfTurn {
@@ -566,18 +662,7 @@ impl Authored {
                 },
             );
         }
-        self.session(SessionEvent::ConversationItemAdded {
-            item: Box::new(lk_agents_abi::ChatItem::Message(lk_agents_abi::ChatMessage::text(
-                format!("user_{turn}"),
-                lk_agents_abi::Role::User,
-                words,
-                std::time::UNIX_EPOCH,
-            ))),
-            agent: "agent".into(),
-            source: lk_agents_voice::agent::Source::UserTurn { turn: TurnId(turn) },
-            visibility: lk_agents_voice::agent::Visibility::Both,
-            presents: Vec::new(),
-        })
+        self
     }
 
     /// A model request for `speech` answering the user item `user_<turn>` (with `words`), with

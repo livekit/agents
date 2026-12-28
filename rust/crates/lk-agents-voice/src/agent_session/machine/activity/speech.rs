@@ -325,11 +325,15 @@ impl VoiceDriver {
     ) -> Option<SpeechId> {
         self.activity.last_turn = Some(info.turn_id);
         // A realtime session answers from the audio it heard: the STT's words are neither sent
-        // nor kept; the server's own transcript fills the user item.
+        // nor kept; the server's own transcript fills the user item. A gated turn keeps them for
+        // a model without user transcription.
         if self.activity.realtime().is_some() {
             self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
+            if gate.is_some() {
+                self.commit_gated_turn_item(info, edits.user_text.as_deref());
+            }
             // Its speech is announced now, so the metrics name it.
-            let speech = self.realtime_user_turn(now);
+            let speech = self.realtime_user_turn(now, gate.map(|payload| payload.realtime()));
             self.emit_eou_metrics(info, speech);
             return speech;
         }
@@ -1149,6 +1153,9 @@ impl VoiceDriver {
         self.storage_speech_released(now, speech);
         self.speech_finished(now, speech);
         self.voice_task_speech_released(now, speech);
+        // A gated realtime reply's tools leave the server once its speech is done: a reply with
+        // no tool call ends with no player report.
+        self.realtime_response_closed(speech);
         // A realtime session swapped meanwhile gets its frame once what it cut is released.
         self.realtime_replay(now, Some(speech));
     }
