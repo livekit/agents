@@ -114,6 +114,7 @@ pub fn run_commit(w: RunWrites<'_>) -> Result<Commit, StorageError> {
             }),
         ),
         read_task: w.answer_task,
+        changing: Vec::new(),
     })
 }
 
@@ -271,6 +272,8 @@ pub struct CommitOptions {
     pub drained_id: Option<i64>,
     /// The task the turn answers, read back with the commit.
     pub answer_task: Option<String>,
+    /// Tasks with a picked-up change whose turn is still to end: this commit gives them no outcome.
+    pub changing: Vec<String>,
 }
 
 /// Everything a run reads and writes, committed together.
@@ -402,6 +405,7 @@ impl Run {
             drained_id: opts.drained_id,
             answer_task: opts.answer_task,
         })?;
+        commit.changing = opts.changing;
         commit.context_scopes = self.context_scopes.clone();
         commit.scope_writes = self.scope_writes.clone();
         commit.app_writes = self.app_writes.clone();

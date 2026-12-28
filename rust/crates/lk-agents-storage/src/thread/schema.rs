@@ -520,7 +520,8 @@ statement! {
     /// and a task id another partition holds fails the commit as [`InsertItem`] does.
     /// Check for a submitted follow-up in this same transaction. Either it wins
     /// and the next turn supplies the outcome, or completion wins and admission
-    /// refuses a late follow-up. Never publish the superseded answer, question or failure.
+    /// refuses a late follow-up. A picked-up one is no longer submitted: its owner says it is
+    /// `changing`. Never publish the superseded answer, question or failure.
     UpsertTask<'a> {
         partition_key: &'a str,
         version: i64,
@@ -532,6 +533,7 @@ statement! {
         data: SqlValue,
         internal: SqlValue,
         verbatim_path: &'a str,
+        changing: bool,
     } => r#"
 INSERT INTO tasks
   (task_id, partition_key, name, message_id, status, data, internal, updated_at_ms)
@@ -541,7 +543,8 @@ SELECT :task_id, :partition_key,
   CASE WHEN pending THEN jsonb_remove(:internal, '$.ask') ELSE jsonb(:internal) END,
   CAST(unixepoch('subsec') * 1000 AS INTEGER)
 FROM partitions, (
-  SELECT CASE WHEN (:status = 'completed' AND json_type(:data, '$.artifacts') IS NOT NULL)
+  SELECT CASE WHEN :changing AND :status IN ('completed', 'failed', 'input-required') THEN 1
+    WHEN (:status = 'completed' AND json_type(:data, '$.artifacts') IS NOT NULL)
     OR :status IN ('failed', 'input-required') THEN EXISTS (
     SELECT 1 FROM tasks receipt
     WHERE receipt.partition_key = :partition_key AND receipt.status = 'submitted'

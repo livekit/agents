@@ -286,6 +286,7 @@ fn a_drain_with_nothing_to_run_keeps_the_open_live_turn() {
             answer_task: None,
             lease: LeaseAfterCommit::Keep,
             drained_id: Some(2),
+            changing: Vec::new(),
         })
     );
 
@@ -324,6 +325,42 @@ fn a_turn_that_leaves_its_tool_running_does_not_answer_the_task() {
     assert!(progress.patch.status_message.is_some());
     assert!(progress.patch.history.is_none(), "the receive stored the task's messages");
     assert!(!progress.patch.answered, "a request that watches the task keeps waiting");
+}
+
+#[test]
+fn a_save_names_a_task_only_while_a_picked_up_change_has_had_no_turn_end() {
+    let mut machine = machine();
+    let first = admit(&mut machine, "task_A");
+    let change = admit(&mut machine, "task_receipt");
+    machine.live.turns.get_mut(&change).unwrap().answer_task = "task_A".into();
+    let mut changing = |ending: Option<(&str, bool)>| {
+        machine.live.report =
+            ending.map(|(source, working)| LiveTurnReport { working, ..report(source) });
+        let Operation::Commit { changing, .. } = machine.commit_live_turn() else {
+            panic!("a live turn's save is a commit")
+        };
+        if ending.is_some() {
+            machine.live_step(LiveStep::Acknowledged, Completion::Done, Duration::ZERO).unwrap();
+        }
+        changing
+    };
+
+    assert_eq!(changing(Some((&first, true))), ["task_A"], "the change waits for its turn");
+    assert!(changing(Some((&change, true))).is_empty(), "this save ends the change's turn");
+    assert!(changing(None).is_empty(), "a tool that still runs is no change");
+}
+
+#[test]
+fn a_first_turn_that_still_runs_does_not_hold_a_changes_answer() {
+    let mut machine = machine();
+    admit(&mut machine, "task_A");
+    let change = admit(&mut machine, "task_receipt");
+    machine.live.turns.get_mut(&change).unwrap().answer_task = "task_A".into();
+    machine.live.report = Some(report(&change));
+
+    let commit = machine.commit_live_turn();
+
+    assert!(matches!(commit, Operation::Commit { changing, .. } if changing.is_empty()));
 }
 
 #[test]

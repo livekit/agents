@@ -515,8 +515,8 @@ impl Turn {
                 Completion::Done
             }
             Operation::Checkpoint(task_ids) => call.checkpoint(&task_ids).await?,
-            Operation::Commit { answer_task, lease, drained_id } => {
-                call.commit(CommitOptions { answer_task, lease, drained_id }).await?
+            Operation::Commit { answer_task, lease, drained_id, changing } => {
+                call.commit(CommitOptions { answer_task, lease, drained_id, changing }).await?
             }
             Operation::Abandon { outcome, reason } => {
                 self.close_handler(call).await;

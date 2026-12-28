@@ -377,6 +377,83 @@ async def test_an_answer_that_starts_a_held_tool_streams_its_reply_once(a2a_door
     assert stream.final()["status"]["state"] == "TASK_STATE_COMPLETED"  # type: ignore[index]
 
 
+@pytest.mark.parametrize(
+    ("ending", "state", "answer"),
+    [
+        ("runs", "TASK_STATE_COMPLETED", ["Noted: two nights."]),
+        ("returns nothing", "TASK_STATE_COMPLETED", []),
+        ("raises", "TASK_STATE_FAILED", []),
+    ],
+)
+@pytest.mark.parametrize("second", [False, True], ids=["one-change", "second-change"])
+async def test_a_picked_up_change_gives_its_task_the_outcome(
+    a2a_door: Door, second: bool, ending: str, state: str, answer: list[str]
+) -> None:
+    """A turn of the task, its first message's or another change's, ends before the handler of a
+    picked-up change calls `agent.run`: the change still decides how the task ends."""
+    service = BookingService()
+    agent = front_desk(service)
+    entered, answered = asyncio.Event(), asyncio.Event()
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        app = await ctx.store.load_context(Desk())
+        if ctx.messages[0].message_id == "m-change":
+            entered.set()
+            await answered.wait()
+            if ending == "returns nothing":
+                return None
+            if ending == "raises":
+                raise ValueError("no such stay")
+        result = await agent.run(ctx.message, context=ctx.store.bind(app))
+        if result.status == "completed":
+            answered.set()
+        return result
+
+    async with a2a_door(handler, inbox="live") as door:
+        named: dict[str, str] = {}
+        if second:
+            asked = (await door.post("/v1", json=send("Which room?", "m-ask"))).json()["result"]
+            named = {"context_id": asked["task"]["contextId"], "task_id": asked["task"]["id"]}
+        async with streaming(door, send("Reserve a room.", "m-booking", **named)) as first:
+            await until(lambda: first.progress(), "the held tool's progress was not streamed")
+            task, thread = first.task["id"], first.task["contextId"]
+            change = send("Make it two nights.", "m-change", context_id=thread, task_id=task)
+            async with streaming(door, change) as changed:
+                await until(entered.is_set, "the change was not picked up")
+                service.gate.set()
+                await asyncio.wait_for(asyncio.gather(first.reader, changed.reader), timeout=5)
+        for stream in (first, changed):
+            assert stream.final()["taskId"] == task
+            assert stream.final()["status"]["state"] == state  # type: ignore[index]
+        assert changed.answer() == answer
+        saved = await get_task(door, task, thread)
+        assert saved["status"]["state"] == state  # type: ignore[index]
+
+
+async def test_a_running_tool_does_not_hold_back_a_changes_own_answer(a2a_door: Door) -> None:
+    """A change whose handler answers without `agent.run` ends the task while its tool runs."""
+    service = BookingService()
+    agent = front_desk(service)
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        if ctx.messages[0].message_id == "m-change":
+            return "Nothing to change."
+        return await agent.run(ctx.message, context=ctx.store.bind())
+
+    async with (
+        a2a_door(handler, inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(service.acknowledged.is_set, "the booking's first turn did not reply")
+        task, thread = booking.task["id"], booking.task["contextId"]
+        change = send("Make it two nights.", "m-change", context_id=thread, task_id=task)
+        async with streaming(door, change) as changed:
+            await asyncio.wait_for(changed.reader, timeout=5)
+        assert changed.answer() == ["Nothing to change."]
+        assert service.effects == [], "the tool is still held"
+        service.gate.set()
+
+
 async def test_a_delegating_call_ends_with_its_live_tasks_result_after_a_change(
     a2a_door: Door,
 ) -> None:

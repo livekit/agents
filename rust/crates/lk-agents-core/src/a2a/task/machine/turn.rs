@@ -229,6 +229,7 @@ impl TaskMachine {
                         answer_task: Some(turn.answer_task),
                         lease: LeaseAfterCommit::Release,
                         drained_id: None,
+                        changing: Vec::new(),
                     }
                 }
             }

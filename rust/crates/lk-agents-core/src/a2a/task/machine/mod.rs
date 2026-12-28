@@ -132,6 +132,8 @@ pub enum Operation {
         answer_task: Option<String>,
         lease: LeaseAfterCommit,
         drained_id: Option<i64>,
+        /// Tasks with a picked-up change whose turn is still to end: an outcome waits for it.
+        changing: Vec<String>,
     },
     /// Ends the open run without its writes: `run_ended` and the release.
     Abandon {
