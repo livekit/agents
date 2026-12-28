@@ -835,6 +835,8 @@ async def test_other_languages_are_not_taken_for_french(reply: str) -> None:
         "Pour water, pour milk, pour sugar, pour flour.",
         "Con la tarifa plus de Movistar, la llamada es gratis.",
         "Il piano Plus include la chat e la ricerca.",
+        "Hay un plus de 100 euros por la noche.",
+        "El plan ChatGPT Plus de 20 euros es de la empresa.",
     ],
 )
 async def test_look_alike_words_are_not_taken_for_french(reply: str) -> None:
@@ -851,6 +853,8 @@ async def test_look_alike_words_are_not_taken_for_french(reply: str) -> None:
         "Je n\u2019ai plus de places, mais j\u2019en ai demain.",
         "Il y a plus de choix, plus de couleurs.",
         "Le plus grand, le plus petit, le plus rapide.",
+        "LE PLUS GRAND, LE PLUS PETIT, LE PLUS RAPIDE.",
+        "Plus de 100 euros par mois, ou 1 200 euros par an.",
         "Il n\u2019en a plus, il ne la vend plus.",
         "JE N\u2019AI PAS LE TEMPS.",
     ],

@@ -126,11 +126,15 @@ _WORDS = re.compile("[a-z']+")
 # name. Not the "AI" of "J'AI" in a French text in capitals.
 _AI = re.compile(r"(?<![\w'])AI(?: Plus)?\b")
 # "plus" alone is also English and a product name ("ChatGPT Plus"). Here it is French: "ne ...
-# plus", "le plus", "plus que".
+# plus", "le plus", "plus que", "plus de 100". In capitals too, but "Plus" with one capital
+# only at the start of a sentence. "Un plus de 100 euros" is Spanish.
+_PLUS = r"(?:plus|PLUS|(?:(?<=^)|(?<=[.!?] ))Plus)\b"
 _FRENCH_PLUS = re.compile(
-    r"\b(?:[Nn]e |[Nn]')(?:[\w']+ ){1,3}plus\b"
-    r"|\b(?:[Ll]es?|[Ll]a|[Dd]e|[Ee]n|[Nn]on|est|sont|et|ou) plus\b"
-    r"|\b(?:a|ai|as|avez|avons|ont) plus des?\b|\bplus (?:que\b|d'|qu')"
+    rf"\b(?i:ne |n')(?:[\w']+ ){{1,3}}{_PLUS}"
+    rf"|\b(?i:les?|la|de|en|non|est|sont|et|ou) {_PLUS}"
+    rf"|\b(?i:a|ai|as|avez|avons|ont) {_PLUS} (?i:des?)\b"
+    rf"|{_PLUS} (?i:que\b|d'|qu')"
+    rf"|(?<!\b[Uu][Nn] ){_PLUS} (?i:de) \d"
 )
 
 
