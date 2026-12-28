@@ -1233,6 +1233,8 @@ class LLMStream(_LLMStream):
             conn_options=conn_options,
             extra_kwargs=extra_kwargs,
             prompt_cache_breakpoints=prompt_cache_breakpoints,
+            # Gemini behind OpenAI compatible endpoints rejects requests ending on a model turn
+            inject_dummy_user_message="gemini" in model.lower(),
         )
 
     async def _run(self) -> None:

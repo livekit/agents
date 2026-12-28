@@ -342,19 +342,11 @@ async def test_openai_plugin_ends_gemini_requests_on_a_user_turn(
     assert [m["role"] for m in messages] == expected_roles
 
 
-@pytest.mark.parametrize(
-    ("model", "expected_roles"),
-    [
-        ("google/gemini-3.5-flash", ["user", "assistant", "user"]),
-        ("openai/gpt-5.4", ["user", "assistant"]),
-    ],
-)
-async def test_inference_ends_gemini_requests_on_a_user_turn(
-    model: str, expected_roles: list[str]
-) -> None:
-    messages = await _sent_messages(_llm(model))
+async def test_inference_sends_gemini_requests_unchanged() -> None:
+    # the inference gateway accepts a Gemini request ending on a model turn
+    messages = await _sent_messages(_llm("google/gemini-4-neon"))
 
-    assert [m["role"] for m in messages] == expected_roles
+    assert [m["role"] for m in messages] == ["user", "assistant"]
 
 
 @pytest.mark.parametrize(

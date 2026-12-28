@@ -680,6 +680,7 @@ class LLMStream(llm.LLMStream):
         extra_kwargs: dict[str, Any],
         provider_fmt: str = "openai",  # used internally for chat_ctx format
         prompt_cache_breakpoints: bool = False,
+        inject_dummy_user_message: bool = False,
     ) -> None:
         super().__init__(llm_v, chat_ctx=chat_ctx, tools=tools, conn_options=conn_options)
         self._model = model
@@ -691,6 +692,7 @@ class LLMStream(llm.LLMStream):
         self._prompt_cache_breakpoints = prompt_cache_breakpoints and (
             provider_fmt in _BREAKPOINT_FORMATS
         )
+        self._inject_dummy_user_message = inject_dummy_user_message
         self._strict_tool_schema = strict_tool_schema
         self._client = client
         self._llm = llm_v
@@ -712,8 +714,7 @@ class LLMStream(llm.LLMStream):
             fmt_kwargs: dict[str, Any] = {}
             if self._prompt_cache_breakpoints:
                 fmt_kwargs["prompt_cache_breakpoints"] = True
-            if "gemini" in self._model.lower():
-                # Gemini rejects requests that end on a model turn
+            if self._inject_dummy_user_message:
                 fmt_kwargs["inject_dummy_user_message"] = True
             chat_ctx, _ = self._chat_ctx.to_provider_format(format=self._provider_fmt, **fmt_kwargs)
             tool_schemas = cast(
