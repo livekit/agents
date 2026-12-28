@@ -95,3 +95,22 @@ fn a_task_event_restarts_the_task_and_keeps_its_artifacts() {
     assert_eq!(task.status.state, TaskState::Submitted);
     assert_eq!(texts(&task, "answer"), ["kept"]);
 }
+
+/// A status's metadata, as an outcome's delivery, joins the task's.
+#[test]
+fn a_status_brings_its_metadata_to_the_task() {
+    let mut task = None;
+    fold(&mut task, submitted());
+    let metadata = [("delivery".to_owned(), serde_json::json!("verbatim"))].into_iter().collect();
+    fold(
+        &mut task,
+        StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+            task_id: "AST_1".into(),
+            context_id: "AT_1".into(),
+            status: status(TaskState::Completed),
+            metadata: Some(metadata),
+        }),
+    );
+    let task = task.unwrap();
+    assert_eq!(task.metadata.unwrap()["delivery"], "verbatim");
+}

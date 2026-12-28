@@ -316,7 +316,7 @@ impl Publication {
 
 /// `task` after `event`, the next of its stream: the task as it stands once the event happened.
 /// A task event starts it over, keeping the artifacts it does not restate; a status replaces its
-/// status; an artifact is added, or appended to or replaced as the event says. The history is the
+/// status, and its metadata, such as how an outcome is delivered, joins the task's; an artifact is added, or appended to or replaced as the event says. The history is the
 /// task's as its first event gave it. Starting from `None`, events before a task event say
 /// nothing.
 pub fn fold(task: &mut Option<Task>, event: StreamResponse) {
@@ -327,7 +327,12 @@ pub fn fold(task: &mut Option<Task>, event: StreamResponse) {
             }
             *task = Some(next);
         }
-        (StreamResponse::StatusUpdate(update), Some(task)) => task.status = update.status,
+        (StreamResponse::StatusUpdate(update), Some(task)) => {
+            task.status = update.status;
+            if let Some(metadata) = update.metadata {
+                task.metadata.get_or_insert_with(Default::default).extend(metadata);
+            }
+        }
         (StreamResponse::ArtifactUpdate(update), Some(task)) => {
             let artifacts = task.artifacts.get_or_insert_with(Vec::new);
             let existing =

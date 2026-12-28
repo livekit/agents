@@ -618,12 +618,20 @@ impl Inner {
             if stored.artifacts.as_ref().is_some_and(|artifacts| !artifacts.is_empty()) {
                 now.artifacts = stored.artifacts;
             }
+            if stored.metadata.is_some() {
+                now.metadata = stored.metadata;
+            }
             now.status = stored.status;
             *last = Last::Terminal;
         } else if row.status == TaskState::InputRequired
             && matches!(&*last, Last::Question(question) if question.as_ref() != asked)
         {
             *last = Last::Question(asked.cloned());
+            now.status = stored.status;
+        } else if now.status.state == a2a::TaskState::Submitted && row.status == TaskState::Working
+        {
+            // A turn that streams its answer without progress says nothing after it was
+            // submitted: the row has it working.
             now.status = stored.status;
         }
         let event = a2a::StreamResponse::Task(now);
