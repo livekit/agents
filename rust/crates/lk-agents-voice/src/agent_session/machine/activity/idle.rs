@@ -30,7 +30,11 @@ impl VoiceDriver {
         self.settle_turn_limit(now);
         // idle is not reached while the deferred reply's instructions render
         let rendering = matches!(self.activity.tools.reply, Some(ToolReply::Rendering { .. }));
-        if !self.session.idle.has_waiters() || !self.is_idle() || rendering {
+        if !self.session.idle.has_waiters()
+            || !self.is_idle()
+            || rendering
+            || self.activity.hooks.has_realtime_checks()
+        {
             return;
         }
         // Idle reached during a close grants nothing, or a hold would outlive the session.

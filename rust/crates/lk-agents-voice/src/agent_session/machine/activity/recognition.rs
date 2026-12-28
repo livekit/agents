@@ -32,7 +32,9 @@ pub(crate) struct PendingTurn {
     pub(crate) span: telemetry::UserTurnSpan,
     /// A late final replaced the words sent to the turn hook.
     pub(crate) corrected: bool,
-    /// Application edits retained while checking the corrected words.
+    /// A handoff landed after this check started.
+    pub(crate) recheck_guardrail: bool,
+    /// Application edits retained for a guardrail-only recheck.
     pub(crate) edits: Vec<crate::agent::TurnEdit>,
     /// `on_user_turn_completed_delay` is measured from here.
     pub(crate) issued_at: Ts,
@@ -70,8 +72,9 @@ impl PromotedWords {
 
 impl PendingTurn {
     pub(crate) fn finished(mut self, now: Ts) -> EndOfTurnInfo {
-        self.info.metrics.on_user_turn_completed_delay =
-            Some(now.saturating_duration_since(self.issued_at));
+        let elapsed = now.saturating_duration_since(self.issued_at);
+        let previous = self.info.metrics.on_user_turn_completed_delay.unwrap_or_default();
+        self.info.metrics.on_user_turn_completed_delay = Some(previous.saturating_add(elapsed));
         self.info
     }
 }
@@ -601,7 +604,7 @@ impl VoiceDriver {
         // Inside the transition window the turn is kept for the arriving agent.
         if self.activity.in_window() {
             self.end_guardrail_turn(None);
-            self.hold_user_turn(now, info, None);
+            self.hold_user_turn(now, info, None, false);
             return;
         }
         let (decision, recognition) = self.activity.admit_user_turn(
@@ -738,7 +741,7 @@ impl VoiceDriver {
             self.issue_turn_hook(now, info, span);
         } else {
             span.end(&mut self.telemetry, telemetry::UserTurnOutcome::Committed);
-            self.finish_turn(now, info, Vec::new());
+            self.finish_turn(now, info, Vec::new(), false);
         }
     }
 
@@ -773,28 +776,40 @@ impl VoiceDriver {
         now: Ts,
         info: EndOfTurnInfo,
         edits: Vec<crate::agent::TurnEdit>,
+        recheck_guardrail: bool,
     ) {
+        use crate::agent::TurnEdit;
+
         // Kept for the arriving agent.
         if self.activity.in_window() {
-            self.hold_user_turn(now, info, Some(edits));
+            self.hold_user_turn(now, info, Some(edits), recheck_guardrail);
             return;
         }
         if !self.activity.waiting_turns.is_empty() {
             self.supersede_turn(info, edits);
             return;
         }
+        if recheck_guardrail
+            && !info.skip_reply
+            && !edits.contains(&TurnEdit::StopResponse)
+            && edits.iter().any(|edit| {
+                matches!(edit, TurnEdit::Guardrail(action)
+                    if action.tool_choice.is_some() || !action.tool_calls.is_empty())
+            })
+        {
+            self.recheck_turn_guardrail(now, info, edits);
+            return;
+        }
         let mut applied = TurnEdits::default();
         for edit in edits {
             match edit {
-                crate::agent::TurnEdit::Guardrail(action) => applied.guardrail = Some(action),
-                crate::agent::TurnEdit::UpdateInstructions(text) => {
-                    applied.instructions = Some(text)
-                }
-                crate::agent::TurnEdit::ReplaceItems(items) => {
+                TurnEdit::Guardrail(action) => applied.guardrail = Some(action),
+                TurnEdit::UpdateInstructions(text) => applied.instructions = Some(text),
+                TurnEdit::ReplaceItems(items) => {
                     applied.chat_ctx = Some(ChatContext::new(items));
                 }
-                crate::agent::TurnEdit::UpdateUserMessage(text) => applied.user_text = Some(text),
-                crate::agent::TurnEdit::StopResponse => {
+                TurnEdit::UpdateUserMessage(text) => applied.user_text = Some(text),
+                TurnEdit::StopResponse => {
                     self.activity.last_turn = Some(info.turn_id);
                     self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
                     self.user_turn_dropped(info.turn_id);

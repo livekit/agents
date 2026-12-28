@@ -264,7 +264,7 @@ impl VoiceDriver {
     /// tools (which finish and commit, with no follow-up).
     pub(crate) fn host_interrupt_speech(&mut self, now: Ts, speech: SpeechId, force: bool) {
         self.record_trace(InterruptStep::HostInterrupt { speech: Some(speech), force });
-        self.interrupt_realtime_checks(Some(speech), InterruptCause::Host);
+        self.interrupt_realtime_checks(now, Some(speech), InterruptCause::Host);
         let result = if force {
             Ok(self.force_interrupt_speech(now, speech, InterruptCause::Host))
         } else {
@@ -830,7 +830,7 @@ impl VoiceDriver {
                 reached.push(id);
             }
         }
-        self.interrupt_realtime_checks(None, cause);
+        self.interrupt_realtime_checks(now, None, cause);
         if !socket_told {
             self.realtime_interrupt(cause);
         }

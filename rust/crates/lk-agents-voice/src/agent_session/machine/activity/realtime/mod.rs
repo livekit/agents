@@ -21,7 +21,7 @@ use std::time::Duration;
 
 pub(crate) use realtime_state::HeardInput;
 pub use realtime_state::response_id_of;
-use realtime_state::{Pending, Phase, Reuse, Route, Swap, bare_reply};
+use realtime_state::{Pending, Phase, Reuse, Route, Swap};
 pub use realtime_state::{RealtimeSessionState, Request, RequestKey, Settled};
 
 mod guardrail;
@@ -258,17 +258,10 @@ impl VoiceDriver {
     ) -> Option<SpeechId> {
         let rt = self.activity.realtime_activity()?;
         let server_segments = rt.session.capabilities.turn_detection && !rt.turn_detection_disabled;
-        let request = if let Some(steer) = steer {
-            if !server_segments {
-                self.rt_send(RealtimeCommand::CommitAudio(rt::CommitAudio {}));
-            }
-            Request::GenerateReply {
-                instructions: steer.instructions.clone(),
-                tool_choice: steer.tool_choice.clone(),
-                read_back: false,
-            }
-        } else {
-            Request::UserTurn { commit_audio: !server_segments }
+        let request = Request::UserTurn {
+            commit_audio: !server_segments,
+            instructions: steer.and_then(|action| action.instructions.clone()),
+            tool_choice: steer.and_then(|action| action.tool_choice.clone()),
         };
         self.realtime_request(now, request, None, None, VoiceRunParticipation::Outside)
     }
@@ -300,18 +293,10 @@ impl VoiceDriver {
             self.settle_request(request, call, Settled::Ended);
             return None;
         }
-        if t.closing {
-            // A turn's own actuation still goes out; a caller's request is refused, since its
-            // handle would never finish.
-            if let Request::UserTurn { commit_audio } = &request {
-                if *commit_audio {
-                    self.rt_send(RealtimeCommand::CommitAudio(rt::CommitAudio {}));
-                }
-                self.rt_send(bare_reply(&req_id));
-            }
-            let closing = Settled::Interrupted(InterruptCause::Closing);
-            self.settle_request(request, call, closing);
-            return None;
+        let closing = t.closing;
+        let per_response_tool_choice = t.caps.per_response_tool_choice;
+        if matches!(request, Request::UserTurn { commit_audio: true, .. }) {
+            self.rt_send(RealtimeCommand::CommitAudio(rt::CommitAudio {}));
         }
         let cmd = match &request {
             Request::Say { text, add_to_chat_ctx } => RealtimeCommand::Say(rt::Say {
@@ -319,28 +304,32 @@ impl VoiceDriver {
                 text: text.clone(),
                 add_to_chat_ctx: *add_to_chat_ctx,
             }),
-            Request::GenerateReply { instructions, tool_choice, .. } => {
+            Request::GenerateReply { instructions, tool_choice, .. }
+            | Request::UserTurn { instructions, tool_choice, .. } => {
                 RealtimeCommand::GenerateReply(rt::GenerateReply {
                     req_id: req_id.clone(),
                     instructions: instructions.clone(),
                     // Honoured where the model takes one per response, dropped otherwise.
-                    tool_choice: tool_choice.clone().filter(|_| t.caps.per_response_tool_choice),
+                    tool_choice: tool_choice.clone().filter(|_| per_response_tool_choice),
                 })
-            }
-            Request::UserTurn { commit_audio } => {
-                if *commit_audio {
-                    self.rt_send(RealtimeCommand::CommitAudio(rt::CommitAudio {}));
-                }
-                bare_reply(&req_id)
             }
             Request::ToolFollowUp { tool_choice, .. } => {
                 RealtimeCommand::GenerateReply(rt::GenerateReply {
                     req_id: req_id.clone(),
                     instructions: None,
-                    tool_choice: tool_choice.clone().filter(|_| t.caps.per_response_tool_choice),
+                    tool_choice: tool_choice.clone().filter(|_| per_response_tool_choice),
                 })
             }
         };
+        if closing {
+            // A turn's own actuation still goes out; a caller's request is refused, since its
+            // handle would never finish.
+            if matches!(request, Request::UserTurn { .. }) {
+                self.rt_send(cmd);
+            }
+            self.settle_request(request, call, Settled::Interrupted(InterruptCause::Closing));
+            return None;
+        }
         // A reply is announced now and asks the server once its speech is authorized; a tool
         // follow-up continues a speech that plays.
         let (allow, mut call) = (allow_interruptions, call);

@@ -3,10 +3,12 @@ use crate::agent_session::effects::Timer;
 use crate::agent_session::machine::activity::recognition::PendingTurn;
 use crate::agent_session::machine::coordination::VoiceCallback;
 use crate::agent_session::{HookCall, HookId, HookKind, HookOutcome, VoiceDriver, VoiceHostEvent};
+use crate::events::RunId;
 use crate::telemetry;
 use crate::trace::{CoreStep, HandoffStep, HookEnd, TurnStep};
 use lk_agents_abi::HOST_TEARDOWN_TIMEOUT;
 use lk_agents_abi::voice::events::AgentState;
+use lk_agents_abi::voice::session_effects::GuardrailAction;
 use lk_agents_abi::{ChatItem, Ts};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -16,23 +18,41 @@ use std::time::Duration;
 #[derive(Default)]
 pub(crate) struct Hooks {
     pending: BTreeMap<HookId, HookRecord>,
-    realtime_checks: BTreeMap<HookId, (u64, super::realtime::GuardedInput)>,
+    // Hook IDs preserve the order in which inputs arrived, regardless of check completion.
+    realtime_checks: BTreeMap<HookId, RealtimeCheck>,
     next: u64,
+}
+
+struct RealtimeCheck {
+    scope: u64,
+    run: Option<RunId>,
+    input: super::realtime::GuardedInput,
+    verdict: Option<RealtimeVerdict>,
+}
+
+enum RealtimeVerdict {
+    Stop,
+    Resume(Option<Box<GuardrailAction>>),
 }
 
 #[derive(Debug)]
 struct HookRecord {
     kind: HookKind,
     hosted: bool,
-    run: Option<crate::events::RunId>,
+    run: Option<RunId>,
     completion: Option<(HookEnd, HookOutcome)>,
     /// `on_enter`'s or `on_exit`'s span and its activity's, while the host runs it.
     span: Option<telemetry::HookSpan>,
 }
 
 impl Hooks {
-    pub(crate) fn has_run_work(&self, run: crate::events::RunId) -> bool {
+    pub(crate) fn has_run_work(&self, run: RunId) -> bool {
         self.pending.values().any(|record| record.run == Some(run))
+            || self.realtime_checks.values().any(|check| check.run == Some(run))
+    }
+
+    pub(super) fn has_realtime_checks(&self) -> bool {
+        !self.realtime_checks.is_empty()
     }
 
     pub(crate) fn mint(&mut self) -> HookId {
@@ -164,13 +184,34 @@ impl VoiceDriver {
             issued_at: now,
             hook: id,
             corrected: false,
+            recheck_guardrail: false,
             edits: Vec::new(),
             previous_outputs: BTreeMap::new(),
         };
-        self.park_turn(now, pending);
+        self.park_turn(now, pending, false);
     }
 
-    fn park_turn(&mut self, now: Ts, mut pending: PendingTurn) {
+    pub(super) fn recheck_turn_guardrail(
+        &mut self,
+        now: Ts,
+        info: crate::audio_recognition::EndOfTurnInfo,
+        mut edits: Vec<TurnEdit>,
+    ) {
+        edits.retain(|edit| !matches!(edit, TurnEdit::Guardrail(_)));
+        let pending = PendingTurn {
+            info,
+            span: telemetry::UserTurnSpan::none(),
+            issued_at: now,
+            hook: self.activity.hooks.mint(),
+            corrected: false,
+            recheck_guardrail: false,
+            edits,
+            previous_outputs: BTreeMap::new(),
+        };
+        self.park_turn(now, pending, true);
+    }
+
+    fn park_turn(&mut self, now: Ts, mut pending: PendingTurn, guardrail_only: bool) {
         let mut chat_ctx = pending
             .edits
             .iter()
@@ -181,18 +222,28 @@ impl VoiceDriver {
             })
             .unwrap_or_else(|| self.session.chat_ctx.agent_chat_ctx().items);
         self.refresh_turn_outputs(&pending, &mut chat_ctx);
+        let transcript = pending
+            .edits
+            .iter()
+            .rev()
+            .find_map(|edit| match edit {
+                TurnEdit::UpdateUserMessage(text) => Some(text),
+                _ => None,
+            })
+            .unwrap_or(&pending.info.new_transcript);
         let call = HookCall::OnUserTurnCompleted {
             id: pending.hook,
             agent: self.activity.agent.clone(),
             scope: self.activity.scope(),
             chat_ctx,
-            // A correction needs only a new guardrail verdict. Never repeat the user's hook.
-            turn: (!pending.corrected).then_some(pending.info.turn_id),
-            new_transcript: pending.info.new_transcript.clone(),
+            // A correction or handoff rechecks the guardrail without repeating the user's hook.
+            turn: (!guardrail_only).then_some(pending.info.turn_id),
+            new_transcript: transcript.clone(),
             transcript_confidence: pending.info.transcript_confidence,
             span: None,
         };
         pending.corrected = false;
+        pending.recheck_guardrail = false;
         self.activity.pending_turn = Some(pending);
         self.issue_hook(now, call, None);
     }
@@ -216,16 +267,17 @@ impl VoiceDriver {
     /// decision before issuing either command. These checks have no recognition turn.
     pub(super) fn interrupt_realtime_checks(
         &mut self,
+        now: Ts,
         speech: Option<super::scheduling::SpeechId>,
         cause: crate::trace::InterruptCause,
     ) {
         use super::realtime::{GuardedInput, Settled};
-        let checks = self.activity.hooks.realtime_checks.extract_if(.., |_, (_, input)| {
-            speech.is_none() || matches!(input, GuardedInput::Typed { call: Some(c), .. } if Some(c.speech) == speech)
+        let checks = self.activity.hooks.realtime_checks.extract_if(.., |_, check| {
+            speech.is_none() || matches!(&check.input, GuardedInput::Typed { call: Some(c), .. } if Some(c.speech) == speech)
         }).collect::<Vec<_>>();
-        for (id, (_, input)) in checks {
+        for (id, check) in checks {
             self.abandon_hook(id);
-            if let GuardedInput::Typed { call, .. } = input {
+            if let GuardedInput::Typed { call, .. } = check.input {
                 self.answer_waiter(
                     call,
                     super::scheduling::SpeechKind::GenerateReply,
@@ -233,6 +285,7 @@ impl VoiceDriver {
                 );
             }
         }
+        self.release_realtime_checks(now);
     }
 
     pub(super) fn guard_realtime_input(
@@ -259,13 +312,39 @@ impl VoiceDriver {
                 crate::speech_handle::SpeechUpdate::CheckingInput,
             ));
         }
-        self.activity.hooks.realtime_checks.insert(id, (scope, input));
-        self.issue_hook(now, call, self.activity.hook_bound);
-        if let Some(run) = self.session.runs.current()
-            && let Some(record) = self.activity.hooks.pending.get_mut(&id)
-        {
-            record.run = Some(run.id);
+        let run = self
+            .session
+            .runs
+            .current()
+            .filter(|_| self.activity.hook_bound.is_some())
+            .map(|run| run.id);
+        if run.is_some() {
             self.session.runs.participated();
+        }
+        self.activity
+            .hooks
+            .realtime_checks
+            .insert(id, RealtimeCheck { scope, run, input, verdict: None });
+        self.issue_hook(now, call, self.activity.hook_bound);
+    }
+
+    fn release_realtime_checks(&mut self, now: Ts) {
+        let scope = self.activity.scope();
+        while let Some(mut front) = self.activity.hooks.realtime_checks.first_entry() {
+            if front.get().scope != scope {
+                let (id, check) = front.remove_entry();
+                self.abandon_hook(id);
+                self.abandon_realtime_input(check.input);
+                continue;
+            }
+            let Some(verdict) = front.get_mut().verdict.take() else { break };
+            let input = front.remove().input;
+            match verdict {
+                RealtimeVerdict::Stop => self.abandon_realtime_input(input),
+                RealtimeVerdict::Resume(action) => {
+                    self.resume_realtime_input(now, input, action.map(|a| *a));
+                }
+            }
         }
     }
 
@@ -355,8 +434,8 @@ impl VoiceDriver {
     /// All records are invalidated before releasing participation or running the one required
     /// tools-executed fallback. Accepted terminal provenance is retained even when abandoned.
     pub(crate) fn abandon_hooks(&mut self) {
-        for (_, (_, input)) in std::mem::take(&mut self.activity.hooks.realtime_checks) {
-            self.abandon_realtime_input(input);
+        for (_, check) in std::mem::take(&mut self.activity.hooks.realtime_checks) {
+            self.abandon_realtime_input(check.input);
         }
         let mut records = self.activity.hooks.take_all();
         for (id, record) in &mut records {
@@ -429,16 +508,17 @@ impl VoiceDriver {
                     Failed | Raised(_) => vec![TurnEdit::StopResponse],
                     Returned | Filler(_) | FunctionToolsExecuted { .. } => Vec::new(),
                 };
-                if let Some((scope, input)) = self.activity.hooks.realtime_checks.remove(&id) {
-                    if self.activity.scope() != scope || edits.contains(&TurnEdit::StopResponse) {
-                        self.abandon_realtime_input(input);
+                if let Some(check) = self.activity.hooks.realtime_checks.get_mut(&id) {
+                    let verdict = if edits.contains(&TurnEdit::StopResponse) {
+                        RealtimeVerdict::Stop
                     } else {
-                        let action = edits.into_iter().find_map(|e| match e {
-                            TurnEdit::Guardrail(action) => Some(*action),
+                        RealtimeVerdict::Resume(edits.into_iter().find_map(|edit| match edit {
+                            TurnEdit::Guardrail(action) => Some(action),
                             _ => None,
-                        });
-                        self.resume_realtime_input(now, input, action);
-                    }
+                        }))
+                    };
+                    check.verdict = Some(verdict);
+                    self.release_realtime_checks(now);
                     return;
                 }
                 // Matched to its parked turn; a late answer is dropped.
@@ -451,10 +531,10 @@ impl VoiceDriver {
                         })
                     {
                         // Application edits still apply. The verdict only covered the interim.
-                        pending.edits = edits;
-                        pending.edits.retain(|e| !matches!(e, TurnEdit::Guardrail(_)));
+                        edits.retain(|e| !matches!(e, TurnEdit::Guardrail(_)));
+                        pending.edits.extend(edits);
                         pending.hook = self.activity.hooks.mint();
-                        return self.park_turn(now, pending);
+                        return self.park_turn(now, pending, true);
                     }
                     edits.append(&mut pending.edits);
                     for edit in &mut edits {
@@ -462,10 +542,11 @@ impl VoiceDriver {
                             self.refresh_turn_outputs(&pending, items);
                         }
                     }
+                    let recheck = pending.recheck_guardrail;
                     let info = if local { pending.info } else { pending.finished(now) };
-                    self.finish_turn(now, info, edits);
+                    self.finish_turn(now, info, edits, recheck);
                     if !local {
-                        self.next_turn(now);
+                        self.deliver_held_turn(now);
                     }
                 }
             }
