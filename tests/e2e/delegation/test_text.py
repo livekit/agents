@@ -143,7 +143,6 @@ async def test_t1_a_burst_of_details_reaches_the_running_task(
         table = await restaurant.task()
         await chat.send("Seven people", changes=table)
         await chat.send("At eight", changes=table)
-        # progress first: a live turn held without it fails worker-lost on its own
         await table.update("Looking for a table on Friday.")
         assert await chat.read() == "Looking for a table on Friday."
 
@@ -191,7 +190,6 @@ async def test_c1_a_typed_change_reaches_the_running_task(delegation: Delegation
     async with delegation.chat() as chat:
         await chat.send("Find a table on Friday for six", starts=restaurant)
         table = await restaurant.task()
-        # progress first: a live turn held without it fails worker-lost on its own
         await table.update("Looking for a table on Friday.")
         assert await chat.read() == "Looking for a table on Friday."
 

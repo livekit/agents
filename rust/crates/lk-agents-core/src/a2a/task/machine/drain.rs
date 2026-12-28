@@ -78,8 +78,11 @@ impl TaskMachine {
         if self.index < self.rows.len() {
             self.phase = Phase::Run { path: Path::Drain, step: RunStep::Pickup };
             Operation::Pickup(self.rows[self.index].task_id.clone())
-        } else if self.batch.is_empty() {
+        } else if self.batch.is_empty() && self.live.turns.is_empty() {
             self.drain_commit()
+        } else if self.batch.is_empty() {
+            // open live turns keep the owner: the rows commit and the live wait goes on
+            self.commit_live_turn()
         } else {
             let skip = self.rows.iter().map(|r| r.task_id.clone()).collect();
             self.fail_orphans(skip, Phase::Run { path: Path::Drain, step: RunStep::Recover })
