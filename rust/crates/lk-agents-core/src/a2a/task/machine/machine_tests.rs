@@ -284,7 +284,7 @@ fn a_follow_up_pauses_before_it_opens_again_after_no_wait_or_a_failed_read() {
         assert!(at(&mut m, Duration::ZERO, read).is_empty(), "{wait:?}");
         assert_eq!(m.wake_at(), Some(PARTITION_POLL_PAUSE));
         let open = operation(m.handle(A2aTaskEvent::Wake, PARTITION_POLL_PAUSE));
-        assert!(matches!(open, Operation::Open { .. }), "{open:?}");
+        assert!(matches!(open, Operation::Open { confirm_every: Some(_), .. }), "{open:?}");
     }
 }
 

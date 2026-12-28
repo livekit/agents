@@ -182,7 +182,9 @@ Under the `queue` request policy, a message to a working task is that task's nex
 running turn's answer, question or failure is not the task's outcome, and both requests end
 with the next turn's outcome on the one task. A new message with
 `taskId` on a terminal task is rejected, while a resend gets the saved result; create new
-work in the same context, optionally using `referenceTaskIds`, rather than reopening it.
+work in the same context, optionally using `referenceTaskIds`, rather than reopening it. While
+a message waits for its turn, the server confirms its `submitted` task from time to time,
+which moves the status `timestamp`.
 
 ## Metadata keys
 
