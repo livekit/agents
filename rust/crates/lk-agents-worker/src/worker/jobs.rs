@@ -318,13 +318,6 @@ impl Worker {
         if !self.active.is_empty() {
             self.queue(migrate_jobs(&self.active), outbox);
         }
-        // A resolved thread update dropped unsent goes out again, for a job still held; one that
-        // was written before the disconnect is not repeated.
-        for (job_id, update) in outbox.take_lost_threads() {
-            if self.active.iter().any(|j| j.job.id == job_id) {
-                self.queue(update, outbox);
-            }
-        }
         self.update_idle_target();
         self.send_worker_status(outbox);
     }

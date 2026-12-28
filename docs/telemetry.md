@@ -354,7 +354,7 @@ The channel stays `phone` after the caller hangs up, until the session links a
 participant that is not SIP. When the dispatch names the job's thread but no
 channel, and the session links no SIP participant, the job sends no update and
 the server records no channel. The report is best effort: a job that exits early,
-or a full queue, can lose it.
+a full queue or a dropped worker connection can lose it.
 
 ## Prometheus
 

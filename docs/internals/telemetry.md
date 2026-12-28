@@ -275,10 +275,10 @@ A job treats the thread and channel its dispatch names as already sent, so it re
 value that differs. The supervisor associates a starting job with its runner before it sends
 `StartJob`, so a thread resolved during the start is delivered. Delivery is best effort: a full
 IPC or worker command queue, or a job process that exits, can lose a report, and two reports
-that arrive before the launch receipt collapse into the last one. A report still unsent when the
-worker's connection drops is sent once after the worker registers again; one already written is
-not repeated. A job kept across a dev reload can lose a report sent before the new worker adopts
-it.
+that arrive before the launch receipt collapse into the last one. A report unsent when the
+worker's connection drops is lost: the worker does not send it again, and the job reports only
+its next change. A job kept across a dev reload can lose a report sent before the new worker
+adopts it.
 
 The channel sent is the `Cx`'s, mapped by name to the protocol's enum
 (`worker::job::session_channel`); a name with no value there (`delegation`, a custom one) is

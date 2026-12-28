@@ -361,15 +361,12 @@ fn availability_message(job_id: &str, arguments: crate::AcceptArguments) -> Work
 /// Short-lived write contention only: not a replay log or a delivery guarantee.
 struct Outbox {
     pending: VecDeque<PendingWrite>,
-    /// Each job's latest resolved thread update that was dropped unsent: its job does not
-    /// report the same value twice, so the worker sends it again once it has registered.
-    lost_threads: BTreeMap<JobId, WorkerMessage>,
     timeout: Duration,
     clock: Arc<dyn Clock>,
 }
 impl Outbox {
     fn new(timeout: Duration, clock: Arc<dyn Clock>) -> Self {
-        Self { pending: VecDeque::new(), lost_threads: BTreeMap::new(), timeout, clock }
+        Self { pending: VecDeque::new(), timeout, clock }
     }
 
     fn push(
@@ -405,21 +402,8 @@ impl Outbox {
     fn pop_front(&mut self) -> Option<PendingWrite> {
         self.pending.pop_front()
     }
-    /// Drops what is unsent. A dropped resolved thread update is kept for
-    /// [`take_lost_threads`](Self::take_lost_threads); one already written is not.
     fn clear(&mut self) {
-        use livekit_protocol::worker_message::Message as M;
-        for pending in self.pending.drain(..) {
-            if let Some(M::UpdateJob(update)) = &pending.message.message
-                && !update.thread_id.is_empty()
-            {
-                self.lost_threads.insert(update.job_id.clone(), pending.message);
-            }
-        }
-    }
-
-    fn take_lost_threads(&mut self) -> BTreeMap<JobId, WorkerMessage> {
-        std::mem::take(&mut self.lost_threads)
+        self.pending.clear();
     }
 }
 
