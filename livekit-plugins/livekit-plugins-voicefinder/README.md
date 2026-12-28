@@ -7,7 +7,7 @@ Two models are available:
 - **Voyager 1** (`model="voyager-1"`, the default) over the HTTP API, sentence by sentence.
 - **Pulsar** (`model="pulsar-1"`), low-latency streaming over a WebSocket, with word-aligned transcripts. **Preview (early access) — general availability planned for Q1 2027; request access at https://voicefinder.io/contact-sales?product=pulsar.**
 
-Voicefinder's Voyager 1 model has 800+ voices in 55+ languages and accents, emotion tags such as `[cheerful]` or `[whispers]` and plain-language read direction. Every Voyager 1 clip carries an AudioSeal watermark and C2PA Content Credentials.
+Voicefinder's Voyager 1 model has 800+ voices in 68 languages and accents, emotion tags such as `[cheerful]` or `[whispers]` and plain-language read direction.
 
 See the [Voicefinder API docs](https://voicefinder.io/en/developers/docs) for the API, models and voices.
 
