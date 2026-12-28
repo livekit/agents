@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::agent_session::machine::activity::scheduling::SpeechId;
 use lk_agents_abi::llm::tool_executor::ToolOutcome;
 use lk_agents_abi::session::InputRequestRef;
+use lk_agents_core::tool_outcome::verbatim;
 use serde::{Deserialize, Serialize};
 
 // Owned by the session, not the agent: replacing the speaking agent keeps the queue.
@@ -69,13 +70,6 @@ pub struct Question {
     pub verbatim: bool,
 }
 
-/// A delegation's result, resolving its originating call.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Resolution {
-    pub output_id: String,
-    pub outcome: ToolOutcome,
-}
-
 /// The most questions the person hears before their next turn: five waiting questions are not
 /// one five-part utterance.
 const MAX_ASKED_TOGETHER: usize = 2;
@@ -90,9 +84,8 @@ pub enum Presentation {
     /// Questions asked together; each remains its own request. A verbatim question is asked
     /// alone, word for word.
     Questions(Vec<Question>),
-    /// Results ready together, presented in one reply; each resolves its own originating call.
-    /// A verbatim result is presented alone, like exact output.
-    Outcomes(Vec<Resolution>),
+    /// A verbatim result, said as written.
+    Verbatim(String),
 }
 
 /// The pending input request a person's reply is collected for.
@@ -118,6 +111,9 @@ struct Delegation {
     waiting: Option<String>,
     /// The originating call's pending output is on the record: its outcome can replace it.
     recorded: bool,
+    /// Preserve the original running fact while a question occupies the output.
+    #[serde(default)]
+    running: Option<String>,
     settled: bool,
 }
 
@@ -217,6 +213,7 @@ impl Experts {
             requests: BTreeMap::new(),
             waiting: None,
             recorded: false,
+            running: None,
             settled: false,
         };
         self.delegations.insert(output_id.to_owned(), delegation);
@@ -224,10 +221,48 @@ impl Experts {
     }
 
     /// The originating call's pending output was committed to the record.
-    pub fn recorded(&mut self, output_id: &str) {
-        if let Some(d) = self.delegations.get_mut(output_id) {
-            d.recorded = true;
+    pub fn recorded(&mut self, output_id: &str) -> bool {
+        let Some(d) = self.delegations.get_mut(output_id) else { return false };
+        !std::mem::replace(&mut d.recorded, true)
+    }
+
+    /// Either the event or the original call can arrive first. Project the latest
+    /// observation once both exist, independently of when it can be spoken. A result leaves the
+    /// queue here, unless its verbatim text still waits to be said.
+    pub(crate) fn pending_output(&mut self, output_id: &str, output: &str) -> Option<ToolOutcome> {
+        let d = self.delegations.get_mut(output_id).filter(|d| d.recorded)?;
+        if d.settled {
+            let (at, outcome) =
+                self.queue.iter().enumerate().find_map(|(at, q)| match &q.event {
+                    ExpertInboxEvent::Outcome(outcome) if q.output_id == output_id => {
+                        Some((at, outcome.clone()))
+                    }
+                    _ => None,
+                })?;
+            if verbatim(&outcome).is_none() {
+                self.queue.remove(at);
+            }
+            return Some(outcome);
         }
+        let id = d.waiting.as_ref()?;
+        let question = self.asked.get(output_id).map(|a| &a.question).or_else(|| {
+            self.queue.iter().find_map(|q| match &q.event {
+                ExpertInboxEvent::Question { question, .. } if q.output_id == output_id => {
+                    Some(question)
+                }
+                _ => None,
+            })
+        })?;
+        d.running.get_or_insert_with(|| output.to_owned());
+        let mut text = question.clone();
+        if let Some((_, task, _)) = d.requests.get(id)?.as_ref().and_then(InputRequestRef::remote) {
+            text.push_str(&lk_agents_core::delegation::remote::facts::asked_by(&task.task_id));
+        }
+        Some(ToolOutcome::InputRequired { question: text, verbatim: false })
+    }
+
+    pub(crate) fn take_running(&mut self, output_id: &str) -> Option<String> {
+        self.delegations.get_mut(output_id)?.running.take()
     }
 
     /// The call's delegation is open and unresolved.
@@ -326,13 +361,13 @@ impl Experts {
         true
     }
 
-    /// The delegation ended with `outcome`, which resolves its originating call once presented;
-    /// never twice.
+    /// The delegation ended with `outcome`, which resolves its originating call once recorded.
     pub fn outcome(&mut self, output_id: &str, outcome: ToolOutcome) -> bool {
         let Some(d) = self.delegations.get_mut(output_id).filter(|d| !d.settled) else {
             return false;
         };
         d.settled = true;
+        d.running = None;
         d.waiting = None;
         self.answered.remove(output_id);
         self.withdraw(output_id);
@@ -343,6 +378,17 @@ impl Experts {
         true
     }
 
+    /// A call's result can be told: a delegation's follows its own exact output, by an agent
+    /// that has its tool.
+    pub fn offers(&self, output_id: &str, floor: Floor<'_>) -> bool {
+        let exact = |q: &Queued| {
+            q.output_id == output_id && matches!(q.event, ExpertInboxEvent::Exact { .. })
+        };
+        self.delegations
+            .get(output_id)
+            .is_none_or(|d| floor.reaches(&d.tool) && !self.queue.iter().any(exact))
+    }
+
     /// The application settled or cancelled the interaction: nothing of it is presented, and its
     /// pending request can no longer be answered.
     pub fn cancel(&mut self, output_id: &str) -> bool {
@@ -350,6 +396,7 @@ impl Experts {
             return false;
         };
         d.settled = true;
+        d.running = None;
         d.waiting = None;
         self.answered.remove(output_id);
         self.withdraw(output_id);
@@ -407,10 +454,10 @@ impl Experts {
     /// same expert (related work), at most `MAX_ASKED_TOGETHER`; other experts' questions wait
     /// for later prompts. After a prompt is heard, until the person's next turn only a late
     /// question of an expert already asking may follow, up to that same limit; other questions
-    /// and routine progress wait, results and exact output do not. Questions come first when a
+    /// and routine progress wait, exact text does not. Questions come first when a
     /// suspended one is reachable again or one leads the queue.
     ///
-    /// A prompt only asks: progress and results are always presentations of their own.
+    /// A prompt only asks: progress is always a presentation of its own.
     ///
     /// Fairness: waiting questions are asked in arrival order, so a newer task never overtakes
     /// an older one, except a bounded follow-up: until a task the person just answered is heard
@@ -421,8 +468,7 @@ impl Experts {
     /// another prompt, never in the prompt right after it was passed.
     ///
     /// Otherwise the next event in arrival order: progress takes every reachable delegation's
-    /// latest update with it, and a result takes every other result ready before the next
-    /// ordered output.
+    /// latest update with it.
     pub fn next(&mut self, floor: Floor<'_>) -> Option<Presentation> {
         self.observe(floor);
         if !floor.free {
@@ -434,8 +480,9 @@ impl Experts {
         let eligible = |q: &Queued| {
             reaches(&q.output_id)
                 && match &q.event {
-                    ExpertInboxEvent::Outcome(_) | ExpertInboxEvent::Exact { .. } => {
-                        self.delegations[&q.output_id].recorded
+                    ExpertInboxEvent::Exact { .. } => self.delegations[&q.output_id].recorded,
+                    ExpertInboxEvent::Outcome(outcome) => {
+                        self.delegations[&q.output_id].recorded && verbatim(outcome).is_some()
                     }
                     ExpertInboxEvent::Question { passed, .. } => {
                         self.due(*passed)
@@ -454,13 +501,7 @@ impl Experts {
         if reoffer || leads {
             return Some(Presentation::Questions(self.take_questions(floor, &awaiting)));
         }
-        let at = at?;
-        if matches!(&self.queue[at].event,
-            ExpertInboxEvent::Outcome(outcome) if !Self::exact_outcome(outcome))
-        {
-            return Some(Presentation::Outcomes(self.take_outcomes(floor)));
-        }
-        let Queued { output_id, event } = self.queue.remove(at)?;
+        let Queued { output_id, event } = self.queue.remove(at?)?;
         Some(match event {
             ExpertInboxEvent::Progress(text) => {
                 let mut updates = vec![Update { output_id, text }];
@@ -470,7 +511,7 @@ impl Experts {
             ExpertInboxEvent::Exact { text, call } => Presentation::Exact { output_id, text, call },
             ExpertInboxEvent::Question { .. } => unreachable!("a leading question is taken above"),
             ExpertInboxEvent::Outcome(outcome) => {
-                Presentation::Outcomes(vec![Resolution { output_id, outcome }])
+                Presentation::Verbatim(verbatim(&outcome)?.to_owned())
             }
         })
     }
@@ -510,11 +551,6 @@ impl Experts {
     /// A passed question is due again once another prompt was asked after its pass.
     fn due(&self, passed: Option<u64>) -> bool {
         passed.is_none_or(|at| self.prompts > at)
-    }
-
-    /// A verbatim result keeps its own delivery, like exact output.
-    fn exact_outcome(outcome: &ToolOutcome) -> bool {
-        lk_agents_core::tool_outcome::verbatim(outcome).is_some()
     }
 
     /// Heard questions the person's turn left unanswered release their place: each stays open
@@ -616,31 +652,6 @@ impl Experts {
             questions.push(q);
         }
         questions
-    }
-
-    /// Every presentable result up to the next ordered output (exact text or a verbatim
-    /// result), which keeps its place.
-    fn take_outcomes(&mut self, floor: Floor<'_>) -> Vec<Resolution> {
-        let mut taken = Vec::new();
-        let mut ordered = false;
-        let mut rest = VecDeque::new();
-        for queued in self.queue.drain(..) {
-            let ready = !ordered
-                && floor.reaches(&self.delegations[&queued.output_id].tool)
-                && self.delegations[&queued.output_id].recorded;
-            match queued.event {
-                ExpertInboxEvent::Outcome(outcome) if ready && !Self::exact_outcome(&outcome) => {
-                    taken.push(Resolution { output_id: queued.output_id, outcome });
-                }
-                ExpertInboxEvent::Outcome(_) | ExpertInboxEvent::Exact { .. } if ready => {
-                    ordered = true;
-                    rest.push_back(queued);
-                }
-                _ => rest.push_back(queued),
-            }
-        }
-        self.queue = rest;
-        taken
     }
 
     /// Queued progress of other reachable delegations, unless it waits behind that
@@ -812,7 +823,8 @@ impl Experts {
 
     /// A checkpointed outgoing operation owns this exact response. It is no longer a
     /// promptable question; this says nothing about peer acceptance or output delivery.
-    pub fn response_queued(&mut self, reference: &InputRequestRef) -> bool {
+    /// Returns the calls whose pending output no longer needs the question.
+    pub fn response_queued(&mut self, reference: &InputRequestRef) -> Vec<PendingRequest> {
         let waiting: Vec<_> = self
             .delegations
             .iter()
@@ -827,14 +839,13 @@ impl Experts {
                 })
             })
             .collect();
-        let consumed = !waiting.is_empty();
-        for request in waiting {
-            self.answer(&request)
+        for request in &waiting {
+            self.answer(request)
                 .expect("the exact waiting occurrence was checked in this transition");
         }
         self.responses.remove(reference);
         self.prompted_responses.remove(reference);
-        consumed
+        waiting
     }
 
     /// An eligible agent gets one normal planning turn for responses retained while it was away.

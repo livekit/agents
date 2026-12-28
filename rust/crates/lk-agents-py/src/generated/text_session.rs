@@ -171,7 +171,7 @@ impl TextSessionRunner {
         silent: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = crate::py_calls::detached(py, || {
+        let call = crate::py_calls::detach_in_entry(py, || {
             <TextSessionRunnerImpl as ::lk_agents_abi::text_session::TextSessionRunner>::progress(
                 &self.0,
                 &invocation_id,
@@ -198,7 +198,7 @@ impl TextSessionRunner {
         message: ::std::string::String,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = crate::py_calls::detached(py, || {
+        let call = crate::py_calls::detach_in_entry(py, || {
             <TextSessionRunnerImpl as ::lk_agents_abi::text_session::TextSessionRunner>::say(
                 &self.0,
                 &invocation_id,
@@ -429,7 +429,7 @@ impl CoreLocalInteraction {
         silent: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = crate::py_calls::detached(py, || {
+        let call = crate::py_calls::detach_in_entry(py, || {
             <CoreLocalInteractionImpl as ::lk_agents_abi::text_session::LocalInteraction>::progress(
                 &self.0,
                 &invocation_id,
@@ -456,7 +456,7 @@ impl CoreLocalInteraction {
         message: ::std::string::String,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = crate::py_calls::detached(py, || {
+        let call = crate::py_calls::detach_in_entry(py, || {
             <CoreLocalInteractionImpl as ::lk_agents_abi::text_session::LocalInteraction>::say(
                 &self.0,
                 &invocation_id,

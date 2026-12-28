@@ -6,7 +6,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from .. import _core
-from .._generated import facades_storage as _facades, public_storage as _public
+from .._generated import facades_storage as _facades, public_storage as _public, semconv
 from .._generated.public_storage import *  # noqa: F403
 from .._generated.storage_class import LocalStorageOptions
 from ..llm import ChatContext
@@ -183,7 +183,7 @@ async def _call_thread(
             "the call's thread resolved to another ID",
             extra={
                 "requested_thread_id": job.thread_id,
-                "resolved_thread_id": thread.thread_id,
+                semconv.LK_THREAD_ID: thread.thread_id,
             },
         )
     return Thread(storage, thread.thread_id, partition_key=partition_key)

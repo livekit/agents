@@ -216,6 +216,7 @@ mod cancellation {
 
     use parking_lot::Mutex;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Poll, Waker};
 
     use lk_agents_abi::invoke::HostEntry;
@@ -316,6 +317,39 @@ mod cancellation {
         host.tick();
         host.tick();
         assert!(!host.entered(), "cancellation during task publication was lost");
+    }
+
+    // Catches: the loop thread cancelling a task while it holds the lock on the call's task slot.
+    // `Task.cancel` can release the GIL, and a dropped call's cancel then holds the GIL and waits
+    // for that lock: neither thread runs again.
+    #[test]
+    fn a_task_cancelled_on_its_loop_can_release_the_gil_to_another_cancel() {
+        Python::initialize();
+        Python::attach(|py| {
+            let child = Arc::new(super::Child::default());
+            let other_cancel_ran = Arc::new(AtomicBool::new(false));
+            let (cancelled, ran) = (child.clone(), other_cancel_ran.clone());
+            let cancel = PyCFunction::new_closure(py, None, None, move |args, _| {
+                // Checked first: with the lock held, the other cancel would hang the process.
+                if cancelled.task.0.try_lock().is_none() {
+                    return;
+                }
+                let (event_loop, child) = (args.py().None(), cancelled.clone());
+                let other = std::thread::spawn(move || super::cancel_task(&event_loop, &child));
+                ran.store(args.py().detach(|| other.join().is_ok()), Ordering::SeqCst);
+            })
+            .unwrap();
+            let task = PyModule::new(py, "task").unwrap();
+            task.setattr("cancel", cancel).unwrap();
+            child.publish(py, &task).unwrap();
+
+            child.cancel_on_loop(py);
+
+            assert!(
+                other_cancel_ran.load(Ordering::SeqCst),
+                "the task was cancelled under the lock another cancel takes"
+            );
+        });
     }
 }
 

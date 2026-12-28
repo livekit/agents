@@ -725,24 +725,14 @@ impl Turn {
                     }
                 }
                 Some(Read::Output(output)) => {
-                    return self.handler_output((*output).map_err(host_error)?);
+                    let out = HandlerOutput::try_from((*output).map_err(host_error)?)?;
+                    return Ok(HandlerEvent::Output(Box::new(out)));
                 }
                 None => {
                     return Err(StorageError::Invalid("the handler already returned".into()));
                 }
             }
         }
-    }
-
-    fn handler_output(
-        &self,
-        output: lk_agents_abi::a2a::turn::HandlerOutput,
-    ) -> Result<HandlerEvent, StorageError> {
-        let out = HandlerOutput::try_from(output)?;
-        if let Some(err) = &out.error {
-            log::error!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(); "the a2a_session handler raised; the task fails: {err}");
-        }
-        Ok(HandlerEvent::Output(Box::new(out)))
     }
 
     /// Closes the handler, if one is open: a running one is cancelled and its cleanup awaited

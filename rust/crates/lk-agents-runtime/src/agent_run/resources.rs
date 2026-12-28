@@ -59,11 +59,13 @@ struct Hydration {
     bindings: Vec<Arc<dyn BindingCleanup>>,
 }
 
+fn text_channel(channel: Option<&str>) -> &str {
+    channel.unwrap_or(crate::telemetry::CHAT_CHANNEL)
+}
+
 impl Inner {
-    fn log_scope(&self) -> crate::net::task::LogScope {
-        let opened = self.opened.get();
-        let thread = opened.and_then(|opened| opened.activation.as_ref()?.resolved_thread());
-        crate::net::task::LogScope::new(thread, None)
+    fn resolved_thread(&self) -> Option<&str> {
+        self.opened.get()?.activation.as_ref()?.resolved_thread()
     }
 
     async fn acquire(&self) -> Outcome {
@@ -152,9 +154,13 @@ impl Inner {
         } else {
             self.acquire().await
         };
-        // The toolsets start and close in the thread the store resolved.
-        let serve = self.serve(result, started, closed);
-        crate::net::task::in_log_scope(self.log_scope(), serve).await
+        // Toolsets open before run_stream. Use the channel inherited from the opening call.
+        let caller = crate::net::task::log_scope().unwrap_or_default();
+        let scope = crate::net::task::LogScope {
+            channel: Some(Arc::from(text_channel(caller.channel.as_deref()))),
+            ..crate::net::task::LogScope::new(self.resolved_thread(), None)
+        };
+        crate::net::task::in_log_scope(scope, self.serve(result, started, closed)).await
     }
 
     async fn serve(&self, mut result: Outcome, started: Settle, closed: Settle) {
@@ -262,10 +268,9 @@ impl RunResources {
     /// opened partition resolves none. The channel is the caller's; a run no request started
     /// is on the chat channel.
     pub(crate) fn run_cx(&self, caller: &crate::telemetry::Cx) -> crate::telemetry::Cx {
-        let channel = caller.channel().unwrap_or(crate::telemetry::CHAT_CHANNEL);
         crate::telemetry::Cx::NONE
-            .with_thread(self.0.log_scope().thread.as_deref().or(caller.thread()))
-            .with_channel(Some(channel))
+            .with_thread(self.0.resolved_thread().or(caller.thread()))
+            .with_channel(Some(text_channel(caller.channel())))
     }
 }
 
