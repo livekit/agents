@@ -8,6 +8,7 @@ import json
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
+from typing import Any
 
 import httpx
 import pytest
@@ -15,12 +16,14 @@ from pydantic import BaseModel
 
 from livekit.agents import Agent, APIStatusError, DelegationOptions, InputRequired, RunContext
 from livekit.agents._generated.a2a_metadata import KIND, MERGED_INTO
-from livekit.agents.a2a import A2ASessionContext
-from livekit.agents.llm import ChatContext
+from livekit.agents.a2a import A2ASessionContext, RemoteAgent
+from livekit.agents.llm import ChatContext, FunctionTool
 from livekit.agents.storage import ContextStore
 from tests.fakes import FakeLLM, Hang, Reply, tool_call, until
 
 from .a2a_door import message_send
+from .a2a_peer import Peer
+from .test_delegation_tasks import call_route, travel_task
 
 Door = Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]]
 
@@ -165,9 +168,11 @@ async def get_task(door: httpx.AsyncClient, task_id: str, context_id: str) -> di
     return (await door.post("/v1", json=body)).json()["result"]  # type: ignore[no-any-return]
 
 
-def handler_for(agent: Agent) -> Callable[[A2ASessionContext], object]:
+def handler_for(
+    agent: Agent, delegation: DelegationOptions | None = None
+) -> Callable[[A2ASessionContext], object]:
     async def handler(ctx: A2ASessionContext) -> object:
-        return await agent.run(ctx.message, context=ctx.store.bind())
+        return await agent.run(ctx.message, context=ctx.store.bind(), delegation=delegation)
 
     return handler
 
@@ -298,6 +303,10 @@ class Router:
 
     def route(self, chat_ctx: ChatContext) -> Reply:
         prompt = json.loads(chat_ctx.items[-1].text_content or "")  # type: ignore[union-attr]
+        if "proposed_call" in prompt:
+            answers = prompt["candidates"][0]["responses"]
+            action = "respond" if answers else "continue"
+            return call_route(prompt, action, prompt["candidates"][0]["task_id"])
         questions = [candidate["question"] for candidate in prompt["candidates"]]
         self.offered.append((prompt["latest_message"], questions))
         self.histories.append(json.dumps(prompt["history"]))
@@ -314,21 +323,12 @@ def outputs(chat_ctx: ChatContext) -> list[str]:
     return [i.output for i in chat_ctx.items if i.type == "function_call_output"]
 
 
-@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
-async def test_a_managed_desk_is_offered_only_the_questions_of_the_messages_task(
-    a2a_door: Door, inbox: str
-) -> None:
-    """Two bookings wait for a yes: each answer approves the booking its task asked about."""
-    router = Router()
+def booking_desk(
+    reply: Callable[[ChatContext], Reply], *tools: FunctionTool
+) -> tuple[Agent, list[str]]:
+    """A desk that reads each booking back, and the days it booked."""
+    agent = Agent(name="desk", instructions="Help.", llm=FakeLLM(reply), tools=list(tools))
     booked: list[str] = []
-
-    def reply(chat_ctx: ChatContext) -> Reply:
-        last = chat_ctx.items[-1]
-        if last.type == "function_call_output":
-            return last.output
-        return tool_call("book", day=last_said(chat_ctx).split()[-1])
-
-    agent = Agent(name="desk", instructions="Help.", llm=FakeLLM(reply))
 
     @agent.tool(needs_approval=lambda ctx, day: f"Book {day}?")
     async def book(ctx: RunContext, day: str) -> str:
@@ -336,10 +336,24 @@ async def test_a_managed_desk_is_offered_only_the_questions_of_the_messages_task
         booked.append(day)
         return f"Booked {day}."
 
-    async def desk(ctx: A2ASessionContext) -> object:
-        return await agent.run(ctx.message, context=ctx.store.bind(), delegation=router.options())
+    return agent, booked
 
-    async with a2a_door(desk, inbox=inbox) as door:
+
+@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
+async def test_a_managed_desk_is_offered_only_the_questions_of_the_messages_task(
+    a2a_door: Door, inbox: str
+) -> None:
+    """Two bookings wait for a yes: each answer approves the booking its task asked about."""
+    router = Router()
+
+    def reply(chat_ctx: ChatContext) -> Reply:
+        last = chat_ctx.items[-1]
+        if last.type == "function_call_output":
+            return last.output
+        return tool_call("book", day=last_said(chat_ctx).split()[-1])
+
+    agent, booked = booking_desk(reply)
+    async with a2a_door(handler_for(agent, router.options()), inbox=inbox) as door:
         body = send("Book friday", "m-friday", kind="delegation")
         friday = (await door.post("/v1", json=body)).json()["result"]["task"]
         thread = friday["contextId"]
@@ -360,28 +374,34 @@ async def test_a_managed_desk_is_offered_only_the_questions_of_the_messages_task
 
 
 @pytest.mark.parametrize(
-    ("answered", "question", "bookings"),
-    [("room", "Book friday?", ["friday"]), ("meal", "Vegetarian?", [])],
+    ("answered", "asks", "question", "bookings"),
+    [
+        ("room", tool_call("book", day="friday"), "Book friday?", ["friday"]),
+        ("room", tool_call("travel", request="Book friday"), "Which flight?", []),
+        ("meal", tool_call("book", day="friday"), "Vegetarian?", []),
+    ],
 )
 async def test_a_question_asked_when_a_slow_tool_ends_belongs_to_the_task_that_started_it(
-    a2a_door: Door, answered: str, question: str, bookings: list[str]
+    a2a_door: Door, peer: Peer, answered: str, asks: Reply, question: str, bookings: list[str]
 ) -> None:
-    """The room's lookup ends after the meal's request, and only then the desk asks to book."""
+    """The room's lookup ends after the meal's request, and only then the desk, or the remote
+    agent it calls, asks."""
+    peer.events = lambda message: travel_task(message, "flight", "Which flight?")
     router = Router()
-    booked: list[str] = []
     found = asyncio.Event()
 
     def reply(chat_ctx: ChatContext) -> Reply:
         results = outputs(chat_ctx)
-        if last_said(chat_ctx) == "Yes" and (booked or answered == "meal"):
+        if last_said(chat_ctx) == "Yes" and booked == bookings:
             return "Done."
         if "Room 12" in results:
-            return tool_call("book", day="friday")
+            return asks
         if last_said(chat_ctx) == "Order a meal":
             return tool_call("meal")
         return "Checking." if results else tool_call("lookup")
 
-    agent = Agent(name="desk", instructions="Help.", llm=FakeLLM(reply))
+    remote = RemoteAgent(peer.url, name="travel")
+    agent, booked = booking_desk(reply, remote.as_tool())
 
     @agent.tool
     async def lookup(ctx: RunContext) -> str:
@@ -395,17 +415,8 @@ async def test_a_question_asked_when_a_slow_tool_ends_belongs_to_the_task_that_s
         """Order a meal."""
         return InputRequired("Vegetarian?")
 
-    @agent.tool(needs_approval=lambda ctx, day: f"Book {day}?")
-    async def book(ctx: RunContext, day: str) -> str:
-        """Book a day."""
-        booked.append(day)
-        return f"Booked {day}."
-
-    async def desk(ctx: A2ASessionContext) -> object:
-        return await agent.run(ctx.message, context=ctx.store.bind(), delegation=router.options())
-
     async with (
-        a2a_door(desk, inbox="live") as door,
+        a2a_door(handler_for(agent, router.options()), inbox="live") as door,
         streaming(door, send("Book friday", "m-room", kind="delegation")) as room,
     ):
         await until(lambda: room.progress(), "the lookup did not start")
@@ -432,7 +443,6 @@ async def test_a_question_asked_after_a_child_agent_ends_belongs_to_the_task_tha
 ) -> None:
     """The second request completes the child, so the desk's own question waits on its task."""
     router = Router()
-    booked: list[str] = []
 
     def pick(chat_ctx: ChatContext) -> Reply:
         if last_said(chat_ctx) == "On friday":
@@ -446,18 +456,8 @@ async def test_a_question_asked_after_a_child_agent_ends_belongs_to_the_task_tha
             return "Booked."
         return tool_call("book", day="friday") if outputs(chat_ctx) else tool_call("day")
 
-    agent = Agent(name="desk", instructions="Help.", llm=FakeLLM(reply), tools=[child.as_tool()])
-
-    @agent.tool(needs_approval=lambda ctx, day: f"Book {day}?")
-    async def book(ctx: RunContext, day: str) -> str:
-        """Book a day."""
-        booked.append(day)
-        return f"Booked {day}."
-
-    async def desk(ctx: A2ASessionContext) -> object:
-        return await agent.run(ctx.message, context=ctx.store.bind(), delegation=router.options())
-
-    async with a2a_door(desk, inbox=inbox) as door:
+    agent, booked = booking_desk(reply, child.as_tool())
+    async with a2a_door(handler_for(agent, router.options()), inbox=inbox) as door:
         body = send("Plan a trip", "m-trip", kind="delegation")
         thread = (await door.post("/v1", json=body)).json()["result"]["task"]["contextId"]
         body = send("On friday", "m-day", context_id=thread, kind="delegation")
@@ -467,6 +467,59 @@ async def test_a_question_asked_after_a_child_agent_ends_belongs_to_the_task_tha
 
     assert router.offered[-1] == ("Yes", ["Book friday?"])
     assert booked == ["friday"]
+
+
+@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
+async def test_the_open_question_of_a_shared_remote_task_belongs_to_the_task_that_asked_it(
+    a2a_door: Door, peer: Peer, inbox: str
+) -> None:
+    """The seat request continues the flight's remote task, whose question it replaces."""
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any]]:
+        text = message["parts"][0]["text"]
+        if text == "Yes, the seat":
+            return travel_task(message, "flight", "Seat paid.", completed=True)
+        question = "Pay 40 for the seat?" if message.get("taskId") else "Book friday?"
+        asked = travel_task(message, "flight", question)
+        asked[0]["task"]["status"]["message"]["messageId"] = question
+        return asked
+
+    def reply(chat_ctx: ChatContext) -> Reply:
+        last, said = chat_ctx.items[-1], last_said(chat_ctx)
+        if last.type == "function_call_output":
+            return last.output
+        if said == "Yes, the flight":
+            return "Nothing to confirm."
+        known = {"task_id": "flight"} if "seat" in said else {}
+        return tool_call("travel", request=said, **known)
+
+    peer.events = events
+    router = Router()
+    agent = Agent(
+        name="desk",
+        instructions="Help.",
+        llm=FakeLLM(reply),
+        tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+    )
+    async with a2a_door(handler_for(agent, router.options()), inbox=inbox) as door:
+        body = send("Book a flight", "m-flight", kind="delegation")
+        flight = (await door.post("/v1", json=body)).json()["result"]["task"]
+        thread = flight["contextId"]
+        body = send("A better seat", "m-seat", context_id=thread, kind="delegation")
+        seat = (await door.post("/v1", json=body)).json()["result"]["task"]
+        for task, name in ((flight, "flight"), (seat, "seat")):
+            yes = send(
+                f"Yes, the {name}",
+                f"y-{name}",
+                context_id=thread,
+                task_id=task["id"],
+                kind="delegation",
+            )
+            await door.post("/v1", json=yes)
+        saved = await get_task(door, seat["id"], thread)
+
+    assert router.offered == [("Yes, the seat", ["Pay 40 for the seat?"])]
+    assert saved["artifacts"][0]["parts"][0]["text"] == "Seat paid."  # type: ignore[index]
 
 
 @pytest.mark.parametrize("inbox", ["queue", "batch"])

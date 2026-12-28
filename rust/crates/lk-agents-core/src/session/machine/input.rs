@@ -48,7 +48,7 @@ impl Session {
                             .is_none_or(|on| on == execution)
             });
         }
-        crate::session::live::FrozenHuman { message, candidates, offered, history }
+        crate::session::live::FrozenHuman { message, candidates, offered, history, delegated }
     }
 
     /// Input received behind a live body keeps the occurrences the person could actually
@@ -59,7 +59,7 @@ impl Session {
         now: lk_agents_abi::Ts,
         effects: &mut Vec<super::SessionEffect>,
     ) {
-        let crate::session::live::FrozenHuman { message, candidates, offered, history } = human;
+        let crate::session::live::FrozenHuman { message, candidates, offered, history, .. } = human;
         if candidates.is_empty() || message.raw_text_content().unwrap_or_default().trim().is_empty()
         {
             self.invoke_offered(Some(message), Some(offered), Vec::new(), now, effects);

@@ -1,15 +1,19 @@
 use lk_agents_abi::llm::chat_context::Extra;
+use lk_agents_abi::session::InputRequestRef;
 use lk_agents_abi::{ChatItem, ChatMessage, Role};
 use serde::{Deserialize, Serialize};
 
 // Conversational identity travels with saved history, independently of invocation ids.
 
-const EXECUTION_KEY: &str = "lk.execution";
+pub(crate) const EXECUTION_KEY: &str = "lk.execution";
 
 #[derive(Serialize, Deserialize)]
 struct Execution {
     id: String,
     pending: bool,
+    /// The remote question a saved call asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    question: Option<InputRequestRef>,
 }
 
 fn stored(extra: &Extra) -> Option<Execution> {
@@ -21,12 +25,17 @@ pub fn recorded(extra: &Extra) -> Option<String> {
     stored(extra).map(|state| state.id)
 }
 
-/// Records the execution a saved item belongs to.
-pub fn record(extra: &mut Extra, id: &str) {
-    let state = Execution { id: id.to_owned(), pending: false };
+/// The execution on which a saved call asked a remote question.
+pub fn asked(extra: &Extra, question: &InputRequestRef) -> Option<String> {
+    stored(extra).filter(|state| state.question.as_ref() == Some(question)).map(|state| state.id)
+}
+
+/// Records the execution a saved item belongs to, and the remote question a call asked.
+pub fn record(extra: &mut Extra, id: &str, question: Option<&InputRequestRef>) {
+    let state = Execution { id: id.to_owned(), pending: false, question: question.cloned() };
     extra.insert(
         EXECUTION_KEY.into(),
-        serde_json::to_value(state).expect("execution identity contains only a string and boolean"),
+        serde_json::to_value(state).expect("execution identity contains only plain data"),
     );
 }
 
@@ -64,7 +73,7 @@ pub fn bind(
         .or_else(|| recorded(&message.extra))
         .or_else(|| pending(history))
         .unwrap_or_else(|| invocation_id.to_owned());
-    record(&mut message.extra, &execution);
+    record(&mut message.extra, &execution, None);
     execution
 }
 
@@ -73,8 +82,7 @@ pub(super) fn settle(message: &mut ChatMessage, pending: bool) {
         state.pending = pending;
         message.extra.insert(
             EXECUTION_KEY.into(),
-            serde_json::to_value(state)
-                .expect("execution identity contains only a string and boolean"),
+            serde_json::to_value(state).expect("execution identity contains only plain data"),
         );
     }
 }

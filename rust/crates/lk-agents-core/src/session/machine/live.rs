@@ -9,7 +9,7 @@ impl Session {
     /// runs retain their ordinary cleanup and result semantics.
     pub fn with_live(mut self, origin: LiveTurnOrigin) -> Self {
         self.state.execution_id = origin.execution_id.clone();
-        self.live = Some(crate::session::live::Live::new(origin));
+        self.live = Some(crate::session::live::Live::new(origin, self.delegated));
         self
     }
 
@@ -86,6 +86,7 @@ impl Session {
         // Transport admission already selected this task. A delivery restores its original
         // identity instead of borrowing whichever newer request most recently had the floor.
         self.state.execution_id = turn.origin.execution_id.clone();
+        self.delegated = turn.delegated;
         match turn.input {
             TurnInput::Cancelled => {
                 self.finish(Err(TextSessionError::Run(RunError::Cancelled)), effects)

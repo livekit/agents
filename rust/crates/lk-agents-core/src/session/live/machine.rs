@@ -4,9 +4,14 @@ use lk_agents_abi::errors::{HostError, HostErrorKind};
 use lk_agents_abi::storage::{StorageError, Unapplied};
 
 impl Live {
-    pub(in crate::session) fn new(origin: LiveTurnOrigin) -> Self {
+    pub(in crate::session) fn new(origin: LiveTurnOrigin, delegated: bool) -> Self {
         Self {
-            foreground: Foreground::Running(Turn { id: 1, origin, input: TurnInput::Initial }),
+            foreground: Foreground::Running(Turn {
+                id: 1,
+                origin,
+                delegated,
+                input: TurnInput::Initial,
+            }),
             queue: VecDeque::new(),
             bodies: BTreeMap::new(),
             identities: BTreeMap::new(),
@@ -16,11 +21,15 @@ impl Live {
         }
     }
 
-    pub(in crate::session) fn origin(&self) -> Option<&LiveTurnOrigin> {
+    fn turn(&self) -> Option<&Turn> {
         match &self.foreground {
-            Foreground::Running(turn) | Foreground::Committing(turn) => Some(&turn.origin),
+            Foreground::Running(turn) | Foreground::Committing(turn) => Some(turn),
             Foreground::Idle | Foreground::Closed => None,
         }
+    }
+
+    pub(in crate::session) fn origin(&self) -> Option<&LiveTurnOrigin> {
+        self.turn().map(|turn| &turn.origin)
     }
 
     pub(in crate::session) fn enqueue(
@@ -53,6 +62,7 @@ impl Live {
         self.queue.push_back(Turn {
             id: self.next_id,
             origin,
+            delegated: human.delegated,
             input: TurnInput::Human(Box::new(human)),
         });
         Ok(())
@@ -78,9 +88,9 @@ impl Live {
                 ..HostError::new("the live conversation owns too many tools")
             });
         }
-        let origin = self
-            .origin()
-            .cloned()
+        let (origin, delegated) = self
+            .turn()
+            .map(|turn| (turn.origin.clone(), turn.delegated))
             .ok_or_else(|| HostError::new("a body has no admitted foreground turn"))?;
         let identity = self
             .identities
@@ -93,6 +103,7 @@ impl Live {
                 execution: self.next_id,
                 frame_id,
                 origin,
+                delegated,
                 call,
                 identity,
                 state: BodyState::Running,
@@ -144,11 +155,12 @@ impl Live {
             }
             BodyState::Detached => {
                 body.state = BodyState::Ready(report);
-                let origin = body.origin.clone();
+                let (origin, delegated) = (body.origin.clone(), body.delegated);
                 self.next_id += 1;
                 self.queue.push_back(Turn {
                     id: self.next_id,
                     origin,
+                    delegated,
                     input: TurnInput::Delivery(vec![key.clone()]),
                 });
                 true
@@ -310,10 +322,12 @@ impl Live {
             input => input,
         };
         // The caller takes only the input payload; ownership remains until commit.
-        let returned = Turn { id: turn.id, origin: turn.origin.clone(), input };
+        let delegated = turn.delegated;
+        let returned = Turn { id: turn.id, origin: turn.origin.clone(), delegated, input };
         self.foreground = Foreground::Running(Turn {
             id: turn.id,
             origin: turn.origin,
+            delegated,
             input: match &returned.input {
                 TurnInput::Delivery(keys) => TurnInput::Delivery(keys.clone()),
                 TurnInput::Initial | TurnInput::Human(_) | TurnInput::Cancelled => {

@@ -436,7 +436,7 @@ fn asked(
     let role = lk_agents_abi::Role::Assistant;
     let mut message = lk_agents_abi::ChatMessage::text(id, role, question, stamp);
     if let Some(execution) = execution {
-        crate::agent_run::execution::record(&mut message.extra, execution);
+        crate::agent_run::execution::record(&mut message.extra, execution, None);
     }
     message
 }
@@ -448,13 +448,14 @@ pub(super) fn retain_input(
     execution: Option<&str>,
     stamp: std::time::SystemTime,
 ) -> lk_agents_abi::session::InputRequestRef {
-    // a remote question is saved with its remote task, so its asking call keeps the execution
-    if let (Some(_), Some(execution)) = (&requirement.input_request, execution) {
+    // a remote question is saved with its remote task, so its asking call keeps both
+    if let (question @ Some(_), Some(execution)) = (&requirement.input_request, execution) {
         for item in &mut frame.history {
             if let ChatItem::FunctionCall(call) = item
                 && call.id == requirement.call.id
+                && crate::agent_run::execution::recorded(&call.extra).is_none()
             {
-                crate::agent_run::execution::record(&mut call.extra, execution);
+                crate::agent_run::execution::record(&mut call.extra, execution, question.as_ref());
             }
         }
     }

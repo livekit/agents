@@ -637,7 +637,7 @@ fn a_delegated_turn_without_a_message_is_offered_only_the_questions_of_its_own_t
         let session = &mut driver.session;
         let root = session.state.root_frame_id.clone();
         let input = session.state.frames.get_mut(&root).unwrap().input_requests.get_mut("name");
-        agent_run::execution::record(&mut input.unwrap().source_message.extra, asked_on);
+        agent_run::execution::record(&mut input.unwrap().source_message.extra, asked_on, None);
         session.state.execution_id = "task-42".into();
         session.delegated = true;
         session.phase = Phase::NotStarted;
@@ -646,31 +646,130 @@ fn a_delegated_turn_without_a_message_is_offered_only_the_questions_of_its_own_t
     }
 }
 
-/// Retaining the same question again, during another task's turn, keeps the task that asked it.
-#[test]
-fn a_replayed_question_keeps_the_task_that_asked_it() {
-    let mut frame = SessionSnapshot::new("s".into(), "task-42".into(), "desk".into())
-        .frames
-        .into_values()
-        .next()
-        .unwrap();
-    let requirement = lk_agents_abi::agent::run::RunInputRequirement {
+fn function_call(id: &str) -> lk_agents_abi::FunctionCall {
+    lk_agents_abi::FunctionCall {
+        id: id.into(),
+        call_id: id.into(),
+        name: "book".into(),
+        arguments: "{}".into(),
+        created_at: std::time::UNIX_EPOCH,
+        extra: Default::default(),
+        group_id: None,
+    }
+}
+
+fn asked_by(
+    id: &str,
+    input_request: Option<InputRequestRef>,
+) -> lk_agents_abi::agent::run::RunInputRequirement {
+    lk_agents_abi::agent::run::RunInputRequirement {
         invocation_id: "run".into(),
         call: lk_agents_abi::a2a::turn::PendingCall {
-            id: "call".into(),
+            id: id.into(),
             name: "book".into(),
-            call_id: "call".into(),
+            call_id: id.into(),
         },
         question: "Which day?".into(),
         verbatim: false,
-        input_request: None,
+        input_request,
         presentation_message_id: None,
+    }
+}
+
+/// Retaining the same question again, during another task's turn, keeps the task that asked it.
+#[test]
+fn a_replayed_question_keeps_the_task_that_asked_it() {
+    let mut driver = Driver::new(config(false, ChatHistory::Fresh, false), None, "Find flights");
+    let remote = question(&mut driver.session);
+    for input_request in [None, Some(remote)] {
+        let mut frame = driver.session.state.frames.values().next().unwrap().clone();
+        frame.history.push(function_call("call").into());
+        let unasked = frame.clone();
+        let requirement = asked_by("call", input_request);
+        let stamp = std::time::UNIX_EPOCH;
+        super::super::continuation::retain_input(&mut frame, &requirement, Some("task-42"), stamp);
+        let first = frame.clone();
+        assert_ne!(first, unasked);
+        super::super::continuation::retain_input(&mut frame, &requirement, Some("task-43"), stamp);
+        assert_eq!(frame, first);
+    }
+}
+
+/// Tasks 42 and 43 are asked the same question of one remote task, then 43 is asked a new one.
+#[test]
+fn a_remote_question_can_be_answered_on_every_task_it_was_asked_on_and_on_no_other() {
+    let mut driver = Driver::new(config(false, ChatHistory::Fresh, false), None, "Find flights");
+    let first = question(&mut driver.session);
+    let mut second = first.clone();
+    if let InputRequestRef::RemoteTask { request_id, .. } = &mut second {
+        *request_id = "flight/input_1".into();
+    }
+    let state = &mut driver.session.state;
+    let frame = state.frames.values_mut().next().unwrap();
+    let asks = [("a", "task-42", &first), ("b", "task-43", &first), ("c", "task-43", &second)];
+    for (id, task, asked) in asks {
+        frame.history.push(function_call(id).into());
+        let requirement = asked_by(id, Some(asked.clone()));
+        let stamp = std::time::UNIX_EPOCH;
+        super::super::continuation::retain_input(frame, &requirement, Some(task), stamp);
+    }
+    let on = |reference: &InputRequestRef, task| {
+        let candidate = crate::session::InputCandidate {
+            reference: reference.clone(),
+            question: "Which day?".into(),
+            presentation: message("heard", Role::Assistant, "Which day?"),
+            response: None,
+        };
+        crate::session::input::asked_on(state, &candidate, task)
     };
-    let stamp = std::time::UNIX_EPOCH;
-    super::super::continuation::retain_input(&mut frame, &requirement, Some("task-42"), stamp);
-    let first = frame.clone();
-    super::super::continuation::retain_input(&mut frame, &requirement, Some("task-43"), stamp);
-    assert_eq!(frame, first);
+    assert_eq!(["task-42", "task-43", "task-44"].map(|task| on(&first, task)), [true, true, false]);
+    assert_eq!(
+        ["task-42", "task-43", "task-44"].map(|task| on(&second, task)),
+        [false, true, false]
+    );
+}
+
+/// On a live owner that a delegated request opened, a turn resumed after a child agent is
+/// offered the questions its own kind of caller can answer.
+#[test]
+fn a_live_turn_resumed_after_a_child_keeps_its_own_kind_of_caller() {
+    let origin = |id: &str| lk_agents_abi::text_session::LiveTurnOrigin {
+        request_id: id.into(),
+        execution_id: id.into(),
+        task_ids: vec![id.into()],
+    };
+    for (delegated, offered) in [(false, 1), (true, 0)] {
+        let config = config(false, ChatHistory::Fresh, false);
+        let session = Session::new(config.clone(), super::input(None)).unwrap();
+        let session = session.with_live(origin("opener"));
+        let mut driver = Driver { session, config, effects: Vec::new(), auto_release: true };
+        driver.send(SessionEvent::Start(message("hello", Role::User, "Hello")));
+        let name = local_question(&mut driver.session);
+        let root = driver.session.state.root_frame_id.clone();
+        let input =
+            driver.session.state.frames.get_mut(&root).unwrap().input_requests.get_mut("name");
+        agent_run::execution::record(&mut input.unwrap().source_message.extra, "opener", None);
+        present(&mut driver, vec![name]);
+        driver.reply("Hi.", &[]);
+        driver.send(SessionEvent::LiveTurnCommitted { turn: 1, result: Ok(()) });
+
+        let next = message("next", Role::User, "Book a room");
+        let effects = driver.session.admit_live(origin("next"), next, delegated, Ts::ZERO).unwrap();
+        driver.effects.extend(effects);
+        if matches!(driver.session.phase, Phase::Routing { .. }) {
+            driver.send(SessionEvent::InputRouted {
+                request_id: routing_id(&driver.session),
+                result: Some(Ok(InputRoute::Matched(Vec::new()))),
+                usage: Default::default(),
+            });
+        }
+        driver.reply("", &[("book", json!({"nights":2}))]);
+        driver.prepare(json!({"nights":2}));
+        driver.accepted(json!({"reference":"R1"}));
+        assert_eq!(driver.session.state.active_frame_id, root);
+        let run = &driver.session.phase.invocation().unwrap().run;
+        assert_eq!(run.input_offers().len(), offered, "delegated: {delegated}");
+    }
 }
 
 #[test]
