@@ -1,0 +1,42 @@
+docs/internals/telemetry.md
+  h_a827ab16c3c189 248,251,254-255,270,275-276,285
+python/livekit-agents/livekit/agents/_generated/_core_voice.pyi
+  h_a827ab16c3c189 978-980
+python/livekit-agents/livekit/agents/voice/agent_session.py
+  h_a827ab16c3c189 390
+rust/crates/lk-agents-abi/src/voice/session_owner.rs
+  h_a827ab16c3c189 136-138
+rust/crates/lk-agents-net/src/task.rs
+  h_a827ab16c3c189 146-147
+rust/crates/lk-agents-py/src/generated/voice.rs
+  h_a827ab16c3c189 4572,4675-4686
+rust/crates/lk-agents-runtime/src/a2a/handler.rs
+  h_a827ab16c3c189 3,371,375-381
+rust/crates/lk-agents-runtime/src/a2a/live.rs
+  h_a827ab16c3c189 166-168,172
+rust/crates/lk-agents-runtime/src/a2a/mod.rs
+  h_a827ab16c3c189 728-729
+rust/crates/lk-agents-runtime/src/agent_run/execution.rs
+  h_a827ab16c3c189 162-168
+rust/crates/lk-agents-runtime/src/agent_run/resources.rs
+  h_a827ab16c3c189 62-65,67-68,157-163,272-273
+rust/crates/lk-agents-runtime/src/text_session/mod.rs
+  h_a827ab16c3c189 472-473
+rust/crates/lk-agents-runtime/src/toolsets/lifetime.rs
+  h_a827ab16c3c189 163-164,166-167,265,267-268
+rust/crates/lk-agents-runtime/src/voice/session/owner.rs
+  h_a827ab16c3c189 665-668
+tests/host/test_callback_contexts.py
+  h_a827ab16c3c189 1634,1647-1676,1681-1682,1689,1693,1695,1698-1704,1710-1723,1740-1745,1774,1788-1793,1811-1813,1819-1830,1865-1866,1884
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cc0b6c63bdab8ae44af81e949f6bcbde2be8155e",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
