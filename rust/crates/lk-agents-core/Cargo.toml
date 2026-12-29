@@ -32,7 +32,7 @@ base64.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 thiserror.workspace = true
 # `replace_words`' ordered replacement table, as the host passes it.
-indexmap.workspace = true
+indexmap = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 fastrand = "2"

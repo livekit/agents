@@ -18,6 +18,7 @@ pub const MIN_SILENCE_DURATION: Duration = Duration::from_millis(200);
 /// The hook's edits as one request applies them. `StopResponse` never reaches here.
 #[derive(Debug, Default)]
 pub(super) struct TurnEdits {
+    pub(super) guardrail: Option<Box<lk_agents_abi::voice::session_effects::GuardrailAction>>,
     pub(super) instructions: Option<String>,
     pub(super) chat_ctx: Option<ChatContext>,
     pub(super) user_text: Option<String>,

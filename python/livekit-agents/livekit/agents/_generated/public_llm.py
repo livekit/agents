@@ -3,6 +3,19 @@
 
 from __future__ import annotations
 
+from .decisions import (
+    Choice as Choice,
+    ChoiceResult as ChoiceResult,
+    Decision as Decision,
+    DecisionCapabilities as DecisionCapabilities,
+    DecisionKind as DecisionKind,
+    DecisionResponse as DecisionResponse,
+    DecisionResult as DecisionResult,
+    Probability as Probability,
+    ProbabilityResult as ProbabilityResult,
+    Score as Score,
+    ScoreResult as ScoreResult,
+)
 from .facades_llm import FallbackLLMStream as FallbackLLMStream
 from .llm import (
     ChatChunk as ChatChunk,
@@ -16,6 +29,17 @@ from .llm_availability import AvailabilityChangedEvent as AvailabilityChangedEve
 from .realtime import RealtimeModelError as RealtimeModelError
 
 __all__: list[str] = [
+    "DecisionKind",
+    "Probability",
+    "Choice",
+    "Score",
+    "Decision",
+    "ProbabilityResult",
+    "ChoiceResult",
+    "ScoreResult",
+    "DecisionResult",
+    "DecisionResponse",
+    "DecisionCapabilities",
     "FunctionToolCall",
     "ChoiceDelta",
     "ChatChunk",

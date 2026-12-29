@@ -247,20 +247,14 @@ impl VoiceDriver {
         // Before the reply, so the run's start precedes its items on the host stream.
         self.publish_event(SessionEvent::RunStarted { run });
         if let Some(text) = spec.user_input {
-            self.run_reply(now, Some(text));
+            self.generate_reply(
+                now,
+                crate::agent_session::GenerateReplyRequest {
+                    user_input: Some(text),
+                    ..Default::default()
+                },
+            );
         }
-    }
-
-    /// The run's own `generate_reply(..)`, pipeline or realtime; owned like any session reply.
-    fn run_reply(&mut self, now: Ts, user_input: Option<String>) {
-        if self.activity.realtime().is_some() {
-            let role =
-                crate::agent_session::machine::activity::realtime::RealtimeReplyRole::VoiceRun;
-            self.realtime_reply(now, user_input, None, None, None, None, role);
-            return;
-        }
-        let _ =
-            self.generate_reply_speech(now, user_input, None, None, None, None, None, false, None);
     }
 
     /// Membership lives with the scheduler entry and is installed before admission can reject
