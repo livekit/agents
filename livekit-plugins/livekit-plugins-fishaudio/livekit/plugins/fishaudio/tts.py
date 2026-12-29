@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
+import re
 import weakref
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, TypeGuard
 
 import aiohttp
 import msgpack
@@ -21,6 +23,7 @@ from livekit.agents import (
 )
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
+from livekit.agents.voice.io import TimedString
 
 from .log import logger
 from .models import LatencyMode, MP3Bitrate, OpusBitrate, OutputFormat, TTSModels
@@ -70,6 +73,7 @@ class _TTSOptions:
     min_chunk_length: NotGivenOr[int]
     condition_on_previous_chunks: NotGivenOr[bool]
     early_stop_threshold: NotGivenOr[float]
+    word_timestamps: bool
 
     def get_http_url(self, path: str) -> str:
         return f"{self.base_url}{path}"
@@ -104,6 +108,7 @@ class TTS(tts.TTS):
         condition_on_previous_chunks: NotGivenOr[bool] = NOT_GIVEN,
         early_stop_threshold: NotGivenOr[float] = NOT_GIVEN,
         tokenizer: NotGivenOr[tokenize.SentenceTokenizer] = NOT_GIVEN,
+        word_timestamps: bool = False,
         http_session: aiohttp.ClientSession | None = None,
     ) -> None:
         """
@@ -162,6 +167,13 @@ class TTS(tts.TTS):
                 processing (0-1). Unset uses Fish's server default (1.0).
             tokenizer (tokenize.SentenceTokenizer): Sentence tokenizer used to detect
                 sentence boundaries. Defaults to ``tokenize.blingfire.SentenceTokenizer()``.
+            word_timestamps (bool): Whether ``stream()`` returns word timestamps, using Fish's
+                ``/v1/tts/live/with-timestamp`` WebSocket. Set ``use_tts_aligned_transcript=True``
+                on the ``AgentSession`` to build the transcript from them. That transcript has
+                the words as Fish read them: without punctuation, with ``"$1,250.99"`` as
+                ``"1"``, ``"250"``, ``"99"``, and without the text of a chunk that Fish
+                returned no alignment for. Korean loses its spaces, and scripts with combining
+                vowel signs, such as Hindi and Thai, lose those signs. Defaults to False.
             http_session (aiohttp.ClientSession | None): Optional aiohttp session.
         """
         if is_given(sample_rate):
@@ -175,7 +187,10 @@ class TTS(tts.TTS):
             resolved_sample_rate = _DEFAULT_SAMPLE_RATE[output_format]
 
         super().__init__(
-            capabilities=tts.TTSCapabilities(streaming=True),
+            capabilities=tts.TTSCapabilities(
+                streaming=True,
+                aligned_transcript=word_timestamps,
+            ),
             sample_rate=resolved_sample_rate,
             num_channels=NUM_CHANNELS,
         )
@@ -225,6 +240,7 @@ class TTS(tts.TTS):
             min_chunk_length=min_chunk_length,
             condition_on_previous_chunks=condition_on_previous_chunks,
             early_stop_threshold=early_stop_threshold,
+            word_timestamps=word_timestamps,
         )
 
         self._session = http_session
@@ -271,9 +287,10 @@ class TTS(tts.TTS):
 
     async def _connect_ws(self, timeout: float) -> aiohttp.ClientWebSocketResponse:
         session = self._ensure_session()
+        path = "/v1/tts/live/with-timestamp" if self._opts.word_timestamps else "/v1/tts/live"
         return await asyncio.wait_for(
             session.ws_connect(
-                self._opts.get_ws_url("/v1/tts/live"),
+                self._opts.get_ws_url(path),
                 headers={
                     "Authorization": f"Bearer {self._opts.api_key}",
                     "User-Agent": USER_AGENT,
@@ -444,6 +461,62 @@ def _build_tts_request(opts: _TTSOptions, *, text: str = "") -> dict[str, Any]:
     return request
 
 
+# Hangul, kana and Han. Fish splits these below the word level, so its segments are joined as is.
+_UNSPACED_SCRIPT_END = re.compile(
+    r"[\u1100-\u11ff\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]$"
+)
+
+
+class _WordTimestampTracker:
+    """Turns Fish's cumulative alignment snapshots into words that are handed out once.
+
+    Each audio event carries the alignment of one text chunk (``chunk_seq``) as it stands, so
+    the words of a chunk arrive again with each of its events. The framework appends what it is
+    given, so only the words beyond the ones already handed out are returned. A later correction
+    of the time of a word that went out is not passed on.
+    """
+
+    def __init__(self) -> None:
+        self._chunk_seq = -1
+        self._handed_out = 0
+
+    def take(self, event: dict[str, Any]) -> list[TimedString]:
+        """Return the new words of an audio event, timed from the start of the stream's audio."""
+        chunk_seq = event.get("chunk_seq")
+        offset = event.get("chunk_audio_offset_sec")
+        if not isinstance(chunk_seq, int) or not _is_finite(offset):
+            return []
+        # chunk_seq never goes down, so a larger one means the chunks before it are finished
+        if chunk_seq < self._chunk_seq:
+            return []
+        if chunk_seq > self._chunk_seq:
+            self._chunk_seq = chunk_seq
+            self._handed_out = 0
+
+        alignment = event.get("alignment")
+        segments = alignment.get("segments") if isinstance(alignment, dict) else None
+        if not isinstance(segments, list):
+            return []
+
+        words: list[TimedString] = []
+        for segment in segments[self._handed_out :]:
+            if not isinstance(segment, dict):
+                continue
+            text, start, end = segment.get("text"), segment.get("start"), segment.get("end")
+            if not isinstance(text, str) or not _is_finite(start) or not _is_finite(end):
+                continue
+            # Fish's segments carry no whitespace; keep the words of a spaced script apart
+            if not text[-1:].isspace() and not _UNSPACED_SCRIPT_END.search(text):
+                text += " "
+            words.append(TimedString(text, start_time=offset + start, end_time=offset + end))
+        self._handed_out = max(self._handed_out, len(segments))
+        return words
+
+
+def _is_finite(value: Any) -> TypeGuard[float]:
+    return isinstance(value, (int, float)) and math.isfinite(value)
+
+
 class ChunkedStream(tts.ChunkedStream):
     """Synthesize via the Fish Audio HTTP /v1/tts endpoint."""
 
@@ -491,7 +564,10 @@ class ChunkedStream(tts.ChunkedStream):
 
 
 class SynthesizeStream(tts.SynthesizeStream):
-    """Streaming TTS via the Fish Audio /v1/tts/live WebSocket endpoint."""
+    """Streaming TTS via the Fish Audio /v1/tts/live WebSocket endpoint.
+
+    With ``word_timestamps`` it uses /v1/tts/live/with-timestamp instead.
+    """
 
     def __init__(self, *, tts: TTS, conn_options: APIConnectOptions) -> None:
         super().__init__(tts=tts, conn_options=conn_options)
@@ -570,6 +646,7 @@ class SynthesizeStream(tts.SynthesizeStream):
             await ws.send_bytes(msgpack.packb({"event": "stop"}, use_bin_type=True))
 
         async def recv_task() -> None:
+            word_timestamps = _WordTimestampTracker() if self._opts.word_timestamps else None
             # No per-receive timeout: Fish has natural inter-sentence gaps that
             # can exceed `_conn_options.timeout` when the LLM is slow. Dead
             # connections are detected by aiohttp's ws heartbeat (see ws_connect).
@@ -596,6 +673,9 @@ class SynthesizeStream(tts.SynthesizeStream):
                 data = msgpack.unpackb(msg.data, raw=False)
                 event = data.get("event")
                 if event == "audio":
+                    # pushed before the audio, so the words go out on its first frame
+                    if word_timestamps and (words := word_timestamps.take(data)):
+                        output_emitter.push_timed_transcript(words)
                     audio = data.get("audio")
                     if audio:
                         output_emitter.push(audio)

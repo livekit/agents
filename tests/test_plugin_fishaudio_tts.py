@@ -11,7 +11,7 @@ import msgpack
 import pytest
 
 from livekit.agents import APIStatusError
-from livekit.agents.types import NOT_GIVEN
+from livekit.agents.types import NOT_GIVEN, USERDATA_TIMED_TRANSCRIPT
 
 from .stt_reconnect import FakeWebSocket
 
@@ -341,9 +341,11 @@ class FishServer:
 
     def __init__(self, *scripts: Callable[[FishSocket, str], None]) -> None:
         self.sockets: list[FishSocket] = []
+        self.urls: list[str] = []
         self._scripts = scripts
 
-    def ws_connect(self, *args, **kwargs) -> FishSocket:
+    def ws_connect(self, url: str, **kwargs) -> FishSocket:
+        self.urls.append(url)
         ws = FishSocket(self._scripts[len(self.sockets)])
         self.sockets.append(ws)
         return ws
@@ -374,12 +376,12 @@ async def _collect(stream) -> list:
 
 
 @contextlib.asynccontextmanager
-async def _fish(*scripts):
+async def _fish(*scripts, **options):
     """A TTS on a fake server, with the error events it emits."""
     from livekit.plugins.fishaudio import TTS
 
     server = FishServer(*scripts)
-    tts = TTS(api_key="test-key", output_format="pcm", http_session=server)
+    tts = TTS(api_key="test-key", output_format="pcm", http_session=server, **options)
     errors = []
     tts.on("error", errors.append)
     try:
@@ -508,6 +510,129 @@ async def test_other_error_events_are_retried(frame, then_closes, message):
         ]
 
 
+# ---------------------------------------------------------------------------
+# word timestamps
+# ---------------------------------------------------------------------------
+
+
+def _audio_event(segments, *, audio=_PCM_100MS, chunk_seq=0, offset=0.0) -> dict:
+    """An audio event of /v1/tts/live/with-timestamp; segments are (text, start, end)."""
+    alignment = None
+    if segments is not None:
+        alignment = {
+            "segments": [{"text": t, "start": s, "end": e} for t, s, e in segments],
+            "audio_duration": 1.0,
+        }
+    return {
+        "event": "audio",
+        "audio": audio,
+        "content": "unused",
+        "alignment": alignment,
+        "chunk_seq": chunk_seq,
+        "chunk_audio_offset_sec": offset,
+    }
+
+
+async def _speak(*events, word_timestamps=True):
+    """Play one turn in which Fish answers with ``events``; return its audio and words."""
+
+    def script(ws: FishSocket, event: str) -> None:
+        if event == "stop":
+            for data in events:
+                ws.respond(data)
+            ws.respond({"event": "finish", "reason": "stop"})
+
+    async with _fish(script, word_timestamps=word_timestamps) as (tts, _, _):
+        stream = tts.stream()
+        stream.push_text("Hello there.")
+        stream.end_input()
+        audio = await _collect(stream)
+    words = [
+        (str(word), word.start_time, word.end_time)
+        for ev in audio
+        for word in ev.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, [])
+    ]
+    return audio, words
+
+
+@pytest.mark.parametrize(
+    ("options", "url", "aligned"),
+    [
+        ({}, "wss://api.fish.audio/v1/tts/live", False),
+        ({"word_timestamps": True}, "wss://api.fish.audio/v1/tts/live/with-timestamp", True),
+    ],
+    ids=["default", "word_timestamps"],
+)
+async def test_word_timestamps_select_the_endpoint_and_capability(options, url, aligned):
+    """Only word_timestamps moves the stream to the timestamp socket and reports alignment."""
+    async with _fish(_speaks, **options) as (tts, server, _):
+        stream = tts.stream()
+        stream.push_text("Hello there.")
+        stream.end_input()
+        assert await _collect(stream)
+
+        assert server.urls == [url]
+        assert tts.capabilities.aligned_transcript is aligned
+
+
+async def test_words_are_ignored_without_word_timestamps():
+    """With the option off, an alignment in an audio event is not handed out."""
+    audio, words = await _speak(_audio_event([("Hello", 0.0, 0.4)]), word_timestamps=False)
+    assert audio
+    assert words == []
+
+
+async def test_each_word_is_handed_out_once_with_stream_times():
+    """Snapshots repeat a chunk's words; times are offset by the start of the chunk."""
+    _, words = await _speak(
+        _audio_event([("Hello", 0.0, 0.5)]),
+        # the corrected end of "Hello" is not passed on: the word already went out
+        _audio_event([("Hello", 0.0, 0.75), ("there", 0.75, 1.0)]),
+        _audio_event([("Bye", 0.25, 0.5)], chunk_seq=1, offset=1.5),
+        # a snapshot of a finished chunk adds nothing
+        _audio_event([("Hello", 0.0, 0.5), ("there", 0.75, 1.0), ("late", 1.0, 1.25)]),
+    )
+    assert words == [("Hello ", 0.0, 0.5), ("there ", 0.75, 1.0), ("Bye ", 1.75, 2.0)]
+
+
+async def test_words_without_audio_of_their_own_are_kept():
+    """Words that arrive before the audio, or on a last event without any, are handed out."""
+    audio, words = await _speak(
+        _audio_event([("One", 0.0, 0.25)], audio=b""),
+        _audio_event(None),
+        _audio_event([("One", 0.0, 0.25), ("two", 0.25, 0.5)], audio=b""),
+    )
+    assert words == [("One ", 0.0, 0.25), ("two ", 0.25, 0.5)]
+    assert audio[-1].is_final
+
+
+async def test_no_space_after_han_kana_and_hangul():
+    """Fish's segments carry no whitespace; only words of a spaced script get one."""
+    segments = ["你好", "ok", "です", "이것", "done "]
+    _, words = await _speak(_audio_event([(text, 0.0, 0.5) for text in segments]))
+    assert [text for text, _, _ in words] == ["你好", "ok ", "です", "이것", "done "]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"alignment": None},
+        {"alignment": "x"},
+        {"alignment": {"segments": "x"}},
+        {"alignment": {"segments": ["x", {"text": "ok", "start": 0.0}]}},
+        {"alignment": {"segments": [{"text": "ok", "start": float("nan"), "end": 1.0}]}},
+        {"alignment": {"segments": [{"text": "ok", "start": 0.0, "end": float("inf")}]}},
+        {"chunk_seq": None},
+        {"chunk_audio_offset_sec": float("nan")},
+    ],
+)
+async def test_unreadable_alignment_does_not_affect_the_audio(fields):
+    """Alignment that is missing, incomplete or not finite yields audio and no words."""
+    audio, words = await _speak(_audio_event([("ok", 0.0, 0.5)]) | fields)
+    assert sum(ev.frame.duration for ev in audio) == pytest.approx(0.1)
+    assert words == []
+
+
 def TTS_opts(**overrides):
     """Build a _TTSOptions with sensible test defaults, overriding as needed."""
     from livekit.plugins.fishaudio.tts import DEFAULT_BASE_URL, DEFAULT_MODEL, _TTSOptions
@@ -534,6 +659,7 @@ def TTS_opts(**overrides):
         "min_chunk_length": NOT_GIVEN,
         "condition_on_previous_chunks": NOT_GIVEN,
         "early_stop_threshold": NOT_GIVEN,
+        "word_timestamps": False,
     }
     opts.update(overrides)
     return _TTSOptions(**opts)
