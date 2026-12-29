@@ -54,9 +54,9 @@ class RemoteAgent:
     Give distinct IDs to configurations with different credentials at the same URL.
 
     LiveKit peers receive recent caller and frontend dialogue as separate context.
-    New work gets the last two caller turns with the frontend's replies. Follow-ups
+    New work gets the last five caller turns with the frontend's replies. Follow-ups
     get unsent lines and corrections for that task, oldest first. Each send carries
-    up to eight lines and 4,096 characters across both speakers. Remaining lines stay
+    up to 16 lines and 4,096 characters across both speakers. Remaining lines stay
     eligible for later follow-ups while they are in the session history.
     Set ``share_transcript=False`` to send only the tool request or matched answer.
     """

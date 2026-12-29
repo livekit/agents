@@ -61,6 +61,7 @@ async def test_recent_dialogue_reaches_the_model_separately_from_the_request(
             llm=FakeLLM(
                 [
                     "Anything else?",
+                    *["Go on."] * 3,
                     "Where from?",
                     tool_call("travel", request="Find flights"),
                     "Done.",
@@ -69,12 +70,15 @@ async def test_recent_dialogue_reaches_the_model_separately_from_the_request(
         )
         store = ContextStore()
         await TextSession(agent=frontend).run("Earlier private topic", context=store.bind())
+        for _ in range(3):
+            await TextSession(agent=frontend).run("One moment", context=store.bind())
         await TextSession(agent=frontend).run("I need flights", context=store.bind())
         await TextSession(agent=frontend).run("Round trip from New York", context=store.bind())
 
     assert received == ["Find flights"]
     assert model.requests[0].messages()[-1].text_content == "Find flights"
     expected = [
+        *[("user", "One moment"), ("assistant", "Go on.")] * 3,
         ("user", "I need flights"),
         ("assistant", "Where from?"),
         ("user", "Round trip from New York"),
@@ -151,7 +155,7 @@ async def test_a_live_task_gets_intervening_dialogue(peer: Peer, share: bool) ->
 @pytest.mark.parametrize(
     "refusal", [None, "a follow-up to a terminal task must start a new task", "thread busy"]
 )
-async def test_only_finished_task_starts_fresh_with_two_turns(
+async def test_only_finished_task_starts_fresh_with_recent_turns(
     peer: Peer, refusal: str | None
 ) -> None:
     if refusal:
@@ -189,13 +193,15 @@ async def test_only_finished_task_starts_fresh_with_two_turns(
     assert request == {"text": "Find hotels"}
     items = transcript["data"]["items"]
     assert [m["content"] for m in items if m["role"] == "user"] == [
+        ["An unrelated topic"],
         ["Flights to Seattle"],
         ["And a hotel there"],
     ]
     # On refusal the reply presented a question for the previous task.
-    assert [m["content"] for m in items if m["role"] == "assistant"] == (
-        [] if refusal else [["Done."]]
-    )
+    assert [m["content"] for m in items if m["role"] == "assistant"] == [
+        ["How can I help?"],
+        *([] if refusal else [["Done."]]),
+    ]
 
 
 @pytest.mark.parametrize("early", [True, False])
@@ -421,8 +427,7 @@ async def test_batch_pairs_caller_text_with_its_request(
 async def test_silent_text_turns_still_count_toward_the_sharing_limit(peer: Peer) -> None:
     model = FakeLLM(
         [
-            tool_call("record"),
-            tool_call("record"),
+            *[tool_call("record")] * 5,
             tool_call("travel", request="Find flights"),
             "Okay.",
         ]
@@ -440,10 +445,11 @@ async def test_silent_text_turns_still_count_toward_the_sharing_limit(peer: Peer
         return ToolResult("Saved", reply_required=False)
 
     store = ContextStore()
-    for text in ("Unrelated old topic", "From Newark", "West Coast"):
+    recent = ["Hello", "Flights, please", "Two seats", "From Newark", "West Coast"]
+    for text in ("Unrelated old topic", *recent):
         await TextSession(agent=agent).run(text, context=store.bind())
     lines = peer.messages[0]["parts"][1]["data"]["items"]
-    assert [m["content"] for m in lines] == [["From Newark"], ["West Coast"]]
+    assert [m["content"][0] for m in lines] == recent
 
 
 @pytest.mark.parametrize("live", [False, True])
@@ -538,7 +544,7 @@ async def test_a_refused_answer_cannot_start_a_new_task(peer: Peer) -> None:
 async def test_follow_ups_drain_unsent_dialogue_in_order(peer: Peer) -> None:
     peer.events = waiting_task
     lines = ["May 20 to May 25", "Use the smaller gift card first"] + [
-        f"Detail {n}" for n in range(7)
+        f"Detail {n}" for n in range(19)
     ]
     agent = Agent(
         name="desk",
@@ -567,8 +573,8 @@ async def test_follow_ups_drain_unsent_dialogue_in_order(peer: Peer) -> None:
     batches = [
         [m["content"][0] for m in request["parts"][1]["data"]["items"]] for request in peer.messages
     ]
-    assert batches[0] == ["Flights", "Where to?", "West Coast"]
-    assert [len(batch) for batch in batches[1:]] == [8, 8, 8]
+    assert batches[0] == ["Unrelated", "How can I help?", "Flights", "Where to?", "West Coast"]
+    assert [len(batch) for batch in batches[1:]] == [16, 16, 16]
     assert [word for batch in batches[1:] for word in batch] == [
         "Which date?",
         *(word for line in lines for word in (line, "Okay.")),

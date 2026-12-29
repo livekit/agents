@@ -7,7 +7,7 @@ use lk_agents_abi::session::{InputRequestRef, RemoteSendContext, snapshot::Sessi
 use lk_agents_abi::{ChatItem, ChatMessage, Role};
 use std::collections::{BTreeMap, BTreeSet};
 
-const INITIAL_TURNS: usize = 2;
+const INITIAL_TURNS: usize = 5;
 
 fn input_request<'a>(
     remote: &'a RemoteAgentState,
@@ -309,8 +309,9 @@ mod tests {
     #[test]
     fn oversized_frontend_replies_separate_speech_without_taking_a_slot() {
         let mut history = Vec::new();
-        for id in ["old", "from", "to"] {
-            let mut speech = ChatMessage::text(id, Role::User, id, std::time::UNIX_EPOCH);
+        for id in 0..=INITIAL_TURNS {
+            let mut speech =
+                ChatMessage::text(id.to_string(), Role::User, "speech", std::time::UNIX_EPOCH);
             speech.transcript_confidence = Some(0.8);
             history.push(ChatItem::Message(speech));
             history.push(ChatItem::Message(ChatMessage::text(
@@ -320,17 +321,18 @@ mod tests {
                 std::time::UNIX_EPOCH,
             )));
         }
-        assert_eq!(initial(&history), [history[2].clone(), history[4].clone()]);
+        let speech: Vec<_> = history.iter().step_by(2).cloned().collect();
+        assert_eq!(initial(&history), speech[1..]);
         history.pop();
-        for i in 2..MAX_MESSAGES {
+        for i in INITIAL_TURNS..MAX_MESSAGES {
             let mut fragment =
-                ChatMessage::text(i.to_string(), Role::User, "more", std::time::UNIX_EPOCH);
+                ChatMessage::text(format!("more-{i}"), Role::User, "more", std::time::UNIX_EPOCH);
             fragment.transcript_confidence = Some(0.8);
             history.push(ChatItem::Message(fragment));
         }
         let selected = initial(&history);
         assert_eq!(selected.len(), MAX_MESSAGES);
-        assert_eq!(selected[0].id(), "from");
+        assert_eq!(selected[0].id(), "1");
     }
 
     #[test]
@@ -343,19 +345,19 @@ mod tests {
                 std::time::UNIX_EPOCH,
             ))
         };
-        let mut lines: Vec<_> = (0..10).map(|i| line(i, "a")).collect();
-        assert_eq!(initial(&lines), lines[8..]);
+        let n = MAX_MESSAGES + 2;
+        let mut lines: Vec<_> = (0..n).map(|i| line(i, "a")).collect();
+        assert_eq!(initial(&lines), lines[n - INITIAL_TURNS..]);
         for item in &mut lines {
             item.as_message_mut().unwrap().transcript_confidence = Some(0.9);
         }
         assert_eq!(initial(&lines), lines[2..]);
-        lines.push(line(10, "typed"));
-        lines.push(line(11, "also typed"));
-        assert_eq!(initial(&lines), lines[10..]);
-        lines.truncate(10);
-        lines.push(line(10, &"é".repeat(MAX_CHARS)));
-        assert_eq!(initial(&lines), lines[10..]);
-        lines.push(line(11, &"a".repeat(MAX_CHARS + 1)));
+        lines.extend((n..n + INITIAL_TURNS).map(|i| line(i, "typed")));
+        assert_eq!(initial(&lines), lines[n..]);
+        lines.truncate(n);
+        lines.push(line(n, &"é".repeat(MAX_CHARS)));
+        assert_eq!(initial(&lines), lines[n..]);
+        lines.push(line(n + 1, &"a".repeat(MAX_CHARS + 1)));
         assert!(initial(&lines).is_empty());
     }
 }

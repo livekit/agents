@@ -338,17 +338,12 @@ fn a_full_task_shows_the_correction_before_retiring_the_oldest_line() {
     let mut saved = vec![line("card", "Charge it")];
     saved.extend((1..MAX_MESSAGES).map(|i| line(i, format!("detail {i}"))));
     let prompt = corrected_prompt(&mut saved);
-    let expected = [
-        "Do not charge it",
-        "detail 2",
-        "detail 3",
-        "detail 4",
-        "detail 5",
-        "detail 6",
-        "detail 7",
-        "Ship today",
-    ]
-    .map(|text| json!({"caller": text}));
+    let details = (2..MAX_MESSAGES).map(|i| format!("detail {i}"));
+    let expected: Vec<_> = std::iter::once("Do not charge it".into())
+        .chain(details)
+        .chain(["Ship today".into()])
+        .map(|text: String| json!({"caller": text}))
+        .collect();
     assert!(prompt.contains(&json!(expected).to_string()));
     assert_eq!(saved.len(), MAX_MESSAGES);
     assert_eq!(saved[0].id, "1");

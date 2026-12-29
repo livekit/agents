@@ -443,12 +443,13 @@ fn transcript_tracks_accepted_versions_per_task_and_retries_undelivered_lines() 
         },
     );
     assert!(words(&state, "flight").is_empty());
-    assert_eq!(words(&state, "hotel"), ["Either airport", "West Coast"]);
+    let recent = ["Private topic", "Where from?", "From New York", "Either airport", "West Coast"];
+    assert_eq!(words(&state, "hotel"), recent, "new work gets lines that another task has");
 }
 
 #[test]
 fn a_matched_answer_keeps_its_presentation_when_older_lines_fill_the_window() {
-    use crate::a2a::caller_history::{CallerHistory, HistorySharing};
+    use crate::a2a::caller_history::{CallerHistory, HistorySharing, MAX_MESSAGES};
     use crate::delegation::remote::transcript;
     use lk_agents_abi::ChatItem;
 
@@ -469,7 +470,7 @@ fn a_matched_answer_keeps_its_presentation_when_older_lines_fill_the_window() {
     apply(&mut state, start);
     apply(&mut state, RemoteInput::DispatchStarted { request_id: "start".into() });
     let reference = observe(&mut state, question("confirm", "Book it?")).unwrap();
-    for i in 1..=8 {
+    for i in 1..=MAX_MESSAGES {
         state.chat_history.push(message(&i.to_string(), Role::User, "Earlier detail"));
     }
     state.chat_history.extend([
@@ -498,10 +499,9 @@ fn a_matched_answer_keeps_its_presentation_when_older_lines_fill_the_window() {
         Some("flight"),
         Some(&reference),
     );
-    assert_eq!(
-        context.transcript.iter().map(ChatItem::id).collect::<Vec<_>>(),
-        ["1", "2", "3", "4", "5", "6", "7", "question"]
-    );
+    let mut sent: Vec<_> = (1..MAX_MESSAGES).map(|i| i.to_string()).collect();
+    sent.push("question".into());
+    assert_eq!(context.transcript.iter().map(ChatItem::id).collect::<Vec<_>>(), sent);
 
     let mut answer = send("reply", "Yes", Some(reference));
     let RemoteInput::Prepare { request: A2ARequest::Send(request), .. } = &mut answer else {
@@ -513,7 +513,7 @@ fn a_matched_answer_keeps_its_presentation_when_older_lines_fill_the_window() {
     let mut saved = Vec::new();
     let notes = crate::a2a::caller_history::model_context(&[incoming], &mut saved);
     assert!(notes[0].1.contains("Book the May 19 return?"));
-    assert_eq!(saved.last().unwrap().id, "7");
+    assert_eq!(saved.last().unwrap().id, (MAX_MESSAGES - 1).to_string());
 
     apply(&mut state, answer);
     apply(&mut state, RemoteInput::DispatchStarted { request_id: "reply".into() });
@@ -528,7 +528,8 @@ fn a_matched_answer_keeps_its_presentation_when_older_lines_fill_the_window() {
     );
     let next =
         transcript::context(&state, REMOTE, state.remote_agents.get(REMOTE), Some("flight"), None);
-    assert_eq!(next.transcript.iter().map(ChatItem::id).collect::<Vec<_>>(), ["8", "later"]);
+    let deferred = [MAX_MESSAGES.to_string(), "later".into()];
+    assert_eq!(next.transcript.iter().map(ChatItem::id).collect::<Vec<_>>(), deferred);
 }
 
 #[test]
@@ -545,5 +546,5 @@ fn transcript_stops_before_the_matched_answer_and_skips_another_tasks_answer() {
             .collect::<Vec<_>>()
     };
     assert_eq!(context(Some("flight"), Some(&reference)), ["city", "presentation"]);
-    assert_eq!(context(Some("hotel"), None), ["later"]);
+    assert_eq!(context(Some("hotel"), None), ["city", "later"]);
 }

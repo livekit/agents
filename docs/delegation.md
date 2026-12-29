@@ -326,7 +326,7 @@ advertise the LiveKit extension. Set `RemoteAgent(target, share_transcript=False
 to disable this per remote.
 Other A2A peers receive the usual business payload.
 
-- New work gets the last two caller turns with the frontend's replies. Each text
+- New work gets the last five caller turns with the frontend's replies. Each text
   input counts as a turn, even if the frontend stays silent. Consecutive speech
   recognition fragments count as one voice turn.
 - Follow-ups send the task's unsent dialogue in order, oldest first. Each
@@ -339,7 +339,7 @@ Other A2A peers receive the usual business payload.
   answer only. The deferred lines remain eligible for the next follow-up.
   The framework excludes questions presented only for other tasks and answers
   reserved for them.
-- Each send includes at most eight messages and 4,096 characters across both
+- Each send includes at most 16 messages and 4,096 characters across both
   speakers. The framework never truncates a line. A frontend reply longer than
   the entire limit separates speech turns but uses no space. The framework excludes
   instructions, tool calls, tool results and media. Dialogue can still include unrelated details.

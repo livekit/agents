@@ -12,7 +12,8 @@ use serde_json::{Map, Value};
 
 // Deliberately narrower than a stored chat context, in both directions; decoding never stores it.
 
-pub(crate) const MAX_MESSAGES: usize = 8;
+// Room for five caller turns with the replies between them, also when a turn has several lines.
+pub(crate) const MAX_MESSAGES: usize = 16;
 pub(crate) const MAX_CHARS: usize = 4096;
 
 /// Explicit application selection; no internal or provider extra is shared by default.
