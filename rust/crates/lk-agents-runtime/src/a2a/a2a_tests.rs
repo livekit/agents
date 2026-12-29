@@ -995,6 +995,45 @@ async fn a_correction_ahead_of_its_task_answers_both_messages_once() {
     }
 }
 
+/// A message without a task ID answers the open question, also when a correction of it has the turn
+/// first and takes it along.
+#[tokio::test(start_paused = true)]
+async fn a_message_a_correction_takes_along_still_answers_the_open_question() {
+    let (_dir, s, send) = ordered_thread().await;
+    send("trip", None, Duration::ZERO, Behavior::Ask).await.unwrap();
+    let friday = send("friday", None, LEASE_WAIT_TIMEOUT * 3 / 2, Behavior::Echo);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let saturday = send("saturday", Some("AST_friday"), Duration::ZERO, Behavior::Echo);
+    for reply in [friday, saturday] {
+        assert_eq!(reply.await.unwrap().task.task_id, "AST_friday");
+    }
+    let trip = s.partition(PARTITION_KEY).task("AST_trip").await.unwrap().unwrap();
+    assert_eq!(trip.status, TaskState::Completed);
+    assert_eq!(trip.data.metadata.get(MERGED_INTO_KEY), Some(&json!("AST_friday")));
+}
+
+/// A reply to that question, sent while the correction's turn runs, is the next turn of the task
+/// the question was merged into.
+#[tokio::test(start_paused = true)]
+async fn a_reply_to_a_question_a_correction_answered_runs_next() {
+    let (_dir, _s, send) = ordered_thread().await;
+    let (entered, gate) = (Gate::new(), Gate::new());
+    let slow = Behavior::Slow { entered: entered.clone(), gate: gate.clone(), output: "booked" };
+    send("trip", None, Duration::ZERO, Behavior::Ask).await.unwrap();
+    let friday = send("friday", None, LEASE_WAIT_TIMEOUT * 3 / 2, Behavior::Echo);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let saturday = send("saturday", Some("AST_friday"), Duration::ZERO, slow);
+    entered.wait().await;
+    let yes = send("yes", Some("AST_trip"), Duration::ZERO, Behavior::Echo);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    gate.set();
+    for reply in [friday, saturday] {
+        let answer = artifact_text(&reply.await.unwrap().task);
+        assert_eq!(answer, Some(json!("reply to: yes")));
+    }
+    assert_eq!(yes.await.unwrap().task.task_id, "AST_trip");
+}
+
 /// A save refused past its resends fails the original task `storage-unavailable`, its staged
 /// changes absent: no new task, no answer in the history. A save refused as too large does too:
 /// it reached the client as the raw `TooLarge`, the task left `working`.

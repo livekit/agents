@@ -22,6 +22,8 @@ pub(super) enum Step {
     Pending {
         named: bool,
     },
+    /// Reading the pending question of the partition, which the message taken along answers.
+    Question,
     Prepare,
     Handle,
     Next,
@@ -130,6 +132,15 @@ impl TaskMachine {
                     turn.waiting = Some(message.map_err(Finish::Error)?);
                 }
                 self.prepare(pending.as_ref())
+            }
+            (Step::Question, Completion::Task(question)) => {
+                let turn = self.turning();
+                let waiting = turn.waiting.as_ref().expect("a message taken along");
+                let answer = answer_pending(question.as_ref(), waiting, &turn.answer_task);
+                // merged before the named task is written, so a waiting reply to it holds that task
+                let named = std::mem::replace(&mut turn.staged.transitions, answer.transitions);
+                turn.staged.transitions.extend(named);
+                self.prepared()
             }
             (Step::Prepare, Completion::Done) => self.open_handler(),
             (Step::Handle, Completion::Done) => {
@@ -247,6 +258,16 @@ impl TaskMachine {
         turn.answer_task = answer.answer_task.clone();
         turn.continued = answer.continued;
         turn.staged = Stage { transitions: answer.transitions, ..Stage::default() };
+        let unaddressed = turn.waiting.as_ref().is_some_and(|message| message.task_id.is_none());
+        if unaddressed && self.policy != Policy::Live {
+            self.phase = Phase::Turn(Step::Question);
+            return Operation::ReadPending(None);
+        }
+        self.prepared()
+    }
+
+    fn prepared(&mut self) -> Operation {
+        let turn = self.turning();
         if turn.staged == Stage::default() {
             return self.open_handler();
         }
