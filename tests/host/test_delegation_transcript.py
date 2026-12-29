@@ -584,3 +584,36 @@ async def test_follow_ups_drain_unsent_dialogue_in_order(peer: Peer) -> None:
         "Checking.",
         "More",
     ]
+
+
+@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
+async def test_a_direct_continuation_preserves_the_open_tasks_transcript(
+    a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]],
+    inbox: str,
+) -> None:
+    model = FakeLLM(["Searching."])
+    backend = Agent(name="travel", instructions="Help with travel.", llm=model)
+
+    async def handler(ctx: A2ASessionContext) -> InputRequired | RunResult[str]:
+        if ctx.message.text_content == "Start":
+            return InputRequired("Which dates?")
+        if ctx.message.text_content == "Friday":
+            return InputRequired("Which airport?")
+        return await TextSession(agent=backend).run(ctx.message, context=ctx.store.bind())
+
+    async with a2a_door(handler, inbox=inbox) as door:
+        start = send("Start", "review-start", kind="delegation")
+        add_transcript(start, ("city", "From Newark"))
+        task = (await door.post("/v1", json=start)).json()["result"]["task"]
+        target = {"context_id": task["contextId"], "task_id": task["id"]}
+        assert task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+        reply = (await door.post("/v1", json=send("Friday", "review-direct", **target))).json()
+        assert "result" in reply
+        waiting = await get_task(door, task["id"], task["contextId"])
+        assert waiting["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+        answer = send("Either airport", "review-resume", kind="delegation", **target)
+        assert "result" in (await door.post("/v1", json=answer)).json()
+
+    [request] = model.requests
+    assert request.messages()[-1].text_content == "Either airport"
+    assert "From Newark" in str(request.to_dict())

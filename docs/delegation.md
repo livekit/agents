@@ -330,9 +330,9 @@ Other A2A peers receive the usual business payload.
   input counts as a turn, even if the frontend stays silent. Consecutive speech
   recognition fragments count as one voice turn.
 - Follow-ups send the task's unsent dialogue in order, oldest first. Each
-  acknowledged message ID and text marks that version as delivered. Revised lines
-  go again. If a send fails or the window fills, the remaining lines stay eligible
-  for the next follow-up while they remain in session history.
+  acknowledged version is tracked by message ID, text and frontend interruption
+  status. Revised lines go again. If a send fails or the window fills, the remaining
+  lines stay eligible for the next follow-up while they remain in session history.
 - A matched answer stays the exact message text. The transcript stops before that
   answer. The frontend question it answers takes priority if it fits as a whole.
   If the question arrives ahead of older dialogue, the backend shows it with this

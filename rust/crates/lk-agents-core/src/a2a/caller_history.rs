@@ -438,7 +438,8 @@ pub(crate) fn model_context(
     let mut notes = Vec::new();
     let mut offset = 0;
     let target = batch.last().and_then(|m| m.task_id.as_deref());
-    let mut previous = std::mem::take(saved);
+    // A direct continuation skips prompt context but keeps it for later delegated turns.
+    let mut previous = saved.clone();
     for message in batch {
         let start = offset;
         offset += message.parts.len();

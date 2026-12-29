@@ -18,8 +18,8 @@ fn input_request<'a>(
 }
 
 /// Use the immutable send that the peer acknowledged. A failed attempt cannot move the
-/// boundary. A transcript revision keeps its message ID, so compare the words too.
-fn delivered(remote: &RemoteAgentState, task: &str) -> BTreeMap<String, String> {
+/// boundary. A transcript revision keeps its message ID, so compare words and interruption.
+fn delivered(remote: &RemoteAgentState, task: &str) -> BTreeMap<String, (String, bool)> {
     let mut versions = BTreeMap::new();
     let mut acknowledged = BTreeSet::new();
     for event in remote.events.iter().rev() {
@@ -39,14 +39,15 @@ fn delivered(remote: &RemoteAgentState, task: &str) -> BTreeMap<String, String> 
                         input_request(remote, reference).and_then(|i| i.human_response_id.as_ref())
                     && let Some(text) = send.message.text()
                 {
-                    versions.entry(id.clone()).or_insert_with(|| text.into());
+                    versions.entry(id.clone()).or_insert_with(|| (text.into(), false));
                 }
                 if let Ok(Some(history)) = CallerHistory::from_message(&send.message) {
                     for line in history.to_chat_items().iter().filter_map(ChatItem::as_message) {
                         if matches!(line.role, Role::User | Role::Assistant)
                             && let Some(text) = line.raw_text_content()
                         {
-                            versions.entry(line.id.clone()).or_insert(text);
+                            let interrupted = line.role == Role::Assistant && line.interrupted;
+                            versions.entry(line.id.clone()).or_insert((text, interrupted));
                         }
                     }
                 }
@@ -149,7 +150,7 @@ fn include_presentation(
 /// leave the backlog, so a full window or a failed send cannot skip a detail.
 fn follow_up(
     history: &[ChatMessage],
-    previous: &BTreeMap<String, String>,
+    previous: &BTreeMap<String, (String, bool)>,
     elsewhere: &BTreeSet<&str>,
 ) -> Vec<ChatItem> {
     let mut result = Vec::new();
@@ -161,7 +162,12 @@ fn follow_up(
             continue;
         }
         let Some(text) = message.raw_text_content() else { continue };
-        if text.trim().is_empty() || previous.get(&message.id) == Some(&text) {
+        let interrupted = message.role == Role::Assistant && message.interrupted;
+        if text.trim().is_empty()
+            || previous.get(&message.id).is_some_and(|(words, was_interrupted)| {
+                words == &text && *was_interrupted == interrupted
+            })
+        {
             continue;
         }
         let len = text.chars().count();
@@ -249,8 +255,10 @@ mod tests {
             line("dates", "May 20"),
             line("answer", "Yes"),
         ];
-        let previous =
-            BTreeMap::from([("city".into(), "New".into()), ("answer".into(), "Yes".into())]);
+        let previous = BTreeMap::from([
+            ("city".into(), ("New".into(), false)),
+            ("answer".into(), ("Yes".into(), false)),
+        ]);
         assert_eq!(
             follow_up(&lines, &previous, &BTreeSet::from(["other"])),
             [ChatItem::Message(lines[0].clone()), ChatItem::Message(lines[2].clone())]
@@ -272,7 +280,7 @@ mod tests {
             follow_up(&lines, &previous, &BTreeSet::new()),
             [ChatItem::Message(lines[0].clone())]
         );
-        previous.insert("first".into(), full);
+        previous.insert("first".into(), (full, false));
         assert_eq!(
             follow_up(&lines, &previous, &BTreeSet::new()),
             [ChatItem::Message(lines[2].clone())]

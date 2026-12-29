@@ -548,3 +548,40 @@ fn transcript_stops_before_the_matched_answer_and_skips_another_tasks_answer() {
     assert_eq!(context(Some("flight"), Some(&reference)), ["city", "presentation"]);
     assert_eq!(context(Some("hotel"), None), ["city", "later"]);
 }
+
+#[test]
+fn a_frontend_line_is_resent_when_only_its_interruption_status_changes() {
+    use crate::a2a::caller_history::{CallerHistory, HistorySharing};
+    use crate::delegation::remote::transcript;
+    use lk_agents_abi::ChatItem;
+
+    let mut conversation =
+        SessionSnapshot::new("session".into(), "execution".into(), "desk".into());
+    let mut frontend = message("question", Role::Assistant, "Is Friday okay?");
+    frontend.interrupted = true;
+    let original = CallerHistory::from_chat_items(
+        &[ChatItem::Message(frontend.clone())],
+        None,
+        &HistorySharing::default(),
+    )
+    .unwrap();
+    let mut start = send("start", "Find flights", None);
+    let RemoteInput::Prepare { request: A2ARequest::Send(request), .. } = &mut start else {
+        unreachable!()
+    };
+    request.message.parts.push(original.to_part().unwrap());
+    apply(&mut conversation, start);
+    apply(&mut conversation, RemoteInput::DispatchStarted { request_id: "start".into() });
+    observe(&mut conversation, question("remote", "Which date?"));
+
+    frontend.interrupted = false;
+    conversation.chat_history.push(frontend.clone());
+    let updated = transcript::context(
+        &conversation,
+        REMOTE,
+        conversation.remote_agents.get(REMOTE),
+        Some("flight"),
+        None,
+    );
+    assert_eq!(updated.transcript, [ChatItem::Message(frontend)]);
+}
