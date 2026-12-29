@@ -1635,6 +1635,12 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             min_endpointing_delay: Deprecated, use ``endpointing_opts`` instead.
             max_endpointing_delay: Deprecated, use ``endpointing_opts`` instead.
         """
+        if is_given(endpointing_opts):
+            # reject before saving, the next agent reuses the saved options
+            patience = endpointing_opts.get("patience")
+            if patience is not None and patience <= 0:
+                raise ValueError("patience must be greater than 0")
+
         if is_given(expressive):
             # mypy can't narrow NotGiven out of the TypedDict union here
             self._expressive = cast("bool | ExpressiveOptions", expressive)
