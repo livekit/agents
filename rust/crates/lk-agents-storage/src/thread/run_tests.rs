@@ -495,6 +495,37 @@ async fn a_pickup_leaves_a_row_answered_working(backend: Backend) {
     fx.cleanup(&[&s]).await;
 }
 
+/// A row whose history another message's turn extended had its turn: no pickup runs it again,
+/// whether that turn left it `submitted` or `working`.
+async fn a_pickup_leaves_a_row_another_turn_extended(backend: Backend) {
+    let fx = backend.fixture(None).await;
+    let s = fx.thread().await;
+    let partition_key = s.partition(PARTITION_KEY);
+    for (id, status) in [("AST_1", TaskState::Working), ("AST_2", TaskState::Submitted)] {
+        partition_key.submit(&submitted(id)).await.unwrap();
+        let mut run = partition_key
+            .open(RunOptions::new(format!("r_{id}"), id), &crate::Holder::new("test"))
+            .await
+            .unwrap();
+        let message = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text("hi")]);
+        let history = Some(vec![message.clone(), message]);
+        let extended = TaskPatch { history, ..TaskPatch::default() };
+        run.tasks().write(id, status, extended).await.unwrap();
+        run.commit(CommitOptions::default()).await.unwrap();
+
+        assert_eq!(partition_key.pickup(id).await.unwrap(), None);
+        let claim = RunOptions {
+            pickup: TaskPickup::Claim,
+            ..RunOptions::new("claim_".to_owned() + id, id)
+        };
+        let mut run = partition_key.open(claim, &crate::Holder::new("test")).await.unwrap();
+        assert!(!run.picked_up());
+        run.abandon(RunOutcome::Failed, "unused").await.unwrap();
+        assert_eq!(partition_key.task(id).await.unwrap().unwrap().status, status);
+    }
+    fx.cleanup(&[&s]).await;
+}
+
 /// A concurrent run reads its rows live, so a client's cancel mid-turn is the base of its write.
 /// The write keeps the client's row, as the commit would, instead of refusing the whole turn.
 async fn a_concurrent_write_keeps_a_row_canceled_mid_turn(backend: Backend) {
@@ -650,6 +681,7 @@ crate::contract!(
     an_item_id_of_another_partition_fails_the_commit_without_mutation,
     a_cancel_never_overwrites_a_terminal_task,
     a_pickup_leaves_a_row_answered_working,
+    a_pickup_leaves_a_row_another_turn_extended,
     a_commit_never_overwrites_a_canceled_task,
     a_concurrent_write_keeps_a_row_canceled_mid_turn,
     the_second_partition_waits_while_the_first_holds_and_gets_it_after_the_commit,

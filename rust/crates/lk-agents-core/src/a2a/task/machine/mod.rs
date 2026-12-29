@@ -1070,6 +1070,7 @@ impl TaskMachine {
         completion: Completion,
         now: Duration,
     ) -> Result<Option<Operation>, Finish> {
+        let recovered = std::mem::take(&mut self.recovered);
         let row = match completion {
             Completion::Task(row) => row,
             other => return Err(self.unexpected(other)),
@@ -1092,7 +1093,6 @@ impl TaskMachine {
         if matches!(self.policy, Policy::Batch | Policy::Live) {
             return Ok(Some(self.read_inbox()));
         }
-        let recovered = std::mem::take(&mut self.recovered);
         if !recovered
             && self.run_id.is_none()
             && row.as_ref().is_some_and(|r| r.status == TaskState::Working)
