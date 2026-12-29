@@ -790,11 +790,8 @@ impl VoiceDriver {
             .filter(|i| !matches!(i, ChatItem::Message(m) if m.role == Role::Assistant))
             .cloned()
             .collect();
-        let (mut plan, realtime) = (reply.plan.clone(), reply.realtime);
-        // The questions still need asking after a tool call.
-        if let Some(questions) = self.session.experts.unanswered(speech) {
-            plan.turn_instructions = self.ask_instructions(&questions, realtime);
-        }
+        let mut plan = reply.plan.clone();
+        self.session.experts.retain_unanswered(speech);
         let added: Vec<ToolSpec> =
             tools.into_iter().filter(|t| plan.tools.iter().all(|o| o.name != t.name)).collect();
         plan.tools.extend(added);

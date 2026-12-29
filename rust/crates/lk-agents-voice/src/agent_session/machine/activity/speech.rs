@@ -38,7 +38,7 @@ pub(crate) struct SpeechSpec {
     pub(crate) voice_run: VoiceRunParticipation,
     pub(crate) new_message: Option<ChatMessage>,
     pub(crate) turn_instructions: Option<String>,
-    /// What `turn_instructions` asks the person.
+    /// Questions to present with the task status when the request is planned.
     pub(crate) asks: Vec<Question>,
     pub(crate) source: ReplySource,
     /// Already resolved against the session default: the loop does not re-resolve options.
@@ -398,7 +398,6 @@ impl VoiceDriver {
         self.start_speech(
             now,
             SpeechSpec {
-                turn_instructions: self.ask_instructions(&questions, false),
                 asks: questions,
                 new_message: Some(user),
                 chat_ctx,

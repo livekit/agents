@@ -191,7 +191,8 @@ fn a_tool_follow_up_drops_a_replaced_question_without_consuming_its_replacement(
     experts.presenting(SpeechId(1), pending);
     experts.person_turn();
     experts.ask("call_1", "r2", "Which address?".into(), false, None);
-    assert!(experts.unanswered(SpeechId(1)).unwrap().is_empty());
+    experts.retain_unanswered(SpeechId(1));
+    assert!(experts.questions(SpeechId(1)).is_empty());
     assert!(experts.delivered(SpeechId(1)).is_empty());
     assert_eq!(experts.next(floor(&tools)), Some(asked("call_1", "r2", "Which address?")));
 }

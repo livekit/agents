@@ -1088,6 +1088,8 @@ async def test_requests_only_grow_at_the_end_while_a_task_is_open(peer: Peer) ->
         await session.wait_for_idle()
         assert "Status of the work you delegated" not in str(session.history.items)
 
+    [question] = [q for history in model.requests for q in to_ask(history)]
+    assert question["can_send"] is False, "a standalone question has no new words to forward"
     task = {
         "tool": "travel",
         "request": "Book a flight",
@@ -1248,6 +1250,71 @@ async def test_a_late_question_does_not_hide_that_the_persons_words_were_not_sen
         ["Book a seat", words] if sent else ["Book a seat"]
     )
     assert first == ([True, False] if sent else [True])
+
+
+async def test_a_late_question_stays_sendable_after_updating_another_task(
+    peer: Peer, reported: list[str]
+) -> None:
+    ready = asyncio.Event()
+    words = "Fly Friday and book a quiet room"
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        if message["parts"][0]["text"] == "hotel":
+            working, _ = working_task(message)
+            return [working, ready, *travel_task(message, "hotel", "What kind of room?")]
+        return working_task(message)
+
+    peer.events = events
+    model = FakeLLM(
+        [
+            [tool_call("travel", request="hotel"), tool_call("travel", request="flight")],
+            "I'm checking.",
+            tool_call("travel", request="Fly Friday", task_id="flight"),
+            tool_call("travel", request="A quiet room", task_id="hotel"),
+            "I sent both updates.",
+        ]
+    )
+    microphone = FakeAudioInput()
+    async with VoiceSession(
+        context=ContextStore().bind(),
+        delegation=DelegationOptions(routing_model=None),
+        vad=FakeVAD(),
+        stt=FakeSTT(["Find a hotel and flight", words]),
+        turn_handling={
+            "turn_detection": None,
+            "endpointing": {"min_delay": 0.1},
+            "preemptive_generation": {"enabled": False},
+        },
+        aec_warmup_duration=None,
+    ) as session:
+        session.input.audio = microphone
+
+        @session.on_user_turn_completed
+        async def question_arrives(ctx: Any, turn_ctx: ChatContext, message: Any) -> None:
+            if message.text_content == words:
+                ready.set()
+                await until(lambda: reported, "the question did not reach the session")
+
+        travel = RemoteAgent(peer.url, name="travel").as_tool()
+        await session.start(Agent(name="desk", instructions="Help.", tools=[travel], llm=model))
+        microphone.speak(0.4)
+        await until(lambda: said(session, "I'm checking."), "the tasks did not start")
+        await session.wait_for_idle()
+        microphone.speak(0.4)
+        await until(lambda: said(session, "I sent both updates."), "the reply did not finish")
+        await session.wait_for_idle()
+
+    first, after_flight, after_both = model.requests[2:]
+    for history, flight_can_send in [(first, True), (after_flight, False)]:
+        [hotel] = to_ask(history)
+        [flight] = task_status(history)
+        assert hotel["task_id"] == "hotel" and hotel["can_send"] is True
+        assert flight["request"] == "flight" and flight["can_send"] is flight_can_send
+        assert sends_first(history)
+    assert not to_ask(after_both)
+    assert not any(task["can_send"] for task in task_status(after_both))
+    assert not sends_first(after_both)
+    assert [message["taskId"] for message in peer.messages[2:]] == ["flight", "hotel"]
 
 
 async def test_a_request_names_no_tool_to_call_when_none_can_take_the_message(peer: Peer) -> None:

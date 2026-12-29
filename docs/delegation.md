@@ -418,11 +418,12 @@ realtime model reads its own copy of the history, so its calls' outputs still ca
 question.
 
 The status shows only what the reply's context shows, so text that an application hides from a
-reply stays hidden. Each open task has a `can_send` flag. It is true when the model can still
-send relevant details from the person's message to that remote task. Local tasks, unavailable
-tools and messages already handled by session routing get `false`. Once a call targets a task,
-only that task's flag changes, even if another task uses the same tool. The next reply starts
-with a fresh decision for the new message.
+reply stays hidden. Each open task has a `can_send` flag. When the reply asks a task's question,
+the question carries the flag and the task is omitted from the status list. The flag is true
+when the model can still send relevant details from the person's message to that remote task.
+Local tasks, unavailable tools and messages already handled by session routing get `false`.
+Once a call targets a task, only that task's flag changes, even if another task uses the same
+tool. The next reply starts with a fresh decision for the new message.
 
 While no task has the person's last words and one can still take them, the request ends with
 that fact. It asks for a short sentence that tells the person to wait, and a call with those

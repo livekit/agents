@@ -358,9 +358,7 @@ impl VoiceDriver {
             plan.tool_choice = Some(lk_agents_abi::ToolChoice::Forbidden);
         }
         // A retry can be part of the plan before the router accepts the preceding prompt.
-        if let Some(questions) = self.session.experts.unanswered(speech) {
-            plan.spec.turn_instructions = self.ask_instructions(&questions, false);
-        }
+        self.session.experts.retain_unanswered(speech);
         // A destination, or a question about it, settles what this message still needs.
         let settled = matches!(&result, Some(Ok(admission)) if !admission.requests.is_empty()
             || matches!(admission.observation, InputObservation::Unclear(_)));
