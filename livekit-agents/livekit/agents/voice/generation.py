@@ -4,7 +4,7 @@ import asyncio
 import functools
 import json
 import time
-from collections.abc import AsyncIterable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
@@ -1417,7 +1417,11 @@ def _remove_by_id(chat_ctx: ChatContext, item_id: str) -> None:
 
 
 def _carry_spoken_reply(
-    old_ctx: ChatContext, new_ctx: ChatContext, spoken: Sequence[llm.ChatMessage]
+    old_ctx: ChatContext,
+    new_ctx: ChatContext,
+    spoken: Sequence[llm.ChatMessage],
+    *,
+    known_ids: Container[str],
 ) -> None:
     """Add the reply spoken alongside a handoff to the next agent's chat context.
 
@@ -1425,8 +1429,17 @@ def _carry_spoken_reply(
     once its playout ends. A tool that hands off with ``chat_ctx=self.chat_ctx.copy()``
     therefore copies a context without the reply spoken in the same step, and the next
     agent says it again. The reply is added only when ``new_ctx`` was copied from
-    ``old_ctx`` up to that reply: it holds the last user or assistant message before it.
+    ``old_ctx``: it holds the last user or assistant message before the reply that was
+    already in ``old_ctx`` when the tools started (``known_ids``). Messages that joined
+    ``old_ctx`` later but sort before the reply, such as a user transcript a realtime model
+    sends only after its reply, are carried with it.
     """
+
+    def _is_spoken(item: llm.ChatItem) -> bool:
+        # copy() can drop instructions, tool calls, handoffs and empty messages, but never
+        # a user or assistant message that has content
+        return item.type == "message" and item.role in ("user", "assistant") and bool(item.content)
+
     for msg in spoken:
         if new_ctx.get_by_id(msg.id) is not None:
             continue  # the tool copied the context after playout
@@ -1435,19 +1448,20 @@ def _carry_spoken_reply(
         if idx is None:
             continue
 
-        # copy() can drop instructions, tool calls, handoffs and empty messages, but never
-        # a user or assistant message that has content
-        anchor = next(
+        anchor_idx = next(
             (
-                item
-                for item in reversed(old_ctx.items[:idx])
-                if item.type == "message" and item.role in ("user", "assistant") and item.content
+                i
+                for i in range(idx - 1, -1, -1)
+                if old_ctx.items[i].id in known_ids and _is_spoken(old_ctx.items[i])
             ),
             None,
         )
-        if anchor is None or new_ctx.get_by_id(anchor.id) is None:
+        if anchor_idx is None or new_ctx.get_by_id(old_ctx.items[anchor_idx].id) is None:
             continue
 
+        for item in old_ctx.items[anchor_idx + 1 : idx]:
+            if _is_spoken(item) and new_ctx.get_by_id(item.id) is None:
+                new_ctx.insert(item)
         new_ctx.insert(msg)
 
 

@@ -464,6 +464,63 @@ async def test_handoff_keeps_the_reply_spoken_with_it() -> None:
     assert messages == [("user", "I want to place an order"), ("assistant", "let me check")]
 
 
+async def test_handoff_keeps_the_reply_when_the_user_transcript_arrives_late() -> None:
+    """A final user transcript that lands after the tool copied the context still lets the
+    next agent get the reply, and the transcript with it.
+
+    Gemini Live sends the transcript of the user's turn only when the reply has played, while
+    the tool that hands off runs as soon as its call arrives. The transcript is stamped at the
+    turn's start, so it sorts before the reply in the old agent's context.
+    """
+
+    class Orders(Agent):
+        def __init__(self, chat_ctx: llm.ChatContext) -> None:
+            super().__init__(instructions="you take orders", chat_ctx=chat_ctx)
+
+    orders: list[Orders] = []
+
+    class Triage(Agent):
+        def __init__(self) -> None:
+            chat_ctx = llm.ChatContext.empty()
+            chat_ctx.add_message(
+                role="assistant", content="how can I help?", created_at=time.time() - 60
+            )
+            super().__init__(instructions="you route the caller", chat_ctx=chat_ctx)
+            self.tool_executed = asyncio.Event()
+
+        @function_tool
+        async def transfer_to_orders(self) -> Agent:
+            """Transfers the caller to the orders agent."""
+            orders.append(Orders(self.chat_ctx.copy()))
+            # the transcript of the turn arrives after the copy, before the handoff
+            cast(FakeRealtimeModel, self.session.llm).active_session.emit(
+                "input_audio_transcription_completed",
+                llm.InputTranscriptionCompleted(
+                    item_id="user-turn",
+                    transcript="I want to place an order",
+                    is_final=True,
+                    turn_started_at=time.time() - 30,
+                ),
+            )
+            self.tool_executed.set()
+            return orders[-1]
+
+    agent = Triage()
+    await run_realtime_tool_turn(agent, tool_executed=agent.tool_executed)
+
+    assert len(orders) == 1
+    messages = [
+        (item.role, item.text_content)
+        for item in orders[0].chat_ctx.items
+        if item.type == "message" and item.role in ("user", "assistant")
+    ]
+    assert messages == [
+        ("assistant", "how can I help?"),
+        ("user", "I want to place an order"),
+        ("assistant", "let me check"),
+    ]
+
+
 @pytest.mark.parametrize("wrapped", [True, False])
 async def test_cancelled_tool_reply_marks_the_synced_output(wrapped: bool) -> None:
     class ToolAgent(Agent):

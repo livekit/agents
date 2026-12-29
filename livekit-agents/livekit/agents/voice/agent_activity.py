@@ -4733,6 +4733,8 @@ class AgentActivity(RecognitionHooks):
         def _tool_execution_completed_cb(out: ToolExecutionOutput) -> None:
             speech_handle._item_added([out.fnc_call_out])
 
+        # what a tool that copies the context can see, for the reply spoken with a handoff
+        ids_before_tools = {item.id for item in self._agent._chat_ctx.items}
         # start to execute tools (only after play())
         exe_task, tool_output = perform_tool_executions(
             session=self._session,
@@ -5019,7 +5021,10 @@ class AgentActivity(RecognitionHooks):
             if fnc_executed_ev._handoff_required and new_agent_task and not ignore_task_switch:
                 if spoken_msg is not None:
                     _carry_spoken_reply(
-                        self._agent._chat_ctx, new_agent_task._chat_ctx, [spoken_msg]
+                        self._agent._chat_ctx,
+                        new_agent_task._chat_ctx,
+                        [spoken_msg],
+                        known_ids=ids_before_tools,
                     )
                 self._session.update_agent(new_agent_task)
                 draining = True
@@ -5766,6 +5771,8 @@ class AgentActivity(RecognitionHooks):
                 sent_call_ids.add(out.fnc_call.call_id)
                 send_tasks.append(asyncio.create_task(_send_tool_output(out)))
 
+        # what a tool that copies the context can see, for the reply spoken with a handoff
+        ids_before_tools = {item.id for item in self._agent._chat_ctx.items}
         exe_task, tool_output = perform_tool_executions(
             session=self._session,
             speech_handle=speech_handle,
@@ -6042,7 +6049,12 @@ class AgentActivity(RecognitionHooks):
 
             draining = self.scheduling_paused
             if fnc_executed_ev._handoff_required and new_agent_task and not ignore_task_switch:
-                _carry_spoken_reply(self._agent._chat_ctx, new_agent_task._chat_ctx, spoken_msgs)
+                _carry_spoken_reply(
+                    self._agent._chat_ctx,
+                    new_agent_task._chat_ctx,
+                    spoken_msgs,
+                    known_ids=ids_before_tools,
+                )
                 self._session.update_agent(new_agent_task)
                 draining = True
 
