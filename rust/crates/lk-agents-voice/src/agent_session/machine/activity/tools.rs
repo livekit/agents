@@ -633,10 +633,16 @@ impl VoiceDriver {
             }
             Delivery::Ask { question: ask, call_id, approval } => {
                 self.retain_local_question(speech, &call_id, &ask.question);
-                let output = crate::events::RunOutcome::InputRequired(ask.clone());
+                let generated_approval = ask.verbatim && approval && !self.can_say_exact();
+                let output = crate::events::RunOutcome::InputRequired(
+                    lk_agents_abi::agent::run::RunQuestion {
+                        verbatim: ask.verbatim && !generated_approval,
+                        ..ask.clone()
+                    },
+                );
                 self.session.runs.outputs.insert(speech, output.clone());
                 let asking = if ask.verbatim {
-                    if self.can_say_exact() || !approval {
+                    if !generated_approval {
                         self.say_tool_text(now, ask.question.clone(), voice_run)
                     } else {
                         let instructions = format!(

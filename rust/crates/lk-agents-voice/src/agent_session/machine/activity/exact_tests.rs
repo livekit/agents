@@ -119,6 +119,13 @@ fn approval_readback_uses_tts_when_present_and_realtime_voice_when_absent() {
         )),
         "realtime without TTS must present approval read-backs through the realtime model"
     );
+    assert!(
+        no_tts.session.runs.outputs.values().all(|outcome| matches!(
+            outcome,
+            crate::events::RunOutcome::InputRequired(ask) if !ask.verbatim
+        )),
+        "a model-voiced approval fallback must not claim verbatim delivery"
+    );
 
     // With TTS: preserves exact TTS synthesis rather than generative rewording.
     let mut with_tts = crate::agent_session::tests::realtime_driver();
@@ -132,4 +139,11 @@ fn approval_readback_uses_tts_when_present_and_realtime_voice_when_absent() {
     assert!(effects.iter().any(
         |effect| matches!(effect, VoiceEffect::StartSpeech { tts: Some(id), .. } if *id == tts)
     ));
+    assert!(
+        with_tts.session.runs.outputs.values().all(|outcome| matches!(
+            outcome,
+            crate::events::RunOutcome::InputRequired(ask) if ask.verbatim
+        )),
+        "TTS-backed approval read-backs retain exact verbatim delivery"
+    );
 }

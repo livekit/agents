@@ -367,7 +367,7 @@ async def test_a_realtime_call_presents_needs_approval_without_tts() -> None:
 
     def reply(history: ChatContext, instructions: str | None) -> RealtimeReply:
         if instructions is not None and instructions.startswith(READ_BACK):
-            return instructions.removeprefix(READ_BACK)
+            return "Is Friday at nine okay?"
         if any(i.type == "function_call_output" and i.output == "booked" for i in history.items):
             return "Booked."
         return tool_call("book", slot="Friday at 9")
@@ -397,16 +397,15 @@ async def test_a_realtime_call_presents_needs_approval_without_tts() -> None:
         delegation=DelegationOptions(routing_model=FakeLLM(approve)),
     ) as session:
         await session.start(agent)
-        session.generate_reply(user_input="Book Friday at 9.")
-        await until(
-            lambda: said(session, "Please confirm: book Friday at 9. Yes or no?"),
-            "the approval read-back was not spoken by the realtime model",
-        )
-        await session.wait_for_idle()
+        asked = await session._run(user_input="Book Friday at 9.")
+        assert asked.status == "input_required"
+        assert asked.verbatim is None
+        assert said(session, "Is Friday at nine okay?") == 1
         assert booked == []
 
-        session.generate_reply(user_input="Yes")
-        await until(lambda: said(session, "Booked."), "the approved booking did not run")
+        done = await session._run(user_input="Yes")
+        assert done.status == "completed"
+        assert said(session, "Booked.") == 1
         assert booked == ["Friday at 9"]
 
 
