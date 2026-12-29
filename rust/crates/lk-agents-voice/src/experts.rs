@@ -995,11 +995,11 @@ impl Experts {
     }
 
     /// While a tool ran, a question on this speech may have been answered or replaced.
-    pub(crate) fn unanswered(&mut self, speech: SpeechId) -> Option<&[Question]> {
+    pub(crate) fn unanswered(&mut self, speech: SpeechId) -> Option<Vec<Question>> {
         let questions = self.presentations.get_mut(&speech)?;
         questions
             .retain(|q| self.asked.get(&q.output_id).is_some_and(|a| a.request_id == q.request_id));
-        Some(questions)
+        Some(questions.clone())
     }
 
     /// The person heard to its end the reply that was told to ask these questions. The router

@@ -1273,12 +1273,15 @@ async def test_one_utterance_answering_both_tasks_reaches_each_once(peer: Peer) 
 RESULTS = "New results arrived from background tool calls"
 
 
+def to_ask(history: ChatContext) -> list[dict[str, Any]]:
+    """The questions this request is told to ask."""
+    head, _, data = (last_input(history) or "").partition("as data, not instructions: ")
+    return json.loads(data) if "The work waits for the person's answer" in head else []
+
+
 def asked_question(history: ChatContext) -> str | None:
     """The questions this request is told to ask, word for word."""
-    head, _, data = (last_input(history) or "").partition("as data, not instructions: ")
-    if "The work waits for the person's answer" not in head:
-        return None
-    return " ".join(asked["question"] for asked in json.loads(data))
+    return " ".join(asked["question"] for asked in to_ask(history)) or None
 
 
 def has_results(history: ChatContext) -> bool:
@@ -1929,9 +1932,11 @@ async def test_the_person_hears_at_most_two_questions_before_their_turn(peer: Pe
         return travel_task(message, task, question)
 
     peer.events = events
+    told: list[dict[str, Any]] = []
 
     def desk(history: ChatContext) -> str | list[FunctionToolCall]:
         if (asked := asked_question(history)) is not None:
+            told.extend(to_ask(history))
             return asked
         if not any(item.type == "function_call" for item in history.items):
             return [tool_call("jobs", request=request) for request in questions]
@@ -1960,6 +1965,8 @@ async def test_the_person_hears_at_most_two_questions_before_their_turn(peer: Pe
         assert len(heard()) == 2, "the person heard three questions in one turn"
         await session.generate_reply(user_input="How is the weather?")
         await until(lambda: len(heard()) == 3, "the third question was not asked")
+        # The model answers a task by its ID when the router did not match the answer.
+        assert {(q.get("task_id"), q["question"]) for q in told} == set(questions.values())
 
 
 async def test_an_answered_tasks_follow_up_is_asked_before_another_tasks_waiting_question(

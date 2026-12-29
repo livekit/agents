@@ -6,7 +6,7 @@ use crate::agent_session::machine::activity::scheduling::{
 use crate::agent_session::machine::activity::speech::SpeechSpec;
 use crate::agent_session::{ToolUpdate, VoiceDriver};
 use crate::events::{SessionEvent, ToolEndStatus, ToolLifecycle};
-use crate::experts::{ExpertTool, Floor, Presentation, Question};
+use crate::experts::{ExpertTool, Experts, Floor, Presentation, Question};
 use crate::generation::ReplySource;
 use crate::tool_executor::{CallId, HostedTool, Pending, ToolOutcome, answer};
 use crate::trace::InterruptCause;
@@ -278,6 +278,7 @@ impl VoiceDriver {
     /// Asks these questions in the reply it instructs, next to what the person hears.
     pub(super) fn ask_instructions(
         record: &SessionChatCtx,
+        experts: &Experts,
         questions: &[Question],
         realtime: bool,
     ) -> Option<String> {
@@ -291,11 +292,15 @@ impl VoiceDriver {
                 let ChatItem::FunctionCallOutput(o) = &entry.item else { return None };
                 // Realtime and handoffs can lack the original tool pair.
                 let lacks = realtime || entry.agent != record.agent() || !entry.visibility.model();
-                Some(if lacks {
-                    json!({"request": Self::expert_request(record, &q.output_id), "output": o.output})
-                } else {
-                    json!({"question": q.question})
-                })
+                if lacks {
+                    let request = Self::expert_request(record, &q.output_id);
+                    return Some(json!({"request": request, "output": o.output}));
+                }
+                let mut asked = json!({"question": q.question});
+                if let Some(id) = experts.asking_task(&q.output_id, &q.request_id) {
+                    asked["task_id"] = id.into();
+                }
+                Some(asked)
             })
             .collect();
         Some(format!("{ASK}{JSON_IS_DATA}{}", json!(asked)))
@@ -303,7 +308,9 @@ impl VoiceDriver {
 
     fn ask(&mut self, now: Ts, questions: Vec<Question>) {
         let realtime = self.activity.realtime().is_some();
-        let instructions = Self::ask_instructions(&self.session.chat_ctx, &questions, realtime);
+        let session = &self.session;
+        let instructions =
+            Self::ask_instructions(&session.chat_ctx, &session.experts, &questions, realtime);
         let Some(instructions) = instructions else { return };
         let outside = VoiceRunParticipation::Outside;
         let speech = self.reply_with_instructions(now, instructions, None, outside);

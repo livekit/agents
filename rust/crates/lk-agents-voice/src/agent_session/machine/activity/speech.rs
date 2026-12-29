@@ -396,6 +396,7 @@ impl VoiceDriver {
             SpeechSpec {
                 turn_instructions: Self::ask_instructions(
                     &self.session.chat_ctx,
+                    &self.session.experts,
                     &questions,
                     false,
                 ),
