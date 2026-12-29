@@ -311,7 +311,7 @@ impl VoiceDriver {
     /// as a new turn. A turn still deciding carries it; a committed one's message is rewritten,
     /// and its reply, while none of it was heard, is made again from the corrected record. A
     /// reply partly heard stays: the next turn reads the corrected record.
-    fn correct_user_words(&mut self, now: Ts, promoted: PromotedWords, text: &str) {
+    pub(super) fn correct_user_words(&mut self, now: Ts, promoted: PromotedWords, text: &str) {
         let turn = promoted.turn;
         let a = &mut self.activity;
         let mut item_id = None;

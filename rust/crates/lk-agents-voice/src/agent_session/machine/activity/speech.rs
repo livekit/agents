@@ -400,6 +400,13 @@ impl VoiceDriver {
         let TurnEdits { instructions, chat_ctx, user_text, guardrail, input_check } = edits;
         let user = self.user_turn_item(info, user_text.as_deref());
         if let Some(preemptive) = adopted {
+            // It fixed its interruptibility when it started. An AMD run forces that on while
+            // attached, so it takes the value a new reply would have now.
+            let interruptible = self.session.config.effective.turn.interruption.enabled();
+            let s = &self.activity.speech_scheduler;
+            if s.speech(preemptive).is_some_and(|h| h.allow_interruptions() != interruptible) {
+                self.set_allow_interruptions(preemptive, interruptible);
+            }
             if let Some(state) = self.activity.speech_scheduler.speech_mut(preemptive) {
                 state.set_user_metrics(user.metrics.clone());
             }

@@ -92,9 +92,9 @@ impl SpeechHistory {
     }
 }
 
-/// What the STT and VAD legs are fed: every model in the tree wants 16 kHz mono.
 pub use config::{ConfigDiff, DriverConfig};
 
+/// What the STT and VAD legs are fed: every model in the tree wants 16 kHz mono.
 pub const PIPELINE_SAMPLE_RATE: u32 = 16_000;
 
 /// The running agent's state. What spans two of its components is the `VoiceDriver`'s to answer.
