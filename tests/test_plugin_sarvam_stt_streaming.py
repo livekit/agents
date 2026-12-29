@@ -44,7 +44,7 @@ def _make_stream(
     stream._drain_started = asyncio.Event()
     stream._utterance_idx = None
     stream._utterance_in_progress = False
-    stream._final_due = False
+    stream._finals_due = []
     stream._active_endpointing = endpointing
     stream._pending_endpointing = None
     stream._endpointing_update_acknowledged = False
@@ -2664,16 +2664,16 @@ def _session_begin(name: str) -> dict[str, Any]:
     return {"event": "session.begin", "session_id": f"s-{name}", "request_id": f"r-{name}"}
 
 
-def _speech_start() -> dict[str, Any]:
-    return {"event": "vad.speech_start", "utterance_idx": 0}
+def _speech_start(idx: int = 0) -> dict[str, Any]:
+    return {"event": "vad.speech_start", "utterance_idx": idx}
 
 
-def _speech_end() -> dict[str, Any]:
-    return {"event": "vad.speech_end", "utterance_idx": 0}
+def _speech_end(idx: int = 0) -> dict[str, Any]:
+    return {"event": "vad.speech_end", "utterance_idx": idx}
 
 
-def _final(text: str, **data: Any) -> dict[str, Any]:
-    return {"event": "transcript.final", "utterance_idx": 0, "text": text, **data}
+def _final(text: str, idx: int = 0, **data: Any) -> dict[str, Any]:
+    return {"event": "transcript.final", "utterance_idx": idx, "text": text, **data}
 
 
 # 100 ms, two full chunks: 3200 bytes
@@ -2733,11 +2733,11 @@ async def test_session_limit_during_the_last_write_sends_it_on_a_new_session(lim
     send = opened.stream._safe_send_bytes
     stalled = asyncio.Event()
 
-    async def stall_on_first_session(ws: Any, payload: bytes) -> None:
+    async def stall_on_first_session(ws: Any, payload: bytes) -> bool:
         if len(server.connections) == 1:
             stalled.set()
             await asyncio.Event().wait()
-        await send(ws, payload)
+        return await send(ws, payload)
 
     opened.stream._safe_send_bytes = stall_on_first_session
     opened.stream.push_frame(_speech_frame(30))
@@ -2764,6 +2764,70 @@ async def test_session_limit_before_the_last_final_is_an_error(limit) -> None:
     with pytest.raises(WebSocketCloseError, match="Session time limit exceeded"):
         await asyncio.wait_for(opened.done, timeout=2)
     assert [error.recoverable for error in opened.errors] == [False]
+
+
+async def test_session_limit_with_only_an_earlier_final_is_an_error(limit) -> None:
+    server, opened = limit
+    first = await server.connection(0)
+    # the first turn's final comes after the second turn has started
+    await first.send(_speech_start(0), _speech_end(0), _speech_start(1), _final("हाँ", 0))
+    await first.send(_speech_end(1))
+    await until(lambda: opened.types().count("end_of_speech") == 2)
+    opened.stream.end_input()
+    await until(lambda: {"event": "end"} in first.events)
+
+    await first.close()
+    with pytest.raises(WebSocketCloseError, match="Session time limit exceeded"):
+        await asyncio.wait_for(opened.done, timeout=2)
+    assert [error.recoverable for error in opened.errors] == [False]
+
+
+@pytest.mark.parametrize("answered", [1, 2])
+async def test_session_limit_counts_each_manual_turns_final(limit, answered: int) -> None:
+    server, opened = limit
+    first = await server.connection(0)
+    opened.stream._active_endpointing = opened.stream._opts.endpointing = "manual"
+    for _ in range(2):  # the second turn starts before the first one's final
+        opened.stream.push_frame(_speech_frame(100))
+        opened.stream.flush()
+    opened.stream.end_input()
+    await until(lambda: {"event": "end"} in first.events)
+    for idx in range(answered):
+        await first.send(_final("हाँ", idx))
+    await until(lambda: len(opened.finals()) == answered)
+
+    await first.close()
+    if answered == 2:
+        await asyncio.wait_for(opened.done, timeout=2)
+        assert opened.errors == []
+    else:
+        with pytest.raises(WebSocketCloseError, match="Session time limit exceeded"):
+            await asyncio.wait_for(opened.done, timeout=2)
+
+
+async def test_session_end_before_a_manual_turns_first_frame_keeps_the_frame(limit) -> None:
+    server, opened = limit
+    first = await server.connection(0)
+    await until(lambda: opened.stream._ws is not None)
+    opened.stream._active_endpointing = opened.stream._opts.endpointing = "manual"
+    send = opened.stream._safe_send_str
+
+    async def end_session_during_speech_start(ws: Any, payload: dict[str, Any]) -> bool:
+        sent = await send(ws, payload)
+        if payload == {"event": "speech_start"} and len(server.connections) == 1:
+            await first.send({"event": "session.end", "audio_duration_s": 0.0})
+            await until(lambda: opened.stream._session_ended)
+        return sent
+
+    opened.stream._safe_send_str = end_session_during_speech_start
+    opened.stream.push_frame(_speech_frame(100))
+    await until(lambda: opened.stream._session_ended)
+    await first.close()
+
+    second = await server.connection(1)
+    await until(lambda: len(second.audio) == CHUNKS)
+    assert first.audio == b""
+    assert opened.errors == []
 
 
 async def test_session_limit_after_the_last_final_ends_cleanly(limit) -> None:

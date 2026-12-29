@@ -1489,7 +1489,10 @@ class SpeechStream(stt.SpeechStream):
             raise error
         # the last flush leaves the input before the audio it closes is sent, so check both
         if self._input_ch.closed and self._input_ch.empty() and not self._audio_buffer:
-            if self._utterance_open.is_set():
+            # a flush cut off before it was written leaves the audio it closes without a final,
+            # even if an earlier final or a late START_SPEECH means no utterance looks open
+            flush_due = self._flush_unsent and bool(self._recent_audio)
+            if self._utterance_open.is_set() or flush_due:
                 raise error
             return False
         self._logger.info(

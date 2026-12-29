@@ -637,8 +637,9 @@ class RealtimeSpeechStream(stt.SpeechStream):
         self._connection_offset: float | None = None
         # loop time at which the current connection opened
         self._connected_at = 0.0
-        # an utterance has started and Sarvam hasn't sent its final, which may follow its end
-        self._final_due = False
+        # started utterances whose final Sarvam hasn't sent, which may come after the next one
+        # starts; None for a manual turn, whose index only its final tells
+        self._finals_due: list[int | None] = []
         # set when Sarvam closed the current connection at its session limit
         self._session_limit_error: WebSocketCloseError | None = None
         self._logger = logger
@@ -1036,7 +1037,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
         if not self._old_enough_for_session_limit():
             raise error
         if self._input_exhausted():
-            if self._final_due:
+            if self._finals_due:
                 raise error
             return False
         self._logger.info(
@@ -1068,7 +1069,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
 
         self._reset_utterance_state()
         self._utterance_in_progress = False
-        self._final_due = False
+        self._finals_due.clear()
         self._manual_speech_started = False
 
         # the connection URL carries the current options, so no update is pending
@@ -1093,6 +1094,14 @@ class RealtimeSpeechStream(stt.SpeechStream):
         self._final_received_for_utterance = False
         self._eos_emitted_for_utterance = False
 
+    def _settle_final(self, utterance_idx: int | None) -> None:
+        """Mark the utterance a final answers as done, leaving any later one due."""
+        # an index no vad.speech_start gave belongs to a manual turn
+        for due in (utterance_idx, None):
+            if due in self._finals_due:
+                self._finals_due.remove(due)
+                return
+
     def _begin_manual_utterance(self) -> None:
         """Open a client-delimited turn.
 
@@ -1103,7 +1112,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
         """
         self._reset_utterance_state()
         self._utterance_in_progress = True
-        self._final_due = True
+        self._finals_due.append(None)
         self._event_ch.send_nowait(
             stt.SpeechEvent(
                 type=stt.SpeechEventType.START_OF_SPEECH,
@@ -1133,9 +1142,9 @@ class RealtimeSpeechStream(stt.SpeechStream):
             raise APIConnectionError("Sarvam realtime STT control write failed") from e
         return True
 
-    async def _safe_send_bytes(self, ws: Any, payload: bytes) -> None:
+    async def _safe_send_bytes(self, ws: Any, payload: bytes) -> bool:
         if self._session_ended:
-            return
+            return False
 
         self._last_audio_sent_at = time.monotonic()
 
@@ -1145,6 +1154,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
             await ws.send_bytes(payload)
         except (aiohttp.ClientError, ConnectionError) as e:
             raise APIConnectionError("Sarvam realtime STT audio write failed") from e
+        return True
 
     async def _send_pending_config_update(self, ws: Any) -> None:
         payload = self._pending_config_update
@@ -1289,30 +1299,34 @@ class RealtimeSpeechStream(stt.SpeechStream):
         while self._unsent and not self._session_ended:
             item = self._unsent[0]
             if isinstance(item, rtc.AudioFrame):
-                await self._send_audio_frame(ws, item)
+                if not await self._send_audio_frame(ws, item):
+                    return
             else:
                 await self._send_flush(ws)
             self._unsent.popleft()
 
     async def _send_audio_frame(
         self, ws: aiohttp.ClientWebSocketResponse, frame: rtc.AudioFrame
-    ) -> None:
+    ) -> bool:
+        """Send one frame; return False if the session ended before it was sent."""
         if self._active_endpointing == "manual" and not self._manual_speech_started:
             await self._safe_send_str(ws, {"event": "speech_start"})
             self._manual_speech_started = True
             self._begin_manual_utterance()
 
         self._audio_position += frame.duration
+        sent = False
         try:
-            await self._safe_send_bytes(
+            sent = await self._safe_send_bytes(
                 ws, _encode_pcm_for_wire(self._opts.encoding, frame.data.tobytes())
             )
-        except BaseException:
-            # not sent, so it doesn't count on this connection
-            self._audio_position -= frame.duration
-            raise
-        if not self._server_audio_duration_reported:
+        finally:
+            if not sent:
+                # it doesn't count on this connection
+                self._audio_position -= frame.duration
+        if sent and not self._server_audio_duration_reported:
             self._audio_duration_collector.push(frame.duration)
+        return sent
 
     async def _send_flush(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         self._audio_duration_collector.flush()
@@ -1415,9 +1429,9 @@ class RealtimeSpeechStream(stt.SpeechStream):
         elif event == "vad.speech_start":
             self._reset_utterance_state()
             self._utterance_in_progress = True
-            self._final_due = True
             utterance_idx = data.get("utterance_idx")
             self._utterance_idx = utterance_idx if isinstance(utterance_idx, int) else None
+            self._finals_due.append(self._utterance_idx)
             self._event_ch.send_nowait(
                 stt.SpeechEvent(
                     type=stt.SpeechEventType.START_OF_SPEECH,
@@ -1430,7 +1444,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
             self._send_transcript_event(stt.SpeechEventType.INTERIM_TRANSCRIPT, data)
         elif event == "transcript.final":
             # an empty final counts too: Sarvam has nothing more to say about the utterance
-            self._final_due = False
+            self._settle_final(data.get("utterance_idx"))
             if self._active_endpointing == "vad":
                 if self._is_valid_transcript(data):
                     self._pending_final_data = data

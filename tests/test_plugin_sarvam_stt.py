@@ -1948,6 +1948,39 @@ async def test_session_limit_during_a_flush_sends_it_on_the_new_connection(limit
     assert opened.errors == []
 
 
+@pytest.mark.parametrize("covered", [False, True])
+async def test_session_limit_during_the_last_flush(limit, covered: bool) -> None:
+    server, opened = limit
+    first = await server.connection(0)
+    opened.stream.push_frame(_pcm_frame(100, 1))
+    await until(lambda: len(first.audio) == 3200)
+    await first.send(START_SPEECH)
+    # an earlier final, which covers either half of the audio or all of it
+    await first.send(_final("हाँ", speech_end=0.1 if covered else 0.05))
+    await until(lambda: len(opened.finals()) == 1)
+    ws = opened.stream._ws
+    assert ws is not None
+    send = ws.send_str
+
+    async def close_before_flush(data: str) -> None:
+        if "flush" in data:
+            await first.close()
+            await until(lambda: ws.closed)
+        await send(data)
+
+    ws.send_str = close_before_flush  # type: ignore[method-assign]
+    opened.stream.end_input()
+
+    if covered:
+        await asyncio.wait_for(opened.done, timeout=2)
+        assert opened.errors == []
+    else:
+        with pytest.raises(WebSocketCloseError, match="Session time limit exceeded"):
+            await asyncio.wait_for(opened.done, timeout=2)
+        assert [error.recoverable for error in opened.errors] == [False]
+    assert len(server.connections) == 1
+
+
 async def test_another_1008_close_is_still_an_error(limit) -> None:
     server, opened = limit
     await (await server.connection(0)).close("No audio received for 60 seconds")
