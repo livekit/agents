@@ -1,0 +1,24 @@
+docs/voice-session.md
+  h_a827ab16c3c189 387,399-402
+python/livekit-agents/livekit/agents/_generated/events.py
+  h_a827ab16c3c189 212-213
+rust/crates/lk-agents-abi/src/voice/events.rs
+  h_a827ab16c3c189 394-395
+rust/crates/lk-agents-fuzz/tests/regressions/turns/user_turn.rs
+  h_a827ab16c3c189 5,103-125
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/speech.rs
+  h_a827ab16c3c189 360-361
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/user_turn.rs
+  h_a827ab16c3c189 233-234
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e6bc77545642ea213cd5382576ebe47ef246e1b1",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
