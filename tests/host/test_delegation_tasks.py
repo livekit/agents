@@ -48,7 +48,6 @@ from tests.fakes import (
 from .a2a_peer import Peer
 
 
-
 @dataclass
 class _Conversation:
     session: SessionState = persisted(default_factory=SessionState)
