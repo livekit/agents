@@ -1190,12 +1190,20 @@ async def test_a_result_held_by_the_changes_step_is_recorded_when_the_session_cl
         assert call_outputs(held.session)[0].output == "Booked for Saturday"
 
 
-async def test_a_follow_up_refused_because_its_task_just_ended_says_so(
-    peer: Peer,
+@pytest.mark.parametrize(
+    ("error", "says_ended"),
+    [
+        ({"code": -32004, "message": "the task is terminal"}, True),
+        ({"code": -32004, "message": "busy", "data": {"runningTaskId": "other"}}, False),
+        ({"code": -32602, "message": "invalid message"}, False),
+    ],
+)
+async def test_only_a_follow_up_refused_because_its_task_ended_says_so(
+    peer: Peer, error: dict[str, Any], says_ended: bool
 ) -> None:
     """The refused follow-up is sent once, and the original call reads the task's result."""
     peer.hold = True
-    peer.refuses = lambda message: "taskId" in message
+    peer.refuses = lambda message: error if "taskId" in message else None
     async with travel_desk(peer, "continue", "remote-task") as session:
         first = {"contextId": "remote-context"}
         [ended] = travel_task(first, "remote-task", "Booked for Friday", completed=True)
@@ -1208,7 +1216,8 @@ async def test_a_follow_up_refused_because_its_task_just_ended_says_so(
         )
         refusal = call_outputs(session)[1]
         assert refusal.is_error
-        assert "the task has ended; start new work without task_id" in refusal.output
+        said = "the task has ended; start new work without task_id" in refusal.output
+        assert said is says_ended
         assert peer.methods == ["SendStreamingMessage", "SendStreamingMessage", "GetTask"]
 
 

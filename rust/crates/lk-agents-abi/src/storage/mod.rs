@@ -76,6 +76,9 @@ pub enum StorageError {
     Invalid(String),
 }
 
+/// The [`StorageError::Invalid`] of a message to a task that ended.
+pub const TASK_TERMINAL: &str = "a follow-up to a terminal task must start a new task";
+
 /// Why a sent write's outcome is unknown. Only a connection that handed the write to its
 /// transport makes one ([`Unacknowledged::sent`], placed by `rust/check`); everything else
 /// passes on the value it was given, so a write that never left cannot be called uncertain.

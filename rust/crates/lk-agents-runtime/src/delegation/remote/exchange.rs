@@ -150,8 +150,10 @@ impl Delegation {
                 unreachable!("task controls are handled before messages")
             }
         };
-        // only an answered refusal proves that the peer did not take the message
-        let refused = matches!(sent, Err(ClientError::Rpc { .. }));
+        // the code of a message to an ended task; a busy partition's refusal names its running task
+        let refused = matches!(&sent, Err(ClientError::Rpc { code, data, .. })
+            if *code == a2a::error_code::UNSUPPORTED_OPERATION
+                && data.as_ref().is_none_or(|data| data.get("runningTaskId").is_none()));
         let sent = match sent {
             Ok(reply) => self.claim_reply(reply, command.call_id.as_deref()).await,
             Err(error) => Err(error.into()),

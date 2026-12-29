@@ -9,23 +9,18 @@ use super::{
 };
 use crate::a2a::{Policy, failed_message, python_reason};
 
-/// Tasks being failed: a named one, which a pickup first takes to `working` unless it already
-/// ended, or a dead holder's `working` rows but `skip`. `then` takes the `Done` that ends it.
+/// Tasks being failed: named ones, or a dead holder's `working` rows but `skip`. `then` takes the
+/// `Done` that ends it.
 #[derive(Debug)]
 pub(super) struct Failing {
     reason: TaskReason,
     then: Phase,
-    target: FailTarget,
-}
-
-#[derive(Debug)]
-enum FailTarget {
-    Named(String),
-    Orphans { skip: Vec<String> },
+    skip: Vec<String>,
 }
 
 impl TaskMachine {
-    /// Fails `task_id` `reason` unless it already ended; `then` follows.
+    /// Fails `task_id` `reason` unless it already ended or a waiting message continues it; `then`
+    /// follows. A task that had no turn stays `submitted` until it fails.
     pub(super) fn fail_task(
         &mut self,
         task_id: String,
@@ -33,9 +28,8 @@ impl TaskMachine {
         then: Phase,
     ) -> Operation {
         self.phase = Phase::Failing;
-        let target = FailTarget::Named(task_id.clone());
-        self.failing = Some(Failing { reason, then, target });
-        Operation::Pickup(task_id)
+        self.failing = Some(Failing { reason, then, skip: Vec::new() });
+        self.failed(reason, vec![task_id])
     }
 
     /// A run whose save could not be written: the inbox rows its drain picked up fail, then the
@@ -53,7 +47,7 @@ impl TaskMachine {
         self.failing = Some(Failing {
             reason: TaskReason::StorageUnavailable,
             then: Phase::FailRun,
-            target: FailTarget::Orphans { skip: Vec::new() },
+            skip: Vec::new(),
         });
         self.failed(TaskReason::StorageUnavailable, picked)
     }
@@ -64,8 +58,7 @@ impl TaskMachine {
             skip.extend(self.live.turns.values().map(|turn| turn.answer_task.clone()));
         }
         self.phase = Phase::Failing;
-        let target = FailTarget::Orphans { skip };
-        self.failing = Some(Failing { reason: TaskReason::WorkerLost, then, target });
+        self.failing = Some(Failing { reason: TaskReason::WorkerLost, then, skip });
         Operation::ReadWorking
     }
 
@@ -87,18 +80,15 @@ impl TaskMachine {
         now: Duration,
     ) -> Result<Option<Operation>, Finish> {
         let failing = self.failing.as_ref().expect("tasks are failing");
-        let task_ids: Vec<String> = match (&failing.target, completion) {
-            (FailTarget::Named(task_id), Completion::Picked(was)) => {
-                was.map(|_| task_id.clone()).into_iter().collect()
-            }
-            (FailTarget::Orphans { skip }, Completion::Tasks(rows)) => rows
+        let task_ids: Vec<String> = match completion {
+            Completion::Tasks(rows) => rows
                 .into_iter()
                 .filter(|r| !answered(r))
                 .map(|r| r.task_id)
-                .filter(|t| !skip.contains(t))
+                .filter(|t| !failing.skip.contains(t))
                 .collect(),
-            (_, Completion::Done) => Vec::new(),
-            (_, completion) => {
+            Completion::Done => Vec::new(),
+            completion => {
                 return Err(Finish::Error(StorageError::Invalid(format!(
                     "unexpected A2A operation outcome {completion:?} while failing tasks"
                 ))));
