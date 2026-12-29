@@ -29,7 +29,14 @@ impl lk_agents_abi::a2a::turn::HandlerOutcomes for HandlerOutcomes {
                 }
                 output.output = Some(value);
             }
-            HandlerOutcome::Asked(question) | HandlerOutcome::InputRequired(question) => {
+            HandlerOutcome::InputRequired(input) => {
+                if input.verbatim {
+                    output.metadata.insert(VERBATIM_KEY.into(), input.question.clone().into());
+                }
+                output.output = Some(Value::String(input.question.clone()));
+                output.input_required = Some(input.question);
+            }
+            HandlerOutcome::Asked(question) => {
                 output.output = Some(Value::String(question.clone()));
                 output.input_required = Some(question);
             }

@@ -100,8 +100,8 @@ enum TurnReply {
 
 /// The latest turn, back from its customer hook, waiting for its decision.
 pub(crate) struct ParkedTurn {
-    info: EndOfTurnInfo,
-    edits: TurnEdits,
+    pub(crate) info: EndOfTurnInfo,
+    pub(crate) edits: TurnEdits,
 }
 
 /// A reply an AMD decision made, and what the decision added to its request.
@@ -135,9 +135,9 @@ impl ReplyPayload {
             None => TurnInstructionsScope::Once,
         };
         SpeechSpec {
-            turn_instructions: self.stage,
+            turn_instructions: self.stage.or(spec.turn_instructions),
             turn_instructions_scope: scope,
-            toolset: self.toolset,
+            toolset: self.toolset.or(spec.toolset),
             ..spec
         }
     }
@@ -196,9 +196,9 @@ impl Gate {
         self.parked().map(|parked| parked.info.turn_id)
     }
 
-    pub(crate) fn parked_info_mut(&mut self) -> Option<&mut EndOfTurnInfo> {
+    pub(crate) fn parked_mut(&mut self) -> Option<&mut ParkedTurn> {
         match &mut self.latest.as_mut()?.reply {
-            TurnReply::Parked(parked) => Some(&mut parked.info),
+            TurnReply::Parked(parked) => Some(parked),
             _ => None,
         }
     }
@@ -594,14 +594,6 @@ impl VoiceDriver {
         let Some(speech) = self.reply_to_turn(now, &info, edits, Some(payload.clone())) else {
             return self.gate_turn_ended(turn, TurnEnd::Dropped);
         };
-        // A speech fixes its interruptibility at creation, and the gate forces it on while
-        // attached: an adopted preemptive generation takes the value a new reply would have now,
-        // the restored one after `Detach`.
-        let interruptible = self.session.config.effective.turn.interruption.enabled();
-        let s = &self.activity.speech_scheduler;
-        if s.speech(speech).is_some_and(|h| h.allow_interruptions() != interruptible) {
-            self.set_allow_interruptions(speech, interruptible);
-        }
         let Some(run) = self.gating_run(turn) else { return };
         self.activity.gated_reply = Some(GatedReply { run, turn, speech, payload });
         self.observe_amd(AmdObservation::ReplyCreated { turn, speech });

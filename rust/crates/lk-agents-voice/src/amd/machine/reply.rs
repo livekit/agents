@@ -195,7 +195,7 @@ impl Amd {
             }
             SpeechObservation::PlayoutAdvanced => {
                 if let Some(watched) = self.speeches.get_mut(&speech) {
-                    watched.started_at.get_or_insert(at);
+                    watched.started_at = Some(at);
                 }
                 if let Some(attempt) =
                     self.voicemail.attempt.as_mut().filter(|a| a.speech == speech)

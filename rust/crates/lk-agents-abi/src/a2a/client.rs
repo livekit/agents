@@ -161,6 +161,9 @@ pub enum AgentClientError {
     #[error(transparent)]
     #[host(delegate)]
     Provider(#[from] ProviderError),
+    /// A send failed because its task ended. That task's own call reports the outcome.
+    #[error(transparent)]
+    Ended(Box<AgentClientError>),
 }
 
 #[crate::host(class(name = "Reply", module = "livekit.agents.a2a"))]

@@ -150,7 +150,7 @@ impl SessionCommand {
 pub(crate) struct CommandPort {
     pub(crate) live: Option<Arc<crate::text_session::live::LiveControl>>,
     sender: mpsc::Sender<SessionCommand>,
-    drivers: Arc<drivers::Drivers>,
+    pub(crate) drivers: Arc<drivers::Drivers>,
     routing_model: Option<Arc<dyn lk_agents_abi::Llm>>,
 }
 

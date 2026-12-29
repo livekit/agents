@@ -578,9 +578,10 @@ class FakeAudioOutput(AudioOutput):
         self.frames += 1
         if self.frames - 1 == self._fail_at_frame:
             raise RuntimeError("the audio output failed")
-        self._segment = self.playback_segment
-        assert self._segment is not None, "audio captured outside a playback segment"
         if self._started_at is None:
+            # Kept from the first frame: an interruption can end the segment during a later one.
+            self._segment = self.playback_segment
+            assert self._segment is not None, "audio captured outside a playback segment"
             self._started_at = time.time()
             self.on_playback_started(segment=self._segment, created_at=self._started_at)
         self._pushed += frame.duration

@@ -314,6 +314,41 @@ fn test_empty_turns_preserve_wait_until_new_classification() {
 
 // Tool calls in classifier history (spec §8.2, §11.1).
 
+// A reply that speaks, presses a key and speaks again: each step is dated by its own playout, so
+// the later words follow the keypress (`agent_activity.py` stamps each step's message).
+#[test]
+fn a_replys_later_words_follow_its_keypress() {
+    let mut h = H::started(AmdOptions::default());
+    let menu = h.turn("Press one for sales.", Category::MachineIvr);
+    let reply = h.reply(menu);
+    let words = |text: &str| SpeechObservation::ItemAdded {
+        text: Some(text.to_owned()),
+        interrupted: false,
+    };
+    h.advance(ms(100));
+    h.speech(reply, SpeechObservation::PlayoutAdvanced);
+    h.speech(reply, words("One moment."));
+    h.advance(ms(100));
+    let sent = h.dtmf("1");
+    h.executed(std::slice::from_ref(&sent));
+    h.advance(ms(100));
+    h.speech(reply, SpeechObservation::PlayoutAdvanced);
+    h.speech(reply, words("Connecting to sales."));
+    h.speech(reply, SpeechObservation::Done { interrupted: false, failed: false });
+    let next = h.commit("Sales, how can I help?");
+    let history = h.request_for(next).history;
+    let kinds: Vec<&str> = (history.iter())
+        .map(|item| match item {
+            ClassifierItem::User { .. } => "user",
+            ClassifierItem::Agent { .. } => "agent",
+            ClassifierItem::DtmfCall(call) if *call == sent.0 => "call",
+            ClassifierItem::DtmfCall(_) => "another call",
+            ClassifierItem::DtmfOutput(_) => "output",
+        })
+        .collect();
+    assert_eq!(kinds, ["user", "agent", "call", "output", "agent", "user"]);
+}
+
 #[test]
 fn test_dtmf_on_an_empty_turn_is_context_not_an_inference_trigger() {
     let mut h = H::started(AmdOptions::default());

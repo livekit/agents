@@ -1,4 +1,5 @@
 pub mod avatar_session;
+pub mod decisions;
 pub mod fallback;
 pub mod models;
 pub mod stt_wire;
@@ -68,6 +69,19 @@ pub trait InferenceCredentials {
     /// first name given holds.
     #[host(function)]
     fn identify_host(user_agent: String);
+
+    /// Resolve a regional decision gateway unless the environment specifies a URL.
+    #[host(function)]
+    fn decision_gateway_url(region: Option<String>) -> Result<String, Invalid>;
+
+    /// Authenticate each attempt with the current job identity and inference token.
+    #[host(function)]
+    fn decision_gateway_headers(
+        cx: crate::telemetry::Cx,
+        api_key: String,
+        api_secret: String,
+        region: Option<String>,
+    ) -> Result<crate::Headers, crate::errors::ApiError>;
 
     /// The identification headers an inference request made here carries, in order: this
     /// process's `User-Agent`, the priority of a nonempty `inference_class`, and in a job its
