@@ -434,6 +434,9 @@ pub struct TaskMachine {
     /// When the watched `submitted` row's own waiter has surely given up the partition: its wait
     /// started at most a debounce after this machine first saw the row.
     waiter_gone_at: Option<Duration>,
+    /// A recovery just ran: a task it left `working` is open for a waiting message, so the next
+    /// look at it comes after a pause.
+    recovered: bool,
     /// The receive or the drain holds the lease between runs.
     leased: bool,
     rows: Vec<InboxRow>,
@@ -486,6 +489,7 @@ impl TaskMachine {
             poll: None,
             ended: None,
             waiter_gone_at: None,
+            recovered: false,
             leased: false,
             rows: Vec::new(),
             index: 0,
@@ -997,7 +1001,10 @@ impl TaskMachine {
         match path {
             Path::Main => self.single_turn(now),
             Path::Drain => self.start_turn(self.batch.clone(), self.task_ids.clone(), path, now),
-            Path::Recovery(_) => self.close(After::Observe),
+            Path::Recovery(_) => {
+                self.recovered = true;
+                self.close(After::Observe)
+            }
         }
     }
 
@@ -1085,7 +1092,9 @@ impl TaskMachine {
         if matches!(self.policy, Policy::Batch | Policy::Live) {
             return Ok(Some(self.read_inbox()));
         }
-        if self.run_id.is_none()
+        let recovered = std::mem::take(&mut self.recovered);
+        if !recovered
+            && self.run_id.is_none()
             && row.as_ref().is_some_and(|r| r.status == TaskState::Working)
             && self.policy != Policy::Concurrent
         {
