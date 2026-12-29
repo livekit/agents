@@ -116,6 +116,34 @@ fn a_realtime_connection_record_is_no_request() {
     assert_eq!(l.snapshot().requests, 1);
 }
 
+// Catches: a realtime connection's acquired record, which measures no usage, hiding the token
+// breakdown of the responses after it, or the connection time a duplex model is billed by.
+#[test]
+fn a_realtime_connection_record_leaves_the_usage_after_it_known() {
+    let record = |request_id: &str, tokens, connection_duration| {
+        let mut rt = lk_agents_abi::metrics::testkit::realtime();
+        (rt.request_id, rt.tokens) = (request_id.into(), tokens);
+        rt.connection_duration = connection_duration;
+        AgentMetrics::RealtimeModel(rt)
+    };
+    let acquired = record("", TokenUsage::default(), None);
+    let audio = |n| TokenUsage { input_audio_tokens: Some(n), ..TokenUsage::default() };
+
+    let mut realtime = Ledger::default();
+    realtime.observe(&acquired);
+    realtime.observe(&record("resp_1", audio(80), None));
+    realtime.observe(&acquired);
+    realtime.observe(&record("resp_2", audio(5), None));
+    assert_eq!(realtime.snapshot().tokens.input_audio_tokens, Some(85));
+
+    let mut duplex = Ledger::default();
+    duplex.observe(&acquired);
+    duplex.observe(&record("session_1", TokenUsage::default(), Some(30.0)));
+    let u = duplex.snapshot();
+    let [ModelUsage::Llm(llm)] = u.models.as_slice() else { panic!("{:?}", u.models) };
+    assert_eq!(llm.connection_duration, Some(30.0));
+}
+
 // A recognition stream is one request from its open; each usage report adds its period's audio,
 // and creates no request of its own.
 #[test]
