@@ -12,7 +12,7 @@ use std::time::Duration;
 use lk_agents_abi::a2a::metadata::MERGED_INTO_KEY;
 use lk_agents_abi::a2a::options::LEASE_WAIT_TIMEOUT;
 use lk_agents_abi::a2a_protocol as a2a;
-use lk_agents_abi::agent::run::RunError;
+use lk_agents_abi::agent::run::{RunError, RunOutcome as AgentOutcome};
 use lk_agents_abi::storage::StorageError;
 use lk_agents_abi::storage::TaskState;
 use lk_agents_abi::storage::thread::{
@@ -41,6 +41,14 @@ pub enum A2aTaskEvent {
     Completed { id: u64, result: Box<Result<Completion, StorageError>> },
 }
 
+/// A task's ending as saved, for the handlers that wait for it in `agent.run`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskEnding {
+    pub task_id: String,
+    /// `None`: the result of the conversation's turn that was just saved.
+    pub result: Option<Result<AgentOutcome, RunError>>,
+}
+
 /// The operations the runtime executes against storage, the response stream and the handler.
 /// At most one run is open at a time: `Open` opens it, `Commit`, `Abandon`, `DropUncertain` and
 /// `CloseRun` end it.
@@ -53,6 +61,8 @@ pub enum Operation {
     CommitDialogue(String),
     /// Cancels the tasks of these sources, each with its task, in the conversation.
     CancelLive(Vec<(String, String)>),
+    /// Gives the task's saved ending to its requests that wait in the conversation.
+    EndTask(TaskEnding),
     CancelSource(String),
     /// A live foreground wait continues servicing every retained source's reports.
     NextAll {
@@ -67,8 +77,6 @@ pub enum Operation {
     AcknowledgeLive {
         request_id: String,
         turn: u64,
-        /// What the task ended with in place of the turn's own result.
-        error: Option<RunError>,
     },
     NextSource {
         request_id: String,
@@ -235,6 +243,8 @@ pub enum Completion {
     DialoguePrepared(Value),
     /// The canceled sources the conversation does not stop: their handlers are still to close.
     CancelledLive(Vec<String>),
+    /// The sources whose requests got the task's ending.
+    EndedTask(Vec<String>),
     Task(Option<TaskRow>),
     Tasks(Vec<TaskRow>),
     Submitted(bool),

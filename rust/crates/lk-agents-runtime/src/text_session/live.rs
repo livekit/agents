@@ -1,8 +1,9 @@
 use super::*;
-use lk_agents_abi::agent::run::RunError;
+use lk_agents_abi::agent::run::RunOutcome;
 use lk_agents_abi::errors::Invalid;
 use lk_agents_abi::storage::{StorageError, Unapplied};
 use lk_agents_abi::text_session::{LiveTurnOrigin, LiveTurnReport};
+use lk_agents_core::a2a::task::machine::TaskEnding;
 use lk_agents_net::task::ScopedTask;
 
 pub(super) struct CommitWork {
@@ -11,11 +12,10 @@ pub(super) struct CommitWork {
     /// The task's outcome; `None` while the task has other open work.
     pub outcome: Option<TextSessionUpdate>,
     _task: ScopedTask,
-    result: signal::Cell<Option<Result<Option<RunError>, StorageError>>>,
+    result: signal::Cell<Option<Result<(), StorageError>>>,
 }
 
-/// The receipt of `work`: what its task ended with in place of the turn's own result, if any.
-pub(super) async fn committed(work: &Option<CommitWork>) -> Result<Option<RunError>, StorageError> {
+pub(super) async fn committed(work: &Option<CommitWork>) -> Result<(), StorageError> {
     let Some(work) = work else {
         return std::future::pending().await;
     };
@@ -41,6 +41,11 @@ pub(crate) enum OwnerCommand {
     /// whose handlers the conversation does not stop.
     CancelTasks {
         sources: Vec<(String, String)>,
+        done: crate::session::Receipt<Vec<String>>,
+    },
+    /// Gives a task's saved ending to the requests that wait for it; the receipt names them.
+    EndTask {
+        ending: TaskEnding,
         done: crate::session::Receipt<Vec<String>>,
     },
 }
@@ -74,12 +79,13 @@ pub(super) struct LiveRequest {
     pub request: TextSessionRequest,
     pub agents: BTreeMap<String, TextSessionAgent>,
     pub updates: lk_agents_net::outbox::Outbox<TextSessionUpdate>,
-    /// The tasks whose outcome ends this request, once its own turn ended without one.
-    pub awaits: Option<Vec<String>>,
+    pub task_id: String,
+    /// How the task ended while a turn or a tool of this request still ran.
+    pub ended: Option<TextSessionUpdate>,
 }
 
 impl Driver {
-    pub(super) fn owner_command(
+    pub(super) async fn owner_command(
         &mut self,
         command: OwnerCommand,
         effects: &mut VecDeque<SessionEffect>,
@@ -105,6 +111,7 @@ impl Driver {
                     done.resolve(Ok(unowned));
                 }
             }
+            OwnerCommand::EndTask { ending, done } => done.resolve(Ok(self.end_task(ending).await)),
             OwnerCommand::Close { done } => match &self.owner_close {
                 OwnerClose::Open => self.owner_close = OwnerClose::Requested(done),
                 OwnerClose::Requested(_) | OwnerClose::Closed => done.resolve(Err(
@@ -161,7 +168,9 @@ impl Driver {
         })();
         match result {
             Ok((origin, next)) => {
-                let request = LiveRequest { request, agents, updates, output, cx, awaits: None };
+                let task_id = origin.execution_id.clone();
+                let request =
+                    LiveRequest { request, agents, updates, output, cx, task_id, ended: None };
                 self.live_requests.insert(origin.request_id, request);
                 effects.extend(next);
             }
@@ -227,12 +236,14 @@ impl Driver {
             return self.session.handle(SessionEvent::PersistenceFailed(error), self.clock.now());
         }
         let update = if !working {
-            Some(match result.as_ref() {
-                Ok(turn) => TextSessionUpdate::Finished(Box::new(TextSessionSettled {
+            let output = self.output.take();
+            Some(match (&request.ended, result.as_ref()) {
+                (Some(ended), _) => ended.clone(),
+                (None, Ok(turn)) => TextSessionUpdate::Finished(Box::new(TextSessionSettled {
                     turn: turn.clone(),
-                    output: self.output.take(),
+                    output,
                 })),
-                Err(error) => TextSessionUpdate::Failed {
+                (None, Err(error)) => TextSessionUpdate::Failed {
                     error: error.clone(),
                     input_requirements: Vec::new(),
                     provider_error,
@@ -275,48 +286,64 @@ impl Driver {
         Vec::new()
     }
 
-    /// The turn that ends a task ends every request whose own turn ended while the task was open.
-    pub(super) async fn live_committed(
+    pub(super) fn live_committed(
         &mut self,
-        receipt: Result<Option<RunError>, StorageError>,
+        result: Result<(), StorageError>,
     ) -> Option<SessionEvent> {
         let CommitWork { turn, origin, outcome, .. } = self.live_commit.take()?;
-        let (ended, result) = match receipt {
-            Ok(ended) => (ended, Ok(())),
-            Err(error) => (None, Err(error)),
-        };
-        let committed = result.is_ok();
-        let event = SessionEvent::LiveTurnCommitted { turn, result };
-        let Some(mut outcome) = outcome else {
-            if let Some(request) = self.live_requests.get_mut(&origin.request_id) {
-                request.awaits = Some(origin.task_ids);
-            }
-            return Some(event);
-        };
-        self.live_requests.remove(&origin.request_id);
-        if !committed {
-            return Some(event);
+        if outcome.is_some() {
+            self.live_requests.remove(&origin.request_id);
         }
+        Some(SessionEvent::LiveTurnCommitted { turn, result })
+    }
 
-        let waiting: Vec<_> = self
-            .live_requests
-            .extract_if(.., |_, request| request.awaits.as_ref() == Some(&origin.task_ids))
-            .collect();
-        if let Some(error) = ended {
-            outcome = TextSessionUpdate::Failed {
+    /// Ends the task's requests that wait, and names them. One with a turn or a tool of its own
+    /// still to end gets the ending after that.
+    async fn end_task(&mut self, TaskEnding { task_id, result }: TaskEnding) -> Vec<String> {
+        let saved = self.live_commit.as_ref().and_then(|commit| {
+            commit.outcome.clone().map(|outcome| (commit.origin.request_id.as_str(), outcome))
+        });
+        let answered = saved.as_ref().map(|(request, _)| *request);
+        // a question beside work of the task is not its end
+        if matches!(&result, Some(Ok(RunOutcome::InputRequired(_))))
+            && self.session.unowned_live_tasks(std::slice::from_ref(&task_id)).is_empty()
+        {
+            return Vec::new();
+        }
+        let mut update = match result {
+            Some(Ok(outcome)) => {
+                let mut turn = self.session.turn_without_output(Usage::default());
+                turn.result.outcome = outcome;
+                TextSessionUpdate::Finished(Box::new(TextSessionSettled { turn, output: None }))
+            }
+            Some(Err(error)) => TextSessionUpdate::Failed {
                 error: TextSessionError::Run(error),
                 input_requirements: Vec::new(),
                 provider_error: None,
-            };
-        }
+            },
+            None => match &saved {
+                Some((_, outcome)) => outcome.clone(),
+                None => return Vec::new(),
+            },
+        };
         // the usage counts once, for the request whose turn made the outcome
-        if let TextSessionUpdate::Finished(settled) = &mut outcome {
+        if let TextSessionUpdate::Finished(settled) = &mut update {
             settled.turn.result.usage = Usage::default();
         }
-        for (_, request) in waiting {
-            request.updates.send(outcome.clone()).await;
+        let mut released = Vec::new();
+        for (id, request) in &mut self.live_requests {
+            if request.task_id != task_id || Some(id.as_str()) == answered {
+                continue;
+            }
+            if !self.session.owns_live_request(id) {
+                request.updates.send(update.clone()).await;
+                released.push(id.clone());
+            } else {
+                request.ended.get_or_insert_with(|| update.clone());
+            }
         }
-        Some(event)
+        self.live_requests.retain(|id, _| !released.contains(id));
+        released
     }
 }
 

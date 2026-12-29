@@ -250,6 +250,7 @@ fn live_poll_skips_rows_already_picked_up_before_the_first_commit() {
 fn a_drain_with_nothing_to_run_keeps_the_open_live_turn() {
     let mut machine = machine();
     admit(&mut machine, "task_A");
+    machine.turn = None;
     let (row, canceled) = (inbox_row(&machine, 1, "task_A"), inbox_row(&machine, 2, "task_B"));
     machine.rows = vec![row.row.clone()];
     let rows = vec![row, canceled];
@@ -344,11 +345,7 @@ fn a_first_turn_that_still_runs_does_not_hold_a_changes_answer() {
 fn a_return_after_the_tasks_outcome_stages_only_its_saves_and_sql() {
     let mut machine = machine();
     let first = admit(&mut machine, "task_A");
-    let change = admit(&mut machine, "task_A");
-    for (source, working) in [(&first, true), (&change, false)] {
-        machine.live.report = Some(LiveTurnReport { working, ..report(source) });
-        machine.live_step(LiveStep::Acknowledged, Completion::Done, Duration::ZERO).unwrap();
-    }
+    machine.live.turns.get_mut(&first).unwrap().settles = Settles::Writes;
 
     let write = lk_agents_abi::storage::context::AppStatement {
         sql: "UPDATE bookings SET nights = 2".into(),
@@ -404,5 +401,62 @@ fn only_another_messages_turn_overtakes_a_tasks_turn() {
         machine.turn = Some(turn);
         machine.turn_step(Step::Settle, Completion::Done, Duration::ZERO).unwrap();
         assert_eq!(machine.overtaken, overtaken);
+    }
+}
+
+fn saved_row(status: TaskState) -> TaskRow {
+    TaskRow {
+        task_id: "task_A".into(),
+        partition_key: "desk".into(),
+        pos: 1,
+        name: None,
+        message_id: None,
+        status,
+        updated_at_ms: 0,
+        data: Default::default(),
+        internal: None,
+    }
+}
+
+#[test]
+fn a_failed_turn_that_its_handler_answers_ends_as_its_row() {
+    let mut machine = machine();
+    let error = TextSessionError::Run(RunError::Host("refused".into()));
+    machine.live.report = Some(LiveTurnReport { result: Box::new(Err(error)), ..report("m") });
+
+    let caught = machine.task_ending(&saved_row(TaskState::Completed)).unwrap();
+    let raised = machine.task_ending(&saved_row(TaskState::Failed)).unwrap();
+
+    assert_eq!(caught.result, Some(Ok(RunOutcome::NoOutput)));
+    assert_eq!(raised.result, None, "the turn's own error keeps its provider's details");
+}
+
+#[test]
+fn waiting_handlers_get_a_saved_ending_before_its_turn_is_acknowledged() {
+    for held in [true, false] {
+        let mut machine = machine();
+        let waiting = admit(&mut machine, "task_A");
+        machine.live.turns.get_mut(&waiting).unwrap().settles = Settles::Awaiting;
+        let change = admit(&mut machine, "task_A");
+        machine.live.report = Some(report(&change));
+        let commit = machine.commit_live_turn();
+        assert!(
+            matches!(commit, Operation::Commit { answer_task: Some(task), .. } if task == "task_A")
+        );
+        let status = if held { TaskState::Working } else { TaskState::Completed };
+        let saved = Completion::Committed { task: Some(saved_row(status)), run_id: "saved".into() };
+        let mut next = machine.live_step(LiveStep::Commit, saved, Duration::ZERO).unwrap();
+        if !held {
+            assert!(matches!(next, Some(Operation::Open { .. })));
+            let opened = Completion::Opened { closed: false, picked_up: false, history_end: 0.0 };
+            next = machine.live_step(LiveStep::Open, opened, Duration::ZERO).unwrap();
+            let ending = TaskEnding { task_id: "task_A".into(), result: None };
+            assert_eq!(next, Some(Operation::EndTask(ending)));
+            let ended = Completion::EndedTask(vec![waiting.clone()]);
+            next = machine.live_step(LiveStep::EndTask, ended, Duration::ZERO).unwrap();
+        }
+        assert!(matches!(next, Some(Operation::AcknowledgeLive { .. })));
+        let expected = if held { Settles::Awaiting } else { Settles::Writes };
+        assert_eq!(machine.live.turns[&waiting].settles, expected);
     }
 }
