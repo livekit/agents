@@ -133,6 +133,10 @@ impl ReplyPayload {
         GatedResponse { instructions: self.stage.clone(), toolset: self.toolset.clone() }
     }
 
+    pub(crate) fn has_stage(&self) -> bool {
+        self.stage.is_some()
+    }
+
     /// `spec` carrying the payload.
     pub(crate) fn onto(self, spec: SpeechSpec) -> SpeechSpec {
         let scope = match self.stage {

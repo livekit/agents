@@ -521,4 +521,4 @@ fn expert_tool(tool: &lk_agents_abi::agent::FunctionToolInfo) -> Option<ExpertTo
 
 #[cfg(test)]
 #[path = "experts_tests.rs"]
-mod tests;
+pub(super) mod tests;
