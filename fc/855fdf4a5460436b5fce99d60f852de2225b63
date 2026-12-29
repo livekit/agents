@@ -1,0 +1,27 @@
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate.rs
+  s_25d2ccd9b9bf50::t_3d45621afa37c5 131-134
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_reply_tests.rs
+  s_25d2ccd9b9bf50::t_eb8a3ac6efd8e2 369-391
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/experts.rs
+  s_25d2ccd9b9bf50::t_b0a9bbc7cc6524 524
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/experts_tests.rs
+  s_25d2ccd9b9bf50::t_810ecd1bee0096 86-94,97-98
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/speech.rs
+  s_25d2ccd9b9bf50::t_9de6c8e75c6520 380-384
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "fc855fdf4a5460436b5fce99d60f852de2225b63",
+  "prompts": {},
+  "sessions": {
+    "s_25d2ccd9b9bf50": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_25d2ccd9b9bf50",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
