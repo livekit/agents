@@ -346,7 +346,7 @@ impl Experts {
     }
 
     /// The active agent's tool for the work behind this output, and when it ended among the
-    /// others. `None` while any work is open, until its result is on the record, and until the
+    /// others. `None` while any delegation is open, until its result is on the record, and until the
     /// session started to say it if it is verbatim.
     pub(crate) fn ended_task<'a>(
         &self,

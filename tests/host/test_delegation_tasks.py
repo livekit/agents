@@ -1464,7 +1464,7 @@ async def test_with_no_task_open_a_request_shows_the_one_that_ended_last(peer: P
             return tool_call("travel", request="Friday", task_id="remote-task")
         last = history.items[-1]
         if "New results arrived" in (last.text_content or "" if last.type == "message" else ""):
-            assert "No work is running now" not in str(last), "this reply already has the result"
+            assert all(task["status"] not in ("ended", "failed") for task in task_status(history))
             return "Here is the result."
         status[human] = task_status(history)
         return "Okay."
@@ -1496,7 +1496,53 @@ async def test_with_no_task_open_a_request_shows_the_one_that_ended_last(peer: P
     assert status["Is it done?"] == [{**room, "status": "ended", "result": "Room 4 is booked."}]
 
 
-# Catches: a request that asks an open task's question and also says that no work is running.
+async def test_only_the_delegation_is_marked_done_while_a_function_tool_runs() -> None:
+    release = asyncio.Event()
+    hotel = Agent(name="hotel", instructions="Book.", output_type=str, llm=FakeLLM(["Booked."]))
+
+    def reply(history: ChatContext) -> str | FunctionToolCall:
+        match last_input(history):
+            case "Check the train":
+                return tool_call("check_train")
+            case "Book a room":
+                return tool_call("hotel", request="Find a room")
+        return "Okay."
+
+    model = FakeLLM(reply)
+    desk = Agent(name="desk", instructions="", tools=[hotel.as_tool(parameters=_Trip)], llm=model)
+
+    @desk.tool
+    async def check_train(ctx: RunContext) -> str:
+        """Check the train."""
+        await ctx.update("Checking the train.")
+        await release.wait()
+        return "On time."
+
+    async with VoiceSession(context=ContextStore().bind(), vad=None) as session:
+        await session.start(desk)
+        try:
+            await session.generate_reply(user_input="Check the train")
+            await session.wait_for_idle()
+            await session.generate_reply(user_input="Book a room")
+            await until(lambda: "Booked." in outputs(session.history.items), "room not booked")
+            await session.wait_for_idle()
+            await session.generate_reply(user_input="Is it done?")
+            request = model.requests[-1]
+        finally:
+            release.set()
+
+    assert any("Checking the train." in output for output in outputs(request.items))
+    assert task_status(request) == [
+        {"tool": "hotel", "request": "Find a room", "status": "ended", "result": "Booked."}
+    ]
+    prompt = request.items[-1]
+    assert prompt.type == "message" and prompt.text_content
+    assert "No work is running now" not in prompt.text_content
+    assert "that work still runs" not in prompt.text_content
+    assert "This task has ended." in prompt.text_content
+
+
+# Catches: a request that asks an open task's question and also shows an ended task.
 async def test_a_reply_that_asks_for_an_open_task_shows_no_ended_one(
     peer: Peer, reported: list[str]
 ) -> None:
@@ -1547,7 +1593,7 @@ async def test_a_reply_that_asks_for_an_open_task_shows_no_ended_one(
         await until(lambda: said(session, "Which date?"), "the reply did not ask", 5)
 
     assert latest_human(asking[0]) == "Hold on"
-    assert "No work is running now" not in str(asking[0].items)
+    assert not task_status(asking[0])
 
 
 async def test_a_failed_task_is_shown_as_failed(peer: Peer) -> None:

@@ -43,11 +43,11 @@ const UNASKED: &str = "The session asks a question whose `asked` is false. Do no
 const SENT: &str = "A task knows only what was sent to it. ";
 const SENDABLE: &str = "Only send updates to tasks with `can_send` true. ";
 const NOT_DONE: &str = "This work is not done: never say or imply that it is.";
-// The result replaced an output far back in the history. Without it here, a model that reads
-// that no work runs guesses the outcome.
-const ENDED: &str = "No work is running now. This task did only what its result says, and it got \
-    nothing that the person said later. If they wait for a result, tell them the result here. \
-    Never say or imply that work still runs, or that more was done.";
+// The result can be far back in the history. Repeat it here and speak only for this
+// delegation, since an unrelated function tool may still be running.
+const ENDED: &str = "This task has ended. It did only what its result says and received nothing \
+    the person said later. If the person is waiting for this result, tell them. Never imply \
+    this task is still running or that it did more.";
 // These end the request. Anywhere else, or without the fact that nobody sent the words, a model
 // tends to say that it passed them on and make no call.
 const UNSENT: &str = "The person's last words were not sent to any task. When they give a new \

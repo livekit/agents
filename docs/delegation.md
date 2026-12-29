@@ -431,12 +431,12 @@ words, in one reply: a call without words leaves the person in silence. A questi
 while the person speaks is asked in the reply to them. That request ends the same way, so words
 that give something new are sent first.
 
-After the last task ends, a reply to the person that can call its tool gets the task that ended
-last, with its result. That result replaced an output that can be far back in the history, and a
-model that does not see it here tells the person that the work still runs. The status also says
-that nobody has what the person said since then. While any task is open, even one that the status
-leaves out because the reply asks its question, no ended task is shown. A verbatim result is shown
-only once the session has started to say it.
+When no delegation is open, the status repeats the result of the task that ended last if the
+model can call its tool in the reply to the person. The original output can be far back in the
+history. The status says only that this task ended and did not receive the person's later words.
+An unrelated function tool can still be running. While any delegation is open, even one omitted
+from the status because the reply asks its question, no ended task is shown. A verbatim result
+is shown only once the session has started to say it.
 
 Beside the remote tool, `.as_tool()` offers a sibling `cancel_<tool name>` tool for the person's
 "stop that" requests:

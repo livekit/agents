@@ -21,7 +21,10 @@ ASK = "Ask the person this, in your own words"
 ASK_QUESTIONS = "The work waits for the person's answer to these questions"
 STATUS = "Status of the work you delegated, as of now."
 # Its last words while tasks are open, and once the last one ended.
-STATUS_ENDS = ("This work is not done: never say or imply that it is.", "or that more was done.")
+STATUS_ENDS = (
+    "This work is not done: never say or imply that it is.",
+    "Never imply this task is still running or that it did more.",
+)
 # What follows it while a task can still take the person's words.
 UNSENT = ("The person's last words were not sent to any task.", "When the person's last words also")
 PROGRESS = "Tell the person how their request is going"

@@ -144,7 +144,7 @@ _STATUS = "Status of the work you delegated"
 # words that no task has, or that only another task has.
 _STATUS_ENDS = (
     "never say or imply that it is.",
-    "or that more was done.",
+    "Never imply this task is still running or that it did more.",
     "after one short sentence that asks the person to wait.",
     "call its tool with them too.",
 )
