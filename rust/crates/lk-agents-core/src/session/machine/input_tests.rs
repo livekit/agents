@@ -98,6 +98,25 @@ fn answer(session: &mut Session, requests: Vec<InputRequestRef>, text: &str) {
 }
 
 #[test]
+fn a_live_message_is_not_offered_the_answer_an_earlier_message_already_sent() {
+    use super::live_session::{last_turn, origin};
+    let mut driver = Driver::new(config(false, ChatHistory::Fresh, false), None, "Find flights");
+    driver.session = driver.session.with_live(origin("flights"));
+    let reference = question(&mut driver.session);
+    present(&mut driver, vec![reference.clone()]);
+    answer(&mut driver.session, vec![reference.clone()], "Friday");
+    remote(&mut driver.session, send("reply", "Friday", Some(reference)));
+    remote(&mut driver.session, RemoteInput::DispatchStarted { request_id: "reply".into() });
+    driver.reply("Sent.", &[]);
+    let turn = last_turn(&driver).0;
+    driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
+
+    let next = message("next", Role::User, "Find a hotel");
+    driver.session.admit_live(origin("hotel"), next, Ts::ZERO).unwrap();
+    assert_eq!(driver.session.phase.invocation().unwrap().run.input_offers(), []);
+}
+
+#[test]
 fn held_remote_responses_remain_distinct_until_a_proposed_call_selects_one() {
     use crate::delegation::remote::routing;
     use lk_agents_abi::delegation::routing::{CallAdmission, CallRoute};

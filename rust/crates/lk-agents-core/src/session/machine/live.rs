@@ -57,10 +57,11 @@ impl Session {
             return Err(StorageError::Invalid("the conversation owner is closing".into()));
         }
         let human = FrozenHuman {
-            message,
             candidates: self.input_candidates(),
-            offered: crate::delegation::remote::routing::offered(&self.state),
+            // the message is recorded only when its turn starts
+            offered: crate::delegation::remote::routing::offered_to(&self.state, &message),
             history: self.state.chat_history.clone(),
+            message,
         };
         self.live
             .as_mut()
