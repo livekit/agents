@@ -242,6 +242,15 @@ impl Live {
             || self.bodies.values().any(|body| body.origin.task_ids.iter().any(|id| id == task))
     }
 
+    /// Whether a turn or a tool of this request is still to end.
+    pub(in crate::session) fn owns_request(&self, request: &str) -> bool {
+        matches!(&self.foreground, Foreground::Running(turn) if turn.origin.request_id == request)
+            || self.queue.iter().any(|turn| turn.origin.request_id == request)
+            || self.bodies.values().any(|body| {
+                body.origin.request_id == request && !matches!(body.state, BodyState::Delivering(_))
+            })
+    }
+
     pub(in crate::session) fn current_cancelled(&self) -> bool {
         self.origin()
             .is_some_and(|origin| origin.task_ids.iter().any(|id| self.cancelled.contains(id)))

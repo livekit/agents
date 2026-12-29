@@ -301,7 +301,7 @@ impl Session {
         self.finish(Ok(turn), effects);
     }
 
-    fn turn_without_output(&self, usage: Usage) -> TextSessionTurn {
+    pub fn turn_without_output(&self, usage: Usage) -> TextSessionTurn {
         let result = RunResult {
             outcome: RunOutcome::NoOutput,
             interrupted: false,

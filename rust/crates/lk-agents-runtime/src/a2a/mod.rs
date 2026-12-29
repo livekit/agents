@@ -394,6 +394,7 @@ impl Turn {
     ) -> Result<Completion, StorageError> {
         Ok(match operation {
             Operation::CancelLive(sources) => self.cancel_live_tasks(call, sources).await?,
+            Operation::EndTask(ending) => self.end_live_task(call, ending).await?,
             Operation::CancelSource(source) => {
                 if let Some(handler) = call.handlers.get_mut(&source) {
                     handler.cancel();
@@ -496,11 +497,11 @@ impl Turn {
                 self.next_all(call, should_yield, pause).await?
             }
             Operation::LiveWait { pause } => self.wait_live(call, pause).await?,
-            Operation::AcknowledgeLive { request_id, turn, error } => {
+            Operation::AcknowledgeLive { request_id, turn } => {
                 let handler = call.handlers.get_mut(&request_id).ok_or_else(|| {
                     StorageError::Invalid("a managed commit lost its original handler".into())
                 })?;
-                handler.commit_live(turn, Ok(error));
+                handler.commit_live(turn, Ok(()));
                 if handler.returned() {
                     let handler =
                         call.handlers.remove(&request_id).expect("selected handler exists");

@@ -2,10 +2,8 @@ use super::PARTITION_POLL_PAUSE;
 use std::time::Duration;
 
 use lk_agents_abi::a2a_protocol as a2a;
-use lk_agents_abi::agent::run::RunError;
-use lk_agents_abi::storage::thread::{ItemRow, RunOutcome, TaskPatch, TaskRow};
+use lk_agents_abi::storage::thread::{ItemRow, TaskPatch, TaskRow};
 use lk_agents_abi::storage::{Ask, StorageError, TaskReply, TaskState};
-use lk_agents_abi::text_session::LiveTurnReport;
 
 use super::{
     Completion, Finish, Handle, HandlerEvent, LeaseAfterCommit, Operation, Path, Phase, RunEnd,
@@ -400,16 +398,6 @@ impl TaskMachine {
             self.answer = Some((turn.answer_task.clone(), settled.output));
         }
         self.replied += usize::from(streamed);
-        // the last handler, or a client's cancel, can end the task otherwise than its model did
-        if let Some(LiveTurnReport { working: false, result, .. }) = &self.live.report
-            && matches!(&**result, Ok(native) if !native.result.interrupted)
-        {
-            self.live.ended = match settled.outcome {
-                RunOutcome::Failed => out.error.clone().map(RunError::Host),
-                RunOutcome::Canceled => Some(RunError::Cancelled),
-                _ => None,
-            };
-        }
         let HandlerOutput { state, mut scope_writes, mut app_writes, usage, error, .. } = out;
         if error.is_some() {
             // a raised handler's saved context and managed transactions roll back with its turn

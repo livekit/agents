@@ -1,16 +1,16 @@
 use super::*;
-use lk_agents_abi::agent::run::{Output, RunOutcome as AgentOutcome};
+use lk_agents_abi::agent::run::{Output, RunQuestion};
 use lk_agents_abi::llm::chat_context::protocol::encode_chat_item;
 use lk_agents_abi::storage::journal::JournalEvent;
-use lk_agents_abi::text_session::LiveTurnReport;
+use lk_agents_abi::text_session::{LiveTurnReport, TextSessionError};
 
 #[derive(Debug, Default)]
 pub(super) struct LiveSchedule {
     pub(super) turns: std::collections::BTreeMap<String, Turning>,
     pub(super) managed: bool,
     pub(super) report: Option<LiveTurnReport>,
-    /// What the task ended with in place of the report's own result.
-    pub(super) ended: Option<RunError>,
+    /// The saved ending, until its turn is acknowledged.
+    ending: Option<TaskEnding>,
     checkpoint_source: Option<String>,
     outputs: std::collections::VecDeque<SourceOutput>,
     opaque: OpaqueWrite,
@@ -71,6 +71,7 @@ pub(super) enum LiveStep {
     DialoguePrepared,
     DialogueCommitted,
     Commit,
+    EndTask,
     Acknowledged,
     Open,
     Inbox,
@@ -341,7 +342,7 @@ impl TaskMachine {
     }
 
     pub(super) fn commit_live_turn(&mut self) -> Operation {
-        self.turn.take();
+        let answer_task = self.turn.take().map(|turn| turn.answer_task);
         self.phase = Phase::Live(LiveStep::Commit);
         let ending = self.live.report.as_ref().map(|report| &report.origin.request_id);
         let changing = self
@@ -356,11 +357,74 @@ impl TaskMachine {
             .map(|(_, turn)| turn.answer_task.clone())
             .collect();
         Operation::Commit {
-            answer_task: None,
+            answer_task,
             lease: LeaseAfterCommit::Keep,
             drained_id: self.rows.last().map(|row| row.id),
             changing,
         }
+    }
+
+    /// The ending in the saved row. A held save leaves the row `working`.
+    fn task_ending(&self, row: &TaskRow) -> Option<TaskEnding> {
+        let report = self.live.report.as_ref();
+        let working = report.is_some_and(|report| report.working);
+        let ended = match row.status {
+            TaskState::Submitted | TaskState::Working => false,
+            // a question beside a running tool is not the task's end
+            _ => row.terminal() || !working,
+        };
+        if !ended {
+            return None;
+        }
+        let said = row.data.status_message.iter().flat_map(|message| &message.parts);
+        let said: String = said.filter_map(a2a::Part::as_text).collect();
+        let native = report.map(|report| &*report.result);
+        let result = match (row.status, native) {
+            (TaskState::Failed, Some(Err(_))) if !working => None,
+            (TaskState::Canceled, Some(Ok(turn))) if !working && turn.result.interrupted => None,
+            (TaskState::Completed | TaskState::InputRequired, Some(Ok(_))) if !working => None,
+            (TaskState::Failed, Some(Err(TextSessionError::Run(error)))) => {
+                Some(Err(error.clone()))
+            }
+            (TaskState::Canceled, _) => Some(Err(RunError::Cancelled)),
+            (TaskState::Completed, _) => Some(Ok(match crate::a2a::artifact_text(row) {
+                Some(Value::String(text)) => AgentOutcome::Completed { output: Output::Text(text) },
+                Some(data) => AgentOutcome::Completed { output: Output::Text(data.to_string()) },
+                None => AgentOutcome::NoOutput,
+            })),
+            (TaskState::InputRequired, _) => Some(Ok(AgentOutcome::InputRequired(RunQuestion {
+                question: said,
+                verbatim: false,
+            }))),
+            _ => Some(Err(RunError::Host(said))),
+        };
+        Some(TaskEnding { task_id: row.task_id.clone(), result })
+    }
+
+    /// The waiting handlers get the ending before the turn's own save is acknowledged: the
+    /// conversation keeps the turn's result until then.
+    fn live_saved(&mut self) -> Operation {
+        if self.live.ending.is_none() && self.live.report.is_some() {
+            return self.acknowledge_live();
+        }
+        self.open_live_run()
+    }
+
+    fn acknowledge_live(&mut self) -> Operation {
+        let report = self.live.report.as_ref().expect("a saved managed turn");
+        self.phase = Phase::Live(LiveStep::Acknowledged);
+        Operation::AcknowledgeLive {
+            request_id: report.origin.request_id.clone(),
+            turn: report.turn,
+        }
+    }
+
+    fn live_opened(&mut self, now: Duration) -> Result<Option<Operation>, Finish> {
+        if let Some(source) = self.live.outputs.pop_front() {
+            return self.live_output(source.request_id, source.output, now);
+        }
+        self.phase = Phase::Live(LiveStep::Inbox);
+        Ok(Some(Operation::ReadInbox))
     }
 
     fn open_live_run(&mut self) -> Operation {
@@ -373,11 +437,6 @@ impl TaskMachine {
             pickup: TaskPickup::Leave,
             confirm_every: None,
         }
-    }
-
-    fn read_live_inbox(&mut self) -> Operation {
-        self.phase = Phase::Live(LiveStep::Inbox);
-        Operation::ReadInbox
     }
 
     fn wait_live(&mut self) -> Operation {
@@ -408,50 +467,55 @@ impl TaskMachine {
             }
             (LiveStep::DialogueCommitted, Completion::Done) => {
                 self.live.opaque = OpaqueWrite::None;
-                self.open_live_run()
+                self.live_saved()
             }
-            (LiveStep::Commit, Completion::Committed { run_id, .. }) => {
+            (LiveStep::Commit, Completion::Committed { task, run_id }) => {
                 self.run_id = Some(run_id);
+                self.live.ending = task.and_then(|row| self.task_ending(&row));
                 if let OpaqueWrite::Committing { source } = &self.live.opaque {
                     let source = source.clone();
                     self.live.opaque = OpaqueWrite::Activating;
                     self.phase = Phase::Live(LiveStep::DialogueCommitted);
                     return Ok(Some(Operation::CommitDialogue(source)));
                 }
-                if let Some(report) = &self.live.report {
-                    let request_id = report.origin.request_id.clone();
-                    let turn = report.turn;
-                    self.phase = Phase::Live(LiveStep::Acknowledged);
-                    let error = self.live.ended.take();
-                    Operation::AcknowledgeLive { request_id, turn, error }
-                } else {
-                    self.open_live_run()
+                self.live_saved()
+            }
+            (LiveStep::EndTask, Completion::EndedTask(sources)) => {
+                for source in &sources {
+                    if let Some(turn) = self.live.turns.get_mut(source) {
+                        turn.settles = Settles::Writes;
+                    }
                 }
+                if self.live.report.is_none() {
+                    self.live.ending = None;
+                    return self.live_opened(now);
+                }
+                self.acknowledge_live()
             }
             (LiveStep::Acknowledged, Completion::Done) => {
                 if let Some(LiveTurnReport { origin, working, .. }) = self.live.report.take() {
                     if working {
-                        if let Some(turn) = self.live.turns.get_mut(&origin.request_id) {
+                        if let Some(turn) = self.live.turns.get_mut(&origin.request_id)
+                            && turn.settles == Settles::Result
+                        {
                             turn.settles = Settles::Awaiting;
                         }
                     } else {
                         self.live.turns.remove(&origin.request_id);
-                        for turn in self.live.turns.values_mut() {
-                            if turn.settles == Settles::Awaiting
-                                && origin.task_ids == [turn.answer_task.clone()]
-                            {
-                                turn.settles = Settles::Writes;
-                            }
-                        }
                     }
+                }
+                // an ending needed the next run before this acknowledgement
+                if self.live.ending.take().is_some() {
+                    return self.live_opened(now);
                 }
                 self.open_live_run()
             }
             (LiveStep::Open, Completion::Opened { closed: false, .. }) => {
-                if let Some(source) = self.live.outputs.pop_front() {
-                    return self.live_output(source.request_id, source.output, now);
-                }
-                self.read_live_inbox()
+                let Some(ending) = self.live.ending.clone() else {
+                    return self.live_opened(now);
+                };
+                self.phase = Phase::Live(LiveStep::EndTask);
+                Operation::EndTask(ending)
             }
             (LiveStep::Finalize, Completion::Inbox(_)) => {
                 return self.start_live_poll(PollNext::Finalizing);

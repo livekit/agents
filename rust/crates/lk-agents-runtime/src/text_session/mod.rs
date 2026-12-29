@@ -39,9 +39,7 @@ enum DriverEvent {
     Core(Option<Box<SessionEvent>>),
     Routed(Box<SessionEvent>),
     Command(Box<SessionCommand>),
-    Committed(
-        Result<Option<lk_agents_abi::agent::run::RunError>, lk_agents_abi::storage::StorageError>,
-    ),
+    Committed(Result<(), lk_agents_abi::storage::StorageError>),
 }
 
 /// What opens an invocation: the core's `InvocationStarted`.
@@ -191,7 +189,7 @@ impl Driver {
             };
             let event = match ready {
                 DriverEvent::Owner(command) => {
-                    self.owner_command(command, &mut effects);
+                    self.owner_command(command, &mut effects).await;
                     continue;
                 }
                 DriverEvent::Command(command) => {
@@ -203,7 +201,7 @@ impl Driver {
                     self.routing.take();
                     Some(*event)
                 }
-                DriverEvent::Committed(receipt) => self.live_committed(receipt).await,
+                DriverEvent::Committed(receipt) => self.live_committed(receipt),
             };
             let Some(event) = event else { continue };
             effects.extend(self.session.handle(event, self.clock.now()));

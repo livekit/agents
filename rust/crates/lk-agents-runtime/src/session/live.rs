@@ -1,6 +1,7 @@
 use super::*;
 use crate::text_session::live::OwnerCommand;
 use lk_agents_abi::session::snapshot::SessionSnapshot;
+use lk_agents_core::a2a::task::machine::TaskEnding;
 
 impl CommandPort {
     pub(crate) async fn cancel_live_tasks(
@@ -18,6 +19,24 @@ impl CommandPort {
             .map_err(|_| StorageError::Invalid("the conversation owner ended".into()))?;
         receipt.wait().await.map_err(|_| {
             StorageError::Invalid("the owner ended before applying task cancellation".into())
+        })?
+    }
+
+    pub(crate) async fn end_live_task(
+        &self,
+        ending: TaskEnding,
+    ) -> Result<Vec<String>, StorageError> {
+        let owner = self.live.as_ref().ok_or_else(|| {
+            StorageError::Invalid("the conversation has no live endpoint owner".into())
+        })?;
+        let (done, receipt) = signal::once();
+        owner
+            .owner
+            .send(OwnerCommand::EndTask { ending, done })
+            .await
+            .map_err(|_| StorageError::Invalid("the conversation owner ended".into()))?;
+        receipt.wait().await.map_err(|_| {
+            StorageError::Invalid("the owner ended before it released the task's requests".into())
         })?
     }
 

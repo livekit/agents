@@ -633,10 +633,12 @@ While the tool runs, that turn's reply is progress of the task and its `working`
 message; every request of the task stays open and ends with the task's one outcome.
 The reply to a follow-up reaches the stream of the request that sent it, also when the task ends
 right after. A `message/send` request has no stream and gets only the outcome.
-When the last handler raises after its `agent.run` returned, the task fails and `agent.run`
-raises in the task's other handlers.
-A cancel stored in the last second before the last handler returns is not seen: the task is
-cancelled, but the other handlers get the result.
+A handler that waits in `agent.run` for the task's outcome gets it once it is saved. A task that
+failed, was rejected or was cancelled raises there; one that another handler answered without
+`agent.run` gives a completed result with the answer's text. While a tool of its own message runs,
+the handler gets the outcome when that tool ends.
+The handler whose own turn ended gets that turn's result before the save, also when a newer message
+then replaces it, and its context and application writes are kept.
 The last turn to end gives the outcome: while a picked-up message has not had its turn, no end of
 another turn is sent, whether an answer, a question, a failure, a rejection or a handler's own
 cancellation. A handler that returns or raises without `agent.run` has had its turn; one that never
