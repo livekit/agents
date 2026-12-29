@@ -190,12 +190,13 @@ async def test_a_request_after_an_answer_ended_the_task_starts_new_work(
     peer: Peer, session_store: tuple[ContextStore, Thread]
 ) -> None:
     """On a stored thread, an answer already sent is not offered to the next turn."""
+    login_done = asyncio.Event()  # the login result gets a reply of its own, before the next turn
 
-    def tickets(message: dict[str, Any]) -> list[dict[str, Any]]:
+    def tickets(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
         if "printer" in words(message):
             return [task(message, "printer", "COMPLETED", "Printer ticket opened.")]
         if "taskId" in message:
-            return [task(message, "login", "COMPLETED", "Login ticket opened.")]
+            return [login_done, task(message, "login", "COMPLETED", "Login ticket opened.")]
         return [task(message, "login", "INPUT_REQUIRED", QUESTION)]
 
     peer.events = tickets
@@ -204,6 +205,8 @@ async def test_a_request_after_an_answer_ended_the_task_starts_new_work(
     def frontend(history: ChatContext) -> str | FunctionToolCall:
         if "The work waits for the person's answer" in (last_input(history) or ""):
             return QUESTION
+        if (last_input(history) or "").startswith("New results arrived from background"):
+            return "The login ticket is open."
         human = latest_human(history) or ""
         if len(calls(history)) == requests.index(human):
             return tool_call("tickets", request=human)
@@ -235,10 +238,11 @@ async def test_a_request_after_an_answer_ended_the_task_starts_new_work(
         await until(lambda: said(session, QUESTION), "the priority question was not asked")
         microphone.speak(0.4)
         await until(lambda: said(session, "Handled: High"), "the answer was not sent")
+        login_done.set()
         async with asyncio.timeout(2):
-            # the next turn starts from the committed state, which must hold the sent answer
+            # the next turn starts from the committed state, which must hold the ended task
             while (await store.load_session()).chat_history.items[-1].text_content != (
-                "Handled: High"
+                "The login ticket is open."
             ):
                 await asyncio.sleep(0.01)
         microphone.speak(0.4)
