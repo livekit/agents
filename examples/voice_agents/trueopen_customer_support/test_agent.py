@@ -556,3 +556,41 @@ async def test_agent_session_barge_in_interrupts_active_speech() -> None:
 
     assert fake_tts.max_in_flight <= 1
     await tts_adapter.aclose()
+
+
+def test_support_desk_normalizes_spoken_order_ids() -> None:
+    desk = SupportDesk()
+    for variant in ("ORD-1043", "ord1043", "ORD 1043", "ord_1043"):
+        order = desk.lookup_order(variant)
+        assert order is not None
+        assert order.order_id == "ORD-1043"
+
+
+@pytest.mark.asyncio
+async def test_on_enter_greeting_uses_tts_say_without_llm_call() -> None:
+    desk = SupportDesk()
+    fake_tts = RecordingFakeTTS(frame_delay_sec=0.0, frames_per_chunk=2)
+    tts_adapter = create_trueopen_tts(inner=fake_tts)
+    audio_out = FakeAudioOutput(sample_rate=24_000)
+    # Empty scripted LLM: any accidental LLM call on greeting would raise IndexError.
+    fake_llm = ScriptedFakeLLM([])
+
+    async with AgentSession(
+        llm=fake_llm,
+        tts=tts_adapter,
+        turn_handling={"interruption": {"enabled": True}},
+    ) as session:
+        session.output.audio = audio_out
+        agent = CustomerSupportAgent(desk=desk, greet_on_enter=True)
+        await session.start(agent)
+        # Allow the greeting TTS task to finish playing out.
+        for _ in range(40):
+            if fake_tts.received_chunks:
+                await asyncio.sleep(0.05)
+                break
+            await asyncio.sleep(0.05)
+
+    assert len(fake_tts.received_chunks) >= 1
+    assert "Northstar Cloud Support" in " ".join(fake_tts.received_chunks)
+    assert fake_llm.calls == 0
+    await tts_adapter.aclose()

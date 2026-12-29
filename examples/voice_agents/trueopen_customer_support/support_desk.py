@@ -6,7 +6,16 @@ customer data.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
+
+
+def _normalize_order_id(order_id: str) -> str:
+    cleaned = re.sub(r"[\s_-]+", "", order_id.strip().upper())
+    match = re.fullmatch(r"([A-Z]+)(\d+)", cleaned)
+    if match:
+        return f"{match.group(1)}-{match.group(2)}"
+    return order_id.strip().upper()
 
 
 @dataclass
@@ -98,7 +107,7 @@ class SupportDesk:
         return self.accounts.get(email.strip().lower())
 
     def lookup_order(self, order_id: str) -> OrderRecord | None:
-        return self.orders.get(order_id.strip().upper())
+        return self.orders.get(_normalize_order_id(order_id))
 
     def refund_order(self, order_id: str, reason: str) -> tuple[bool, str]:
         del reason

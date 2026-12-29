@@ -58,9 +58,8 @@ Support workflow:
 - If the caller interrupts you, immediately address their new request without repeating your interrupted sentence.
 """
 
-GREETING_INSTRUCTIONS: Final[str] = (
-    "Greet the caller warmly in one short sentence as Northstar Cloud Support "
-    "and ask how you can help today."
+GREETING_TEXT: Final[str] = (
+    "Hello, thanks for calling Northstar Cloud Support. How can I help you today?"
 )
 
 
@@ -113,8 +112,12 @@ class CustomerSupportAgent(Agent):
 
     async def on_enter(self) -> None:
         if self._greet_on_enter:
-            self.session.generate_reply(
-                instructions=GREETING_INSTRUCTIONS,
+            # Speak the opening greeting directly via TTS instead of calling
+            # generate_reply(instructions=...) with no user turn, which cuts
+            # initial latency and avoids HTTP 400 from chat templates that
+            # require at least one user message.
+            self.session.say(
+                GREETING_TEXT,
                 allow_interruptions=True,
             )
 
