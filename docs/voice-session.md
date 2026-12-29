@@ -384,7 +384,7 @@ game key, a DTMF key, or the application's own endpointing.
 turn = session.start_user_turn()   # interrupts the agent; only end() or cancel() closes it
 ...
 result = await turn.end()          # every final transcript arrives, then the message is added
-if not result.empty:
+if result.message is not None:
     print(result.message.text_content)   # already in session.history; the reply follows
 
 turn = session.start_user_turn()
@@ -397,6 +397,12 @@ last words, then the recogniser finalizes what it heard. `end()` resolves once
 the message is in the history, before the reply, and at most about 5 s after the
 release: a recogniser that has not finished by then commits what arrived. A turn
 with nothing said adds no message and no reply (`result.empty`).
+
+A realtime model answers from the turn's audio: `end()` resolves as the reply is
+requested, with `result.message` `None`, and the model's own transcript, if it makes
+one, joins the history later as a `conversation_item_added`. The session's recogniser
+still decides whether anything was said: a turn it heard no words in, or a session
+with no recogniser, gives an `empty` turn and no reply.
 
 One turn is open at a time: another `start_user_turn()` raises `RuntimeError`
 until the open one's `end()` resolved or it was cancelled. A handoff keeps the

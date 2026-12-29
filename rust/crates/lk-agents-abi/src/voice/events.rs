@@ -391,7 +391,8 @@ pub struct UserTurnEndedEvent {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UserTurnResult {
     /// The user's message, in the chat history once `end()` returns; `None` when nothing was
-    /// said or `on_user_turn_completed` stopped it.
+    /// said, `on_user_turn_completed` stopped it, or a realtime model answers the turn from its
+    /// audio (the model's own transcript, if it makes one, joins the history later).
     pub message: Option<crate::ChatMessage>,
     /// Nothing was said: no message, no reply.
     pub empty: bool,

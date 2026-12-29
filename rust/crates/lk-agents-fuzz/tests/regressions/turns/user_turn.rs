@@ -1,12 +1,15 @@
 //! User turns (`start_user_turn()`) and push-to-talk, end to end over the real executors.
 
 use lk_agents_abi::voice::session::UserTurnFailed;
-use lk_agents_abi::{ChatItem, Role};
-use lk_agents_fuzz::drive::{Case, Run, Setup, run, simulate};
+use lk_agents_abi::{ChatItem, RealtimeCommandKind, Role};
+use lk_agents_fuzz::drive::{Case, RealtimeSetup, Run, Setup, run, simulate};
 use lk_agents_fuzz::input::{Count, Input, Knob, Millis, Ref, TurnMode, UserText};
 use lk_agents_fuzz::record::{Answer, Kind};
 use lk_agents_voice::agent::Source;
-use lk_agents_voice::{events::SessionEvent, trace::Step};
+use lk_agents_voice::{
+    events::SessionEvent,
+    trace::{RealtimeStep, Step},
+};
 
 fn push_to_talk() -> Setup {
     Setup { stt: true, push_to_talk: true, ..Setup::default() }
@@ -98,6 +101,36 @@ fn a_released_turn_commits_its_words_once() {
     assert_eq!(ok_message(&ends[0]).as_deref(), Some("book a table for two"));
     assert_eq!(user_items(&run), ["book a table for two"]);
     assert_eq!(ended_events(&run), [true]);
+}
+
+// Catches: a released turn a realtime model answers from its audio, which adds no message of the
+// turn's own, holding `end()` forever and refusing the next `start_user_turn()`.
+#[test]
+fn a_turn_a_realtime_model_answers_ends_with_no_message() {
+    let realtime = RealtimeSetup { turn_detection: false, ..RealtimeSetup::default() };
+    let setup = Setup { realtime: Some(realtime), ..push_to_talk() };
+    let mut inputs = Vec::new();
+    for turn in 0..2 {
+        inputs.extend([Input::StartUserTurn {}, mic(30)]);
+        inputs.extend(said(turn, turn, "book a table"));
+        inputs.extend([Input::EndUserTurn { reply: true }, mic(30)]);
+        inputs.extend([Input::SttEnd { utterance: Ref::new(turn) }, wait(500)]);
+    }
+    let run = played(&setup, inputs);
+    let ends = ends(&run);
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    for answer in &ends {
+        let Answer::UserTurn(answer) = answer else { panic!("{answer:?}") };
+        assert!(matches!(&**answer, Ok(result) if result.message.is_none() && !result.empty));
+    }
+    assert!(user_items(&run).is_empty(), "the recogniser's words are not the turn's message");
+    let asked = run.record.journal().iter().filter(|(_, step)| {
+        matches!(
+            step,
+            Step::Realtime(RealtimeStep::Sent { kind: RealtimeCommandKind::GenerateReply, .. })
+        )
+    });
+    assert_eq!(asked.count(), 2, "the model is asked to answer each turn");
 }
 
 // Catches: `end()` resolving on the first final after release while the stream still had words,

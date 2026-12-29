@@ -357,6 +357,8 @@ impl VoiceDriver {
             // Its speech is announced now, so the metrics name it.
             let speech = self.realtime_checked_turn(now, edits.guardrail.as_deref());
             self.emit_eou_metrics(info, speech);
+            // The turn adds no message of its own: a released user turn waiting for one ends.
+            self.user_turn_dropped(info.turn_id);
             return;
         }
         let questions = self.turn_questions(edits.chat_ctx.as_ref());
