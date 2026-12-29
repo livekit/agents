@@ -37,8 +37,10 @@ pub(crate) enum OwnerCommand {
     Close {
         done: crate::session::Receipt<()>,
     },
+    /// Cancels the tasks of these sources, each with its task; the receipt names the sources
+    /// whose handlers the conversation does not stop.
     CancelTasks {
-        tasks: Vec<String>,
+        sources: Vec<(String, String)>,
         done: crate::session::Receipt<Vec<String>>,
     },
 }
@@ -80,14 +82,23 @@ impl Driver {
         effects: &mut VecDeque<SessionEffect>,
     ) {
         match command {
-            OwnerCommand::CancelTasks { tasks, done } => {
+            OwnerCommand::CancelTasks { sources, done } => {
                 if self.session.live_dialogue_pending() {
                     done.resolve(Err(StorageError::Unavailable(Unapplied::local(
                         "an opaque write is pending",
                     ))));
                 } else {
-                    let unowned = self.session.unowned_live_tasks(&tasks);
+                    let tasks: Vec<_> = sources.iter().map(|(_, task)| task.clone()).collect();
+                    let ended = self.session.unowned_live_tasks(&tasks);
                     effects.extend(self.session.cancel_live_tasks(&tasks, self.clock.now()));
+                    // a handler that has not called `agent.run` has no request here to cancel
+                    let unowned = sources
+                        .into_iter()
+                        .filter(|(source, task)| {
+                            ended.contains(task) || !self.live_requests.contains_key(source)
+                        })
+                        .map(|(source, _)| source)
+                        .collect();
                     done.resolve(Ok(unowned));
                 }
             }

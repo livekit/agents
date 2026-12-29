@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use livekit_protocol::agent::ChatRole;
 use livekit_protocol::agent::chat_context::chat_item;
+use lk_agents_abi::a2a::metadata::INTERRUPTED_KEY;
 use lk_agents_abi::storage::journal::JournalEvent;
 use serde_json::json;
 
@@ -471,10 +472,13 @@ async fn a_commit_keeps_a_changing_task_open(backend: Backend) {
     let s = fx.thread().await;
     let partition_key = s.partition(PARTITION_KEY);
     let ask = Some(lk_agents_abi::storage::Ask::default());
+    let interrupted = Some([(INTERRUPTED_KEY.to_owned(), true.into())].into_iter().collect());
     for (n, status, patch) in [
         (1, TaskState::Completed, TaskPatch::default()),
         (2, TaskState::Failed, TaskPatch::default()),
         (3, TaskState::InputRequired, TaskPatch { ask, ..TaskPatch::default() }),
+        (4, TaskState::Rejected, TaskPatch::default()),
+        (5, TaskState::Canceled, TaskPatch { metadata: interrupted, ..TaskPatch::default() }),
     ] {
         let (task_id, run_id) = (format!("AST_{n}"), format!("r{n}"));
         let mut run = partition_key
@@ -488,6 +492,7 @@ async fn a_commit_keeps_a_changing_task_open(backend: Backend) {
         let row = partition_key.task(&task_id).await.unwrap().unwrap();
         assert_eq!(row.status, TaskState::Working, "{status:?}");
         assert!(row.internal.is_none_or(|internal| internal.ask.is_none()));
+        assert!(row.data.metadata.is_empty(), "{:?}", row.data.metadata);
     }
     fx.cleanup(&[&s]).await;
 }

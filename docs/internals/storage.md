@@ -492,7 +492,8 @@ effects have their own commit boundaries.
   once; it goes `working` when the run takes the partition and reaches its
   terminal state in the commit. A commit writes no answer, question or failure to a
   task while another message that names it waits for its turn: that message's row is still
-  `submitted`, or the `live` owner that picked it up names the task in the commit.
+  `submitted`, or the `live` owner that picked it up names the task in the commit, which then
+  writes no cancellation or rejection by another turn either.
 - **A dead worker.** A run whose worker died is not run again: its task
   fails `worker-lost` when the next holder finds it, and the client resends.
 

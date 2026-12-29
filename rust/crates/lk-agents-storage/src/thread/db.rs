@@ -1,4 +1,4 @@
-use lk_agents_abi::a2a::metadata::{MERGED_INTO_KEY, VERBATIM_KEY};
+use lk_agents_abi::a2a::metadata::{INTERRUPTED_KEY, MERGED_INTO_KEY, VERBATIM_KEY};
 use lk_agents_abi::storage::context::{AppStatement, ContextScope, ContextScopeWrite};
 use lk_agents_abi::storage::journal::JournalEvent;
 pub use lk_agents_abi::storage::thread::TaskOrder;
@@ -555,6 +555,7 @@ fn add_fenced_rows(
     }
     let verbatim_path = format!("$.metadata.\"{VERBATIM_KEY}\"");
     let merged_path = format!("$.metadata.\"{MERGED_INTO_KEY}\"");
+    let interrupted_path = format!("$.metadata.\"{INTERRUPTED_KEY}\"");
     for t in &c.tasks {
         b.add(UpsertTask {
             partition_key,
@@ -568,6 +569,7 @@ fn add_fenced_rows(
             internal: SqlValue::opt_json(t.internal.as_ref()),
             verbatim_path: &verbatim_path,
             merged_path: &merged_path,
+            interrupted_path: &interrupted_path,
             changing: c.changing.contains(&t.task_id),
         });
     }

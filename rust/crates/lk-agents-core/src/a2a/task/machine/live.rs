@@ -489,14 +489,12 @@ impl TaskMachine {
                 if canceled.is_empty() {
                     return self.resume_poll(next);
                 }
-                let tasks: std::collections::BTreeSet<_> =
-                    canceled.iter().map(|(_, task)| task.clone()).collect();
-                self.live.cancelled.extend(tasks.iter().cloned());
-                self.live.poll = Poll::Native { sources: canceled, next };
+                self.live.cancelled.extend(canceled.iter().map(|(_, task)| task.clone()));
+                self.live.poll = Poll::Native { sources: canceled.clone(), next };
                 self.phase = Phase::Live(LiveStep::CancelNative);
-                Operation::CancelLive(tasks.into_iter().collect())
+                Operation::CancelLive(canceled)
             }
-            (LiveStep::CancelNative, Completion::CancelledLive(mut unowned)) => {
+            (LiveStep::CancelNative, Completion::CancelledLive(unowned)) => {
                 let Poll::Native { sources, next } = std::mem::take(&mut self.live.poll) else {
                     return Err(Finish::Error(StorageError::Invalid(
                         "no native task cancellation is pending".into(),
@@ -504,25 +502,21 @@ impl TaskMachine {
                 };
                 if unowned
                     .iter()
-                    .any(|task| !sources.iter().any(|(_, requested)| requested == task))
+                    .any(|source| !sources.iter().any(|(requested, _)| requested == source))
                 {
                     return Err(Finish::Error(StorageError::Invalid(
-                        "cancellation receipt changed task identity".into(),
+                        "cancellation receipt changed source identity".into(),
                     )));
                 }
-                if let Some(report) = &self.live.report
-                    && !report.working
-                    && sources.iter().any(|(source, _)| source == &report.origin.request_id)
-                {
-                    unowned.extend(report.origin.task_ids.iter().cloned());
-                }
-                self.live.poll = Poll::Closing {
-                    sources: sources
-                        .into_iter()
-                        .filter_map(|(source, task)| unowned.contains(&task).then_some(source))
-                        .collect(),
-                    next,
-                };
+                // the conversation is done with the task whose final report is being saved
+                let ended = self.live.report.as_ref().filter(|report| !report.working);
+                let ended = ended.map_or(&[][..], |report| &report.origin.task_ids[..]);
+                let sources = sources
+                    .into_iter()
+                    .filter(|(source, task)| unowned.contains(source) || ended.contains(task))
+                    .map(|(source, _)| source)
+                    .collect();
+                self.live.poll = Poll::Closing { sources, next };
                 return self.close_cancelled_sources();
             }
             (LiveStep::CancelSource, Completion::Done) => return self.close_cancelled_sources(),
