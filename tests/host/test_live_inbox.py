@@ -1306,15 +1306,17 @@ async def test_direct_messages_to_a_delegated_live_task_each_stream_their_reply(
         side = send("Is breakfast included?", "m-side", context_id=thread, kind="delegation")
         taxi = send("Book a taxi.", "m-direct-1", context_id=thread, task_id=task)
         check_in = send("When is check-in?", "m-direct-2", context_id=thread, task_id=task)
-        async with streaming(door, side), streaming(door, taxi) as first:
+        async with streaming(door, side):
+            # a message that arrives before this turn holds the owner gets a turn of its own
             await until(service.pause.started.is_set, "the side question's turn did not start")
-            await until(lambda: first.events, "the first direct message was not admitted")
-            async with streaming(door, check_in) as last:
-                await until(lambda: last.events, "the second direct message was not admitted")
-                service.pause.release()
-                await until(lambda: first.progress() and last.progress(), "a reply was lost", 5)
-                service.gate.set()
-                await asyncio.wait_for(asyncio.gather(first.reader, last.reader), timeout=5)
+            async with streaming(door, taxi) as first:
+                await until(lambda: first.events, "the first direct message was not admitted")
+                async with streaming(door, check_in) as last:
+                    await until(lambda: last.events, "the second direct message was not admitted")
+                    service.pause.release()
+                    await until(lambda: first.progress() and last.progress(), "a reply was lost", 5)
+                    service.gate.set()
+                    await asyncio.wait_for(asyncio.gather(first.reader, last.reader), timeout=5)
         async with streaming(door, taxi) as resend:
             await asyncio.wait_for(resend.reader, timeout=5)
         for stream in (first, last, resend):
