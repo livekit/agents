@@ -177,6 +177,7 @@ async fn bound_cancel(cancel_reply: CancelReply, queue_continuation: bool) {
                     ENDPOINT,
                     ENDPOINT,
                     &RemoteTaskRef { task_id: "booking".into(), context_id: "trip".into() },
+                    None,
                 )
                 .await
                 .unwrap()
@@ -683,7 +684,8 @@ async fn a_restored_task_uses_the_active_conversation_journal_without_another_fe
                 &RemoteTaskRef {
                     context_id: database.thread_id.clone(),
                     task_id: "booking".into(),
-                }
+                },
+                None,
             )
             .await
             .unwrap()

@@ -378,8 +378,19 @@ impl VoiceRuntime {
                 done.resolve(admitted);
                 return;
             }
-            SessionCommand::RemoteDriver { remote_id, endpoint, task, drivers, done } => {
-                done.resolve(drivers.get(&state, &remote_id, &endpoint, &task));
+            SessionCommand::RemoteDriver { remote_id, endpoint, task, claimant, drivers, done } => {
+                let owner = drivers.get(&state, &remote_id, &endpoint, &task);
+                // The peer can merge new work into a live task. Record the actual destination
+                // before the tool returns and the reply plans its next model request.
+                if let Ok(Some(driver)) = &owner
+                    && let Some(caller) = claimant.and_then(|weak| weak.upgrade())
+                    && !Arc::ptr_eq(driver, &caller)
+                    && driver.same_configuration(caller.as_ref())
+                    && let (Some(output), Some(target)) = (caller.output_id(), driver.output_id())
+                {
+                    self.driver.remote_call_admitted(output, target);
+                }
+                done.resolve(owner);
                 return;
             }
             SessionCommand::CancelRemote {

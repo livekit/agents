@@ -1231,24 +1231,38 @@ async def test_a_request_names_no_tool_to_call_when_none_can_take_the_message(pe
     assert asked["Is it done?"] == ({"hotel": False, "travel": False}, False)
 
 
-async def test_sending_to_one_task_leaves_the_other_eligible_on_the_same_tool(peer: Peer) -> None:
+@pytest.mark.parametrize("merged", [False, True], ids=["router-selects", "peer-merges"])
+async def test_sending_to_one_task_leaves_the_other_eligible_on_the_same_tool(
+    peer: Peer, merged: bool
+) -> None:
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        if merged and message["parts"][0]["text"] == "Fly Friday":
+            # The peer attaches the unaddressed request to the existing, still-running flight.
+            peer.task_snapshot = {
+                "id": "flight",
+                "contextId": "trip",
+                "status": {"state": "TASK_STATE_WORKING"},
+            }
+            return [{"task": peer.task_snapshot}, asyncio.Event()]
+        return working_task(message)
+
     def route(history: ChatContext) -> FunctionToolCall:
         proposal = routing_input(history)
         if "proposed_call" not in proposal:
             return tool_call("route_input_response", candidates=[], unclear=False)
         request = proposal["proposed_call"]["request"]
-        if request == "hotel":
+        if request == "hotel" or (merged and request == "Fly Friday"):
             return call_route(proposal, "new")
         return call_route(proposal, "continue", "flight" if request == "Fly Friday" else "hotel")
 
-    peer.events = working_task
+    peer.events = events
     model = FakeLLM(
         [
             tool_call("travel", request="flight"),
             "Looking for a flight.",
             tool_call("travel", request="hotel"),
             "Looking for a hotel.",
-            # The router chooses the first destination. The model names the second one.
+            # The router or peer chooses the first destination. The model names the second.
             tool_call("travel", request="Fly Friday"),
             tool_call("travel", request="Stay Friday", task_id="hotel"),
             "Sent both changes.",
@@ -1266,7 +1280,8 @@ async def test_sending_to_one_task_leaves_the_other_eligible_on_the_same_tool(pe
             await session.generate_reply(user_input=text)
             await session.wait_for_idle()
 
-    assert [message.get("taskId") for message in peer.messages] == [None, None, "flight", "hotel"]
+    flight = None if merged else "flight"
+    assert [message.get("taskId") for message in peer.messages] == [None, None, flight, "hotel"]
     assert [
         ({task["request"]: task["can_send"] for task in task_status(history)}, sends_first(history))
         for history in model.requests
