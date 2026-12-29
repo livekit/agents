@@ -2583,7 +2583,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
         self.emit("user_input_transcribed", ev)
 
-    def _conversation_item_added(self, message: llm.ChatMessage) -> None:
+    def _conversation_item_added(
+        self, message: llm.ChatMessage, *, agent_text_sent: bool = False
+    ) -> None:
         self._chat_ctx.insert(message)
         if message.role == "user" and self._activity is not None:
             self._activity._unheard_results.on_user_message(message)
@@ -2592,7 +2594,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 "conversation_item_added",
                 extra={"role": message.role, "lk.pii.text": text},
             )
-        self.emit("conversation_item_added", ConversationItemAddedEvent(item=message))
+        ev = ConversationItemAddedEvent(item=message)
+        ev._agent_text_sent = agent_text_sent
+        self.emit("conversation_item_added", ev)
 
     def _tool_items_added(self, items: Sequence[llm.FunctionCall | llm.FunctionCallOutput]) -> None:
         for item in items:

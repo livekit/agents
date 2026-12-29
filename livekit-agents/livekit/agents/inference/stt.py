@@ -443,6 +443,50 @@ def _supports_agent_context_carryover(model: NotGivenOr[STTModels | str]) -> boo
     return is_given(model) and isinstance(model, str) and model in _ASSEMBLYAI_CARRYOVER_MODELS
 
 
+# Full names only: the gateway can point an alias such as "soniox/stt-rt" at another model.
+_AGENT_TEXT_MODELS = ("soniox/stt-rt-v6",)
+_AGENT_TEXT_EXTRA_KEY = "enable_agent_text_input"
+# Soniox asks for each word 0.5 to 1 second before the user hears it.
+_AGENT_TEXT_LEAD = 0.7
+
+
+def _models_requesting_agent_text(
+    model: NotGivenOr[STTModels | str],
+    extra_kwargs: dict[str, Any],
+    fallback: NotGivenOr[list[FallbackModel]],
+) -> list[str]:
+    """The session's models, fallbacks included, whose own options ask for agent text."""
+    candidates = [(str(model) if is_given(model) else "auto", extra_kwargs)]
+    if is_given(fallback):
+        candidates.extend((item["model"], item.get("extra_kwargs") or {}) for item in fallback)
+    return [name for name, extra in candidates if extra.get(_AGENT_TEXT_EXTRA_KEY)]
+
+
+def _sends_agent_text(
+    model: NotGivenOr[STTModels | str],
+    extra_kwargs: dict[str, Any],
+    fallback: NotGivenOr[list[FallbackModel]],
+) -> bool:
+    """True if any of the session's models takes agent text. A fallback counts because the
+    gateway switches models without telling the client, and drops the text for the others."""
+    requesting = _models_requesting_agent_text(model, extra_kwargs, fallback)
+    return any(name in _AGENT_TEXT_MODELS for name in requesting)
+
+
+def _warn_if_agent_text_ignored(
+    model: NotGivenOr[STTModels | str],
+    extra_kwargs: dict[str, Any],
+    fallback: NotGivenOr[list[FallbackModel]],
+) -> None:
+    for name in _models_requesting_agent_text(model, extra_kwargs, fallback):
+        if name not in _AGENT_TEXT_MODELS:
+            logger.warning(
+                "enable_agent_text_input has no effect on this STT model; "
+                "it does not receive the agent's replies",
+                extra={"model": name, "hint": f"use model='{_AGENT_TEXT_MODELS[0]}'"},
+            )
+
+
 # Models verified to carry word timings. Unknown models stay disabled until verified.
 _WORD_ALIGNED_MODELS = frozenset(
     {
@@ -664,6 +708,10 @@ class STTOptions:
     conn_options: NotGivenOr[APIConnectOptions]
     external_endpointing: bool = False
     region_restriction: RegionRestriction | None = None
+
+    @property
+    def sends_agent_text(self) -> bool:
+        return _sends_agent_text(self.model, self.extra_kwargs, self.fallback)
 
 
 class STT(stt.STT):
@@ -953,7 +1001,12 @@ class STT(stt.STT):
             api_key (str, optional): LIVEKIT_API_KEY, if not provided, read from environment variable.
             api_secret (str, optional): LIVEKIT_API_SECRET, if not provided, read from environment variable.
             http_session (aiohttp.ClientSession, optional): HTTP session to use.
-            extra_kwargs (dict, optional): Extra kwargs to pass to the STT model.
+            extra_kwargs (dict, optional): Extra kwargs to pass to the STT model. On
+                ``soniox/stt-rt-v6``, ``{"enable_agent_text_input": True}`` also sends Soniox
+                the agent's words, so it can recognize the user's answer with the question in
+                mind. With a TTS that reports word timestamps, each word is sent just before it
+                plays, which also keeps the agent's echo out of the transcript. Otherwise each
+                reply is sent whole after it plays, which does not.
             fallback (FallbackModelType, optional): Fallback models - either a list of model names,
                 a list of FallbackModel instances.
             region_restrictions: Region whose provider endpoints may serve this model, such as
@@ -1003,6 +1056,8 @@ class STT(stt.STT):
             models.extend(item["model"] for item in fallback_models)
         for item in models:
             _warn_if_deprecated(item)
+        extra = dict(extra_kwargs) if is_given(extra_kwargs) else {}
+        _warn_if_agent_text_ignored(model, extra, fallback_models)
         aligned_transcript: Literal["word", False] = (
             "word" if all(_aligned_transcript_for_model(item) for item in models) else False
         )
@@ -1016,7 +1071,8 @@ class STT(stt.STT):
                 aligned_transcript=aligned_transcript,
                 offline_recognize=False,
                 keyterms=_keyterms_extra_for_model(model) is not None,
-                chat_context=_supports_agent_context_carryover(model),
+                chat_context=_supports_agent_context_carryover(model)
+                or _sends_agent_text(model, extra, fallback_models),
                 manual_flush=external_endpointing
                 and _provider_for_model(model) == "assemblyai"
                 and vad is None,
@@ -1056,7 +1112,7 @@ class STT(stt.STT):
             base_url=lk_base_url,
             api_key=lk_api_key,
             api_secret=lk_api_secret,
-            extra_kwargs=dict(extra_kwargs) if is_given(extra_kwargs) else {},
+            extra_kwargs=extra,
             fallback=fallback_models,
             region_restriction=region_restriction,
             conn_options=conn_options if is_given(conn_options) else DEFAULT_API_CONNECT_OPTIONS,
@@ -1069,6 +1125,7 @@ class STT(stt.STT):
         # a default sample rate follows the model; an explicit one is the caller's choice
         self._explicit_sample_rate = is_given(sample_rate)
         self._session_keyterms: list[str] = []  # framework-managed; merged into extra_kwargs
+        self._untimed_agent_text_logged = False
         self._streams = weakref.WeakSet[SpeechStream]()
 
     @classmethod
@@ -1169,7 +1226,6 @@ class STT(stt.STT):
             self._capabilities = replace(
                 self._capabilities,
                 keyterms=_keyterms_extra_for_model(self._opts.model) is not None,
-                chat_context=_supports_agent_context_carryover(self._opts.model),
                 manual_flush=self._opts.external_endpointing
                 and _provider_for_model(model) == "assemblyai"
                 and self._vad is None,
@@ -1186,6 +1242,16 @@ class STT(stt.STT):
             self._capabilities = replace(
                 self._capabilities,
                 diarization=_diarization_enabled(self._opts.extra_kwargs),
+            )
+        if is_given(model) or is_given(extra):
+            self._capabilities = replace(
+                self._capabilities,
+                chat_context=_supports_agent_context_carryover(self._opts.model)
+                or self._opts.sends_agent_text,
+            )
+        if is_given(model) or (is_given(extra) and _AGENT_TEXT_EXTRA_KEY in extra):
+            _warn_if_agent_text_ignored(
+                self._opts.model, self._opts.extra_kwargs, self._opts.fallback
             )
 
         for stream in self._streams:
@@ -1214,7 +1280,7 @@ class STT(stt.STT):
 
     def _push_conversation_item(self, ev: ConversationItemAddedEvent) -> None:
         # a FallbackAdapter forwards every item to each STT it wraps, and the session's
-        # subscription outlives a model switch: skip models that cannot read agent_context
+        # subscription outlives a model switch: skip models that cannot read the agent's replies
         if not self._capabilities.chat_context:
             super()._push_conversation_item(ev)  # warns once, then ignores
             return
@@ -1223,16 +1289,41 @@ class STT(stt.STT):
             and chat_item.role == "assistant"
             and (text := chat_item.text_content)
         ):
-            if len(text) > _ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS:
-                logger.debug(
-                    "truncated agent context before sending it to the STT provider",
-                    extra={
-                        "original_chars": len(text),
-                        "limit_chars": _ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS,
-                    },
-                )
-                text = text[-_ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS:]
-            self.update_options(extra={"agent_context": text})
+            if _supports_agent_context_carryover(self._opts.model):
+                self._push_agent_context(text)
+            if self._opts.sends_agent_text and not ev._agent_text_sent:
+                self._log_untimed_agent_text()
+                self._push_agent_text(text, end_of_segment=True)
+
+    @property
+    def _agent_text_lead(self) -> float | None:
+        return _AGENT_TEXT_LEAD if self._opts.sends_agent_text else None
+
+    def _push_agent_text(self, text: str, *, end_of_segment: bool) -> None:
+        for stream in self._streams:
+            stream._push_agent_text(text, end_of_segment=end_of_segment)
+
+    def _log_untimed_agent_text(self) -> None:
+        if self._untimed_agent_text_logged:
+            return
+        self._untimed_agent_text_logged = True
+        logger.info(
+            "an agent reply had no word timings; sending such replies to the STT after they "
+            "play, which does not keep the agent's echo out of the transcript",
+            extra={"hint": "use a TTS that reports word timestamps, and turn them on"},
+        )
+
+    def _push_agent_context(self, text: str) -> None:
+        if len(text) > _ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS:
+            logger.debug(
+                "truncated agent context before sending it to the STT provider",
+                extra={
+                    "original_chars": len(text),
+                    "limit_chars": _ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS,
+                },
+            )
+            text = text[-_ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS:]
+        self.update_options(extra={"agent_context": text})
 
     def _sanitize_options(
         self, *, language: NotGivenOr[STTLanguages | str] = NOT_GIVEN
@@ -1599,6 +1690,20 @@ class SpeechStream(stt.SpeechStream):
         with contextlib.suppress(utils.aio.ChanClosed):
             self._input_ch.send_nowait(cast(Any, _STTControl(update_msg)))
 
+    def _push_agent_text(self, text: str, *, end_of_segment: bool) -> None:
+        """Send the agent's words as Soniox agent text, if this stream's models take it."""
+        if self._input_ch.closed or not self._opts.sends_agent_text:
+            return
+        event = {"type": "agent_text", "text": text, "end_of_segment": end_of_segment}
+        self._send_provider_event("soniox", event)
+
+    def _send_provider_event(self, provider: str, event: dict[str, Any]) -> None:
+        """Send a provider's own message in order with the audio. ``event`` uses the
+        provider's field names; the gateway drops it while another provider is running."""
+        message = {"type": "provider.event", "provider": provider, "event": event}
+        with contextlib.suppress(utils.aio.ChanClosed):
+            self._input_ch.send_nowait(cast(Any, _STTControl(message)))
+
     def _on_session_keyterms_changed(self) -> None:
         """Re-send this stream's keyterms under its own model's key, formatted fresh so a
         cleared list is actually removed from the live session."""
@@ -1702,7 +1807,11 @@ class SpeechStream(stt.SpeechStream):
                         )
                     elif isinstance(ev, _STTControl):
                         # AssemblyAI's VAD only sees audio that has already been written.
-                        if not (assemblyai_external and ev.message["type"] == "session.finalize"):
+                        # Provider events come several times a second, and AssemblyAI closes
+                        # on the short chunks a flush for each would make.
+                        if ev.message["type"] != "provider.event" and not (
+                            assemblyai_external and ev.message["type"] == "session.finalize"
+                        ):
                             await send_audio(audio_bstream.flush())
                         if ev.message["type"] == "session.update":
                             connection.pending_updates.append(ev.message["settings"])

@@ -35,6 +35,7 @@ from ..types import (
 from ..utils import aio
 from ..utils.aio import itertools
 from . import io
+from ._agent_text import AgentTextPacer
 from .speech_handle import SpeechHandle
 from .tool_executor import _build_executor_map, _RunningTasks
 from .transcription.text_transforms import _apply_text_transforms
@@ -633,6 +634,12 @@ class _AudioOutput:
     has_captured_own_frame: bool = False
     """Set before ``capture_frame`` so synchronous events are attributed to this segment."""
 
+    agent_text: AgentTextPacer | None = None
+
+    @property
+    def agent_text_sent(self) -> bool:
+        return self.agent_text is not None and self.agent_text.sent
+
 
 def perform_audio_forwarding(
     *,
@@ -640,10 +647,12 @@ def perform_audio_forwarding(
     tts_output: AsyncIterable[rtc.AudioFrame],
     reconcile_playout_pause: Callable[[], None],
     tts_data: _TTSGenerationData | None = None,
+    agent_text: AgentTextPacer | None = None,
 ) -> tuple[asyncio.Task[None], _AudioOutput]:
     out = _AudioOutput(
         first_frame_fut=asyncio.Future(),
         captured_segments_before=audio_output.captured_playout_segments,
+        agent_text=agent_text,
     )
 
     def _on_playback_started(ev: io.PlaybackStartedEvent) -> None:
@@ -677,6 +686,7 @@ async def _audio_forwarding_task(
     tts_data: _TTSGenerationData | None,
 ) -> None:
     resampler: rtc.AudioResampler | None = None
+    agent_text = out.agent_text
 
     cancelled = False
     try:
@@ -700,12 +710,17 @@ async def _audio_forwarding_task(
                 )
 
             out.has_captured_own_frame = True
+            if agent_text is not None:
+                agent_text.push_words(frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, []))
 
             if resampler:
                 for f in resampler.push(frame):
                     await audio_output.capture_frame(f)
             else:
                 await audio_output.capture_frame(frame)
+
+            if agent_text is not None:
+                agent_text.on_captured(frame.duration)
 
         if resampler:
             for frame in resampler.flush():
@@ -726,6 +741,11 @@ async def _audio_forwarding_task(
         audio_output.flush()
         if cancelled:
             audio_output.clear_buffer()
+        if (
+            agent_text is not None
+            and audio_output.captured_playout_segments == out.captured_segments_before
+        ):
+            agent_text.close()  # nothing was captured, so no playback will finish
 
 
 @dataclass
@@ -739,6 +759,10 @@ class _ForwardOutput:
     synchronized_transcript: str | None = None
     tts_failed: bool = False
     """The segment's TTS failed; whatever audio it made still played out."""
+
+    @property
+    def agent_text_sent(self) -> bool:
+        return self.audio_out is not None and self.audio_out.agent_text_sent
 
     @property
     def forwarded_text(self) -> str:
@@ -760,6 +784,7 @@ async def forward_generation(
     on_first_frame: Callable[[asyncio.Future[Any], _AudioOutput | None], None],
     reconcile_playout_pause: Callable[[], None],
     tts_data: _TTSGenerationData | None = None,
+    agent_text: AgentTextPacer | None = None,
 ) -> _ForwardOutput:
     """Forward one segment's audio/text to the outputs, then wait for its playout.
 
@@ -779,6 +804,7 @@ async def forward_generation(
                 tts_output=audio_source,
                 reconcile_playout_pause=reconcile_playout_pause,
                 tts_data=tts_data,
+                agent_text=agent_text,
             )
             forward_tasks.append(forward_audio_task)
             audio_out.first_frame_fut.add_done_callback(lambda fut: on_first_frame(fut, audio_out))

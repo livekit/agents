@@ -47,6 +47,8 @@ from ..telemetry import (
 from ..tokenize.basic import split_words
 from ..types import NOT_GIVEN, FlushSentinel, NotGivenOr
 from ..utils.misc import is_given
+from . import io
+from ._agent_text import AgentTextPacer
 from ._utils import _set_participant_attributes
 from .agent import (
     Agent,
@@ -4091,6 +4093,7 @@ class AgentActivity(RecognitionHooks):
                     tts_output=tts_gen_data.audio_ch,
                     reconcile_playout_pause=lambda: self._reconcile_playout_pause(speech_handle),
                     tts_data=tts_gen_data,
+                    agent_text=self._new_agent_text_pacer(audio_output),
                 )
             else:
                 # use the provided audio
@@ -4202,7 +4205,9 @@ class AgentActivity(RecognitionHooks):
                 metrics=assistant_metrics,
             )
             speech_handle._item_added([spoken_msg])
-            self._session._conversation_item_added(spoken_msg)
+            self._session._conversation_item_added(
+                spoken_msg, agent_text_sent=audio_out is not None and audio_out.agent_text_sent
+            )
 
         if self._session.agent_state == "speaking":
             self._session._update_agent_state(
@@ -4802,6 +4807,7 @@ class AgentActivity(RecognitionHooks):
                 on_first_frame=_on_first_frame,
                 reconcile_playout_pause=lambda: self._reconcile_playout_pause(speech_handle),
                 tts_data=segment.tts,
+                agent_text=self._new_agent_text_pacer(audio_output),
             )
             segment_outputs.append(out)
             if speech_handle.interrupted:
@@ -4890,7 +4896,9 @@ class AgentActivity(RecognitionHooks):
                 **extra_kwargs,
             )
             self._agent._chat_ctx.insert(msg)
-            self._session._conversation_item_added(msg)
+            self._session._conversation_item_added(
+                msg, agent_text_sent=any(out.agent_text_sent for out in segment_outputs)
+            )
             speech_handle._item_added([msg])
             current_span.set_attribute(trace_types.ATTR_RESPONSE_TEXT, forwarded_text)
 
@@ -5673,6 +5681,7 @@ class AgentActivity(RecognitionHooks):
                 text_source=text_source,
                 on_first_frame=_on_message_first_frame,
                 reconcile_playout_pause=lambda: self._reconcile_playout_pause(speech_handle),
+                agent_text=self._new_agent_text_pacer(audio_output),
             )
             return _MsgOutput(msg=msg, out=out)
 
@@ -5876,7 +5885,9 @@ class AgentActivity(RecognitionHooks):
             )
             self._agent._chat_ctx._upsert_item(chat_msg)
             speech_handle._item_added([chat_msg])
-            self._session._conversation_item_added(chat_msg)
+            self._session._conversation_item_added(
+                chat_msg, agent_text_sent=entry.out.agent_text_sent
+            )
 
         if trace_text_parts:
             current_span.set_attribute(trace_types.ATTR_RESPONSE_TEXT, "\n".join(trace_text_parts))
@@ -6184,6 +6195,22 @@ class AgentActivity(RecognitionHooks):
             and self._session.output.audio
             and self._session.output.audio.can_pause
         )
+
+    def _new_agent_text_pacer(self, audio_output: io.AudioOutput | None) -> AgentTextPacer | None:
+        """A pacer for the next segment of agent speech, if the STT takes words as they play."""
+        agent_stt = self.stt
+        if (
+            audio_output is None
+            or not isinstance(agent_stt, stt.STT)
+            or (lead := agent_stt._agent_text_lead) is None
+            or not self._session._opts.stt_context_options["forward_chat_context"]
+        ):
+            return None
+
+        def send(text: str, end_of_segment: bool) -> None:
+            agent_stt._push_agent_text(text, end_of_segment=end_of_segment)
+
+        return AgentTextPacer(audio_output=audio_output, send=send, lead=lead)
 
     def _reconcile_playout_pause(self, speech_handle: SpeechHandle) -> None:
         """Preserve, apply, or release a speech pause before forwarding audio."""
