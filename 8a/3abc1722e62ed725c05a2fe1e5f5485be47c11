@@ -1,0 +1,14 @@
+rust/crates/lk-agents-worker/src/ipc/process.rs
+  h_a827ab16c3c189 99,106-113,126,140,143-144,147,153,157,649-653,655,667,949-965
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8a3abc1722e62ed725c05a2fe1e5f5485be47c11",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
