@@ -150,6 +150,7 @@ pub(crate) fn identity(job: &str) -> SessionIdentity {
         room_name: Some("private-room".into()),
         agent_name: Some("front-desk".into()),
         thread_id: (job == "AJ_1").then(|| "AT_1".into()),
+        channel: (job == "AJ_1").then(|| "voice".into()),
     }
 }
 
@@ -257,6 +258,7 @@ async fn cloud_requests_carry_one_job_and_its_identity() {
         }
         assert_eq!(attr(&resource.attributes, "lk.pii.room_name"), None);
         assert_eq!(attr(&resource.attributes, "lk.thread_id"), None);
+        assert_eq!(attr(&resource.attributes, "lk.channel"), None);
         assert_eq!(attr(&resource.attributes, "lk.deployment_id"), None);
         let spans = &traces.resource_spans[0].scope_spans[0].spans;
         assert_eq!(spans.len(), 2);
@@ -266,6 +268,8 @@ async fn cloud_requests_carry_one_job_and_its_identity() {
             assert_eq!(attr(a, "job_id").cloned(), string(&job));
             let thread = (job == "AJ_1").then(|| Any::StringValue("AT_1".into()));
             assert_eq!(attr(a, "lk.thread_id"), thread.as_ref());
+            let channel = (job == "AJ_1").then(|| Any::StringValue("voice".into()));
+            assert_eq!(attr(a, "lk.channel"), channel.as_ref());
             assert_eq!(attr(a, "room_id").cloned(), string(&format!("RM_{job}")));
             assert_eq!(attr(a, "lk.pii.room_name").cloned(), string("private-room"));
             assert_eq!(attr(a, "lk.redaction.enabled"), Some(&Any::BoolValue(false)));
@@ -288,6 +292,7 @@ async fn cloud_requests_carry_one_job_and_its_identity() {
     let record = &scope_logs.log_records[0];
     assert_eq!(attr(&record.attributes, "job_id").cloned(), string("AJ_1"));
     assert_eq!(attr(&record.attributes, "lk.thread_id").cloned(), string("AT_1"));
+    assert_eq!(attr(&record.attributes, "lk.channel").cloned(), string("voice"));
     assert_eq!(attr(&record.attributes, "lk.redaction.enabled"), Some(&Any::BoolValue(false)));
 }
 
@@ -377,12 +382,13 @@ async fn the_resolved_run_thread_wins_over_the_job_on_both_destinations() {
     exporter.record(span(
         "agent_run",
         Some("AJ_1"),
-        vec![("lk.thread_id".into(), "AT_run".into())],
+        vec![("lk.thread_id".into(), "AT_run".into()), ("lk.channel".into(), "sms".into())],
     ));
     assert!(exporter.flush(None, LIMIT).await);
     for rx in [&mut cloud_rx, &mut app_rx] {
         let span = only_span(&received(rx)[0]);
         assert_eq!(attr(&span.attributes, "lk.thread_id").cloned(), string("AT_run"));
+        assert_eq!(attr(&span.attributes, "lk.channel").cloned(), string("sms"));
         assert_eq!(attr(&span.attributes, "job_id").cloned(), string("AJ_1"));
     }
 }
@@ -491,6 +497,7 @@ async fn cloud_metrics_are_delta_per_job_and_application_metrics_cumulative() {
     for (_, points) in &cloud {
         for (_, labels) in points {
             assert_eq!(attr(labels, "lk.thread_id").cloned(), string("AT_1"));
+            assert_eq!(attr(labels, "lk.channel").cloned(), string("voice"));
         }
     }
     assert_eq!(attr(labels, "room_id").cloned(), string("RM_AJ_1"));
@@ -524,6 +531,28 @@ async fn cloud_metrics_omit_the_thread_of_a_job_without_one() {
     let labels = &points[0].1;
     assert_eq!(attr(labels, "job_id").cloned(), string("AJ_2"));
     assert_eq!(attr(labels, "lk.thread_id"), None);
+    assert_eq!(attr(labels, "lk.channel"), None);
+}
+
+// Catches: the exporter assuming every recording belongs to a voice call.
+#[tokio::test]
+async fn cloud_metrics_use_only_the_recording_channel() {
+    for channel in [Some("phone"), None] {
+        let (url, mut rx) = endpoint(ok).await;
+        let exporter = exporter(Limits::default());
+        exporter.configure_cloud(cloud(&url));
+        let mut session = identity("AJ_1");
+        session.channel = channel.map(str::to_owned);
+        exporter.open_job(key("AJ_1"), session);
+        exporter.register_job(&key("AJ_1"), recording());
+        exporter.record(counter(Some("AJ_1"), 1));
+        assert!(exporter.flush(None, LIMIT).await);
+
+        let (_, points) = sums(&received(&mut rx)[0]);
+        let labels = &points[0].1;
+        assert_eq!(attr(labels, "lk.channel").cloned(), channel.and_then(string));
+        assert_eq!(attr(labels, "lk.thread_id").cloned(), string("AT_1"));
+    }
 }
 
 // Catches: a full queue blocking or growing instead of dropping.

@@ -220,6 +220,7 @@ mod cancellation {
     use std::task::{Context, Poll, Waker};
 
     use lk_agents_abi::invoke::HostEntry;
+    use lk_agents_abi::telemetry::Cx;
     use pyo3::prelude::*;
     use pyo3::types::{PyCFunction, PyTuple};
 
@@ -276,7 +277,7 @@ mod cancellation {
     fn cancelled_queued_call_never_enters_the_callback_when_the_loop_resumes() {
         let host = ManualLoop::new();
         let (context, callback) = host.queued_call();
-        let mut call = super::Entry.enter(&context, None, None, callback);
+        let mut call = super::Entry.enter(&context, &Cx::NONE, callback);
         assert!(matches!(
             call.as_mut().poll(&mut Context::from_waker(Waker::noop())),
             Poll::Pending
@@ -292,7 +293,7 @@ mod cancellation {
         let (context, callback) = host.queued_call();
         let signal = Arc::new(lk_agents_runtime::host::Cancellation::default());
         let mut call =
-            super::Entry.enter_cancellable(&context, None, None, callback, signal.clone());
+            super::Entry.enter_cancellable(&context, &Cx::NONE, callback, signal.clone());
         let mut cx = Context::from_waker(Waker::noop());
         assert!(call.as_mut().poll(&mut cx).is_pending());
         signal.cancel();
@@ -464,8 +465,7 @@ mod teardown {
         let context = pair(&host);
         let mut call = super::Entry.enter(
             &context,
-            None,
-            None,
+            &lk_agents_abi::telemetry::Cx::NONE,
             Box::new(|py| {
                 let forever = crate::py_test_support::fixture(py, "pending_forever");
                 Ok((forever, PyTuple::empty(py), None))

@@ -13,7 +13,7 @@ use lk_agents_abi::a2a::door::{
 };
 use lk_agents_abi::a2a::turn::TurnHost;
 use lk_agents_abi::errors::HostError;
-use lk_agents_abi::storage::{Storage as _, StorageError, StorageNamespace, Unapplied};
+use lk_agents_abi::storage::{Storage as _, StorageError, StorageNamespace, TaskState, Unapplied};
 use lk_agents_abi::worker::http::EndpointExchange;
 use lk_agents_core::a2a::auth::{authorize, first_message_scope};
 use lk_agents_core::a2a::rpc::{self, Call, Request, TaskRef};
@@ -22,6 +22,7 @@ use lk_agents_net::clock::unix_now_ms;
 use lk_agents_net::env::{ProcessEnv, ProcessError};
 use lk_agents_net::task::TaskSet;
 use lk_agents_storage::storage::Namespace;
+use lk_agents_storage::streams as task_streams;
 use lk_agents_storage::thread::db::TaskQuery;
 use lk_agents_storage::thread::schema::TaskRow;
 use lk_agents_storage::{Thread, shortuuid};
@@ -35,6 +36,17 @@ use tokio_util::sync::CancellationToken;
 // Dropping a response's observer leaves accepted work owned by the door.
 
 const RESPONSE_CAPACITY: usize = 64;
+/// How long a terminal task's open stream is watched for its turn's last events before a
+/// subscription ends with the stored status.
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+/// An SSE comment: a client ignores it, and writing it tells whether the client is still there.
+const KEEP_ALIVE_COMMENT: &str = ": keep-alive\n\n";
+/// How long a subscription without a cursor reads on to its stream's end before it begins with
+/// the task as it stands, for a stream that grows as fast as it is read.
+const SNAPSHOT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// How often a subscription to an open task looks again for a stream not created yet, for up to
+/// `SETTLE`.
+const CREATE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// What a sent message's turn runs its handler in.
 struct TurnCall<'a> {
@@ -68,6 +80,8 @@ struct Inner {
     owner: Arc<TaskSet>,
     clock: Arc<dyn lk_agents_abi::Clock>,
     spawner: fn() -> Result<Arc<dyn Spawner>, ProcessError>,
+    /// The runtime `spawner` resolved to when the door opened: tasks' streams are written on it.
+    runtime: Arc<dyn Spawner>,
     tracer: telemetry::Tracer,
 }
 
@@ -106,6 +120,7 @@ impl A2ADoor for Door {
                 options: config.options,
                 clock: env.clock.clone(),
                 spawner: env.spawner,
+                runtime: spawner.clone(),
                 tracer: env.tracer.clone(),
             }),
             endpoint: config.endpoint,
@@ -180,7 +195,7 @@ impl Door {
         body: Vec<u8>,
         principal: AuthPrincipal,
         version: Option<String>,
-        _offset: Option<String>,
+        last_event_id: Option<String>,
         body_size: Option<usize>,
         host_context: Option<lk_agents_abi::HostRef>,
         parent: Option<telemetry::Cx>,
@@ -213,7 +228,7 @@ impl Door {
             let _admission = admission;
             let id = request.id.clone();
             if let Err(error) =
-                inner.execute(request, principal, sender.clone(), host_context, parent).await
+                inner.execute(request, principal, last_event_id, sender.clone(), host_context, parent).await
                 && !sender.try_send(match error {
                     DoorError::Storage(error) => Ok(rpc::storage_failure(id, &error)),
                     auth => Err(auth),
@@ -272,6 +287,7 @@ impl Inner {
         &self,
         request: Request,
         principal: AuthPrincipal,
+        last_event_id: Option<String>,
         sender: Sender,
         host_context: Option<lk_agents_abi::HostRef>,
         parent: Option<telemetry::Cx>,
@@ -288,6 +304,7 @@ impl Inner {
                         task_id: message.task_id.clone().unwrap_or_default(),
                     },
                 );
+                span.set_channel(&lk_agents_core::a2a::policy::channel_of(&message));
                 let call = TurnCall { host_context, span: &mut span };
                 let sent =
                     self.send(id, &principal, message, history_length, streaming, &sender, call);
@@ -299,7 +316,11 @@ impl Inner {
                 }
                 return Ok(());
             }
-            Call::Subscribe { .. } => rpc::subscription_unsupported(id),
+            Call::Subscribe { task, offset } => {
+                // A reconnecting EventSource names where it stopped in `Last-Event-ID`.
+                let offset = offset.or(last_event_id);
+                return self.subscribe(id, &principal, &task, offset, &sender).await;
+            }
             Call::Get { task, history_length } => {
                 let thread = self.thread(&principal, &task.context_id, AuthOperation::Read).await?;
                 let row = thread.task(&task.id).await;
@@ -333,6 +354,336 @@ impl Inner {
         };
         sender.send(Ok(frame)).await;
         Ok(())
+    }
+
+    /// `SubscribeToTask`: the task's events after `offset`, as its stream keeps them, each with
+    /// its cursor; without one, as A2A asks, the task as it stands, its stream up to now folded
+    /// into one task at the cursor of its last event. Then the events it publishes later, until its terminal
+    /// status closes the stream, it waits on a question at the stream's end, or the observer
+    /// leaves. A task that kept no stream, or a door whose tasks keep none, answers that
+    /// subscriptions are unsupported.
+    ///
+    /// The stream is not the only way a task ends: a cancel, a lost worker or a failed turn ends
+    /// it without closing the stream, and a stream that failed a write is closed early. A question
+    /// leaves it open for the answer's turn. So a read that waits out its long-poll with nothing
+    /// new, or ends at a question, looks at the task, and a subscription that ends without having
+    /// sent the status it ends at sends the task's status as stored, without a cursor. A turn
+    /// stores its terminal status before its last events reach the stream, so a terminal task
+    /// whose stream is open ends the subscription only once [`SETTLE`] passes with nothing new.
+    async fn subscribe(
+        &self,
+        id: JsonRpcId,
+        principal: &AuthPrincipal,
+        task: &TaskRef,
+        offset: Option<String>,
+        sender: &Sender,
+    ) -> Result<(), DoorError> {
+        let Some(streams) = self.namespace.task_streams().await? else {
+            sender.send(Ok(rpc::subscription_unsupported(id))).await;
+            return Ok(());
+        };
+        // The thread's read grant covers its tasks; the task must be the thread's, so a stream
+        // is read only through the thread it belongs to.
+        let Some(found) = self.task_row(principal, task).await? else {
+            sender.send(Ok(rpc::got(id, task, None, None))).await;
+            return Ok(());
+        };
+        // A task's row is stored before its stream's first event: an open task whose stream is
+        // not there yet may still be creating it.
+        let creating = !found.terminal();
+        let created_by = self.clock.now().saturating_add(SETTLE);
+        // Without a cursor, the first event is the task as it stands: the stream up to its end,
+        // folded, sent with the cursor of its last event, so what follows is what came after.
+        let mut snapshot = offset.is_none();
+        let mut offset = offset.unwrap_or_else(|| task_streams::START.to_owned());
+        // What the stream holds last, up to where this subscription reads: from a cursor, the
+        // record there. A task waits on a question only while that is the question: events after
+        // it are its answer's turn, running while the task's row still says it waits.
+        let mut at = Last::Other;
+        if !found.terminal()
+            && let Some(before) = previous(&offset)
+            && let Ok(batch) = streams.read(&task.id, &before, false).await
+            && let Some((cursor, record)) = batch.records.first()
+            && cursor == &offset
+        {
+            at = stream::last_of(record);
+        }
+        // A task that ended, or waits on the question the stream ends at, is read through, not
+        // waited on: its turn's last events, if still on their way, are what `settled` waits for,
+        // and a reader resuming at the question gets it at once. Otherwise the stream is waited
+        // on.
+        let waits = |state: TaskState, at: &Last| {
+            state.is_terminal()
+                || (state == TaskState::InputRequired && matches!(at, Last::Question(_)))
+        };
+        let mut live = !waits(found.status, &at);
+        // What the last event this subscription sent was.
+        let mut last = Last::Other;
+        // Whether the response has begun. Until it has, a read does not wait: a refusal, a bad
+        // offset or a stream that never appears is answered as an error before any event.
+        let mut started = false;
+        loop {
+            let batch = tokio::select! {
+                () = sender.closed() => return Ok(()),
+                batch = streams.read(&task.id, &offset, live && started) => batch,
+            };
+            let batch = match batch {
+                Ok(batch) => batch,
+                Err(StorageError::NotFound(_)) if creating && self.clock.now() < created_by => {
+                    let poll = self.clock.now().saturating_add(CREATE_POLL).min(created_by);
+                    tokio::select! {
+                        () = sender.closed() => return Ok(()),
+                        () = self.clock.wait_until(poll) => continue,
+                    }
+                }
+                Err(StorageError::NotFound(_)) => {
+                    sender.send(Ok(rpc::subscription_unsupported(id))).await;
+                    return Ok(());
+                }
+                Err(StorageError::Invalid(why)) => {
+                    let error = rpc::rpc_error(a2a::error_code::INVALID_PARAMS, why);
+                    sender.send(Ok(wire::frame(rpc::failure(id, error), None))).await;
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let idle = batch.records.is_empty();
+            if snapshot && !idle {
+                snapshot = false;
+                offset = batch.next;
+                let records = batch.records;
+                let (ended, stored) = self
+                    .begin_with_task(
+                        &id,
+                        principal,
+                        task,
+                        &streams,
+                        records,
+                        batch.closed,
+                        &mut offset,
+                        &mut last,
+                        sender,
+                    )
+                    .await?;
+                if ended {
+                    return Ok(());
+                }
+                at = last.clone();
+                started = true;
+                if let Some(state) = stored {
+                    live = !waits(state, &at);
+                }
+                continue;
+            }
+            for (cursor, record) in batch.records {
+                last = stream::last_of(&record);
+                at = last.clone();
+                sender.send(Ok(wire::success(id.clone(), record, Some(&cursor)))).await;
+                started = true;
+            }
+            // Nothing yet: the response begins with a keep-alive, so the caller has its head
+            // while the stream is waited on, or a terminal task's last events are settled for.
+            if !started && idle && !batch.closed {
+                let comment = DoorFrame {
+                    json: String::new(),
+                    sse: KEEP_ALIVE_COMMENT.into(),
+                    is_error: false,
+                };
+                sender.send(Ok(comment)).await;
+                started = true;
+            }
+            offset = batch.next;
+            let row = if batch.closed || idle || matches!(at, Last::Question(_)) {
+                self.task_row(principal, task).await?
+            } else {
+                None
+            };
+            let stored = row.as_ref().map(|row| row.status);
+            let terminal = stored.is_some_and(TaskState::is_terminal);
+            // Waiting on the question the stream ends at: not on one its answer's turn follows.
+            let questioned =
+                stored == Some(TaskState::InputRequired) && matches!(at, Last::Question(_));
+            if let Some(state) = stored {
+                live = !waits(state, &at);
+            }
+            // A terminal or waiting task ends the subscription once nothing follows in the
+            // stream: its last events may still be on their way, and an earlier question,
+            // replayed, is followed by its answer's turn.
+            let settled = batch.closed
+                || !(terminal || questioned)
+                || self.settled(&streams, &task.id, &offset, terminal).await;
+            if batch.closed || ((terminal || questioned) && settled) {
+                // Whether the last event sent was the status it ends at. A stream closed under a
+                // task that neither ended nor waits says nothing current: its stored status does.
+                // A question is the task's only if it is the one stored: an answer's turn may
+                // have asked another, not yet in the stream.
+                let told = if terminal {
+                    last == Last::Terminal
+                } else if questioned {
+                    let stored = row.as_ref().and_then(|row| row.data.status_message.as_ref());
+                    matches!(&last, Last::Question(Some(asked)) if stored.is_some_and(|m| &m.message_id == asked))
+                } else {
+                    false
+                };
+                if let Some(row) = row.filter(|_| !told) {
+                    // Without a cursor, nothing sent yet: the subscription is still owed the task
+                    // as it stands, as it is stored, the stream having nothing to say.
+                    let last = if (terminal || questioned) && !snapshot {
+                        wire::final_status(&row, &task.context_id)
+                    } else {
+                        a2a::StreamResponse::Task(wire::task(&row, &task.context_id, Some(0), true))
+                    };
+                    sender.send(Ok(wire::success(id, last, None))).await;
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    /// Begins a subscription without a cursor with the task as it stands, as A2A asks: `records`,
+    /// the stream as its first read found it, folded into one task, sent with the cursor of the
+    /// last; later records follow as events. The stream is not the only word on the task: a
+    /// task that ended without its stream saying so (a cancel, a lost worker, a failed turn), or
+    /// that waits on a question the stream lacks, or whose stream was closed early at a gap,
+    /// takes its stored status. One that ended has its turn's last events, still on their way,
+    /// waited for through [`SETTLE`] and folded in first. Nothing follows a task that ended or a
+    /// closed stream, so the subscription ends there. Whether it ended, and the task's stored
+    /// state.
+    #[allow(clippy::too_many_arguments, reason = "the subscription's state it carries on with")]
+    async fn begin_with_task(
+        &self,
+        id: &JsonRpcId,
+        principal: &AuthPrincipal,
+        task: &TaskRef,
+        streams: &task_streams::TaskStreams,
+        records: Vec<(String, serde_json::Value)>,
+        mut closed: bool,
+        offset: &mut String,
+        last: &mut Last,
+        sender: &Sender,
+    ) -> Result<(bool, Option<TaskState>), DoorError> {
+        let mut folded = None;
+        let mut tail = None;
+        let mut fold = |records: Vec<(String, serde_json::Value)>, last: &mut Last| {
+            for (cursor, record) in records {
+                *last = stream::last_of(&record);
+                if let Ok(event) = serde_json::from_value(record) {
+                    wire::fold(&mut folded, event);
+                }
+                tail = Some(cursor);
+            }
+        };
+        fold(records, last);
+        // The rest of the stream as it stands, read on without waiting: a long one is more than
+        // one read. One that grows as fast as it is read is caught up with for `SNAPSHOT_WAIT`
+        // at most, so the subscription begins; what it did not fold follows as events.
+        let by = self.clock.now().saturating_add(SNAPSHOT_WAIT);
+        while !closed && self.clock.now() < by {
+            let batch = streams.read(&task.id, offset, false).await?;
+            closed = batch.closed;
+            *offset = batch.next;
+            if batch.records.is_empty() {
+                break;
+            }
+            fold(batch.records, last);
+        }
+        let row = self.task_row(principal, task).await?;
+        let ended = row.as_ref().is_some_and(TaskRow::terminal);
+        if ended && *last != Last::Terminal && !closed {
+            let comment =
+                DoorFrame { json: String::new(), sse: KEEP_ALIVE_COMMENT.into(), is_error: false };
+            sender.send(Ok(comment)).await;
+            while !closed {
+                let read = streams.read(&task.id, offset, true);
+                match lk_agents_abi::timeout(&*self.clock, SETTLE, read).await {
+                    Ok(Ok(batch)) if !batch.records.is_empty() || batch.closed => {
+                        closed = batch.closed;
+                        *offset = batch.next;
+                        fold(batch.records, last);
+                    }
+                    Ok(Err(error)) => return Err(error.into()),
+                    // Nothing more within it: the row has the rest.
+                    _ => break,
+                }
+            }
+        }
+        let Some(row) = row else {
+            sender.send(Ok(rpc::got(id.clone(), task, None, None))).await;
+            return Ok((true, None));
+        };
+        let mut now = folded.unwrap_or_else(|| wire::task(&row, &task.context_id, Some(0), true));
+        let stored = wire::task(&row, &task.context_id, Some(0), true);
+        let asked = row.data.status_message.as_ref().map(|message| &message.message_id);
+        if ended && *last != Last::Terminal {
+            // Its output too, when the stream lacks it: one closed at a gap ends before it.
+            if stored.artifacts.as_ref().is_some_and(|artifacts| !artifacts.is_empty()) {
+                now.artifacts = stored.artifacts;
+            }
+            if stored.metadata.is_some() {
+                now.metadata = stored.metadata;
+            }
+            now.status = stored.status;
+            *last = Last::Terminal;
+        } else if closed {
+            // Closed early, at a gap: nothing follows, and the row has what came after it.
+            now.status = stored.status;
+        } else if row.status == TaskState::InputRequired
+            && matches!(&*last, Last::Question(question) if question.as_ref() != asked)
+        {
+            *last = Last::Question(asked.cloned());
+            now.status = stored.status;
+        } else if now.status.state == a2a::TaskState::Submitted && row.status == TaskState::Working
+        {
+            // A turn that streams its answer without progress says nothing after it was
+            // submitted: the row has it working.
+            now.status = stored.status;
+        }
+        let event = a2a::StreamResponse::Task(now);
+        sender.send(Ok(wire::success(id.clone(), event, tail.as_deref()))).await;
+        Ok((ended || closed, Some(row.status)))
+    }
+
+    /// Whether `task_id`'s stream has nothing after `offset`: now, for a question; for a
+    /// terminal task, through [`SETTLE`], so a turn's last events reach it first. A read that
+    /// fails is not settled: the next long-poll reports its error.
+    async fn settled(
+        &self,
+        streams: &task_streams::TaskStreams,
+        task_id: &str,
+        offset: &str,
+        terminal: bool,
+    ) -> bool {
+        let after = if terminal {
+            match lk_agents_abi::timeout(&*self.clock, SETTLE, streams.read(task_id, offset, true))
+                .await
+            {
+                Ok(after) => after,
+                // Nothing came within it.
+                Err(_) => return true,
+            }
+        } else {
+            streams.read(task_id, offset, false).await
+        };
+        match after {
+            Ok(after) => after.records.is_empty() && !after.closed,
+            Err(error) => {
+                log::debug!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, error:% = error; "A2A task stream look-ahead failed");
+                false
+            }
+        }
+    }
+
+    /// `task`'s row, read through its thread under the caller's read grant; `None` when the
+    /// thread has no such task.
+    async fn task_row(
+        &self,
+        principal: &AuthPrincipal,
+        task: &TaskRef,
+    ) -> Result<Option<TaskRow>, DoorError> {
+        let thread = self.thread(principal, &task.context_id, AuthOperation::Read).await?;
+        let row = thread.task(&task.id).await;
+        thread.close().await;
+        Ok(row?)
     }
 
     /// The row after a client's cancel; a terminal row stays as it is.
@@ -419,13 +770,18 @@ impl Inner {
         lk_agents_core::delegation::remote::validate_partition_delegation(&metadata, &target)?;
         message.context_id = Some(context.clone());
         let thread = self.namespace.storage().await?.open(&context).await?;
-        let continuing = match message.task_id.clone() {
-            None => None,
+        // A continuation's task, and the id of the stored question it answers.
+        let (continuing, asked) = match message.task_id.clone() {
+            None => (None, None),
             Some(task_id) => {
                 let task = TaskRef { id: task_id, context_id: context.clone() };
-                let row = thread.task(&task.id).await;
-                match rpc::follow_up(id.clone(), &task, row?.as_ref(), &self.partition_key) {
-                    Ok(continuing) => continuing,
+                let row = thread.task(&task.id).await?;
+                let asked = row
+                    .as_ref()
+                    .and_then(|row| row.data.status_message.as_ref())
+                    .map(|message| message.message_id.clone());
+                match rpc::follow_up(id.clone(), &task, row.as_ref(), &self.partition_key) {
+                    Ok(continuing) => (continuing, asked),
                     Err(refused) => {
                         thread.close().await;
                         return Ok(vec![refused]);
@@ -433,11 +789,26 @@ impl Inner {
                 }
             }
         };
+        let streams = match self.namespace.task_streams().await {
+            Ok(streams) => streams,
+            Err(error) => {
+                thread.close().await;
+                return Err(error.into());
+            }
+        };
         let publisher = Arc::new(stream::Publisher::new(
             id.clone(),
             context.clone(),
             continuing,
             streaming.then_some(sender.clone()),
+            streams.map(|streams| stream::Keeping {
+                asked,
+                message_id: message.message_id.clone(),
+                streams,
+                spawner: &*self.runtime,
+                owner: &self.owner,
+                clock: self.clock.clone(),
+            }),
         ));
         let turn = Turn {
             server: self.server.clone(),
@@ -465,9 +836,31 @@ impl Inner {
                 let answer = rpc::sent(id, &result.task, &context, history);
                 Ok(if streaming { Vec::new() } else { vec![answer] })
             }
-            Err(error) => Err(error.into()),
+            Err(error) => {
+                // Its error follows the events it published.
+                publisher.flush().await;
+                Err(error.into())
+            }
         }
     }
+}
+
+/// The cursor before `cursor`: offsets are fixed-width record counts. `None` for the start, or
+/// a cursor not of that form.
+fn previous(cursor: &str) -> Option<String> {
+    let before = cursor.parse::<u64>().ok()?.checked_sub(1)?;
+    Some(format!("{before:0width$}", width = cursor.len()))
+}
+
+/// What a stream record is, as a subscription tells events apart.
+#[derive(Clone, PartialEq)]
+enum Last {
+    /// A terminal status.
+    Terminal,
+    /// A question: input or auth required, with its status message's id.
+    Question(Option<String>),
+    /// Anything else, or nothing yet.
+    Other,
 }
 
 #[derive(Default)]

@@ -6556,6 +6556,11 @@
           "required": false
         },
         {
+          "key": "lk.channel",
+          "type": "string",
+          "required": false
+        },
+        {
           "key": "error.type",
           "type": "string",
           "required": false,

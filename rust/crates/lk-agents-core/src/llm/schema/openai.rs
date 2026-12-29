@@ -158,6 +158,31 @@ mod tests {
         }
     }
 
+    // Pydantic emits uniqueItems for sets. A field with that name is still a valid property.
+    #[test]
+    fn strict_schemas_omit_the_unique_items_keyword_at_each_array() {
+        let params = json!({
+            "type": "object",
+            "properties": {"uniqueItems": {
+                "type": "array", "uniqueItems": true, "minItems": 1,
+                "items": {"type": "array", "uniqueItems": true, "items": {"type": "string"}}
+            }}
+        });
+        let tool = build_strict_openai_schema("f", None, &params).unwrap();
+        let response = to_openai_response_format("F", &params).unwrap();
+        for schema in [&tool["function"]["parameters"], &response["json_schema"]["schema"]] {
+            assert_eq!(
+                schema["properties"]["uniqueItems"],
+                json!({
+                    "type": "array", "minItems": 1,
+                    "items": {"type": "array", "items": {"type": "string"}}
+                })
+            );
+        }
+        let legacy = build_legacy_openai_schema("f", None, params.clone(), false);
+        assert_eq!(legacy["function"]["parameters"], params);
+    }
+
     // Catches: swallowing a malformed schema.
     #[test]
     fn a_schema_that_is_not_an_object_propagates_out_of_both_strict_builders() {
