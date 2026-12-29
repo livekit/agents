@@ -259,6 +259,44 @@ class TestBM25Specific:
         assert len(results) == 1
         assert results[0].name == expected
 
+    @pytest.mark.parametrize(
+        ("query", "expected"),
+        [
+            ("天气预报", "get_forecast"),
+            ("天气 预报", "get_forecast"),
+            ("发送消息", "send_message"),
+            ("GitHub", "list_issues"),
+            ("天気予報", "get_weather_jp"),
+        ],
+    )
+    def test_cjk_queries_match_without_spaces(self, query: str, expected: str):
+        items = [
+            SearchItem(
+                name="get_forecast",
+                description="查询指定城市的天气预报",
+                source=forecast_tool,
+            ),
+            SearchItem(
+                name="send_message",
+                description="给联系人发送一条消息",
+                source=calculator,
+            ),
+            SearchItem(
+                name="list_issues",
+                description="列出GitHub仓库里的议题",
+                source=search_papers,
+            ),
+            SearchItem(
+                name="get_weather_jp",
+                description="東京都の天気予報を取得します",
+                source=weather_tool,
+            ),
+        ]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(items)
+        results = strategy.search(query, items, 1)
+        assert [r.name for r in results] == [expected]
+
     def test_cleanup_clears_state(self):
         strategy = BM25SearchStrategy()
         items = _make_items()
@@ -287,6 +325,19 @@ class TestToolSearchToolset:
         assert len(ts.tools) == 1  # still only tool_search
         # Each function tool is its own SearchItem: weather_tool, forecast_tool, stock_tool
         assert len(ts._search_items) == 3
+
+    async def test_search_matches_cjk_description_without_spaces(self):
+        @function_tool
+        async def get_forecast(city: str) -> str:
+            """查询指定城市的天气预报"""
+            return city
+
+        ts = ToolSearchToolset(id="search", tools=[get_forecast])
+        await ts.setup()
+
+        await ts._handle_search({"query": "天气预报"})
+        ctx = ToolContext([ts])
+        assert "get_forecast" in ctx.function_tools
 
     async def test_search_loads_matching_toolset(self):
         ts = ToolSearchToolset(

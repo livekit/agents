@@ -203,6 +203,10 @@ _PROSE_TOKEN = re.compile(r"([^\W_]+)[.,!?;:']*")
 # terms whose punctuation is part of their identity and must not collapse to
 # the bare word (c++ vs c#)
 _SPECIAL_TERM = re.compile(r"[^\W_]+[+#]+")
+# kana and Han runs; CJK text is written without spaces between words
+_CJK_RUN = re.compile(
+    "([\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff]+)"
+)
 
 
 def _keywords(query: str) -> list[str]:
@@ -218,9 +222,19 @@ def _keywords(query: str) -> list[str]:
 def _bm25_tokens(text: str) -> list[str]:
     """Lowercase word tokens (punctuation dropped, underscores split) plus
     punctuation-bearing terms (c++, c#) kept verbatim so distinct terms stay
-    distinct."""
+    distinct. CJK runs become overlapping character bigrams because they are
+    written without spaces."""
     lowered = text.lower()
-    return re.findall(r"[^\W_]+", lowered) + _SPECIAL_TERM.findall(lowered)
+    tokens: list[str] = []
+    for word in re.findall(r"[^\W_]+", lowered):
+        for index, part in enumerate(_CJK_RUN.split(word)):
+            if not part:
+                continue
+            if index % 2 and len(part) > 1:
+                tokens.extend(part[i : i + 2] for i in range(len(part) - 1))
+            else:
+                tokens.append(part)
+    return tokens + _SPECIAL_TERM.findall(lowered)
 
 
 class KeywordSearchStrategy:
