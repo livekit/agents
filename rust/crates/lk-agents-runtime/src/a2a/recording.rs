@@ -251,7 +251,7 @@ impl Recording {
             if let Err(error) =
                 session_report::export(outputs, &self.key, &report, &options, false, limit).await
             {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "A2A session report failed: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "A2A session report failed");
             }
             drop(self);
         });
