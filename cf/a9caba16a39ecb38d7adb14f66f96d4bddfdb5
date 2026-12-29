@@ -1,0 +1,24 @@
+rust/crates/lk-agents-voice/src/agent_session/machine/output.rs
+  h_a827ab16c3c189 22,104,107-110,116,215-217,219,268-272,326-329,397,493,534,536-537,539,543-566,576,599-600,602,605-606,623,627
+rust/crates/lk-agents-voice/src/events.rs
+  h_a827ab16c3c189 163-165
+rust/crates/lk-agents-fuzz/tests/regressions/speech/playback.rs
+  h_a827ab16c3c189 1125-1195,1231-1233
+  h_a827ab16c3c189 1196-1230
+rust/crates/lk-agents-fuzz/src/rules/speech/speech_error_is_injected.rs
+  h_a827ab16c3c189 2-3,19,23,33,157-158,160,166-172,187,253,255,257-260,263,268,272-273
+  h_a827ab16c3c189 34,159,161-165,269-271,274,277-279
+rust/crates/lk-agents-runtime/src/voice/generation/forward.rs
+  h_a827ab16c3c189 14,209-220
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cfa9caba16a39ecb38d7adb14f66f96d4bddfdb5",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
