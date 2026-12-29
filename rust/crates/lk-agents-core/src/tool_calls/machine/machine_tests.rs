@@ -29,6 +29,7 @@ fn tool(mode: DuplicateMode, scope: DuplicateScope) -> FunctionToolInfo {
         duplicate_scope: scope,
         retries: None,
         remote: None,
+        remote_scope: None,
         local_agent: None,
     }
 }

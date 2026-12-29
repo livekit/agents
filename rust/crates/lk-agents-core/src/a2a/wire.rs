@@ -314,6 +314,45 @@ impl Publication {
     }
 }
 
+/// `task` after `event`, the next of its stream: the task as it stands once the event happened.
+/// A task event starts it over, keeping the artifacts it does not restate; a status replaces its
+/// status, and its metadata, such as how an outcome is delivered, joins the task's; an artifact is added, or appended to or replaced as the event says. The history is the
+/// task's as its first event gave it. Starting from `None`, events before a task event say
+/// nothing.
+pub fn fold(task: &mut Option<Task>, event: StreamResponse) {
+    match (event, task.as_mut()) {
+        (StreamResponse::Task(mut next), current) => {
+            if next.artifacts.is_none() {
+                next.artifacts = current.and_then(|current| current.artifacts.take());
+            }
+            *task = Some(next);
+        }
+        (StreamResponse::StatusUpdate(update), Some(task)) => {
+            task.status = update.status;
+            if let Some(metadata) = update.metadata {
+                task.metadata.get_or_insert_with(Default::default).extend(metadata);
+            }
+        }
+        (StreamResponse::ArtifactUpdate(update), Some(task)) => {
+            let artifacts = task.artifacts.get_or_insert_with(Vec::new);
+            let existing =
+                artifacts.iter_mut().find(|a| a.artifact_id == update.artifact.artifact_id);
+            match existing {
+                Some(artifact) if update.append == Some(true) => {
+                    crate::a2a::client::append_artifact(artifact, update.artifact)
+                }
+                Some(artifact) => *artifact = update.artifact,
+                None => artifacts.push(update.artifact),
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 #[path = "progress_tests.rs"]
 mod progress_tests;
+
+#[cfg(test)]
+#[path = "fold_tests.rs"]
+mod fold_tests;

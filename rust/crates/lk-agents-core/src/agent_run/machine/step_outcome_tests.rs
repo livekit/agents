@@ -549,6 +549,14 @@ fn model_failure_retains_a_reported_question_before_the_stream_ends() {
 }
 
 #[test]
+fn the_grouped_prompt_schema_leaves_distinct_indices_to_selection() {
+    let schema = presentation::tool().json_schema;
+    let requests = &schema["properties"]["requests"];
+    assert_eq!(requests["minItems"], 1);
+    assert!(requests.get("uniqueItems").is_none());
+}
+
+#[test]
 fn a_grouped_prompt_records_only_its_selected_sources_and_never_streams_unvalidated_text() {
     for indices in [json!([0, 1]), json!([1]), json!([0, 0]), json!([2])] {
         let mut driver = Driver::new(

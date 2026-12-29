@@ -10,6 +10,7 @@ from typing import Self
 
 from .._core import TtsOptionsCell
 from .connect import APIConnectOptions
+from .decisions import DecisionCapabilities
 from .inference_credentials import Credentials
 from .inference_models import EotSelection
 from .inference_tts import FallbackModels
@@ -42,6 +43,16 @@ def identify_host(user_agent: str) -> None:
     """Names the host SDK on every inference request this process makes (`User-Agent`); the
     first name given holds.
     """
+
+def decision_gateway_url(region: str | None) -> str:
+    """Resolve a regional decision gateway unless the environment specifies a URL."""
+
+def decision_gateway_headers(
+    api_key: str,
+    api_secret: str,
+    region: str | None,
+) -> list[tuple[str, str]]:
+    """Authenticate each attempt with the current job identity and inference token."""
 
 def inference_identity_headers(inference_class: str | None = None) -> list[tuple[str, str]]:
     """The identification headers an inference request made here carries, in order: this
@@ -147,6 +158,26 @@ class InferenceAvatar:
         that cleanup settled or its deadline passed (then logged); a failed terminate keeps the
         session held, so a second call retries.
         """
+
+def decision_region(regions: Sequence[str] | None, duplex_decisions: bool) -> str | None: ...
+
+class DecisionGateway:
+    """LiveKit Inference decision provider. Each attempt signs a new token."""
+    def __init__(
+        self,
+        model: str | None,
+        fallback: Sequence[str] | None,
+        region: str | None,
+        base_url: str | None,
+        api_key: str | None,
+        api_secret: str | None,
+    ) -> None: ...
+    @property
+    def model(self) -> str: ...
+    @property
+    def _core_base_url(self) -> str: ...
+    @property
+    def _core_gateway_capabilities(self) -> DecisionCapabilities: ...
 
 class InferenceTts:
     """`inference/tts.py`'s WebSocket, over `lk-agents-inference::tts::GatewayTts`. One instance

@@ -41,8 +41,9 @@ async def test_q7_a_cut_off_question_is_asked_again(delegation: Delegation) -> N
         speech = await call.hearing()
         await speech.heard("Which day")
         await call.say("Is breakfast included?", reply="Breakfast is included.")
-        assert await call.hear() == "Breakfast is included."
-        assert await call.hear() == "Which day would you like to fly out to Lisbon?"
+        assert await call.hear() == (
+            "Breakfast is included. Which day would you like to fly out to Lisbon?"
+        )
 
         await call.say("Tuesday", answers=flight)
         assert await flight.received() == ["Book a flight to Lisbon", "Tuesday"]
