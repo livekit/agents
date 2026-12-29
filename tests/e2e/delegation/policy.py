@@ -22,6 +22,8 @@ ASK_QUESTIONS = "The work waits for the person's answer to these questions"
 STATUS = "Status of the work you delegated, as of now."
 # Its last words while tasks are open, and once the last one ended.
 STATUS_ENDS = ("This work is not done: never say or imply that it is.", "or that more was done.")
+# What follows it while a task can still take the person's words.
+UNSENT = ("The person's last words were not sent to any task.", "When the person's last words also")
 PROGRESS = "Tell the person how their request is going"
 PROGRESS_TOGETHER = "Tell the person how their requests are going"
 RESULTS = "New results arrived from background tool calls"
@@ -87,6 +89,8 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
     if instruction.startswith(STATUS):
         end = next(end for end in STATUS_ENDS if end in instruction)
         instruction = instruction.partition(end)[2].lstrip("\n")
+        if instruction.startswith(UNSENT):
+            instruction = ""
         if not instruction:
             items = items[:-1]
             last = items[-1]

@@ -424,6 +424,12 @@ tools and messages already handled by session routing get `false`. Once a call t
 only that task's flag changes, even if another task uses the same tool. The next reply starts
 with a fresh decision for the new message.
 
+While no task has the person's last words and one can still take them, the request ends with
+that fact. It asks for a short sentence that tells the person to wait, and a call with those
+words, in one reply: a call without words leaves the person in silence. A question that arrives
+while the person speaks is asked in the reply to them. That request ends the same way, so words
+that give something new are sent first.
+
 After the last task ends, a reply to the person that can call its tool gets the task that ended
 last, with its result. That result replaced an output that can be far back in the history, and a
 model that does not see it here tells the person that the work still runs. The status also says

@@ -1114,10 +1114,10 @@ async def test_requests_only_grow_at_the_end_while_a_task_is_open(peer: Peer) ->
 
 
 def sends_first(history: ChatContext) -> bool:
-    """The request tells the model to send the person's message to an open task."""
+    """The request tells the model to send the person's message to a task that can take it."""
     last = history.items[-1]
     text = (last.text_content or "") if last.type == "message" and last.role == "system" else ""
-    return "call the task's tool with it first" in text
+    return "the task's tool with those words" in text or "call its tool with them too" in text
 
 
 @pytest.mark.parametrize("routed", ["disabled", "no match", "answer", "unclear"])
@@ -1182,6 +1182,72 @@ async def test_a_message_is_asked_to_be_sent_only_while_it_still_needs_sending(
     assert sent == ["Book a flight"] + ([] if routed == "unclear" else [change])
     assert first[0] == (routed in ("disabled", "no match"))
     assert not any(first[1:]), "a message already sent was asked for again"
+
+
+# Catches: a question that arrives while the person speaks makes the model ask it and drop what
+# they said, or a request that asks again for words that a call already sent.
+@pytest.mark.parametrize("sent", [True, False], ids=["new words", "nothing new"])
+async def test_a_late_question_does_not_hide_that_the_persons_words_were_not_sent(
+    peer: Peer, reported: list[str], sent: bool
+) -> None:
+    words = "With extra legroom" if sent else "Hold on"
+    ready, closed = asyncio.Event(), asyncio.Event()
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        [working] = travel_task(message, "seat", "")
+        working["task"]["status"] = {"state": "TASK_STATE_WORKING"}
+        if len(peer.messages) > 1:
+            return [working, closed]
+        return [working, ready, *travel_task(message, "seat", "Window or aisle?")]
+
+    peer.events = events
+    first: list[bool] = []
+
+    def desk(history: ChatContext) -> str | FunctionToolCall:
+        if not any(item.type == "function_call" for item in history.items):
+            return tool_call("travel", request="Book a seat")
+        if latest_human(history) != words or not reported:
+            return "I'm checking."
+        first.append(sends_first(history))
+        if sent and sends_first(history):
+            assert asked_question(history) == "Window or aisle?"
+            return tool_call("travel", request=words, task_id="seat")
+        return asked_question(history) or "I sent that."
+
+    microphone = FakeAudioInput()
+    async with VoiceSession(
+        context=ContextStore().bind(),
+        delegation=DelegationOptions(routing_model=None),
+        vad=FakeVAD(),
+        stt=FakeSTT(["Book a seat", words]),
+        turn_handling={"turn_detection": None, "endpointing": {"min_delay": 0.1}},
+        aec_warmup_duration=None,
+    ) as session:
+        session.input.audio = microphone
+
+        @session.on_user_turn_completed
+        async def question_arrives(ctx: Any, turn_ctx: ChatContext, message: Any) -> None:
+            if message.text_content == words:
+                ready.set()
+                await until(lambda: reported, "the question did not reach the session")
+
+        travel = RemoteAgent(peer.url, name="travel").as_tool()
+        await session.start(
+            Agent(name="desk", instructions="Help.", tools=[travel], llm=FakeLLM(desk))
+        )
+        microphone.speak(0.4)
+        await until(lambda: said(session, "I'm checking."), "the request was not acknowledged")
+        await session.wait_for_idle()
+        microphone.speak(0.4)
+        reply = "I sent that." if sent else "Window or aisle?"
+        await until(lambda: said(session, reply), f"no reply: {reply}", 5)
+        await session.wait_for_idle()
+        closed.set()
+
+    assert [message["parts"][0]["text"] for message in peer.messages] == (
+        ["Book a seat", words] if sent else ["Book a seat"]
+    )
+    assert first == ([True, False] if sent else [True])
 
 
 async def test_a_request_names_no_tool_to_call_when_none_can_take_the_message(peer: Peer) -> None:

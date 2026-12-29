@@ -278,7 +278,7 @@ pub struct Request {
 /// running placeholders, then the core's plan (prompt first, per-turn instructions last).
 impl PlanSpec {
     pub fn plan(&self, record: &ChatContext, instructions: &str, now: SystemTime) -> Request {
-        self.plan_pending(record, instructions, &[], None, now)
+        self.plan_pending(record, instructions, &[], None, None, now)
     }
 
     pub(crate) fn plan_pending(
@@ -287,6 +287,7 @@ impl PlanSpec {
         instructions: &str,
         pending: &[ChatItem],
         task_status: Option<&str>,
+        unsent: Option<&str>,
         now: SystemTime,
     ) -> Request {
         let instructions = self.instructions.as_deref().unwrap_or(instructions);
@@ -333,8 +334,8 @@ impl PlanSpec {
 
         inject_running_tool_calls(&mut ctx, &self.running_tool_calls);
 
-        let last: Vec<_> =
-            task_status.into_iter().chain(self.turn_instructions.as_deref()).collect();
+        let turn = self.turn_instructions.as_deref();
+        let last: Vec<_> = task_status.into_iter().chain(turn).chain(unsent).collect();
         let last = last.join("\n");
         let planned = planning::plan_request(planning::RequestSnapshot {
             history: &ctx.items,
