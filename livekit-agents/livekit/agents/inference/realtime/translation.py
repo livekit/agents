@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, Sequence
 from typing import Any
 
 import aiohttp
@@ -33,6 +33,7 @@ from ...beta.translation import (
 from ...log import logger
 from ...types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, APIConnectOptions
 from .._realtime_models import TranslationModels
+from .._utils import RegionRestriction
 from .openai import RealtimeModel, RealtimeSession
 
 
@@ -59,6 +60,7 @@ class TranslationModel(_TranslationModel):
         *,
         target_language: str,
         voice: str | None = None,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
         api_secret: str | None = None,
@@ -72,6 +74,9 @@ class TranslationModel(_TranslationModel):
                 ``"es"``.
             voice: A prebuilt voice for the translation, or ``None`` to speak it in the
                 speaker's own voice.
+            region_restrictions: Region whose provider endpoints may serve this model, such as
+                ``"eu"``. It also covers fallback models. A request that no endpoint there
+                can serve fails. See :data:`RegionRestriction`.
             base_url: LiveKit Inference URL; read from ``LIVEKIT_INFERENCE_URL`` when omitted.
             api_key: LiveKit API key; read from the environment when omitted.
             api_secret: LiveKit API secret; read from the environment when omitted.
@@ -93,6 +98,7 @@ class TranslationModel(_TranslationModel):
         self._realtime_model = _TranslationRealtimeModel(
             model,
             voice=voice if voice is not None else NOT_GIVEN,
+            region_restrictions=region_restrictions,
             base_url=base_url,
             api_key=api_key,
             api_secret=api_secret,

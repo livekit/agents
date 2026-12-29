@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, TypeAlias, cast
 
@@ -45,7 +45,9 @@ from ._realtime_models import (
 from ._utils import (
     HEADER_INFERENCE_PROVIDER,
     InferenceClass,
+    RegionRestriction,
     _resolve_provider,
+    _resolve_region_restrictions,
     access_token_available,
     create_access_token,
     create_client_access_token,
@@ -424,6 +426,7 @@ class _LLMOptions:
     extra_kwargs: ChatCompletionOptions | dict[str, Any]
     prompt_cache_breakpoints: bool | Literal["auto"]
     reasoning_effort: ReasoningEffort = None
+    region_restriction: RegionRestriction | None = None
 
 
 class LLM(llm.LLM):
@@ -436,6 +439,7 @@ class LLM(llm.LLM):
         api_key: str | None = None,
         api_secret: str | None = None,
         inference_class: InferenceClass | None = None,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         extra_kwargs: ChatCompletionOptions | dict[str, Any] | None = None,
         prompt_cache_breakpoints: bool | Literal["auto"] = "auto",
         reasoning: NotGivenOr[ReasoningSetting] = NOT_GIVEN,
@@ -445,6 +449,9 @@ class LLM(llm.LLM):
             provider: Deprecated. Provider pinning will no longer be supported on
                 March 1, 2027. Omit this argument to let LiveKit route requests and
                 use fallback providers.
+            region_restrictions: Region whose provider endpoints may serve this model, such as
+                ``"eu"``. It also covers fallback models. A request that no endpoint there
+                can serve fails. See :data:`RegionRestriction`.
             prompt_cache_breakpoints: Send each :class:`llm.CacheBreakpoint` in the chat
                 context as an OpenAI ``prompt_cache_breakpoint``. ``"auto"`` sends them
                 when :func:`supports_prompt_cache_breakpoints` accepts the current model;
@@ -462,7 +469,8 @@ class LLM(llm.LLM):
 
         _reject_responses_reasoning(extra_kwargs or {})
         reasoning_effort = _to_reasoning_effort(reasoning) if is_given(reasoning) else None
-        lk_base_url = base_url if base_url else get_default_inference_url()
+        region_restriction = _resolve_region_restrictions(region_restrictions)
+        lk_base_url = base_url if base_url else get_default_inference_url(region_restriction)
 
         lk_api_key, lk_api_secret = resolve_credentials(api_key, api_secret)
 
@@ -476,6 +484,7 @@ class LLM(llm.LLM):
             extra_kwargs=extra_kwargs or {},
             prompt_cache_breakpoints=prompt_cache_breakpoints,
             reasoning_effort=reasoning_effort,
+            region_restriction=region_restriction,
         )
         self._check_reasoning()
         self._client = openai.AsyncClient(
@@ -636,6 +645,7 @@ class LLM(llm.LLM):
             model=self._opts.model,
             provider=self._opts.provider,
             inference_class=effective_inference_class,
+            region_restriction=self._opts.region_restriction,
             strict_tool_schema=True,
             client=self._client,
             chat_ctx=chat_ctx,
@@ -661,6 +671,7 @@ class LLMStream(llm.LLMStream):
         model: LLMModels | str,
         provider: str | None = None,
         inference_class: InferenceClass | None = None,
+        region_restriction: RegionRestriction | None = None,
         strict_tool_schema: bool,
         client: openai.AsyncClient,
         chat_ctx: llm.ChatContext,
@@ -674,6 +685,7 @@ class LLMStream(llm.LLMStream):
         self._model = model
         self._provider = provider
         self._inference_class = inference_class
+        self._region_restriction = region_restriction
         self._provider_fmt = provider_fmt
         # the other formatters take no such argument and drop CacheBreakpoint themselves
         self._prompt_cache_breakpoints = prompt_cache_breakpoints and (
@@ -720,7 +732,12 @@ class LLMStream(llm.LLMStream):
                 self._extra_kwargs.pop("tool_choice", None)
 
             extra_headers = self._extra_kwargs.setdefault("extra_headers", {})
-            extra_headers.update(get_inference_headers(inference_class=self._inference_class))
+            extra_headers.update(
+                get_inference_headers(
+                    inference_class=self._inference_class,
+                    region_restriction=self._region_restriction,
+                )
+            )
             if self._provider:
                 extra_headers[HEADER_INFERENCE_PROVIDER] = self._provider
 
