@@ -13,9 +13,16 @@ from datetime import timedelta
 import httpx
 import pytest
 
-from livekit.agents import Agent, APIStatusError, InputRequired, RunContext
+from livekit.agents import (
+    Agent,
+    APIStatusError,
+    DelegationOptions,
+    InputRequired,
+    RunContext,
+    VoiceSession,
+)
 from livekit.agents._generated.a2a_metadata import KIND, MERGED_INTO
-from livekit.agents.a2a import A2ASessionContext, AgentClient
+from livekit.agents.a2a import A2ASessionContext, AgentClient, RemoteAgent
 from livekit.agents.llm import ChatContext
 from livekit.agents.storage import ContextStore
 from tests.fakes import FakeLLM, Hang, Reply, tool_call, until
@@ -219,6 +226,51 @@ async def test_a_held_tool_keeps_its_task_while_a_side_question_and_another_task
     assert service.effects == [booking_task], "one business effect, on the booking's task"
     for task in (side_task, taxi_task):
         assert MERGED_INTO not in json.dumps(task)
+
+
+async def test_a_delegated_change_of_a_merged_task_gets_the_owners_answer(a2a_door: Door) -> None:
+    """Two calls share a turn, which merges the first call's task; a change then names that task."""
+    release = asyncio.Event()
+    turns: list[str] = []
+    calls = {
+        "table": tool_call("hotel", request="table"),
+        "terrace": tool_call("hotel", request="terrace"),
+    }
+
+    async def book(ctx: A2ASessionContext) -> str:
+        turns.append(ctx.message.text_content or "")
+        if len(turns) == 1:
+            await release.wait()
+        return f"Done: {turns[-1]}"
+
+    def frontend(history: ChatContext) -> Reply:
+        last = history.items[-1]
+        return calls.get(last.text_content or "", "Okay.") if last.type == "message" else "Okay."
+
+    def outputs() -> list[str]:
+        return [i.output for i in session.history.items if i.type == "function_call_output"]
+
+    async with (
+        a2a_door(book, inbox="batch", debounce=timedelta(seconds=0.3)) as door,
+        VoiceSession(vad=None, delegation=DelegationOptions(routing_model=None)) as session,
+    ):
+        remote = RemoteAgent(str(door.base_url).rstrip("/"), name="hotel", token="t")
+        await session.start(
+            Agent(
+                name="front", instructions="Help.", tools=[remote.as_tool()], llm=FakeLLM(frontend)
+            )
+        )
+        await session.generate_reply(user_input="table")
+        await until(outputs, "the first call was not admitted")
+        merged = outputs()[0].split()[2]
+        calls["Friday"] = tool_call("hotel", request="Friday", task_id=merged)
+        await session.generate_reply(user_input="terrace")
+        await until(lambda: turns, "no shared turn")
+        await session.generate_reply(user_input="Friday")
+        await until(lambda: len(outputs()) == 3, "the change was not admitted")
+        release.set()
+        await until(lambda: "Done: Friday" in outputs()[1], "the answer never arrived", 5)
+    assert turns == ["table\nterrace", "Friday"]
 
 
 @pytest.mark.parametrize("inbox", ["queue", "live", "batch"])

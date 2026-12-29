@@ -633,6 +633,31 @@ fn task_history_cannot_strip_context_from_a_message_only_seen_from_the_peer() {
 }
 
 #[test]
+fn task_history_may_name_another_task_only_for_a_known_message() {
+    let mut state = RemoteAgentState::new("https://booking.test".into());
+    dispatched(&mut state, "first", send("first", "Book a seat", None));
+    dispatched(&mut state, "start", send("start", "By the window", None));
+    observe(
+        &mut state,
+        "first",
+        json!({"task":{"id":"merged","contextId":"trip","status":{"state":"TASK_STATE_WORKING"}}}),
+    );
+    dispatched(&mut state, "change", send("change", "Friday", Some(("trip", "merged"))));
+    let owner = |message_id: &str, task_id: &str| {
+        let mut input = booking_history(message_id, json!([{"text":"Friday"}]));
+        let RemoteInput::Response { response, .. } = &mut input else { unreachable!() };
+        let A2AResponse::Stream(a2a::StreamResponse::Task(task)) = response.as_mut() else {
+            unreachable!()
+        };
+        task.history.as_mut().unwrap()[0].task_id = Some(task_id.into());
+        input
+    };
+    apply(&mut state, owner("message_change", "booking")).unwrap();
+    assert_eq!(state.messages["message_change"].task_id.as_deref(), Some("merged"));
+    assert_eq!(apply(&mut state, owner("unknown", "other")).unwrap_err(), conflict("unknown"));
+}
+
+#[test]
 fn conflicting_peer_content_is_journaled_without_overwriting_accepted_messages() {
     let mut state = RemoteAgentState::new("https://booking.test".into());
     dispatched(&mut state, "start", send("start", "Hello", None));
