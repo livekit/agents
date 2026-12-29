@@ -127,3 +127,6 @@ TTSVoices = Literal[
     "voice_3144",  # Huong, vi
     "voice_3142",  # Mei, zh
 ]
+
+TTSVoxtral2Voices = TTSVoices
+TTSVoxtral3Voices = TTSVoices

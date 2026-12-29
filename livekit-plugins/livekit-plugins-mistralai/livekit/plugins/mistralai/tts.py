@@ -27,7 +27,7 @@ from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGive
 from livekit.agents.utils import is_given
 from mistralai.client import Mistral, models
 from mistralai.client.errors import HTTPValidationError, SDKError
-from mistralai.extra.exceptions import RealtimeSpeechException
+from mistralai.extra.exceptions import RealtimeSpeechException, RealtimeSpeechWSError
 from mistralai.extra.realtime.speech import RealtimeSpeech, RealtimeSpeechConnection
 
 from .models import HOP_BY_HOP_HEADERS, TTSModels, TTSVoices, warn_if_deprecated_model
@@ -250,13 +250,16 @@ class TTS(tts.TTS):
         client_headers = getattr(cfg.async_client, "headers", None) or getattr(
             cfg.client, "headers", None
         )
-        excluded = HOP_BY_HOP_HEADERS | ({"authorization"} if cfg.security is not None else set())
+        security = cfg.security() if callable(cfg.security) else cfg.security
+        excluded = HOP_BY_HOP_HEADERS | (
+            {"authorization"} if getattr(security, "api_key", None) else set()
+        )
         http_headers = (
             {k: v for k, v in client_headers.items() if k.lower() not in excluded}
             if client_headers
             else None
         ) or None
-        return await asyncio.wait_for(
+        task = asyncio.create_task(
             rt.connect(
                 model=self._opts.model,
                 voice_id=self._opts.voice if self._opts.ref_audio is None else None,
@@ -268,9 +271,23 @@ class TTS(tts.TTS):
                 phoneme_hints=self._opts.phoneme_hints,
                 timeout_ms=int(timeout * 1000),
                 http_headers=http_headers,
-            ),
-            timeout=timeout,
+            )
         )
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except BaseException:
+
+            async def _drain() -> None:
+                try:
+                    conn = await task
+                except BaseException:
+                    return
+                await _close_quietly(conn)
+
+            close_task = asyncio.create_task(_drain())
+            self._closing_ws.add(close_task)
+            close_task.add_done_callback(self._closing_ws.discard)
+            raise
 
     def _session(self) -> dict[str, Any]:
         """The settings of the realtime session, used to detect when the pool must be invalidated."""
@@ -394,6 +411,15 @@ class SynthesizeStream(tts.SynthesizeStream):
 
         except APIError:
             raise
+        except RealtimeSpeechWSError as e:
+            if isinstance(e.payload_raw, dict):
+                raise _realtime_error(e.payload_raw) from e
+            raise APIStatusError(
+                str(e),
+                status_code=e.code if isinstance(e.code, int) else -1,
+                body=e.payload_typed.model_dump() if e.payload_typed is not None else None,
+                retryable=False,
+            ) from e
         except RealtimeSpeechException as e:
             if (status_error := _handshake_status_error(e)) is not None:
                 raise status_error from e
