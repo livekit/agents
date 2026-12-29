@@ -341,8 +341,11 @@ impl TaskMachine {
         let own_task = self.task_id.clone();
         let announced = self.accepted_task();
         let working = self.live.report.as_ref().is_some_and(|report| report.working);
+        let mut out = self.turning().output.take().unwrap_or_default();
+        if live {
+            self.check_saves(&mut out);
+        }
         let turn = self.turning();
-        let out = turn.output.take().unwrap_or_default();
         let settled = settle(Settle {
             batch: &turn.batch,
             task_ids: &turn.task_ids,
@@ -414,7 +417,6 @@ impl TaskMachine {
                 state,
                 scope_writes,
                 app_writes,
-                after_outcome: false,
                 usage,
             }),
         });

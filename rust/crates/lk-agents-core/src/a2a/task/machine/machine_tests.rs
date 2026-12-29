@@ -28,7 +28,7 @@ fn continuing(policy: Policy, target: Option<&str>) -> TaskMachine {
 }
 
 fn opened(closed: bool, picked_up: bool) -> Completion {
-    Completion::Opened { closed, picked_up, history_end: 0.0 }
+    Completion::Opened { closed, picked_up, history_end: 0.0, scopes: Vec::new() }
 }
 
 /// Drives `m`, its orphans just recovered, through a turn whose pending question is `pending` and

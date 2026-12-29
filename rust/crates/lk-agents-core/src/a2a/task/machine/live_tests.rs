@@ -123,7 +123,12 @@ fn another_sources_return_waits_for_the_exact_native_finalization_without_replac
     let Some(Operation::PrepareDialogue { source, messages }) = machine
         .live_step(
             LiveStep::Open,
-            Completion::Opened { closed: false, picked_up: false, history_end: 0.0 },
+            Completion::Opened {
+                closed: false,
+                picked_up: false,
+                history_end: 0.0,
+                scopes: Vec::new(),
+            },
             Duration::ZERO,
         )
         .unwrap()
@@ -273,7 +278,12 @@ fn a_drain_with_nothing_to_run_keeps_the_open_live_turn() {
         machine.complete(committed, Duration::ZERO).unwrap(),
         Some(Operation::Open { .. })
     ));
-    let opened = Completion::Opened { closed: false, picked_up: false, history_end: 0.0 };
+    let opened = Completion::Opened {
+        closed: false,
+        picked_up: false,
+        history_end: 0.0,
+        scopes: Vec::new(),
+    };
     assert_eq!(machine.complete(opened, Duration::ZERO).unwrap(), Some(Operation::ReadInbox));
     let Some(Operation::Checkpoint(open)) =
         machine.complete(Completion::Inbox(rows), Duration::ZERO).unwrap()
@@ -367,6 +377,35 @@ fn a_return_after_the_tasks_outcome_stages_only_its_saves_and_sql() {
     assert!(!machine.live.turns.contains_key(&first));
 }
 
+/// A handler keeps all of its writes or, when another one changed the context it saved, none.
+#[test]
+fn a_live_return_is_kept_or_dropped_as_a_whole() {
+    let save = |nights: i64, expected_revision: i64| ContextScopeWrite {
+        expected_revision,
+        scope: ContextScope {
+            scope_id: "root".into(),
+            revision: expected_revision + 1,
+            fields: [("nights".to_owned(), nights.into())].into_iter().collect(),
+            ..Default::default()
+        },
+    };
+    let mut declared = save(1, 0);
+    declared.scope.contracts.insert("nights".into(), "integer".into());
+    for (name, write, saves, conflict) in [
+        ("equal", save(1, 0), 0, false),
+        ("stale", save(2, 0), 1, true),
+        ("stale contract", declared, 1, true),
+        ("fresh", save(2, 1), 1, false),
+    ] {
+        let mut machine = machine();
+        machine.scopes = vec![save(1, 0).scope];
+        let mut output = HandlerOutput { scope_writes: vec![write], ..Default::default() };
+        machine.check_saves(&mut output);
+        let error = conflict.then_some("context-version-conflict");
+        assert_eq!((output.scope_writes.len(), output.error.as_deref()), (saves, error), "{name}");
+    }
+}
+
 #[test]
 fn a_handler_that_raises_after_the_tasks_outcome_ends_its_run_failed() {
     let mut machine = machine();
@@ -432,6 +471,18 @@ fn a_failed_turn_that_its_handler_answers_ends_as_its_row() {
 }
 
 #[test]
+fn a_cancel_during_the_final_release_raises_in_waiting_handlers() {
+    let mut machine = machine();
+    let mut released = report("m");
+    released.result.as_mut().as_mut().unwrap().result.interrupted = true;
+    machine.live.report = Some(released);
+
+    let ending = machine.task_ending(&saved_row(TaskState::Canceled)).unwrap();
+
+    assert_eq!(ending.result, Some(Err(RunError::Cancelled)));
+}
+
+#[test]
 fn waiting_handlers_get_a_saved_ending_before_its_turn_is_acknowledged() {
     for held in [true, false] {
         let mut machine = machine();
@@ -448,7 +499,12 @@ fn waiting_handlers_get_a_saved_ending_before_its_turn_is_acknowledged() {
         let mut next = machine.live_step(LiveStep::Commit, saved, Duration::ZERO).unwrap();
         if !held {
             assert!(matches!(next, Some(Operation::Open { .. })));
-            let opened = Completion::Opened { closed: false, picked_up: false, history_end: 0.0 };
+            let opened = Completion::Opened {
+                closed: false,
+                picked_up: false,
+                history_end: 0.0,
+                scopes: Vec::new(),
+            };
             next = machine.live_step(LiveStep::Open, opened, Duration::ZERO).unwrap();
             let ending = TaskEnding { task_id: "task_A".into(), result: None };
             assert_eq!(next, Some(Operation::EndTask(ending)));
