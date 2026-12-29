@@ -238,6 +238,17 @@ impl Driver {
         let update = if !working {
             let output = self.output.take();
             Some(match (&request.ended, result.as_ref()) {
+                (Some(TextSessionUpdate::Finished(ended)), own) => {
+                    let mut settled = ended.clone();
+                    // the outcome is the task's, the history is this request's own turn's
+                    let own = own
+                        .clone()
+                        .unwrap_or_else(|_| self.session.turn_without_output(Usage::default()));
+                    settled.turn.state = own.state;
+                    settled.turn.result.new_messages = own.result.new_messages;
+                    settled.turn.result.all_messages = own.result.all_messages;
+                    TextSessionUpdate::Finished(settled)
+                }
                 (Some(ended), _) => ended.clone(),
                 (None, Ok(turn)) => TextSessionUpdate::Finished(Box::new(TextSessionSettled {
                     turn: turn.clone(),
