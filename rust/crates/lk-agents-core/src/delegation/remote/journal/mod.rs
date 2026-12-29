@@ -8,7 +8,7 @@ mod compaction;
 pub use compaction::{RETAINED_SETTLED_EVENTS, compact};
 mod projection;
 mod terminal;
-pub use terminal::{observed, status};
+pub use terminal::observed;
 mod validation;
 pub use validation::validate;
 #[cfg(test)]
@@ -216,6 +216,52 @@ pub fn apply(
         }
     }
     Ok(None)
+}
+
+/// The local calls whose replies reported this input occurrence. The journal is applied again
+/// for its receipts, so a refused reply and an earlier question with the same message stay out.
+pub fn asking_calls<'a>(
+    remote_id: &str,
+    state: &'a RemoteAgentState,
+    target: &RemoteTaskRef,
+    occurrence: &str,
+) -> Vec<&'a str> {
+    let mut replayed = RemoteAgentState::new(state.endpoint.clone());
+    let mut calls = Vec::new();
+    for event in &state.events {
+        let Some(request) = state.requests.get(&event.request_id) else { continue };
+        if !request.dispatch_started {
+            continue;
+        }
+        let request_id = event.request_id.clone();
+        let receipt = match &event.payload {
+            A2AJournalPayload::Request(body) => {
+                let prepare = RemoteInput::Prepare {
+                    request_id: request_id.clone(),
+                    request: body.clone(),
+                    streaming: request.method == body.method(true),
+                    origin: None,
+                    input_request: request.input_request.clone(),
+                    control_scope: None,
+                };
+                apply(remote_id, &mut replayed, prepare).and_then(|_| {
+                    apply(remote_id, &mut replayed, RemoteInput::DispatchStarted { request_id })
+                })
+            }
+            A2AJournalPayload::Response(response) => {
+                let response = RemoteInput::Response { request_id, response: response.clone() };
+                apply(remote_id, &mut replayed, response)
+            }
+            A2AJournalPayload::Error(_) => continue,
+        };
+        let reported = receipt.ok().flatten();
+        if reported.as_ref().and_then(InputRequestRef::remote)
+            == Some((remote_id, target, occurrence))
+        {
+            calls.extend(request.origin.as_ref().map(|origin| origin.call_id.as_str()));
+        }
+    }
+    calls
 }
 
 /// Recovery never replays a send merely to discover the task it may have created.

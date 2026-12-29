@@ -46,8 +46,7 @@ fn matches(task: &a2a::Task, target: &RemoteTaskRef) -> bool {
     task.id == target.task_id && task.context_id == target.context_id
 }
 
-/// The task as one response reported it.
-pub fn status(response: &A2AResponse, target: &RemoteTaskRef) -> Option<a2a::Task> {
+fn status(response: &A2AResponse, target: &RemoteTaskRef) -> Option<a2a::Task> {
     match response {
         A2AResponse::Task(task)
         | A2AResponse::Send(a2a::SendMessageResponse::Task(task))

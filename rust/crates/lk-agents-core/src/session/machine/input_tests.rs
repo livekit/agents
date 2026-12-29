@@ -801,6 +801,51 @@ fn a_restored_question_belongs_to_the_tasks_whose_calls_were_asked_it() {
     }
 }
 
+/// Tasks 42 and 43 are asked one question, then 43 answers it and is asked again with the same
+/// message ID: only 43 was asked the new one.
+#[test]
+fn a_question_asked_again_belongs_to_the_task_whose_answer_led_to_it() {
+    let mut driver = Driver::new(config(false, ChatHistory::Fresh, false), None, "Find flights");
+    let session = &mut driver.session;
+    question(session);
+    let first = question_for(session, "again", "flight", "question");
+    let repeated = session.state.remote_agents["flights"].events.last().unwrap().payload.clone();
+    let mut history = Vec::new();
+    for (task, calls) in [("task-42", vec!["start"]), ("task-43", vec!["again", "answer"])] {
+        let mut said = message(task, Role::User, "Find flights");
+        agent_run::execution::record(&mut said.extra, task, None);
+        history.push(ChatItem::from(said));
+        history.extend(calls.into_iter().map(|id| ChatItem::from(function_call(id))));
+    }
+    session.state.frames.values_mut().next().unwrap().history = history;
+    let asked_on = |session: &mut Session, reference: &InputRequestRef| {
+        let agent_id = session.state.root_frame_id.value.clone();
+        for (id, request) in &mut session.state.remote_agents.get_mut("flights").unwrap().requests {
+            let (agent_id, call_id) = (agent_id.clone(), id.clone());
+            request.origin = Some(lk_agents_abi::session::ToolCallRef { agent_id, call_id });
+        }
+        let candidate = crate::session::InputCandidate {
+            reference: reference.clone(),
+            question: "Which day?".into(),
+            presentation: message("heard", Role::Assistant, "Which day?"),
+            response: None,
+        };
+        ["task-42", "task-43"]
+            .map(|task| crate::session::input::asked_on(&session.state, &candidate, task))
+    };
+    assert_eq!(asked_on(session, &first), [true, true]);
+
+    remote(session, send("answer", "Friday", Some(first.clone())));
+    remote(session, RemoteInput::DispatchStarted { request_id: "answer".into() });
+    let lk_agents_abi::delegation::remote::A2AJournalPayload::Response(response) = repeated else {
+        panic!("the last event is the question")
+    };
+    let response = RemoteInput::Response { request_id: "answer".into(), response };
+    let second = remote(session, response).unwrap();
+    assert_ne!(second, first);
+    assert_eq!(asked_on(session, &second), [false, true]);
+}
+
 /// On a live owner that a delegated request opened, a turn resumed after a child agent is
 /// offered the questions its own kind of caller can answer.
 #[test]

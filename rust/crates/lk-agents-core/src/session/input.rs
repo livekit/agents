@@ -4,7 +4,6 @@
 use super::{InputAdmission, InputCandidate, InputRoute, SessionSnapshot};
 use crate::agent_run::execution;
 use crate::delegation::remote::journal;
-use lk_agents_abi::delegation::remote::A2AJournalPayload;
 use lk_agents_abi::errors::Invalid;
 use lk_agents_abi::session::{InputRequestRef, InputRequestState, SessionInputCommand};
 use lk_agents_abi::storage::StorageError;
@@ -401,8 +400,9 @@ pub fn execution_of(state: &SessionSnapshot, item_id: &str) -> Option<String> {
 
 /// Whether a question was asked on `execution`. The session records that when it retains the
 /// question, and every task that was asked the same remote question can answer it: a call
-/// without a record counts when its saved reply asked it. A question no call can be told for
-/// belongs to the turn that presented it; an unknown source counts as asked.
+/// without a record counts when its saved reply asked it, not an earlier question that the
+/// peer repeats with the same message. A question no call can be told for belongs to the turn
+/// that presented it; an unknown source counts as asked.
 pub fn asked_on(state: &SessionSnapshot, candidate: &InputCandidate, execution: &str) -> bool {
     let items = || state.frames.values().flat_map(|frame| &frame.history);
     let mut found: Vec<String> = match &candidate.reference {
@@ -431,22 +431,37 @@ pub fn asked_on(state: &SessionSnapshot, candidate: &InputCandidate, execution: 
             .into_iter()
             .collect(),
         InputRequestRef::RemoteTask { remote_id, task, request_id } => {
-            let remote = state.remote_agents.get(remote_id);
-            let open = remote.and_then(|remote| {
-                let inputs = &remote.tasks.get(&task.task_id)?.input_requests;
-                inputs.get(request_id)?.source_message_id.as_ref()
-            });
-            let events = remote.into_iter().flat_map(|remote| &remote.events);
-            events
-                .filter_map(|event| {
-                    let A2AJournalPayload::Response(response) = &event.payload else {
-                        return None;
-                    };
-                    let seen = journal::status(response, task)?.status.message?.message_id;
-                    let origin = remote?.requests.get(&event.request_id)?.origin.as_ref()?;
-                    (Some(&seen) == open).then_some(origin.call_id.as_str())
+            let told: BTreeSet<&str> = items()
+                .filter_map(|item| match item {
+                    ChatItem::FunctionCall(call) => {
+                        execution::recorded(&call.extra).map(|_| call.id.as_str())
+                    }
+                    _ => None,
                 })
-                .collect()
+                .collect();
+            state
+                .remote_agents
+                .get(remote_id)
+                .filter(|remote| {
+                    let saved = remote.tasks.get(&task.task_id);
+                    saved
+                        .and_then(|saved| saved.input_requests.get(request_id))
+                        .is_some_and(|input| input.source_message_id.is_some())
+                })
+                // the replay is costly: records alone answer when every call to the task has one
+                .filter(|remote| {
+                    let mut requests = remote.requests.values();
+                    !recorded
+                        || requests.any(|request| {
+                            request.task.as_ref() == Some(task)
+                                && request
+                                    .origin
+                                    .as_ref()
+                                    .is_some_and(|call| !told.contains(call.call_id.as_str()))
+                        })
+                })
+                .map(|remote| journal::asking_calls(remote_id, remote, task, request_id))
+                .unwrap_or_default()
         }
     };
     found.extend(calls.into_iter().filter_map(|id| {
