@@ -41,8 +41,9 @@ const UNASKED: &str = "The session asks a question whose `asked` is false. Do no
 // After the data, next to the reply: a model that reads only that work is under way assumes the
 // task already knows what the person just said.
 const SENT: &str = "A task knows only what was sent to it. ";
-const UNSENT: &str = "When the person gives a new detail, answer, correction or request, call the \
-    task's tool with it first, then reply. ";
+const FORWARD: &str = "Only send updates to tasks with `can_send` true. For each such task, if \
+    the person gives a relevant new detail, answer, correction or request, call the task's tool \
+    with it first, then reply. ";
 const NOT_DONE: &str = "This work is not done: never say or imply that it is.";
 // The result replaced an output far back in the history. Without it here, a model that reads
 // that no work runs guesses the outcome.
@@ -165,6 +166,18 @@ impl VoiceDriver {
             }
             self.session.experts.withdraw_announcement(speech);
             self.force_interrupt_speech(now, speech, InterruptCause::Superseded);
+        }
+    }
+
+    /// The router can select a task even when the model supplied no task ID. Remember the
+    /// admitted destination for later steps of this reply only.
+    pub fn remote_call_admitted(&mut self, output: &str, target: &str) {
+        let tools = &mut self.activity.tools;
+        if let Some(call) = tools.running.iter().find(|call| call.output_id == output)
+            && let Some(reply) = tools.replies.get_mut(&call.speech)
+            && let Some(sent) = &mut reply.sent_to
+        {
+            sent.insert(target.to_owned());
         }
     }
 
@@ -482,7 +495,9 @@ impl VoiceDriver {
             }
             (entry, call)
         };
-        let (mut unasked, mut unsent) = (false, false);
+        let sent =
+            self.activity.tools.replies.get(&speech).and_then(|reply| reply.sent_to.as_ref());
+        let (mut unasked, mut any_can_send) = (false, false);
         let mut tasks = Vec::new();
         let mut ended: Option<(u64, &ExpertTool, &FunctionCallOutput)> = None;
         for item in &context.items {
@@ -492,7 +507,7 @@ impl VoiceDriver {
             }
             let Some(task) = self.session.experts.open_task(&output.id, floor) else {
                 if let Some((at, tool)) = self.session.experts.ended_task(&output.id, floor)
-                    && spec.unsent
+                    && sent.is_some_and(|sent| sent.is_empty())
                     && callable(&tool.name)
                     && ended.is_none_or(|(last, ..)| last < at)
                 {
@@ -502,8 +517,12 @@ impl VoiceDriver {
             };
             let Some(tool) = floor.installed(task.tool) else { continue };
             // A local agent's running work takes no further message.
-            unsent |= spec.unsent && tool.remote_scope.is_some() && callable(&tool.name);
+            let can_send = tool.remote_scope.is_some()
+                && callable(&tool.name)
+                && sent.is_some_and(|sent| !sent.contains(&output.id));
+            any_can_send |= can_send;
             let (mut entry, call) = entry(tool, output);
+            entry["can_send"] = can_send.into();
             if let Some(id) = task.task_id {
                 entry["task_id"] = id.into();
             }
@@ -530,9 +549,9 @@ impl VoiceDriver {
             return Some(format!("{STATUS}{JSON_IS_DATA}[{entry}]\n{ENDED}"));
         }
         let unasked = if unasked { UNASKED } else { "" };
-        let unsent = if unsent { UNSENT } else { "" };
+        let forward = if any_can_send { FORWARD } else { "" };
         let data = serde_json::Value::Array(tasks);
-        Some(format!("{STATUS}{unasked}{JSON_IS_DATA}{data}\n{SENT}{unsent}{NOT_DONE}"))
+        Some(format!("{STATUS}{unasked}{JSON_IS_DATA}{data}\n{SENT}{forward}{NOT_DONE}"))
     }
 
     fn ask(&mut self, now: Ts, questions: Vec<Question>) {

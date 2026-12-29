@@ -317,7 +317,7 @@ impl RemoteInteraction {
                 })
             }),
         );
-        let configuration = {
+        let (output_id, configuration) = {
             let state = self.inner.0.lock();
             let mut configuration = configuration::Configuration::new(
                 &state.policy.snapshot().id.endpoint,
@@ -326,9 +326,9 @@ impl RemoteInteraction {
                 request.shared.as_ref().map(|(thread, _)| thread.as_str()),
             )?;
             configuration.share_transcript = request.history.is_some();
-            configuration
+            (state.call.output_id(), configuration)
         };
-        let (driver, commands) = driver::Driver::channel(&background, configuration);
+        let (driver, commands) = driver::Driver::channel(&background, output_id, configuration);
         let delegation = Delegation {
             interaction: self.inner.clone(),
             client,

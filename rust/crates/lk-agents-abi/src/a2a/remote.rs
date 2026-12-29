@@ -40,6 +40,11 @@ pub struct RemoteCallAdmission {
 /// The one live native owner of a task's messages and observations. A conversation retains
 /// weak handles only; a restored task reference is never authority to revive an old driver.
 pub trait RemoteTaskDriver: std::any::Any + Send + Sync {
+    /// The original tool output that represents this task in the conversation, if any.
+    fn output_id(&self) -> Option<&str> {
+        None
+    }
+
     /// Resource identity only: another configuration cannot borrow this task's credentials.
     fn same_configuration(&self, other: &dyn RemoteTaskDriver) -> bool;
 

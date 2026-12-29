@@ -5,7 +5,7 @@ use crate::agent_session::machine::activity::scheduling::{
     PreemptiveDiscard, SpeechId, SpeechKind, VoiceRunParticipation,
 };
 use crate::agent_session::{
-    Answer, ClosePhase, GenerateReplyRequest, IdleWaiter, SayText, SpeechCall, SpeechCommand,
+    ClosePhase, GenerateReplyRequest, IdleWaiter, SayText, SpeechCall, SpeechCommand,
     VoiceCommandOrigin, VoiceDriver,
 };
 use crate::audio_recognition::{EndOfTurnInfo, TurnEdits};
@@ -98,7 +98,7 @@ impl super::AgentActivity {
         self.speech_history.finished(speech) && !self.speech_scheduler.contains(speech)
     }
 
-    fn reply_predecessor_settled(&self, speech: SpeechId) -> bool {
+    pub(super) fn reply_predecessor_settled(&self, speech: SpeechId) -> bool {
         self.speech_history.settled(speech)
             || self.speech_scheduler.speech(speech).is_none_or(|handle| handle.done())
     }
@@ -493,7 +493,6 @@ impl VoiceDriver {
             input_check: spec.input_check,
             record: spec.chat_ctx.clone(),
             new_message: spec.new_message.clone(),
-            unsent: spec.new_message.as_ref().is_some_and(|message| message.role == Role::User),
             instructions: spec.instructions_override.clone(),
             turn_instructions: spec.turn_instructions.clone(),
             // Snapshotted for this request: handoffs replace the list, replies overlap.
@@ -844,44 +843,6 @@ impl VoiceDriver {
                 self.on_template_rendered(now, rendering, text);
             }
         }
-    }
-
-    /// Answers each waiting [`ReplyPlan`](crate::generation::ReplyPlan) whose record is ready, or
-    /// with `None` once its speech is gone or the close passed its edge. `true` when one was.
-    pub(crate) fn settle_reply_plans(&mut self) -> bool {
-        let mut ready = self.settle_canceled_input_plans();
-        let mut waiting = std::collections::VecDeque::new();
-        while let Some((call, plan)) = self.activity.reply_plans.pop_front() {
-            let cancelled = self.session.closing_past_edge()
-                || self
-                    .activity
-                    .speech_scheduler
-                    .speech(plan.speech)
-                    .is_none_or(|s| s.interrupted() || s.done());
-            let committed =
-                plan.after.is_none_or(|after| self.activity.reply_predecessor_settled(after));
-            if !cancelled && (!committed || self.input_capture_pending(plan.speech)) {
-                waiting.push_back((call, plan));
-                continue;
-            }
-            ready = true;
-            if cancelled {
-                self.answer(Some(call), Answer::ReplyPlan(None));
-                continue;
-            }
-            self.activity.speech_scheduler.resume_after_tools(plan.speech);
-            if let Some(message) = plan.spec.new_message.as_ref().filter(|message| {
-                message.role == Role::User
-                    && message.raw_text_content().is_some_and(|text| !text.trim().is_empty())
-            }) {
-                self.begin_input_route(plan.speech, message.clone());
-                self.input_plans.insert(plan.speech, (call, plan));
-                continue;
-            }
-            self.answer(Some(call), Answer::ReplyPlan(Some(self.plan_reply(plan))));
-        }
-        self.activity.reply_plans = waiting;
-        ready
     }
 
     /// `speaking` and the start of agent speech (which enables interruption) at the same instant,

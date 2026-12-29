@@ -1039,6 +1039,13 @@ async def test_a_matched_confirmation_reaches_the_original_task_without_a_fronte
                 assert question not in assistant_replies(session), "confirmation was replayed"
 
 
+def working_task(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+    """Keep the task open without scheduling a separate progress reply."""
+    task_id = message.get("taskId") or message["parts"][0]["text"]
+    task = {"id": task_id, "contextId": message.get("contextId", "trip")}
+    return [{"task": {**task, "status": {"state": "TASK_STATE_WORKING"}}}, asyncio.Event()]
+
+
 # Catches: a question, its answer or a forwarded message that changes the start of the next
 # request (a rewritten output, a tool taken away), so the provider's prompt cache misses.
 async def test_requests_only_grow_at_the_end_while_a_task_is_open(peer: Peer) -> None:
@@ -1073,7 +1080,7 @@ async def test_requests_only_grow_at_the_end_while_a_task_is_open(peer: Peer) ->
         await until(lambda: said(session, "Which date?"), "the question was not asked")
         await session.wait_for_idle()
         await session.generate_reply(user_input="Is it far?")
-        peer.hold = True
+        peer.events = working_task
         await session.generate_reply(user_input="Friday")
         await until(lambda: len(peer.messages) == 2, "the answer was not forwarded")
         await session.wait_for_idle()
@@ -1081,7 +1088,12 @@ async def test_requests_only_grow_at_the_end_while_a_task_is_open(peer: Peer) ->
         await session.wait_for_idle()
         assert "Status of the work you delegated" not in str(session.history.items)
 
-    task = {"tool": "travel", "request": "Book a flight", "task_id": "remote-task"}
+    task = {
+        "tool": "travel",
+        "request": "Book a flight",
+        "task_id": "remote-task",
+        "can_send": True,
+    }
     waiting = {"status": "waiting for the person's answer", "question": "Which date?"}
     assert status["Is it far?"] == [{**task, **waiting, "asked": True}]
     assert status["Any news?"] == [{**task, "status": "running"}]
@@ -1126,7 +1138,8 @@ async def test_a_message_is_asked_to_be_sent_only_while_it_still_needs_sending(
         if not any(item.type == "function_call" for item in history.items):
             return tool_call("travel", request="Book a flight")
         if latest_human(history) == change:
-            assert task_status(history), "the open task is not in the request"
+            [task] = task_status(history)
+            assert task["can_send"] == sends_first(history)
             first.append(sends_first(history))
         if sends_first(history):
             return tool_call("travel", request=change, task_id="remote-task")
@@ -1187,18 +1200,19 @@ async def test_a_request_names_no_tool_to_call_when_none_can_take_the_message(pe
         await release.wait()
         return "Booked."
 
-    asked: dict[str, tuple[int, bool]] = {}
+    asked: dict[str, tuple[dict[str, bool], bool]] = {}
 
     def desk(history: ChatContext) -> str | FunctionToolCall:
         human = latest_human(history) or ""
-        asked[human] = len(task_status(history)), sends_first(history)
+        eligible = {task["tool"]: task["can_send"] for task in task_status(history)}
+        asked[human] = eligible, sends_first(history)
         called = {item.name for item in history.items if item.type == "function_call"}
         for name in ("hotel", "travel"):
             if name in human and name not in called:
                 return tool_call(name, request=human)
         return "Okay."
 
-    peer.hold = True
+    peer.events = working_task
     tools = [hotel.as_tool(parameters=_Trip), RemoteAgent(peer.url, name="travel").as_tool()]
     async with VoiceSession(
         context=ContextStore().bind(), vad=None, delegation=DelegationOptions(routing_model=None)
@@ -1212,9 +1226,60 @@ async def test_a_request_names_no_tool_to_call_when_none_can_take_the_message(pe
         await session.generate_reply(user_input="Is it done?", tools=[])
         release.set()
 
-    assert asked["For two nights"] == (1, False)
-    assert asked["On Friday"] == (2, True)
-    assert asked["Is it done?"] == (2, False)
+    assert asked["For two nights"] == ({"hotel": False}, False)
+    assert asked["On Friday"] == ({"hotel": False, "travel": True}, True)
+    assert asked["Is it done?"] == ({"hotel": False, "travel": False}, False)
+
+
+async def test_sending_to_one_task_leaves_the_other_eligible_on_the_same_tool(peer: Peer) -> None:
+    def route(history: ChatContext) -> FunctionToolCall:
+        proposal = routing_input(history)
+        if "proposed_call" not in proposal:
+            return tool_call("route_input_response", candidates=[], unclear=False)
+        request = proposal["proposed_call"]["request"]
+        if request == "hotel":
+            return call_route(proposal, "new")
+        return call_route(proposal, "continue", "flight" if request == "Fly Friday" else "hotel")
+
+    peer.events = working_task
+    model = FakeLLM(
+        [
+            tool_call("travel", request="flight"),
+            "Looking for a flight.",
+            tool_call("travel", request="hotel"),
+            "Looking for a hotel.",
+            # The router chooses the first destination. The model names the second one.
+            tool_call("travel", request="Fly Friday"),
+            tool_call("travel", request="Stay Friday", task_id="hotel"),
+            "Sent both changes.",
+            "Still checking.",
+        ]
+    )
+    async with VoiceSession(
+        context=ContextStore().bind(),
+        vad=None,
+        delegation=DelegationOptions(routing_model=FakeLLM(route)),
+    ) as session:
+        travel = RemoteAgent(peer.url, name="travel").as_tool()
+        await session.start(Agent(name="desk", instructions="Help.", tools=[travel], llm=model))
+        for text in ("Find a flight", "Find a hotel", "Move both to Friday", "Any news?"):
+            await session.generate_reply(user_input=text)
+            await session.wait_for_idle()
+
+    assert [message.get("taskId") for message in peer.messages] == [None, None, "flight", "hotel"]
+    assert [
+        ({task["request"]: task["can_send"] for task in task_status(history)}, sends_first(history))
+        for history in model.requests
+    ] == [
+        ({}, False),
+        ({"flight": False}, False),
+        ({"flight": True}, True),
+        ({"flight": True, "hotel": False}, True),
+        ({"flight": True, "hotel": True}, True),
+        ({"flight": False, "hotel": True}, True),
+        ({"flight": False, "hotel": False}, False),
+        ({"flight": True, "hotel": True}, True),
+    ]
 
 
 # Catches: a request that says nothing of ended work. Its result replaced an output far back in
@@ -1278,7 +1343,7 @@ async def test_with_no_task_open_a_request_shows_the_one_that_ended_last(peer: P
         assert "Status of the work you delegated" not in str(session.history.items)
 
     room = {"tool": "hotel", "request": "Find a room"}
-    assert status["And the hotel?"] == [{**room, "status": "running"}]
+    assert status["And the hotel?"] == [{**room, "status": "running", "can_send": False}]
     # The hotel's call came first, but its work ended last.
     assert status["Is it done?"] == [{**room, "status": "ended", "result": "Room 4 is booked."}]
 

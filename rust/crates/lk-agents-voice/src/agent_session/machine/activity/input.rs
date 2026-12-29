@@ -21,11 +21,11 @@ pub(crate) enum ReplyInputScope {
 
 impl ReplyInputScope {
     pub(crate) fn capture(
-        message: Option<&ChatMessage>,
+        message: Option<ChatMessage>,
         answers: &std::collections::BTreeSet<String>,
     ) -> Self {
         match message.filter(|message| message.role == Role::User) {
-            Some(message) => Self::Human(Box::new(message.clone())),
+            Some(message) => Self::Human(Box::new(message)),
             None => Self::Snapshot(answers.clone()),
         }
     }
@@ -77,7 +77,7 @@ impl VoiceDriver {
         }
     }
 
-    pub(crate) fn input_capture_pending(&self, speech: SpeechId) -> bool {
+    fn input_capture_pending(&self, speech: SpeechId) -> bool {
         self.activity
             .tools
             .replies
@@ -85,7 +85,7 @@ impl VoiceDriver {
             .is_some_and(|reply| matches!(reply.input_gate, ReplyInputGate::Capturing { .. }))
     }
 
-    pub(crate) fn begin_input_route(&mut self, speech: SpeechId, message: ChatMessage) {
+    fn begin_input_route(&mut self, speech: SpeechId, message: ChatMessage) {
         let request_id = self.session.ids.mint("input_route");
         if let Some(reply) = self.activity.tools.replies.get_mut(&speech) {
             if matches!(reply.input_scope, ReplyInputScope::AwaitingTranscript) {
@@ -222,19 +222,54 @@ impl VoiceDriver {
         self.reserve_expert_responses(message, admission.requests);
     }
 
-    pub(crate) fn settle_canceled_input_plans(&mut self) -> bool {
+    /// Answers each waiting [`ReplyPlan`](crate::generation::ReplyPlan) whose record is ready, or
+    /// with `None` once its speech is gone or the close passed its edge. `true` when one was.
+    pub(crate) fn settle_reply_plans(&mut self) -> bool {
+        let mut ready = self.settle_canceled_input_plans();
+        let mut waiting = std::collections::VecDeque::new();
+        while let Some((call, plan)) = self.activity.reply_plans.pop_front() {
+            let canceled = self.reply_plan_canceled(plan.speech);
+            let committed =
+                plan.after.is_none_or(|after| self.activity.reply_predecessor_settled(after));
+            if !canceled && (!committed || self.input_capture_pending(plan.speech)) {
+                waiting.push_back((call, plan));
+                continue;
+            }
+            ready = true;
+            if canceled {
+                self.answer(Some(call), Answer::ReplyPlan(None));
+                continue;
+            }
+            self.activity.speech_scheduler.resume_after_tools(plan.speech);
+            if let Some(message) = plan.spec.new_message.as_ref().filter(|message| {
+                message.role == Role::User
+                    && message.raw_text_content().is_some_and(|text| !text.trim().is_empty())
+            }) {
+                self.begin_input_route(plan.speech, message.clone());
+                self.input_plans.insert(plan.speech, (call, plan));
+                continue;
+            }
+            self.answer(Some(call), Answer::ReplyPlan(Some(self.plan_reply(plan))));
+        }
+        self.activity.reply_plans = waiting;
+        ready
+    }
+
+    fn reply_plan_canceled(&self, speech: SpeechId) -> bool {
+        self.session.closing_past_edge()
+            || self
+                .activity
+                .speech_scheduler
+                .speech(speech)
+                .is_none_or(|state| state.interrupted() || state.done())
+    }
+
+    fn settle_canceled_input_plans(&mut self) -> bool {
         let canceled: Vec<_> = self
             .input_plans
             .keys()
             .copied()
-            .filter(|speech| {
-                self.session.closing_past_edge()
-                    || self
-                        .activity
-                        .speech_scheduler
-                        .speech(*speech)
-                        .is_none_or(|state| state.interrupted() || state.done())
-            })
+            .filter(|speech| self.reply_plan_canceled(*speech))
             .collect();
         let ready = !canceled.is_empty();
         for speech in canceled {
@@ -314,13 +349,7 @@ impl VoiceDriver {
             reply.input_gate = ReplyInputGate::Ready;
         }
         let Some((call, mut plan)) = self.input_plans.remove(&speech) else { return };
-        let canceled = self.session.closing_past_edge()
-            || self
-                .activity
-                .speech_scheduler
-                .speech(speech)
-                .is_none_or(|state| state.interrupted() || state.done());
-        if canceled {
+        if self.reply_plan_canceled(speech) {
             self.answer(Some(call), Answer::ReplyPlan(None));
             return;
         }
@@ -380,9 +409,10 @@ impl VoiceDriver {
                 .into(),
         };
         // So does an instruction added here for it.
-        plan.spec.unsent &= !settled && observation.is_empty();
-        if let Some(reply) = self.activity.tools.replies.get_mut(&speech) {
-            reply.plan.unsent = plan.spec.unsent;
+        if (settled || !observation.is_empty())
+            && let Some(reply) = self.activity.tools.replies.get_mut(&speech)
+        {
+            reply.sent_to = None;
         }
         if !observation.is_empty() {
             let instructions = plan.spec.turn_instructions.get_or_insert_default();
@@ -394,7 +424,7 @@ impl VoiceDriver {
         self.answer(Some(call), Answer::ReplyPlan(Some(self.plan_reply(plan))));
     }
 
-    pub(super) fn plan_reply(
+    fn plan_reply(
         &self,
         plan: crate::generation::ReplyPlan,
     ) -> Box<crate::generation::PlannedReply> {

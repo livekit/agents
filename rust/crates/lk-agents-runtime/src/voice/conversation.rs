@@ -356,7 +356,7 @@ impl VoiceRuntime {
             }
             SessionCommand::AdmitCall { request, verdict, usage, candidate, drivers, done } => {
                 self.driver.routing_usage(&usage);
-                done.resolve(
+                let admitted =
                     lk_agents_core::delegation::remote::routing::admit(&state, &request, verdict)
                         .and_then(|admission| {
                             drivers.admit(
@@ -364,10 +364,18 @@ impl VoiceRuntime {
                                 &request.remote_id,
                                 &request.endpoint,
                                 admission,
-                                candidate,
+                                candidate.clone(),
                             )
-                        }),
-                );
+                        });
+                if let Ok(receipt) = &admitted
+                    && let Some(caller) = candidate.upgrade()
+                    && let Some(output) = caller.output_id()
+                {
+                    // New work owns its output. A continuation belongs to the original call.
+                    let target = receipt.driver.as_ref().and_then(|driver| driver.output_id());
+                    self.driver.remote_call_admitted(output, target.unwrap_or(output));
+                }
+                done.resolve(admitted);
                 return;
             }
             SessionCommand::RemoteDriver { remote_id, endpoint, task, drivers, done } => {

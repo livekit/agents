@@ -19,7 +19,7 @@ use lk_agents_core::agent_run::{
     AgentRun, AgentRunContinuation, AgentRunEffect, AgentRunEvent, Opening, OutputVerdict,
     RunInput, StepId,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 // The run decides each step (admission, approval, retries, output acceptance); the floor decides
@@ -30,11 +30,14 @@ pub struct ReplyRun {
     pub(super) run: AgentRun,
     pub(super) input_gate: super::input::ReplyInputGate,
     pub(super) input_scope: super::input::ReplyInputScope,
+    /// Output IDs of tasks this reply has addressed. None when there is no human message
+    /// for the model to route, including when session routing has handled it.
+    pub(super) sent_to: Option<BTreeSet<String>>,
     deferred_spoken: Option<Option<String>>,
     /// The agent hosting the reply's callbacks.
     pub(super) agent: Option<Arc<dyn AgentFrame>>,
     /// What the reply's next steps are planned with.
-    pub(super) plan: PlanSpec,
+    plan: PlanSpec,
     /// A realtime reply: its server plans each step.
     pub(super) realtime: bool,
     /// The model request of the step in flight, until its words are in.
@@ -71,16 +74,19 @@ impl ReplyRun {
     pub(super) fn new(
         run: AgentRun,
         agent: Option<Arc<dyn AgentFrame>>,
-        plan: PlanSpec,
+        mut plan: PlanSpec,
         realtime: bool,
         request: Option<lk_agents_core::agent_run::RequestId>,
     ) -> Self {
         let input_scope =
-            super::input::ReplyInputScope::capture(plan.new_message.as_ref(), run.input_answers());
+            super::input::ReplyInputScope::capture(plan.new_message.take(), run.input_answers());
+        let sent_to =
+            matches!(input_scope, super::input::ReplyInputScope::Human(_)).then(BTreeSet::new);
         ReplyRun {
             run,
             input_gate: super::input::ReplyInputGate::Ready,
             input_scope,
+            sent_to,
             deferred_spoken: None,
             agent,
             plan,
@@ -282,18 +288,14 @@ impl VoiceDriver {
         let added: Vec<ToolSpec> =
             tools.into_iter().filter(|t| offered.iter().all(|o| o.name != t.name)).collect();
         offered.extend(added);
-        let input_scope =
-            super::input::ReplyInputScope::capture(plan.new_message.as_ref(), run.input_answers());
         let mut plan = plan.clone();
         plan.tools = offered.clone();
         plan.input_check = None;
         plan.record = None;
-        plan.new_message = None;
         plan.turn_instructions = None;
         plan.on_enter = false;
         plan.running_tool_calls = Vec::new();
         let mut reply = ReplyRun::new(run, toolset.agent.clone(), plan, realtime, request);
-        reply.input_scope = input_scope;
         if let Some(request) = request {
             reply.input_gate = super::input::ReplyInputGate::Capturing {
                 request,
@@ -530,15 +532,6 @@ impl VoiceDriver {
         let request = reply.request?;
         let call_id = call.call_id.clone();
         reply.acting = true;
-        if let Some(agent) = &reply.agent
-            && agent
-                .definition()
-                .tools
-                .iter()
-                .any(|t| t.spec.name == call.name && t.remote.is_some())
-        {
-            reply.plan.unsent = false;
-        }
         let fx = reply.run.handle_with_running_tools(
             AgentRunEvent::CallMade { request, call },
             self.step.now,

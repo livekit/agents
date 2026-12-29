@@ -418,9 +418,11 @@ realtime model reads its own copy of the history, so its calls' outputs still ca
 question.
 
 The status shows only what the reply's context shows, so text that an application hides from a
-reply stays hidden. It asks the model to send the person's message on only while that can still
-be needed: a remote task is open, the reply can call its tool, routing has not decided where the
-message goes, and no call in the reply has sent it.
+reply stays hidden. Each open task has a `can_send` flag. It is true when the model can still
+send relevant details from the person's message to that remote task. Local tasks, unavailable
+tools and messages already handled by session routing get `false`. Once a call targets a task,
+only that task's flag changes, even if another task uses the same tool. The next reply starts
+with a fresh decision for the new message.
 
 After the last task ends, a reply to the person that can call its tool gets the task that ended
 last, with its result. That result replaced an output that can be far back in the history, and a
