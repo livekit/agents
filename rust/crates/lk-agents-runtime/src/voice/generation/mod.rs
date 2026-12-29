@@ -24,6 +24,7 @@ pub(crate) struct ReplyExecution {
 
 #[derive(Clone)]
 pub(crate) struct ReplyResources {
+    pub guardrail: Option<Arc<dyn lk_agents_abi::voice::session_effects::Guardrail>>,
     pub llm: Option<Arc<dyn Llm>>,
     pub tts: Option<Arc<dyn Tts>>,
     pub dynamic_instructions: Option<Arc<dyn lk_agents_abi::agent::HostInstructions>>,
@@ -55,6 +56,7 @@ impl ReplyExecution {
     ) -> Result<Self, lk_agents_voice::agent_session::DriverError> {
         use lk_agents_voice::agent_session::DriverError;
         let snapshot = ReplyResources {
+            guardrail: resources.guardrail(),
             llm: llm
                 .map(|id| resources.llm(id).ok_or(DriverError::Missing("registered LLM")))
                 .transpose()?,

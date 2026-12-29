@@ -72,6 +72,7 @@ impl ProviderError {
                     message: error.message.clone(),
                     retryable: api_kind.is_some() && *retryable,
                     status_code: *status_code,
+                    body: None,
                     request_id: None,
                     timeout: None,
                     cause: None,
