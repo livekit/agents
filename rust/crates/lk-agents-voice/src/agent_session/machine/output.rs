@@ -19,6 +19,7 @@ const UNREPORTED_CUT: &str = "the audio output did not report playback finished 
 
 #[derive(Debug, Clone)]
 pub struct SegmentBinding {
+    /// Numbered at activation, 0 until then.
     pub segment: PlaybackSegment,
     pub outputs: Outputs,
 }
@@ -39,8 +40,6 @@ pub enum OutputBindingError {
     Capacity,
     #[error("the speech already owns an output binding")]
     AlreadyBound,
-    #[error("output segment identities are exhausted")]
-    IdsExhausted,
     #[error("the output binding could not be activated")]
     ActivationUnavailable,
     #[error("the output binding reply was lost")]
@@ -102,18 +101,19 @@ impl OutputBindings {
         &mut self,
         request: RequestId,
         speech: SpeechId,
+        current: bool,
         outputs: &Outputs,
     ) -> Result<SegmentBinding, OutputBindingError> {
-        // One current and one speculative generation; unsettled cleanup takes the same slots, so
-        // a silent transport cannot accumulate retired bindings.
-        if self.bound.len() >= 2 {
+        // Two generations at most bind ahead of their turn; unsettled cleanup takes the same slots,
+        // so a silent transport cannot accumulate retired bindings. The current speech always
+        // binds: those ahead of their turn wait for it.
+        if !current && self.bound.len() >= 2 {
             return Err(OutputBindingError::Capacity);
         }
         if self.bound.values().any(|b| b.speech == speech) || self.bound.contains_key(&request) {
             return Err(OutputBindingError::AlreadyBound);
         }
-        self.next = self.next.checked_add(1).ok_or(OutputBindingError::IdsExhausted)?;
-        let binding = SegmentBinding::new(self.next, outputs);
+        let binding = SegmentBinding::new(0, outputs);
         self.bound.insert(
             request,
             Bound { speech, binding: binding.clone(), phase: BindingPhase::Reserved },
@@ -212,8 +212,11 @@ impl OutputBindings {
         if bound.phase.is_active() {
             return Some((bound.binding.clone(), operations));
         }
+        // Not at the bind: a sink takes ascending numbers, and a speech bound ahead of the one it
+        // follows plays after it.
+        self.next = self.next.checked_add(1)?;
         bound.phase = BindingPhase::Active;
-        bound.binding = SegmentBinding::new(bound.binding.segment.segment, current);
+        bound.binding = SegmentBinding::new(self.next, current);
         let outputs = &bound.binding.outputs;
         if let Some(audio) = outputs.audio.as_ref().filter(|_| outputs.audio_enabled)
             && self.audio.insert(audio.id)
@@ -262,7 +265,11 @@ impl VoiceDriver {
         let live =
             !self.session.closing_past_edge() && self.activity.speech_can_bind_output(speech);
         let binding = if live {
-            self.session.output_bindings.bind(call, speech, &self.session.outputs).map(Some)
+            let current = self.activity.speech_can_activate_output(speech);
+            self.session
+                .output_bindings
+                .bind(call, speech, current, &self.session.outputs)
+                .map(Some)
         } else {
             Ok(None)
         };
@@ -316,11 +323,10 @@ impl VoiceDriver {
             return;
         };
         // The lease stays in its phase: neither activate a reserved binding nor retire an active one.
-        let diagnostic = crate::events::DiagnosticEvent::warning(
-            "output cleanup is incomplete; retaining its playback binding",
-        )
-        .with("attachment", bound.binding.segment.attachment.to_string())
-        .with("segment", bound.binding.segment.segment.to_string());
+        let diagnostic =
+            crate::events::DiagnosticEvent::warning(crate::events::diagnostics::OUTPUT_UNSETTLED)
+                .with("attachment", bound.binding.segment.attachment.to_string())
+                .with("segment", bound.binding.segment.segment.to_string());
         self.publish_event(crate::events::SessionEvent::Diagnostic(diagnostic));
         let timer = Timer::OutputSettlement(request);
         if self.deadline(timer).is_none() {
@@ -388,7 +394,7 @@ mod tests {
         driver.journalled = true;
         let (speech, request) = (SpeechId(7), RequestId(3));
         let original = outputs(1, true);
-        driver.session.output_bindings.bind(request, speech, &original).unwrap();
+        driver.session.output_bindings.bind(request, speech, true, &original).unwrap();
         driver.session.output_bindings.activate(request, speech, &original).unwrap();
         driver.session.outputs = outputs(2, false);
         driver.on_output_binding(
@@ -484,7 +490,7 @@ mod tests {
         let speech = SpeechId(7);
         let request = RequestId(3);
         let original = outputs(1, true);
-        driver.session.output_bindings.bind(request, speech, &original).unwrap();
+        driver.session.output_bindings.bind(request, speech, true, &original).unwrap();
         driver.session.output_bindings.activate(request, speech, &original).unwrap();
         driver.session.outputs = outputs(2, false);
         driver.take_outbox();
@@ -525,17 +531,39 @@ mod tests {
     }
 
     #[test]
-    fn unsettled_bindings_refuse_capacity_without_reusing_a_segment() {
+    fn unsettled_bindings_refuse_capacity() {
         let mut bindings = OutputBindings::default();
-        let first = bindings.bind(RequestId(1), SpeechId(1), &outputs(1, true)).unwrap();
-        bindings.bind(RequestId(2), SpeechId(2), &outputs(2, false)).unwrap();
+        bindings.bind(RequestId(1), SpeechId(1), false, &outputs(1, true)).unwrap();
+        bindings.bind(RequestId(2), SpeechId(2), false, &outputs(2, false)).unwrap();
         assert!(matches!(
-            bindings.bind(RequestId(3), SpeechId(3), &outputs(3, false)),
+            bindings.bind(RequestId(3), SpeechId(3), false, &outputs(3, false)),
             Err(OutputBindingError::Capacity)
         ));
         bindings.bound.remove(&RequestId(1));
-        let replacement = bindings.bind(RequestId(3), SpeechId(3), &outputs(3, false)).unwrap();
-        assert_ne!(first.segment, replacement.segment);
+        assert!(bindings.bind(RequestId(3), SpeechId(3), false, &outputs(3, false)).is_ok());
+    }
+
+    // Catches: a segment numbered at its bind; a sink refuses a number below one it has played.
+    #[test]
+    fn segments_are_numbered_in_the_order_they_activate() {
+        let output = outputs(1, true);
+        let mut bindings = OutputBindings::default();
+        let (ahead, current) = (RequestId(1), RequestId(2));
+        bindings.bind(ahead, SpeechId(2), false, &output).unwrap();
+        bindings.bind(current, SpeechId(1), true, &output).unwrap();
+        let (first, _) = bindings.activate(current, SpeechId(1), &output).unwrap();
+        bindings.bound.remove(&current);
+        let (second, _) = bindings.activate(ahead, SpeechId(2), &output).unwrap();
+        assert!(first.segment.segment < second.segment.segment);
+    }
+
+    #[test]
+    fn the_current_speech_binds_past_those_ahead_of_their_turn() {
+        let output = outputs(1, true);
+        let mut bindings = OutputBindings::default();
+        bindings.bind(RequestId(1), SpeechId(2), false, &output).unwrap();
+        bindings.bind(RequestId(2), SpeechId(3), false, &output).unwrap();
+        assert!(bindings.bind(RequestId(3), SpeechId(1), true, &output).is_ok());
     }
 
     #[test]
@@ -545,7 +573,7 @@ mod tests {
         let speech = SpeechId(7);
         let request = RequestId(3);
         let mut bindings = OutputBindings::default();
-        let grant = bindings.bind(request, speech, &original).unwrap();
+        let grant = bindings.bind(request, speech, true, &original).unwrap();
         assert!(bindings.activate(request, speech, &original).is_some());
         assert!(
             bindings.retire(&replacement).is_empty(),
@@ -568,14 +596,14 @@ mod tests {
         let replacement = outputs(2, true);
         let mut bindings = OutputBindings::default();
         let speech = SpeechId(7);
-        let first = bindings.bind(RequestId(1), speech, &original).unwrap();
-        assert!(bindings.activate(RequestId(1), speech, &original).is_some());
+        bindings.bind(RequestId(1), speech, false, &original).unwrap();
+        let (first, _) = bindings.activate(RequestId(1), speech, &original).unwrap();
         assert!(bindings.retire(&replacement).is_empty());
-        assert!(bindings.bind(RequestId(2), speech, &replacement).is_err());
+        assert!(bindings.bind(RequestId(2), speech, false, &replacement).is_err());
         bindings.bound.remove(&RequestId(1));
         let mut operations = bindings.retire(&replacement);
-        let second = bindings.bind(RequestId(2), speech, &replacement).unwrap();
-        let (_, activation) = bindings.activate(RequestId(2), speech, &replacement).unwrap();
+        bindings.bind(RequestId(2), speech, false, &replacement).unwrap();
+        let (second, activation) = bindings.activate(RequestId(2), speech, &replacement).unwrap();
         operations.extend(activation);
         assert_ne!(first.segment, second.segment);
         assert!(matches!(
@@ -592,11 +620,11 @@ mod tests {
         let original = outputs(1, true);
         let replacement = Outputs::new(None, None);
         let mut bindings = OutputBindings::default();
-        bindings.bind(RequestId(1), SpeechId(1), &original).unwrap();
+        bindings.bind(RequestId(1), SpeechId(1), false, &original).unwrap();
         assert!(bindings.activate(RequestId(1), SpeechId(1), &original).is_some());
         bindings.bound.remove(&RequestId(1));
         // Synthesized ahead of authorization, reserved but not activated.
-        bindings.bind(RequestId(2), SpeechId(2), &original).unwrap();
+        bindings.bind(RequestId(2), SpeechId(2), false, &original).unwrap();
         assert!(matches!(
             bindings.retire(&replacement).as_slice(),
             [AudioOp::SetAudioOutput { previous: Some(ResourceId(1)), next: None, .. }]

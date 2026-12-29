@@ -1122,3 +1122,112 @@ mod paused_output_stops_the_finish_deadline {
         });
     }
 }
+
+mod speeches_queued_together {
+    //! Speeches asked for at once all play, in the order asked, whichever synthesises first.
+    use crate::playout::apply_with_playout;
+    use lk_agents_fuzz::drive::{RoomLegs, Run, Setup, simulate};
+    use lk_agents_fuzz::input::{AgentText, Input, Millis, Ref, SayInput};
+
+    fn say(text: &str) -> Input {
+        Input::Say {
+            text: AgentText(text.into()),
+            input: SayInput::Words,
+            allow: None,
+            to_ctx: true,
+        }
+    }
+
+    fn all_play(setup: &Setup, speeches: Vec<Input>) {
+        let asked = speeches.len();
+        let mut inputs = speeches;
+        // The model answers after the `say()`s behind it have synthesised.
+        inputs.push(Input::Advance { ms: Millis(1_000) });
+        if matches!(inputs[0], Input::GenerateReply { .. }) {
+            inputs.extend([
+                Input::LlmText { chat: Ref::new(0), text: AgentText("Hi there.".into()) },
+                Input::LlmEnd { chat: Ref::new(0) },
+            ]);
+        }
+        inputs.push(Input::Advance { ms: Millis(20_000) });
+        let run = simulate(async {
+            let mut run = Run::start(setup, 0, Default::default()).await;
+            for input in &inputs {
+                apply_with_playout(&mut run, input).await;
+            }
+            run
+        });
+        let host = run.record.host_view();
+        let speeches = host.speeches();
+        assert_eq!(speeches.len(), asked);
+        let failed: Vec<_> = speeches.iter().filter_map(|speech| speech.error()).collect();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!(speeches.iter().all(|speech| speech.completed_normally()));
+        let internal = run.record.internal_view();
+        let traces: Vec<_> = speeches.iter().map(|speech| internal.speech(speech.id)).collect();
+        assert!(traces.iter().all(|trace| trace.audio_played()));
+        assert!(traces.is_sorted_by_key(|trace| trace.first_sink_push_at()));
+    }
+
+    fn reply() -> Input {
+        Input::GenerateReply { user_input: None, instructions: None, allow: None }
+    }
+
+    fn room() -> Setup {
+        Setup { room_legs: Some(RoomLegs { pre_connect: None }), ..Setup::default() }
+    }
+
+    // Catches: a segment numbered when it was bound. A `say()` synthesised while the reply before it
+    // still waited on its model took the lower number, and the output, which takes ascending ones,
+    // refused it: `output admission refused: the output binding could not be activated`.
+    #[test]
+    fn a_say_behind_a_slower_reply_plays_after_it() {
+        all_play(&Setup::default(), vec![reply(), say("Second.")]);
+        all_play(&room(), vec![reply(), say("Second.")]);
+    }
+
+    // Catches: a third speech, or the current one, failed because two others had bound ahead of
+    // their turn: `output admission refused: output binding capacity is occupied`.
+    #[test]
+    fn speeches_past_the_two_synthesised_ahead_wait_for_their_turn() {
+        for setup in [Setup::default(), room()] {
+            all_play(&setup, vec![say("One."), say("Two."), say("Three."), say("Four.")]);
+            all_play(&setup, vec![reply(), say("Two."), say("Three."), say("Four.")]);
+        }
+    }
+
+    // Catches: a speech waiting for its turn to bind that an interruption or the close leaves
+    // waiting, or fails.
+    #[test]
+    fn a_speech_waiting_for_its_turn_ends_with_an_interruption_or_the_close() {
+        for cut in [Input::Interrupt { force: true, wait: false }, Input::Close { drain: false }] {
+            let interrupts = matches!(cut, Input::Interrupt { .. });
+            let mut inputs = vec![say("One."), say("Two."), say("Three."), say("Four.")];
+            inputs.extend([Input::Advance { ms: Millis(100) }, cut]);
+            inputs.push(Input::Advance { ms: Millis(1_000) });
+            if interrupts {
+                inputs.extend([say("Five."), Input::Advance { ms: Millis(20_000) }]);
+            }
+            let run = simulate(async {
+                let mut run = Run::start(&room(), 0, Default::default()).await;
+                for input in &inputs {
+                    apply_with_playout(&mut run, input).await;
+                }
+                run
+            });
+            let host = run.record.host_view();
+            let speeches = host.speeches();
+            let (cut, after) = speeches.split_at(4);
+            for speech in cut {
+                assert!(
+                    speech.is_interrupted()
+                        && speech.done_at().is_some()
+                        && speech.error().is_none(),
+                    "{speech:?}"
+                );
+            }
+            assert_eq!(after.len(), usize::from(interrupts));
+            assert!(after.iter().all(|speech| speech.completed_normally()), "{after:?}");
+        }
+    }
+}

@@ -1,5 +1,6 @@
 use lk_agents_voice::{
-    events::{ErrorSource, SessionEvent},
+    agent_session::machine::output::{OutputBindingError, UNREPORTED_CUT_GRACE},
+    events::{ErrorSource, SessionEvent, diagnostics},
     trace::{PlayoutStep, SpeechStep, Step},
 };
 
@@ -15,11 +16,11 @@ pub struct SpeechErrorIsInjected;
 impl Rule for SpeechErrorIsInjected {
     const CONTRACT: Contract = Contract {
         id: "speech_error_is_injected",
-        guarantee: "A failed speech had a provider failure delivered to one of its own requests, lost the realtime socket it waited on or heard its server err, waited out the reply bound on a stalled server, was refused by Close before scheduling, was a say the driver refused on the journal, lost its own keyed sink completion after its declared deadline with no playback receipt in between, carried the error its audio output raised on a frame, had one of its own storage requests fail, or met a panic or hang the run injected.",
+        guarantee: "A failed speech had a provider failure delivered to one of its own requests, lost the realtime socket it waited on or heard its server err, waited out the reply bound on a stalled server, was refused by Close before scheduling, was a say the driver refused on the journal, lost its own keyed sink completion after its declared deadline with no playback receipt in between, could not take the output within the grace of a cut segment its sink had not reported, carried the error its audio output raised on a frame, had one of its own storage requests fail, or met a panic or hang the run injected.",
         examples: &[
             failed_by_injection,
             failed_from_its_own_missing_playback,
-            output_refusal_with_its_own_diagnostic,
+            refused_an_output_a_cut_segment_holds,
             failed_with_its_output_raising,
             failed_by_its_own_storage,
         ],
@@ -29,7 +30,8 @@ impl Rule for SpeechErrorIsInjected {
             failed_by_another_speechs_storage,
             playback_timeout_without_its_own_deadline,
             playback_timeout_after_a_console_receipt,
-            output_refusal_without_its_own_diagnostic,
+            output_refusal,
+            capacity_refusal_while_a_cut_segment_holds,
         ],
         probe: None,
     };
@@ -152,9 +154,23 @@ impl Rule for SpeechErrorIsInjected {
                     if e.source == ErrorSource::Storage)
             });
             let storage_failed = own_request_failed || (store_faulted && closed_on_storage);
-            let output_refused = internal.steps().iter().any(|(_, step)| {
-                matches!(step, Step::Playout(PlayoutStep::OutputRefused { speech: refused, reason })
-                    if refused.0 == speech.id && error.contains(&format!("output admission refused: {reason}")))
+            // A cut segment its sink has not reported holds the output for its grace: its speech
+            // cannot bind the next one, nor another speech activate. No other refusal is a
+            // failure's cause.
+            let output_held = internal.steps().iter().any(|(refused_at, step)| {
+                matches!(step, Step::Playout(PlayoutStep::OutputRefused {
+                    speech: refused,
+                    reason: reason @ (OutputBindingError::AlreadyBound
+                        | OutputBindingError::ActivationUnavailable),
+                }) if refused.0 == speech.id
+                    && error.contains(&format!("output admission refused: {reason}")))
+                    && internal.steps().iter().any(|(held_at, step)| {
+                        matches!(step, Step::Emitted(SessionEvent::Diagnostic(d))
+                            if d.message == diagnostics::OUTPUT_UNSETTLED)
+                            && held_at < refused_at
+                            && u128::from(refused_at.at_ms - held_at.at_ms)
+                                <= UNREPORTED_CUT_GRACE.as_millis()
+                    })
             });
             // A provider or host call the run made panic or hang (`fakes::hazard`).
             let faulted =
@@ -169,7 +185,7 @@ impl Rule for SpeechErrorIsInjected {
                 || refused_by_close
                 || refused_by_driver
                 || missing_playback
-                || output_refused
+                || output_held
                 || output_raised
                 || storage_failed;
             check.expect(
@@ -235,26 +251,33 @@ fn playback_timeout_after_a_console_receipt() -> Recording {
     playback_timeout_record(true, true)
 }
 
-fn output_refusal_record(traced: bool) -> Recording {
+fn output_refusal_record(held: bool, reason: OutputBindingError) -> Recording {
     use lk_agents_voice::agent_session::machine::activity::scheduling::SpeechId;
-    use lk_agents_voice::agent_session::machine::output::OutputBindingError;
-    let reason = OutputBindingError::Capacity;
+    use lk_agents_voice::events::DiagnosticEvent;
     let mut authored = Authored::new();
-    if traced {
-        authored = authored
-            .journal(Step::Playout(PlayoutStep::OutputRefused { speech: SpeechId(4), reason }));
+    if held {
+        authored = authored.journal(Step::Emitted(SessionEvent::Diagnostic(
+            DiagnosticEvent::warning(diagnostics::OUTPUT_UNSETTLED),
+        )));
     }
     authored
+        .journal(Step::Playout(PlayoutStep::OutputRefused { speech: SpeechId(4), reason }))
         .speech(4, Handle::finished().failed(&format!("output admission refused: {reason}")))
         .done()
 }
 
-fn output_refusal_with_its_own_diagnostic() -> Recording {
-    output_refusal_record(true)
+fn refused_an_output_a_cut_segment_holds() -> Recording {
+    output_refusal_record(true, OutputBindingError::ActivationUnavailable)
 }
 
-fn output_refusal_without_its_own_diagnostic() -> Recording {
-    output_refusal_record(false)
+/// The session refusing its own speech an output nothing holds is no injected failure.
+fn output_refusal() -> Recording {
+    output_refusal_record(false, OutputBindingError::ActivationUnavailable)
+}
+
+/// A speech past the two that bind ahead of their turn waits for its own, held output or not.
+fn capacity_refusal_while_a_cut_segment_holds() -> Recording {
+    output_refusal_record(true, OutputBindingError::Capacity)
 }
 
 fn output_raise_record(raised: bool) -> Recording {

@@ -160,6 +160,9 @@ impl DiagnosticEvent {
 
 /// The sentences the core says; `tools/check-diagnostics.py` checks them verbatim.
 pub mod diagnostics {
+    pub const OUTPUT_UNSETTLED: &str =
+        "output cleanup is incomplete; retaining its playback binding";
+
     pub const USER_TURN_END_TIMEOUT: &str =
         "the released user turn's STT did not deliver every final in time; committing what arrived";
 
