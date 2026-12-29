@@ -1015,7 +1015,11 @@ impl Session {
         }
     }
 
-    fn record_dialogue(&mut self, message: ChatMessage) {
+    fn record_dialogue(&mut self, mut message: ChatMessage) {
+        // a save within the turn already tells whose answer this is
+        if message.role == Role::User && agent_run::execution::recorded(&message.extra).is_none() {
+            agent_run::execution::record(&mut message.extra, &self.state.execution_id, None);
+        }
         let frame = self.active_frame_mut();
         if !matches!(message.role, Role::User | Role::Assistant)
             || frame.starting_history_ids.contains(&message.id)
