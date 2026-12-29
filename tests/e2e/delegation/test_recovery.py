@@ -411,9 +411,8 @@ async def test_a10_a_yes_does_not_approve_the_action_with_changed_arguments(
         assert charge.acted == [changed]
 
 
-@pytest.mark.parametrize("named", ["unknown", "another backend's", "ended"])
-async def test_a11_a_task_id_the_backend_cannot_continue_is_rejected_before_dispatch(
-    delegation: Delegation, named: str
+async def test_a11_another_backends_task_id_is_rejected_before_dispatch(
+    delegation: Delegation,
 ) -> None:
     flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.chat() as chat:
@@ -425,15 +424,36 @@ async def test_a11_a_task_id_the_backend_cannot_continue_is_rejected_before_disp
         await flight.ask(DEPART)
         assert await chat.read() == DEPART
 
-        task_id = {"unknown": "AST_unknown", "another backend's": flight.id, "ended": hotel.id}[
-            named
-        ]
         words = "Add a late checkout"
         delegation.override(
-            FRONTEND, {"call": "hotels", "arguments": {"request": words, "task_id": task_id}}
+            FRONTEND, {"call": "hotels", "arguments": {"request": words, "task_id": flight.id}}
         )
         await chat.send(words)
         assert await chat.read()
         assert list(hotels.tasks.values()) == [hotel]
         assert await hotel.received(now=True) == ["Book a hotel in Lisbon"]
         assert await flight.received(now=True) == [BOOK_FLIGHT]
+
+
+@pytest.mark.parametrize("made_up", [None, "f_12345"], ids=["ended", "made-up"])
+async def test_a11_a_task_id_that_names_no_open_task_starts_new_work(
+    delegation: Delegation, made_up: str | None
+) -> None:
+    hotels = delegation.backend("hotels")
+    async with delegation.chat() as chat:
+        await chat.send("Book a hotel in Lisbon", starts=hotels)
+        hotel = await hotels.task()
+        await hotel.finish(HOTEL_BOOKED)
+        assert await chat.read() == HOTEL_BOOKED
+
+        words = "Add a late checkout"
+        task_id = made_up or hotel.id
+        delegation.override(
+            FRONTEND, {"call": "hotels", "arguments": {"request": words, "task_id": task_id}}
+        )
+        await chat.send(words, starts=hotels)
+        checkout = await hotels.task()
+        assert checkout.id != hotel.id
+        assert await checkout.received() == [words]
+        await checkout.finish("Your late checkout is added.")
+        assert await chat.read() == "Your late checkout is added."
