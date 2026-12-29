@@ -13,6 +13,17 @@ from . import io
 # become a message each.
 _MIN_INTERVAL = 0.05
 
+# No spoken word lasts this long, in seconds; a longer span covers a sentence.
+_MAX_WORD_DURATION = 2.0
+
+
+def _is_word_timing(text: TimedString) -> bool:
+    """False for the start of a sentence, which `tts.StreamAdapter` marks for a TTS without
+    word timings: it does not say when the words inside are heard."""
+    if not is_given(text.start_time) or not is_given(text.end_time):
+        return False
+    return text.end_time - text.start_time <= _MAX_WORD_DURATION
+
 
 class _PlaybackClock:
     """How far into one segment of agent speech the user has heard, in seconds.
@@ -107,8 +118,8 @@ class AgentTextPacer:
             if not isinstance(word, TimedString):
                 continue
             if is_given(word.start_time):
-                self._timed = True
                 self._last_start = max(self._last_start, word.start_time)
+            self._timed = self._timed or _is_word_timing(word)
             if text := self._stripper.push(word):
                 self._pending.append((self._last_start, text))
         self._send_due()
@@ -157,12 +168,12 @@ class AgentTextPacer:
 
     def _send_due(self) -> None:
         self._cancel_timer()
-        if self._closed or not self._timed or not self._clock.started:
+        if self._closed or not self._timed or not self._clock.running:
             return
         if text := self._take_until(self._clock.position() + self._lead):
             self.sent = True
             self._send(text, False)
-        if not self._pending or not self._clock.running:
+        if not self._pending:
             return
         due = self._pending[0][0] - self._lead
         if due > self._clock.captured:

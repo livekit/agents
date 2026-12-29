@@ -8,6 +8,7 @@ import pytest
 
 from livekit import rtc
 from livekit.agents import Agent, AgentSession, ModelSettings
+from livekit.agents.tts import TTS, StreamAdapter
 from livekit.agents.types import USERDATA_TIMED_TRANSCRIPT, TimedString
 from livekit.agents.voice._agent_text import AgentTextPacer
 from livekit.agents.voice.events import ConversationItemAddedEvent
@@ -34,7 +35,7 @@ def _frame(duration: float) -> rtc.AudioFrame:
 
 
 def _words(*timed: tuple[str, float]) -> list[TimedString]:
-    return [TimedString(text, start_time=start) for text, start in timed]
+    return [TimedString(text, start_time=start, end_time=start + 0.3) for text, start in timed]
 
 
 class _Harness:
@@ -152,7 +153,10 @@ async def test_a_playback_report_moves_the_clock() -> None:
 async def test_character_timings_are_batched() -> None:
     h = _Harness()
     text = "Maple Cafe and River Roast"
-    chars = [TimedString(c, start_time=1.0 + i * 0.01) for i, c in enumerate(text)]
+    chars = [
+        TimedString(c, start_time=1.0 + i * 0.01, end_time=1.01 + i * 0.01)
+        for i, c in enumerate(text)
+    ]
     await h.capture(3.0, chars)
     h.output.flush()
     await asyncio.sleep(4)
@@ -188,6 +192,53 @@ async def test_untimed_text_is_left_for_the_whole_reply() -> None:
 
     assert h.sent == []
     assert h.pacer.sent is False
+
+
+async def test_a_start_time_alone_is_not_a_word_timing() -> None:
+    """`tts.StreamAdapter` marks where each sentence starts, and nothing inside it."""
+    h = _Harness()
+    await h.capture(4.0, [TimedString("Which one would you like?", start_time=0.0)])
+    h.output.flush()
+    await asyncio.sleep(5)
+
+    assert h.sent == []
+    assert h.pacer.sent is False
+
+
+async def test_a_sentence_long_span_is_not_a_word_timing() -> None:
+    h = _Harness()
+    sentence = TimedString("Which one would you like?", start_time=0.0, end_time=3.0)
+    await h.capture(4.0, [sentence])
+    h.output.flush()
+    await asyncio.sleep(5)
+
+    assert h.sent == []
+    assert h.pacer.sent is False
+
+
+async def test_words_that_arrive_during_a_pause_wait_for_it_to_end() -> None:
+    h = _Harness()
+    await h.capture(1.0, _words(("There ", 0.0)))
+    await asyncio.sleep(0.9)
+    h.output.pause()
+    await h.capture(1.0, _words(("are ", 1.2)))
+    await asyncio.sleep(5)
+    assert h.text == "There"
+
+    h.output.resume()
+    assert h.text == "There are"
+
+
+async def test_words_that_arrive_during_a_pause_are_dropped_by_an_interruption() -> None:
+    h = _Harness()
+    await h.capture(1.0, _words(("There ", 0.0)))
+    await asyncio.sleep(0.9)
+    h.output.pause()
+    await h.capture(1.0, _words(("are ", 1.2)))
+    h.output.clear_buffer()
+
+    assert h.text == "There"
+    assert h.sent[-1][2] is True
 
 
 async def test_a_finished_pacer_ignores_the_next_reply() -> None:
@@ -248,13 +299,18 @@ class _TimedAgent(Agent):
 
 
 async def _run(
-    stt: FakeSTT, agent: Agent, action: Callable[[AgentSession], Any], **session_kwargs: Any
+    stt: FakeSTT,
+    agent: Agent,
+    action: Callable[[AgentSession], Any],
+    *,
+    speech: TTS | None = None,
+    **session_kwargs: Any,
 ) -> None:
     reply = FakeLLMResponse(input="hi", content="Maple Cafe or River Roast?", ttft=0, duration=0)
     session = AgentSession[None](
         stt=stt,
         llm=FakeLLM(fake_responses=[reply]),
-        tts=FakeTTS(),
+        tts=speech or FakeTTS(),
         vad=None,
         turn_detection=None,
         **session_kwargs,
@@ -341,3 +397,54 @@ async def test_pacing_does_not_depend_on_the_transcription_output() -> None:
     await _run(stt, _TimedAgent(), say_without_transcription)
 
     assert "".join(text for text, _ in stt.words) == "Which one would you like?"
+
+
+async def test_a_batch_tts_is_left_for_the_whole_reply() -> None:
+    stt = _PacedSTT()
+    speech = StreamAdapter(tts=FakeTTS(fake_audio_duration=3.0))
+    agent = Agent(instructions="test")
+    await _run(stt, agent, lambda s: s.say("Which one would you like?"), speech=speech)
+
+    assert stt.words == []
+    assert stt.items == [("Which one would you like?", False)]
+
+
+async def test_an_stt_that_starts_taking_replies_mid_session_gets_them() -> None:
+    stt = _PacedSTT(lead=None)
+    stt._capabilities.chat_context = False
+
+    async def turn_on_between_replies(session: AgentSession) -> None:
+        await session.say("Before.")
+        stt._capabilities.chat_context = True
+        await session.say("After.")
+
+    await _run(stt, _TimedAgent(), turn_on_between_replies)
+
+    assert stt.items == [("After.", False)]
+
+
+async def test_forward_chat_context_off_keeps_replies_from_the_stt() -> None:
+    stt = _PacedSTT(lead=None)
+    await _run(
+        stt,
+        _TimedAgent(),
+        lambda s: s.say("Which one would you like?"),
+        stt_context_options={"forward_chat_context": False},
+    )
+
+    assert stt.items == []
+
+
+async def test_replies_follow_an_stt_swapped_in_mid_session() -> None:
+    first, second = _PacedSTT(), _PacedSTT()
+
+    async def swap_between_replies(session: AgentSession) -> None:
+        await session.say("Before.")
+        session.current_agent.update_options(stt=second)
+        await session.say("After.")
+
+    await _run(first, _TimedAgent(), swap_between_replies)
+
+    assert first.items == [("Before.", True)]
+    assert second.items == [("After.", True)]
+    assert "".join(text for text, _ in second.words) == "After."

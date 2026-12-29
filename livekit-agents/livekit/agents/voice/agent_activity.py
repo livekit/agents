@@ -71,6 +71,7 @@ from .events import (
     AgentFalseInterruptionEvent,
     AgentState,
     AgentStateChangedEvent,
+    ConversationItemAddedEvent,
     EotPredictionEvent,
     ErrorEvent,
     FunctionToolsExecutedEvent,
@@ -958,7 +959,6 @@ class AgentActivity(RecognitionHooks):
             if isinstance(old_stt, stt.STT):
                 old_stt.off("metrics_collected", self._on_metrics_collected)
                 old_stt.off("error", self._on_error)
-                self._session.off("conversation_item_added", old_stt._push_conversation_item)
 
             self._agent._stt = new_stt
             resolved_stt = self.stt
@@ -979,11 +979,6 @@ class AgentActivity(RecognitionHooks):
                 resolved_stt.prewarm()
                 resolved_stt.on("metrics_collected", self._on_metrics_collected)
                 resolved_stt.on("error", self._on_error)
-                forward_chat_ctx = self._session._opts.stt_context_options["forward_chat_context"]
-                if resolved_stt.capabilities.chat_context and forward_chat_ctx:
-                    self._session.on(
-                        "conversation_item_added", resolved_stt._push_conversation_item
-                    )
 
         if is_given(new_vad):
             old_vad = self.vad
@@ -1466,11 +1461,9 @@ class AgentActivity(RecognitionHooks):
             # own LLM, configured via stt_context_options, not the agent's)
             self._session._keyterm_detector.start(self._session, stt=self.stt)
 
-            # forward conversation turns to STTs that consume context natively; gated by the STT's
-            # capability and the session's forward_chat_context toggle. stateless, activity-scoped.
-            forward_chat_ctx = self._session._opts.stt_context_options["forward_chat_context"]
-            if self.stt.capabilities.chat_context and forward_chat_ctx:
-                self._session.on("conversation_item_added", self.stt._push_conversation_item)
+        # forward conversation turns to STTs that consume context natively
+        if self._session._opts.stt_context_options["forward_chat_context"]:
+            self._session.on("conversation_item_added", self._forward_conversation_item)
 
     @tracer.start_as_current_span("drain_agent_activity")
     async def drain(
@@ -1713,7 +1706,7 @@ class AgentActivity(RecognitionHooks):
             # metrics_collected is removed after the STT stream closes (below), so the
             # final usage a provider reports while closing is still counted
             self.stt.off("error", self._on_error)
-            self._session.off("conversation_item_added", self.stt._push_conversation_item)
+        self._session.off("conversation_item_added", self._forward_conversation_item)
 
         if isinstance(self.tts, tts.TTS):
             self.tts.off("metrics_collected", self._on_metrics_collected)
@@ -6195,6 +6188,12 @@ class AgentActivity(RecognitionHooks):
             and self._session.output.audio
             and self._session.output.audio.can_pause
         )
+
+    def _forward_conversation_item(self, ev: ConversationItemAddedEvent) -> None:
+        # looked up per item: the STT can be swapped, and its options can turn context on
+        agent_stt = self.stt
+        if isinstance(agent_stt, stt.STT) and agent_stt.capabilities.chat_context:
+            agent_stt._push_conversation_item(ev)
 
     def _new_agent_text_pacer(self, audio_output: io.AudioOutput | None) -> AgentTextPacer | None:
         """A pacer for the next segment of agent speech, if the STT takes words as they play."""

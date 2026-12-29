@@ -1691,7 +1691,11 @@ class SpeechStream(stt.SpeechStream):
             self._input_ch.send_nowait(cast(Any, _STTControl(update_msg)))
 
     def _push_agent_text(self, text: str, *, end_of_segment: bool) -> None:
-        """Send the agent's words as Soniox agent text, if this stream's models take it."""
+        """Send the agent's words as Soniox agent text, if this stream's models take it.
+
+        The text can be a whole reply: LiveKit Inference splits it to fit Soniox's limit of
+        1000 bytes a message.
+        """
         if self._input_ch.closed or not self._opts.sends_agent_text:
             return
         event = {"type": "agent_text", "text": text, "end_of_segment": end_of_segment}
