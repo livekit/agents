@@ -156,7 +156,7 @@ class InterruptionGateVerdict(TypedDict):
 
     build: bool
     reason: str | None
-    """`"cannot_gatekeep"`, `"interruptions_disabled"`, `"asked_vad"`, `"production_default"`."""
+    """`"cannot_gatekeep"`, `"interruptions_disabled"`, `"asked_vad"`."""
     level: Literal["info", "warning", "error"] | None
     message: str | None
 

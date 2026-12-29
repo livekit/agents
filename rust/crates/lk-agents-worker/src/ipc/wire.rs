@@ -51,6 +51,8 @@ pub enum ToParent {
         request_id: u64,
         claims: String,
     },
+    /// The job resolved its thread, or a different one than it last sent.
+    ResolvedThread(ResolvedThread),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -64,7 +66,7 @@ pub struct Hello {
     pub launch: lk_agents_abi::telemetry::runner::Launch,
 }
 
-pub use lk_agents_abi::worker::job::StartJob;
+pub use lk_agents_abi::worker::job::{ResolvedThread, StartJob};
 
 /// `text`, cut to [`MAX_TEXT`] bytes with a marker, so a huge traceback cannot exceed a frame.
 pub fn bounded(mut text: String) -> String {
