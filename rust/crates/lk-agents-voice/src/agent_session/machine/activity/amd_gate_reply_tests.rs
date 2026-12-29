@@ -366,6 +366,29 @@ fn stage_instructions_reach_the_request_and_are_never_saved() {
     assert!(!g.request_texts(next).iter().any(|t| t == STAGE));
 }
 
+/// A reply with stage instructions asks no delegated agent's question: the question stays open,
+/// not marked as asked by a reply that never carried it, and the next plain reply asks it.
+#[test]
+fn a_staged_reply_leaves_an_agents_question_for_the_next_reply() {
+    let mut g = Gate::with(|d| {
+        crate::agent_session::machine::activity::experts::tests::delegate_running(d, &["flight"]);
+        d.session.experts.ask("flight_out", "ask", "Which day?".into(), false, None);
+    });
+    g.attach(RUN);
+    g.activate(None);
+    g.commit(1, "you have reached the screener");
+    g.decide(1, staged());
+    let screened = g.only_reply_to("you have reached the screener");
+    assert!(g.request_texts(screened).iter().any(|t| t == STAGE));
+    assert!(g.d.session.experts.presenting_speeches().all(|speech| speech != screened));
+
+    g.commit(2, "go ahead");
+    g.decide(2, allow());
+    let next = g.only_reply_to("go ahead");
+    assert!(g.request_texts(next).iter().any(|t| t.contains("Which day?")));
+    assert!(g.d.session.experts.presenting_speeches().any(|speech| speech == next));
+}
+
 /// `dtmf` adds the built-in tool to that reply only (spec §11.1). Python:
 /// `test_menu_is_observability_only_and_dtmf_tool_is_temporary`.
 #[test]
