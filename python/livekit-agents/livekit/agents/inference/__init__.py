@@ -21,10 +21,11 @@ from ..types import (
 )
 from ..utils import is_dev_mode, is_given, is_hosted
 from ..version import __version__
+from .decision_model import DecisionModel, DecisionModels, RegionRestriction
 
 if TYPE_CHECKING:
     from .avatar import AvatarSession, LemonSliceOptions
-    from .realtime import RealtimeModel
+    from .realtime import DuplexModel, RealtimeModel
 
 
 def get_default_inference_url() -> str:
@@ -201,6 +202,7 @@ class TurnDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
 # imported last: these modules use the helpers above
 from .llm import (  # noqa: E402
     LLM,
+    DuplexModels,
     LLMModels,
     LLMStream,
     OpenAIRealtimeModels,
@@ -218,14 +220,19 @@ def __getattr__(name: str) -> object:
         from . import avatar
 
         return avatar.AvatarSession if name == "AvatarSession" else avatar.LemonSliceOptions
-    if name == "RealtimeModel":
+    if name in ("RealtimeModel", "DuplexModel"):
         from . import realtime
 
-        return realtime.RealtimeModel
+        return realtime.RealtimeModel if name == "RealtimeModel" else realtime.DuplexModel
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [
+    "DecisionModel",
+    "DecisionModels",
+    "DuplexModel",
+    "DuplexModels",
+    "RegionRestriction",
     "extract_quota_usage",
     "get_default_inference_url",
     "resolve_credentials",

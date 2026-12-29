@@ -273,8 +273,8 @@ pub enum HandlerOutcome {
     NoOutput,
     #[host(host_type = "livekit.agents.llm.tool_context.Completed")]
     Completed(HandlerCompleted),
-    #[host(host_type = "livekit.agents._generated.function_tools.InputRequired", path = "question")]
-    InputRequired(String),
+    #[host(host_type = "livekit.agents._generated.function_tools.InputRequired")]
+    InputRequired(crate::llm::tool_executor::InputRequiredReturn),
     #[host(host_type = "livekit.agents._generated.tool_outcomes.Failed", path = "error")]
     Failed(String),
     #[host(host_type = "livekit.agents._generated.tool_outcomes.Rejected", path = "reason")]

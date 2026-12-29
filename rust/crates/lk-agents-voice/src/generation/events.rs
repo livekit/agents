@@ -35,6 +35,10 @@ pub enum GenEvent {
         outcome: Box<TurnOutcome>,
         interrupted: bool,
     },
+    GuardrailReplacement {
+        speech: SpeechId,
+        text: String,
+    },
     DeliveredProgress {
         speech: SpeechId,
         item: Box<lk_agents_abi::ChatMessage>,

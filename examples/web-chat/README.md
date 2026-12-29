@@ -17,3 +17,17 @@ export LIVEKIT_AGENT_DEPLOYMENT=dev
 lk agent dev agent.py    # terminal 1: the agent
 uv run web.py            # terminal 2: the page, on http://localhost:8000
 ```
+
+## Resuming an answer
+
+With durable streams on, the agent keeps each answer's events in its task's stream, and the
+page resumes an answer after a dropped connection or a reload instead of losing it:
+
+```sh
+export LIVEKIT_AGENT_DURABLE_STREAMS=1
+# Optional: another agentstore's streams, such as a local one
+export LIVEKIT_AGENT_STREAMS_URL=http://localhost:7780/v1/streams
+```
+
+The project needs durable streams enabled. Ask a long question, then reload the page or drop
+the network while the answer is written: the answer continues where it stopped.

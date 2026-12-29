@@ -66,6 +66,7 @@ fn journal_error(
                 message: error.to_string(),
                 retryable: *retryable,
                 status_code: *status_code,
+                body: None,
                 request_id: None,
                 timeout: None,
                 cause: None,

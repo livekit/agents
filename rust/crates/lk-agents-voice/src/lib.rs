@@ -17,6 +17,7 @@ pub mod events;
 pub mod experts;
 pub mod filler_scheduler;
 pub mod generation;
+pub mod guardrail;
 pub mod keyterm_detection;
 pub mod playback;
 pub mod provider_layers;

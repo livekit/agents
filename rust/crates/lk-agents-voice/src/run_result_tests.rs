@@ -290,7 +290,7 @@ fn hold_membership_survives_waiting_to_granted_and_ends_on_release() {
     });
     assert!(idle.has_run_work(run));
     assert!(!idle.has_run_work(RunId(99)));
-    assert_eq!(idle.admit().len(), 1);
+    assert_eq!(idle.admit(&[]).len(), 1);
     assert!(idle.has_run_work(run), "granting must not lose attribution");
     assert!(idle.release(hold));
     assert!(!idle.has_run_work(run));

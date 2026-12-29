@@ -447,6 +447,7 @@ impl DriverBuilder {
             },
             toolset: std::mem::take(&mut self.toolset),
             hook_bound: self.hook_bound,
+            checks_user_turn: self.resources.guardrail().is_some_and(|g| g.checks_user_turn()),
             expressive: self.expressive.clone(),
             sinks,
             video_instance: self
