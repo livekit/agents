@@ -244,7 +244,7 @@ class LLM(llm.LLM):
         if is_given(self._opts.store):
             extra["store"] = self._opts.store
 
-        if is_given(self._opts.reasoning):
+        if "reasoning" not in extra and is_given(self._opts.reasoning):
             extra["reasoning"] = self._opts.reasoning
 
         if is_given(self._opts.service_tier):

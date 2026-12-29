@@ -1122,7 +1122,7 @@ class LLM(llm.LLM):
         if is_given(self._opts.service_tier):
             extra["service_tier"] = self._opts.service_tier
 
-        if is_given(self._opts.reasoning_effort):
+        if "reasoning_effort" not in extra and is_given(self._opts.reasoning_effort):
             extra["reasoning_effort"] = self._opts.reasoning_effort
 
         if is_given(self._opts.safety_identifier):
@@ -1168,12 +1168,13 @@ class LLM(llm.LLM):
         # hosted tools are dropped on chat completions, so only function tools count
         has_function_tools = bool(tools and llm.ToolContext(tools).function_tools)
         if has_function_tools and self._opts.model in _REASONING_EFFORT_TOOL_REQUIRES_NONE_MODELS:
-            if self._opts.reasoning_effort != "none":
+            requested_effort = extra.get("reasoning_effort")
+            if requested_effort != "none":
                 logger.warning(
                     "%s only supports reasoning_effort='none' with function tools, "
                     "overriding reasoning_effort=%r",
                     self._opts.model,
-                    self._opts.reasoning_effort,
+                    requested_effort,
                 )
             extra["reasoning_effort"] = "none"
 

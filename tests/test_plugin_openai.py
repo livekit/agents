@@ -9,6 +9,7 @@ import time
 import wave
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import httpcore2
@@ -18,10 +19,10 @@ import openai
 import pytest
 
 from livekit.agents import APIConnectOptions, APIStatusError
-from livekit.agents.llm import CacheBreakpoint, ChatContext
+from livekit.agents.llm import CacheBreakpoint, ChatContext, function_tool
 from livekit.agents.llm.chat_context import Instructions
 from livekit.agents.voice.generation import mark_instructions_cache_boundary, update_instructions
-from livekit.plugins.openai import LLM, STT, TTS, responses
+from livekit.plugins.openai import LLM, STT, TTS, llm as openai_llm, responses
 
 pytestmark = pytest.mark.unit
 
@@ -724,3 +725,40 @@ async def test_with_vlmrun_sends_tools_without_strict_schemas(
     assert tool["function"]["name"] == "look_up"
     assert not tool["function"].get("strict"), "the gateway's models take plain JSON schemas"
     assert tool["function"]["parameters"]["required"] == ["city"], "days keeps its default"
+
+
+def test_chat_reasoning_override_applies_to_one_turn() -> None:
+    llm = LLM(model="gpt-6.1-sol", api_key="k")
+    with patch.object(openai_llm, "LLMStream") as stream:
+        llm.chat(chat_ctx=ChatContext(), extra_kwargs={"reasoning_effort": "high"})
+        assert stream.call_args.kwargs["extra_kwargs"]["reasoning_effort"] == "high"
+
+        llm.chat(chat_ctx=ChatContext())
+        assert stream.call_args.kwargs["extra_kwargs"]["reasoning_effort"] == "low"
+
+
+def test_responses_reasoning_override_applies_to_one_turn() -> None:
+    llm = responses.LLM(model="gpt-6.1-sol", api_key="k", use_websocket=False)
+    reasoning = {"effort": "high", "summary": "auto"}
+    with patch.object(responses.llm, "LLMStream") as stream:
+        llm.chat(chat_ctx=ChatContext(), extra_kwargs={"reasoning": reasoning})
+        assert stream.call_args.kwargs["extra_kwargs"]["reasoning"] == reasoning
+
+        llm.chat(chat_ctx=ChatContext())
+        assert stream.call_args.kwargs["extra_kwargs"]["reasoning"].effort == "low"
+
+
+def test_chat_reasoning_override_respects_function_tool_constraint() -> None:
+    @function_tool
+    async def lookup() -> str:
+        """Look up a value."""
+        return "value"
+
+    llm = LLM(model="gpt-6-sol", api_key="k")
+    with patch.object(openai_llm, "LLMStream") as stream:
+        llm.chat(
+            chat_ctx=ChatContext(),
+            tools=[lookup],
+            extra_kwargs={"reasoning_effort": "high"},
+        )
+        assert stream.call_args.kwargs["extra_kwargs"]["reasoning_effort"] == "none"
