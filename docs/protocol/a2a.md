@@ -204,7 +204,10 @@ readable. Batching requests is also distinct from merging business-task identiti
 
 Under the same policies, a delegated message without `taskId` is new
 work with its own task, and every waiting task keeps waiting: a delegating caller names the
-task it answers. Under every policy, a desk's saved conversation offers a delegated message
+task it answers. Under every policy, when the turn of another task ends the child agent that
+holds the only open question of a waiting task, the waiting task completes with
+`livekit/mergedInto` naming the other task. On `live` it keeps waiting when that turn fails
+or is canceled. Under every policy, a desk's saved conversation offers a delegated message
 only the pending questions of the task it names. On `batch`, delegated messages share a turn
 only when they name the same task, or when none names a task.
 

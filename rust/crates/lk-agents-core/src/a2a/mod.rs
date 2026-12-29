@@ -253,6 +253,9 @@ pub struct HandlerOutput {
     /// The state after the handler; written at commit when it differs from what was loaded.
     #[serde(default)]
     pub state: Option<Value>,
+    /// The tasks whose question went with a child agent that the turn ended.
+    #[serde(default)]
+    pub ended_waits: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub scope_writes: Vec<lk_agents_abi::storage::context::ContextScopeWrite>,
     /// What the handler's managed transactions staged, applied in the turn's commit.

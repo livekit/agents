@@ -469,6 +469,104 @@ async def test_a_question_asked_after_a_child_agent_ends_belongs_to_the_task_tha
     assert booked == ["friday"]
 
 
+@pytest.mark.parametrize("second", ["delegated", "direct", "after a cancel", "of a nested child"])
+@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
+async def test_a_task_whose_child_agent_another_task_ends_is_merged_into_it(
+    a2a_door: Door, inbox: str, second: str
+) -> None:
+    """A later yes to the first task is refused, and a task canceled before stays canceled."""
+
+    def pick(chat_ctx: ChatContext) -> Reply:
+        hours = last_said(chat_ctx) == "What are your hours?"
+        return tool_call("final_result", day="any") if hours else "Which day?"
+
+    child = Agent(name="day", instructions="Ask.", output_type=Day, llm=FakeLLM(pick))
+    if second == "of a nested child":
+        done = tool_call("final_result", day="any")
+        llm = FakeLLM(lambda chat_ctx: done if outputs(chat_ctx) else tool_call("day"))
+        tools = [child.as_tool()]
+        child = Agent(name="trip", instructions="Plan.", output_type=Day, llm=llm, tools=tools)
+    ask = tool_call(child.name)
+    llm = FakeLLM(lambda chat_ctx: "We open at nine." if outputs(chat_ctx) else ask)
+    desk = Agent(name="desk", instructions="Help.", llm=llm, tools=[child.as_tool()])
+    async with a2a_door(handler_for(desk), inbox=inbox) as door:
+        body = send("Plan a trip", "m-trip", kind="delegation")
+        trip = (await door.post("/v1", json=body)).json()["result"]["task"]
+        thread = trip["contextId"]
+        if second == "after a cancel":
+            params = {"id": trip["id"], "contextId": thread}
+            cancel = {"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": params}
+            await door.post("/v1", json=cancel)
+        kind = None if second == "direct" else "delegation"
+        body = send("What are your hours?", "m-hours", context_id=thread, kind=kind)
+        hours = (await door.post("/v1", json=body)).json()["result"]["task"]
+        assert hours["status"]["state"] == "TASK_STATE_COMPLETED"
+        saved = await get_task(door, trip["id"], thread)
+        yes = send("Friday", "m-yes", context_id=thread, task_id=trip["id"], kind="delegation")
+        assert "terminal task" in (await door.post("/v1", json=yes)).json()["error"]["message"]
+
+    merged = saved.get("metadata", {}).get(MERGED_INTO)  # type: ignore[attr-defined]
+    state = saved["status"]["state"]  # type: ignore[index]
+    if second == "after a cancel":
+        assert (state, merged) == ("TASK_STATE_CANCELED", None)
+    else:
+        assert (state, merged) == ("TASK_STATE_COMPLETED", hours["id"])
+
+
+async def test_a_task_answered_before_its_child_agent_ends_keeps_its_next_question(
+    a2a_door: Door,
+) -> None:
+    """The trip is answered while the hours' turn still runs: a later turn of the hours' task
+    does not end the trip, which waits on a new question by then."""
+    gate, room_gate = Hang(), Hang()
+
+    def pick(chat_ctx: ChatContext) -> Reply:
+        hours = last_said(chat_ctx) == "What are your hours?"
+        return [gate, tool_call("final_result", day="any")] if hours else "Which day?"
+
+    day = Agent(name="day", instructions="Ask.", output_type=Day, llm=FakeLLM(pick))
+    asks = FakeLLM(lambda ctx: [room_gate, "Which?"] if last_said(ctx) == "Friday" else "Which?")
+    room = Agent(name="room", instructions="Ask.", output_type=Day, llm=asks)
+    desk = Agent(
+        name="desk",
+        instructions="Help.",
+        llm=FakeLLM(lambda chat_ctx: tool_call("room" if outputs(chat_ctx) else "day")),
+        tools=[day.as_tool(), room.as_tool()],
+    )
+    picked_up: list[str] = []
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        picked_up.append(ctx.messages[0].message_id)
+        return await desk.run(ctx.message, context=ctx.store.bind())
+
+    async with a2a_door(handler, inbox="live") as door:
+
+        async def post(text: str, message_id: str, **named: str) -> dict[str, Any]:
+            body = send(text, message_id, kind="delegation", **named)
+            return (await door.post("/v1", json=body)).json()["result"]["task"]
+
+        trip = await post("Plan a trip", "m-trip")
+        thread = trip["contextId"]
+        body = send("What are your hours?", "m-hours", context_id=thread, kind="delegation")
+        async with streaming(door, body) as hours:
+            await asyncio.wait_for(gate.started.wait(), timeout=5)
+            friday = asyncio.create_task(
+                post("Friday", "m-friday", context_id=thread, task_id=trip["id"])
+            )
+            await until(lambda: "m-friday" in picked_up, "the answer was not picked up")
+            gate.release()
+            await asyncio.wait_for(room_gate.started.wait(), timeout=5)
+            named = str(hours.task["id"])
+            more = asyncio.create_task(
+                post("Which one?", "m-more", context_id=thread, task_id=named)
+            )
+            await until(lambda: "m-more" in picked_up, "the next message was not picked up")
+            room_gate.release()
+            await asyncio.wait_for(asyncio.gather(friday, more), timeout=5)
+        trip = await get_task(door, trip["id"], thread)
+        assert trip["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+
+
 @pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
 async def test_the_open_question_of_a_shared_remote_task_belongs_to_the_task_that_asked_it(
     a2a_door: Door, peer: Peer, inbox: str
