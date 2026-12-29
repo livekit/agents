@@ -1,0 +1,108 @@
+docs/internals/telemetry.md
+  h_a827ab16c3c189 39-42,260-292
+docs/models.md
+  h_a827ab16c3c189 46-53
+docs/telemetry.md
+  h_a827ab16c3c189 400-417
+python/livekit-agents/livekit/agents/_core.pyi
+  h_a827ab16c3c189 89
+python/livekit-agents/livekit/agents/_generated/_core_inference.pyi
+  h_a827ab16c3c189 42-44
+python/livekit-agents/livekit/agents/_generated/session_options.py
+  h_a827ab16c3c189 159
+python/livekit-agents/livekit/agents/inference/__init__.py
+  h_a827ab16c3c189 22,116-117,131-136
+python/livekit-agents/livekit/agents/voice/_session_bindings.py
+  h_a827ab16c3c189 52,234-235
+rust/Cargo.lock
+  h_a827ab16c3c189 543,1518-1519,1546-1547,1554-1555,1570-1571,1582,1589-1590,1613-1614
+rust/Cargo.toml
+  h_a827ab16c3c189 63,66,69
+rust/crates/lk-agents-abi/src/inference/mod.rs
+  h_a827ab16c3c189 68-74
+rust/crates/lk-agents-abi/src/voice/room_owner.rs
+  h_a827ab16c3c189 14-22,25,28
+rust/crates/lk-agents-abi/src/voice/session_options.rs
+  h_a827ab16c3c189 581
+rust/crates/lk-agents-abi/src/worker/ipc_host.rs
+  h_a827ab16c3c189 372-376
+rust/crates/lk-agents-abi/src/worker/job.rs
+  h_a827ab16c3c189 149-166,266-285
+rust/crates/lk-agents-fuzz/src/drive/mod.rs
+  h_a827ab16c3c189 47-48
+rust/crates/lk-agents-fuzz/tests/regressions/room/participant.rs
+  h_a827ab16c3c189 56-83
+rust/crates/lk-agents-inference/src/credentials.rs
+  h_a827ab16c3c189 111-130
+rust/crates/lk-agents-inference/src/eot/detector.rs
+  h_a827ab16c3c189 203,224-228,247-248,251-256
+rust/crates/lk-agents-inference/src/models.rs
+  h_a827ab16c3c189 67
+rust/crates/lk-agents-inference/src/token_mode_tests.rs
+  h_a827ab16c3c189 68,83-86
+rust/crates/lk-agents-py/src/generated/core_names.json
+  h_a827ab16c3c189 320
+rust/crates/lk-agents-py/src/generated/inference.rs
+  h_a827ab16c3c189 69-83,336
+rust/crates/lk-agents-py/src/generated/mod.rs
+  h_a827ab16c3c189 337
+rust/crates/lk-agents-py/src/generated/voice.rs
+  h_a827ab16c3c189 4775,4801
+rust/crates/lk-agents-runtime/src/room_io/owner.rs
+  h_a827ab16c3c189 29,359-360,481,485,487,490
+rust/crates/lk-agents-runtime/src/voice/session/host_drain.rs
+  h_a827ab16c3c189 39,281-295
+rust/crates/lk-agents-runtime/src/voice/session/host_drain_tests.rs
+  h_a827ab16c3c189 577-624
+rust/crates/lk-agents-runtime/src/voice/session/session_tests.rs
+  h_a827ab16c3c189 741-744
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/spans_tests.rs
+  h_a827ab16c3c189 285
+rust/crates/lk-agents-voice/src/agent_session/options.rs
+  h_a827ab16c3c189 473,496
+rust/crates/lk-agents-voice/src/agent_session/options_tests.rs
+  h_a827ab16c3c189 16,32-35,57
+rust/crates/lk-agents-voice/src/agent_session/room.rs
+  h_a827ab16c3c189 119,129-131
+rust/crates/lk-agents-voice/src/room_io/machine/attachment.rs
+  h_a827ab16c3c189 78-80,83-92
+rust/crates/lk-agents-worker/src/ipc/job_run.rs
+  h_a827ab16c3c189 22,126-142,182,186-190,209-210,288-319,758,784-794,797
+rust/crates/lk-agents-worker/src/ipc/job_run_tests.rs
+  h_a827ab16c3c189 349-350,394,400,416-419,484-485,502,541-545,581-582,683-910
+rust/crates/lk-agents-worker/src/ipc/owner.rs
+  h_a827ab16c3c189 13,19,91-96,120,359-360,365,395-400
+rust/crates/lk-agents-worker/src/ipc/process.rs
+  h_a827ab16c3c189 99,106-113,126,140,143-144,147,153,157,649-653,655,667,964-980
+rust/crates/lk-agents-worker/src/ipc/process_pool.rs
+  h_a827ab16c3c189 11,43-53,79-80,128,139
+rust/crates/lk-agents-worker/src/ipc/supervisor.rs
+  h_a827ab16c3c189 16,211-214,896-901
+rust/crates/lk-agents-worker/src/ipc/supervisor_tests.rs
+  h_a827ab16c3c189 978-1024
+rust/crates/lk-agents-worker/src/ipc/wire.rs
+  h_a827ab16c3c189 54-55,69
+rust/crates/lk-agents-worker/src/server/mod.rs
+  h_a827ab16c3c189 568,1024-1025,1028,1030,1032-1044,1048,1050
+rust/crates/lk-agents-worker/src/worker/jobs.rs
+  h_a827ab16c3c189 18,21,85-86,128,581-583,621-644,830-840
+rust/crates/lk-agents-worker/src/worker/jobs_tests.rs
+  h_a827ab16c3c189 1233-1235
+rust/crates/lk-agents-worker/src/worker/jobs_thread_tests.rs
+  h_a827ab16c3c189 1-114
+rust/crates/lk-agents-worker/src/worker/mod.rs
+  h_a827ab16c3c189 15,84-88,990-992
+tests/host/test_session_options.py
+  h_a827ab16c3c189 7,29-104
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b7fc0aa9b2f87423955282a7256b99d55b1aaf30",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
