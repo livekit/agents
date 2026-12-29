@@ -3,7 +3,7 @@
 use super::scheduling::SpeechId;
 use crate::agent::{Source, Visibility};
 use crate::agent_session::{Answer, VoiceDriver};
-use lk_agents_abi::session::InputAdmission;
+use lk_agents_abi::session::{InputAdmission, InputObservation};
 use lk_agents_abi::storage::StorageError;
 use lk_agents_abi::{ChatMessage, Modality, Role};
 use lk_agents_core::agent_run::RequestId as ModelRequestId;
@@ -201,11 +201,18 @@ impl VoiceDriver {
     /// Admission belongs to the conversation. Later replies and agent changes must retain
     /// its destination, even after the assistant reply awaiting the detector was interrupted.
     pub(crate) fn input_reserved(&mut self, message: ChatMessage, admission: InputAdmission) {
-        if !admission.observation.is_empty() {
+        // Live forwarding gets a turn instruction alongside the tool filter below.
+        // Its manual forwarding instruction must never enter the conversation history.
+        if let InputObservation::Note(note) = admission.observation
+            && !admission
+                .requests
+                .iter()
+                .any(|r| r.remote().is_some() && self.session.experts.owns_request(r))
+        {
             let observation = ChatMessage::text(
                 format!("input_route/{}", message.id),
                 Role::System,
-                admission.observation,
+                note,
                 self.step.wall(),
             );
             self.commit_item(observation.into(), Source::InputRouting, Visibility::Model);
@@ -250,6 +257,7 @@ impl VoiceDriver {
         {
             run.add(&usage);
         }
+        let mut omitted = Vec::new();
         if let Some(reply) = self.activity.tools.replies.get_mut(&speech) {
             let ReplyInputGate::Routing { request_id: current, human_id } = &reply.input_gate
             else {
@@ -288,8 +296,17 @@ impl VoiceDriver {
                 }
                 _ => Vec::new(),
             };
-            if result.as_ref().is_some_and(|result| result.is_ok()) {
+            if let Some(Ok(admission)) = &result {
                 reply.input_offers(offered);
+                // A realtime provider may already have proposed a call. Bind the exclusion
+                // to this reply before releasing queued calls, even without a pipeline plan.
+                for request in &admission.requests {
+                    if let Some((remote, _, _)) = request.remote()
+                        && self.session.experts.forwarding(request)
+                    {
+                        omitted.extend(reply.omit_remote_tools(remote));
+                    }
+                }
             } else {
                 reply.run.input_offers_unavailable();
             }
@@ -306,8 +323,58 @@ impl VoiceDriver {
             self.answer(Some(call), Answer::ReplyPlan(None));
             return;
         }
+        if !omitted.is_empty() {
+            plan.spec.tools.retain(|tool| !omitted.contains(&tool.name));
+            if matches!(&plan.tool_choice, Some(lk_agents_abi::ToolChoice::Named(name)) if omitted.contains(name))
+                || plan.spec.tools.is_empty()
+            {
+                plan.tool_choice = Some(lk_agents_abi::ToolChoice::Forbidden);
+            }
+        }
+        // A retry can be part of the plan before the router accepts the preceding prompt.
+        if let Some(questions) = self.session.experts.unanswered(speech) {
+            let session = &self.session;
+            plan.spec.turn_instructions =
+                Self::ask_instructions(&session.chat_ctx, &session.experts, &questions, false);
+        }
         let observation = match result {
-            // The checkpoint owner publishes the observation before resolving this waiter.
+            Some(Ok(_)) if !omitted.is_empty() => format!(
+                "The session is already forwarding the caller's entire message, including any additional request, \
+                 to the existing task. Do not call {} or resend any part of the message. \
+                 Wait for the result before saying the work is complete.",
+                omitted.join(" or "),
+            ),
+            // Disabled routing leaves the decision to this reply. Its tool filter and
+            // context override need not match the session's history or the next reply.
+            Some(Ok(admission)) if admission.observation == InputObservation::Unrouted => {
+                let tools = self
+                    .activity
+                    .toolset
+                    .agent
+                    .as_ref()
+                    .map_or(&[][..], |agent| agent.definition().tools.as_slice());
+                lk_agents_core::session::input::unrouted(
+                    &admission.offered,
+                    tools
+                        .iter()
+                        .filter(|tool| plan.spec.tools.iter().any(|t| t.name == tool.spec.name)),
+                    |reference| {
+                        // Respect explicit context edits. A handoff with no original
+                        // output needs the question alongside the new tool name.
+                        let record = &self.session.chat_ctx;
+                        plan.spec.record.is_some()
+                            || self
+                                .session
+                                .experts
+                                .waiting_output(reference)
+                                .and_then(|id| record.entry(id))
+                                .is_some_and(|entry| {
+                                    entry.agent == record.agent() && entry.visibility.model()
+                                })
+                    },
+                )
+            }
+            // The checkpoint owner publishes detector verdicts before resolving this waiter.
             Some(Ok(_)) => String::new(),
             Some(Err(_)) | None => "Response routing could not admit this message. Handle the \
                 message and clarify naturally. Leave the pending requests open; do not forward \
@@ -316,18 +383,34 @@ impl VoiceDriver {
         };
         if !observation.is_empty() {
             let instructions = plan.spec.turn_instructions.get_or_insert_default();
-            instructions.push('\n');
+            if !instructions.is_empty() {
+                instructions.push('\n');
+            }
             instructions.push_str(&observation);
         }
+        self.answer(Some(call), Answer::ReplyPlan(Some(self.plan_reply(plan))));
+    }
+
+    pub(super) fn plan_reply(
+        &self,
+        plan: crate::generation::ReplyPlan,
+    ) -> Box<crate::generation::PlannedReply> {
         let instructions = self.activity.instructions.render(Some(Modality::Audio));
         let record = self.session.chat_ctx.agent_chat_ctx();
         let request = plan.spec.plan(&record, &instructions, self.step.wall());
-        self.answer(
-            Some(call),
-            Answer::ReplyPlan(Some(Box::new(crate::generation::PlannedReply {
-                request,
-                tool_choice: plan.tool_choice,
-            }))),
-        );
+        let input_check =
+            plan.spec.new_message.zip(plan.spec.input_check).map(|(message, mut check)| {
+                if let Some(id) = check.previous
+                    && let Some(record) = self.activity.speech_history.records.get(&id)
+                {
+                    check.silent_calls.clone_from(&record.silent_calls);
+                }
+                (message, check)
+            });
+        Box::new(crate::generation::PlannedReply {
+            input_check,
+            request,
+            tool_choice: plan.tool_choice,
+        })
     }
 }

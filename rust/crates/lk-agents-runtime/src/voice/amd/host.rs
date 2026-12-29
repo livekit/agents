@@ -69,24 +69,23 @@ pub fn options(host: &abi::AmdOptions) -> Result<AmdOptions, Invalid> {
     Ok(options)
 }
 
-/// What one run needs beyond its session, from what the host resolved. The host closes the
-/// models it created once the run completed, so none is closed here.
+/// What one run needs beyond its session, from what the host resolved.
 pub fn config(entry: abi::AmdEntry) -> Result<AmdConfig, abi::AmdEnterRefused> {
     let options =
         options(&entry.options).map_err(|Invalid(why)| abi::AmdEnterRefused::Invalid(why))?;
     let classifier = match entry.classifier {
         abi::AmdClassifier::Llm(llm) => {
-            Classifier::Llm(AmdModel::supplied(llm.model, llm.inference))
+            Classifier::Llm(AmdModel { model: llm.model, inference: llm.inference })
         }
         abi::AmdClassifier::Decision(decision) => {
             let model: Arc<dyn DecisionModel> = Arc::new(HostDecision(decision.model));
-            Classifier::Decision(AmdModel::supplied(model, decision.inference))
+            Classifier::Decision(AmdModel { model, inference: decision.inference })
         }
     };
     Ok(AmdConfig {
         options,
         classifier,
-        stt: entry.stt.map(|stt| AmdModel::supplied(stt.model, stt.inference)),
+        stt: entry.stt.map(|stt| AmdModel { model: stt.model, inference: stt.inference }),
         participant: entry.participant,
         dtmf_tool: entry.dtmf_tool,
         llm_conn_options: entry.llm_conn_options,

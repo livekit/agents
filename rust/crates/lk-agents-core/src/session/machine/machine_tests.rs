@@ -171,6 +171,7 @@ fn config(approval: bool, mode: ChatHistory, merge: bool) -> SessionConfig {
         duplicate_scope: DuplicateScope::Name,
         retries: None,
         remote: None,
+        remote_scope: None,
         local_agent: None,
     };
     let agent = |name: &str, tools, output| SessionAgent {

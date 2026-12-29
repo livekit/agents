@@ -50,6 +50,8 @@ struct SpeechRecord {
     origin: Option<(String, SpeechKind)>,
     finished: bool,
     tools_committed: bool,
+    /// Direct tools that declined a reply before any interruption or forced choice.
+    silent_calls: Vec<String>,
 }
 
 impl SpeechHistory {
@@ -90,9 +92,9 @@ impl SpeechHistory {
     }
 }
 
-/// What the STT and VAD legs are fed: every model in the tree wants 16 kHz mono.
 pub use config::{ConfigDiff, DriverConfig};
 
+/// What the STT and VAD legs are fed: every model in the tree wants 16 kHz mono.
 pub const PIPELINE_SAMPLE_RATE: u32 = 16_000;
 
 /// The running agent's state. What spans two of its components is the `VoiceDriver`'s to answer.
@@ -128,6 +130,7 @@ pub(crate) struct AgentActivity {
         Vec<crate::agent_session::machine::activity::false_interruption::InterruptWaiter>,
     /// How long a hook whose answer is needed is waited on; `None` when no host runs hooks.
     hook_bound: Option<Duration>,
+    checks_user_turn: bool,
     hooks: crate::agent_session::machine::activity::hooks::Hooks,
     handoff: crate::agent_session::machine::activity::handoff::Handoff,
     on_exit: crate::agent_session::machine::activity::hooks::OnExit,
@@ -584,13 +587,13 @@ impl VoiceDriver {
     /// and a realtime server's copy follows once.
     pub(crate) fn replace_items(&mut self, items: impl IntoIterator<Item = ChatItem>) {
         self.conversation_changed();
-        let mut replaced = false;
+        let mut on_wire = false;
         for item in items {
             let Some(entry) = self.session.chat_ctx.entry(item.id()) else { continue };
             let (source, visibility, agent) =
                 (entry.source.clone(), entry.visibility, entry.agent.clone());
             let (entry, _) = self.session.chat_ctx.commit(item, source, visibility, &agent);
-            replaced = true;
+            on_wire |= !self.session.chat_ctx.is_server_audio(entry.item.id());
             if entry.visibility.history() {
                 if self.run_owns_item(&entry.source) {
                     self.session.runs.record(&entry.item);
@@ -605,7 +608,9 @@ impl VoiceDriver {
                 });
             }
         }
-        if !replaced {
+        // Words that stand in for audio the server holds never went to it: an update carries only
+        // what the session sent, so one here would delete that audio.
+        if !on_wire {
             return;
         }
         if self.activity.realtime().is_some() {
@@ -737,6 +742,7 @@ impl AgentActivity {
             announced_current_speech: None,
             interrupt_waiters: Vec::new(),
             hook_bound: initial.hook_bound,
+            checks_user_turn: initial.checks_user_turn,
             hooks: Default::default(),
             handoff: Default::default(),
             on_exit: Default::default(),

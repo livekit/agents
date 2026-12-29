@@ -157,6 +157,8 @@ pub enum Request {
     UserTurn {
         commit_audio: bool,
         gated: Option<super::gated::GatedResponse>,
+        instructions: Option<String>,
+        tool_choice: Option<ToolChoice>,
     },
     ToolFollowUp {
         speech: SpeechId,
@@ -250,14 +252,6 @@ fn transcript_overload() -> ApiError {
 
 fn finish_transcript(mut transcript: AttributedTranscript) -> Option<ChatMessage> {
     transcript.finish_message()
-}
-
-pub(super) fn bare_reply(req_id: &str) -> RealtimeCommand {
-    RealtimeCommand::GenerateReply(rt::GenerateReply {
-        req_id: req_id.to_owned(),
-        instructions: None,
-        tool_choice: None,
-    })
 }
 
 pub fn response_id_of(ev: &Event) -> Option<&str> {

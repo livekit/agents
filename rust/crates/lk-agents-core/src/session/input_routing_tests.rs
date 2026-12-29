@@ -45,3 +45,10 @@ fn verdicts_can_select_only_distinct_offered_indices_or_request_clarification() 
         assert!(parse(invalid, &offered).is_err(), "{invalid}");
     }
 }
+
+// Catches: a keyword that strict decoding refuses, so the provider rejects every routing request.
+// `parse` refuses a repeated index itself.
+#[test]
+fn the_verdicts_schema_leaves_distinct_indices_to_parse() {
+    assert!(!tool().json_schema.to_string().contains("uniqueItems"));
+}

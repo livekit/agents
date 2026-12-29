@@ -30,9 +30,14 @@ from ..types import NOT_GIVEN, NotGivenOr
 from ..voice.agent_run import ToolArgumentError, _Prepared, prepare_arguments
 from ..voice.events import CloseEvent, RunContext
 from . import workflows
+from .guardrail import BlockResponse, DecisionGuardrail, GuardrailDecisionEvent, SteerResponse
 from .workflows import DtmfEvent
 
 __all__ = [
+    "BlockResponse",
+    "DecisionGuardrail",
+    "GuardrailDecisionEvent",
+    "SteerResponse",
     "workflows",
     "EndCallTool",
     "send_dtmf_events",

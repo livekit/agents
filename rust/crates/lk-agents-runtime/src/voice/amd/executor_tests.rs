@@ -24,7 +24,6 @@ use lk_agents_voice::amd::events::Category;
 use lk_agents_voice::amd::events::{AmdReason, Stage};
 use lk_agents_voice::audio_recognition::TurnId;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// A session's room without RTC, on Tokio's paused clock: AMD listens at once (`detector.py`'s
@@ -157,38 +156,6 @@ impl Stt for QuietStt {
     }
 }
 
-/// Counts its closes, and whether the run had already returned its outcome at each.
-#[derive(Default)]
-struct Closes {
-    count: AtomicUsize,
-    after_outcome: Mutex<Vec<bool>>,
-    outcome_seen: std::sync::atomic::AtomicBool,
-    /// How long each close takes.
-    takes: Duration,
-}
-
-impl Closes {
-    fn slow(takes: Duration) -> Arc<Self> {
-        Arc::new(Closes { takes, ..Closes::default() })
-    }
-
-    fn closer(self: &Arc<Self>) -> ModelCloser {
-        let closes = Arc::clone(self);
-        Box::new(move || {
-            Box::pin(async move {
-                tokio::time::sleep(closes.takes).await;
-                closes.count.fetch_add(1, Ordering::SeqCst);
-                let seen = closes.outcome_seen.load(Ordering::SeqCst);
-                closes.after_outcome.lock().push(seen);
-            })
-        })
-    }
-
-    fn count(&self) -> usize {
-        self.count.load(Ordering::SeqCst)
-    }
-}
-
 fn dtmf_tool() -> ToolSpec {
     ToolSpec {
         name: "send_dtmf_events".into(),
@@ -202,7 +169,10 @@ fn dtmf_tool() -> ToolSpec {
 fn config(options: AmdOptions) -> AmdConfig {
     AmdConfig {
         options,
-        classifier: Classifier::Llm(AmdModel::supplied(Arc::new(Silent) as Arc<dyn Llm>, false)),
+        classifier: Classifier::Llm(AmdModel {
+            model: Arc::new(Silent) as Arc<dyn Llm>,
+            inference: false,
+        }),
         stt: None,
         participant: None,
         dtmf_tool: dtmf_tool(),
@@ -290,38 +260,6 @@ async fn the_session_close_completes_the_run_with_cancelled() {
 }
 
 // Catches: models AMD created left open, closed twice, or closed after `execute()` returned.
-// Python: `_cleanup` closes the owned models (`_close_resources`) before it sets the completion:
-// `test_default_models_are_auto_selected_and_closed`; spec §14 invariant 11.
-#[tokio::test(start_paused = true)]
-async fn the_models_amd_created_are_closed_once_before_the_outcome() {
-    let api = session().await;
-    let (llm_closes, stt_closes) = (Arc::new(Closes::default()), Arc::new(Closes::default()));
-    let mut config = config(AmdOptions::default());
-    config.classifier = Classifier::Llm(AmdModel {
-        model: Arc::new(Silent) as Arc<dyn Llm>,
-        inference: true,
-        close: Some(llm_closes.closer()),
-    });
-    config.stt = Some(AmdModel {
-        model: Arc::new(QuietStt { streaming: true }) as Arc<dyn Stt>,
-        inference: true,
-        close: Some(stt_closes.closer()),
-    });
-    let run = enter(&api, config).await.expect("the run attaches");
-    assert_eq!((llm_closes.count(), stt_closes.count()), (0, 0), "open while the run runs");
-
-    let outcome = within("the close", run.close()).await;
-    llm_closes.outcome_seen.store(true, Ordering::SeqCst);
-    stt_closes.outcome_seen.store(true, Ordering::SeqCst);
-    assert_eq!(outcome.reason, AmdReason::Cancelled);
-    assert_eq!((llm_closes.count(), stt_closes.count()), (1, 1), "each owned model closed once");
-    assert_eq!(*llm_closes.after_outcome.lock(), vec![false], "closed before the outcome");
-    assert_eq!(*stt_closes.after_outcome.lock(), vec![false], "closed before the outcome");
-
-    within("a second close", run.close()).await;
-    assert_eq!((llm_closes.count(), stt_closes.count()), (1, 1), "never closed again");
-}
-
 // Catches: a second run attached beside the first, or a refused second run that cancels the
 // first (its route replaced, the first run's executor reading the end of its observations).
 // Spec §5.1: one run at a time; Python raises "amd is already active" and leaves the first run
@@ -349,8 +287,7 @@ async fn a_second_run_is_refused_while_one_is_attached() {
 }
 
 // Catches: a caller that stops waiting for `enter()` after the session accepted the attach,
-// leaving the gate attached with no executor (replies held for good) and the models AMD created
-// open. Python cleans up a failed `__aenter__`, cancellation included (`detector.py`: `await
+// leaving the gate attached with no executor (replies held for good). Python cleans up a failed `__aenter__`, cancellation included (`detector.py`: `await
 // self.aclose(); raise`).
 #[tokio::test(start_paused = true)]
 async fn a_caller_that_stops_waiting_leaves_no_run_behind() {
@@ -359,34 +296,28 @@ async fn a_caller_that_stops_waiting_leaves_no_run_behind() {
     // reached `enter`, unread. (A future never polled started nothing.)
     for yields in 0..8 {
         let api = session().await;
-        let closes = Arc::new(Closes::default());
-        let mut config = config(AmdOptions::default());
-        config.classifier = Classifier::Llm(AmdModel {
-            model: Arc::new(Silent) as Arc<dyn Llm>,
-            inference: true,
-            close: Some(closes.closer()),
-        });
-        let mut entering = Box::pin(enter(&api, config));
+        let mut entering = Box::pin(enter(&api, config_plain()));
         let first = std::future::poll_fn(|cx| std::task::Poll::Ready(entering.as_mut().poll(cx)));
         assert!(first.await.is_pending(), "the entry waits for the session's answer");
         for _ in 0..yields {
             tokio::task::yield_now().await;
         }
         drop(entering);
-        let closed = async {
-            while closes.count() == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        // The gate is free promptly, not at the abandoned run's own 60 s limit.
+        let next = async {
+            loop {
+                match enter(&api, config_plain()).await {
+                    Err(AmdEnterError::Refused(AmdAttachRefused::AlreadyAttached)) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    next => break next,
+                }
             }
         };
-        // Promptly, not at the run's own 60 s limit.
-        tokio::time::timeout(Duration::from_secs(5), closed)
+        let next = tokio::time::timeout(Duration::from_secs(5), next)
             .await
             .unwrap_or_else(|_| panic!("after {yields} yields: the abandoned run lingers"));
-        // The gate is free: a new run attaches.
-        let next = within("a new run", enter(&api, config_plain())).await;
         assert!(next.is_ok(), "after {yields} yields: {:?}", next.err());
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(closes.count(), 1, "after {yields} yields: each owned model closes once");
     }
 }
 
@@ -394,73 +325,20 @@ fn config_plain() -> AmdConfig {
     config(AmdOptions::default())
 }
 
-// Catches: an entry the session's AMD task set refuses after the models were handed over, which
-// dropped the models AMD created without closing them. Spec §14 invariant 11.
-#[tokio::test(start_paused = true)]
-async fn a_refused_run_task_still_closes_the_models_amd_created() {
-    let api = session().await;
-    let (peer, _) = api.amd_peer().expect("running");
-    peer.route.tasks().close();
-    let (llm_closes, stt_closes) = (Arc::new(Closes::default()), Arc::new(Closes::default()));
-    let mut config = config(AmdOptions::default());
-    config.classifier = Classifier::Llm(AmdModel {
-        model: Arc::new(Silent) as Arc<dyn Llm>,
-        inference: true,
-        close: Some(llm_closes.closer()),
-    });
-    config.stt = Some(AmdModel {
-        model: Arc::new(QuietStt { streaming: true }) as Arc<dyn Stt>,
-        inference: true,
-        close: Some(stt_closes.closer()),
-    });
-    let refused = enter(&api, config).await;
-    assert!(
-        matches!(refused, Err(AmdEnterError::Session(SessionRefused::Closed))),
-        "{:?}",
-        refused.err()
-    );
-    let deadline = api.time().now().saturating_add(Duration::from_secs(30));
-    within("the cleanup", peer.route.join(api.time().clock().as_ref(), deadline)).await;
-    assert_eq!((llm_closes.count(), stt_closes.count()), (1, 1), "each owned model closed once");
-}
-
-// Catches: a session close that returns while its AMD run is still joining its legs and closing
-// its models. Python: `_teardown_activity` awaits `self._amd.aclose()`.
+// Catches: a session close that returns while its AMD run is still joining its legs. Python:
+// `_teardown_activity` awaits `self._amd.aclose()`.
 #[tokio::test(start_paused = true)]
 async fn the_session_close_waits_for_the_run_to_settle() {
     let api = session().await;
-    let closes = Closes::slow(Duration::from_secs(2));
-    let mut config = config(AmdOptions::default());
-    config.classifier = Classifier::Llm(AmdModel {
-        model: Arc::new(Silent) as Arc<dyn Llm>,
-        inference: true,
-        close: Some(closes.closer()),
-    });
-    let run = enter(&api, config).await.expect("the run attaches");
+    let run = enter(&api, config_plain()).await.expect("the run attaches");
     within(
         "the session close",
         api.close(CloseReason::UserInitiated, CloseOptions::default(), None),
     )
     .await;
-    assert_eq!(closes.count(), 1, "the model closed before the session's close returned");
-    assert_eq!(within("execute()", run.execute()).await, cancelled());
-}
-
-// Catches: a model close that never returns holding the run's outcome forever.
-#[tokio::test(start_paused = true)]
-async fn a_model_close_is_bounded_by_the_teardown_bound() {
-    let api = session().await;
-    let closes = Closes::slow(Duration::from_secs(3600));
-    let mut config = config(AmdOptions::default());
-    config.classifier = Classifier::Llm(AmdModel {
-        model: Arc::new(Silent) as Arc<dyn Llm>,
-        inference: true,
-        close: Some(closes.closer()),
-    });
-    let run = enter(&api, config).await.expect("the run attaches");
-    let started = tokio::time::Instant::now();
-    assert_eq!(within("the close", run.close()).await, cancelled());
-    assert!(started.elapsed() <= lk_agents_abi::HOST_TEARDOWN_TIMEOUT + Duration::from_secs(1));
+    let mut outcome = run.execute();
+    let settled = std::future::poll_fn(|cx| std::task::Poll::Ready(outcome.as_mut().poll(cx)));
+    assert_eq!(settled.await, std::task::Poll::Ready(cancelled()));
 }
 
 /// A room whose events cannot be read: the callee leg dies on its first read.
@@ -557,8 +435,10 @@ async fn invalid_options_and_a_batch_stt_are_refused_at_entry() {
     );
 
     let mut batch = config(AmdOptions::default());
-    batch.stt =
-        Some(AmdModel::supplied(Arc::new(QuietStt { streaming: false }) as Arc<dyn Stt>, false));
+    batch.stt = Some(AmdModel {
+        model: Arc::new(QuietStt { streaming: false }) as Arc<dyn Stt>,
+        inference: false,
+    });
     let refused = enter(&api, batch).await;
     assert!(matches!(refused, Err(AmdEnterError::NotStreaming)), "{:?}", refused.err());
 
@@ -612,10 +492,10 @@ async fn the_remote_host_hears_each_event_before_the_runs_host() {
     let remote = Arc::new(Remote::default());
     let api = session_with(Some(Arc::clone(&remote))).await;
     let mut config = config(AmdOptions::default());
-    config.classifier = Classifier::Decision(AmdModel::supplied(
-        Arc::new(Chooses(Category::Human)) as Arc<dyn DecisionModel>,
-        false,
-    ));
+    config.classifier = Classifier::Decision(AmdModel {
+        model: Arc::new(Chooses(Category::Human)) as Arc<dyn DecisionModel>,
+        inference: false,
+    });
     let run = enter(&api, config).await.expect("the run attaches");
     let (peer, agent) = api.amd_peer().expect("running");
     let committed = AmdObservation::TurnCommitted {

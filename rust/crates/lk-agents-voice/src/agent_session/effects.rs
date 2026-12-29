@@ -39,6 +39,11 @@ pub enum VoiceEffect {
     },
     /// An eligible local owner can consume a held response under the serialized checkpoint.
     CheckpointLocalInputs,
+    /// A checkpointed answer for an eligible live remote task.
+    ForwardRemoteResponse {
+        request: lk_agents_abi::session::InputRequestRef,
+        message: lk_agents_abi::ChatMessage,
+    },
     /// Classify committed human input before planning its frontend reply.
     RouteInput {
         speech: SpeechId,
@@ -80,6 +85,13 @@ pub enum VoiceEffect {
         /// The activity the session runs under.
         span: Option<lk_agents_abi::telemetry::record::SpanContext>,
     },
+    /// Keep speculative checks in the same order as recognition, even without a host hook.
+    GuardrailTranscript {
+        text: String,
+        server_turns: bool,
+    },
+    EndGuardrailTurn(Option<crate::audio_recognition::TurnId>),
+    DiscardGuardrailTurn(crate::audio_recognition::TurnId),
     Emit(SessionEvent),
     Journal(Box<Step>),
     Answer(RequestId, Answer),

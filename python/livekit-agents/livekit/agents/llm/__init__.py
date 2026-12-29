@@ -4,7 +4,7 @@ import asyncio
 
 from .._generated import facades_llm as _facades, public_llm as _public
 from .._generated.public_llm import *  # noqa: F403
-from . import utils
+from . import systemone, utils
 from .chat_context import (
     AgentConfigUpdate,
     AgentHandoff,
@@ -18,20 +18,11 @@ from .chat_context import (
     FunctionCallOutput,
     ImageContent,
 )
-from .decisions import (
-    Choice,
-    ChoiceResult,
-    Decision,
-    DecisionCapabilities,
-    DecisionKind,
-    DecisionModel,
-    DecisionResponse,
-    DecisionResult,
-    Probability,
-    ProbabilityResult,
-    Score,
-    ScoreResult,
+from .decision_fallback_adapter import (
+    DecisionAvailabilityChangedEvent,
+    DecisionModelFallbackAdapter,
 )
+from .decisions import DecisionModel
 from .duplex import (
     AudioGate,
     DuplexAudioFrame,
@@ -86,6 +77,10 @@ from .tool_context import (
 )
 
 __all__ = [
+    "systemone",
+    "DecisionModel",
+    "DecisionModelFallbackAdapter",
+    "DecisionAvailabilityChangedEvent",
     "ChatContext",
     "ChatRole",
     "ChatMessage",
@@ -145,18 +140,6 @@ __all__ = [
     "MessageGeneration",
     "RealtimeSessionReconnectedEvent",
     "RemoteItemAddedEvent",
-    "Choice",
-    "ChoiceResult",
-    "Decision",
-    "DecisionCapabilities",
-    "DecisionKind",
-    "DecisionModel",
-    "DecisionResponse",
-    "DecisionResult",
-    "Probability",
-    "ProbabilityResult",
-    "Score",
-    "ScoreResult",
 ]
 __all__ += _public.__all__
 

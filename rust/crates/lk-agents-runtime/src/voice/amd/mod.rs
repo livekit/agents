@@ -29,16 +29,13 @@ pub use callee::CalleeSetup;
 pub(crate) use executor::AmdPeer;
 
 use crate::voice::VoiceSession;
-use crate::voice::session::{Awaited, Call, Timebase, send_command};
+use crate::voice::session::{Awaited, Call, send_command};
 use executor::{Executor, Inputs, Legs};
 use lk_agents_abi::errors::ProviderError;
 use lk_agents_abi::telemetry::Cx;
 use lk_agents_abi::voice::session::SessionRefused;
-use lk_agents_abi::{
-    ApiConnectOptions, BoxFuture, HOST_TEARDOWN_TIMEOUT, Llm, Spawner, Stt, ToolSpec,
-};
+use lk_agents_abi::{ApiConnectOptions, BoxFuture, Llm, Stt, ToolSpec};
 use lk_agents_net::signal;
-use lk_agents_net::task::TaskSet;
 use lk_agents_voice::agent_session::{Answer, Command, VoiceCommandOrigin};
 use lk_agents_voice::amd::events::{AmdEvent, Outcome};
 use lk_agents_voice::amd::machine::{Amd, AmdSetup};
@@ -49,26 +46,13 @@ use std::sync::Arc;
 use tokio::sync::mpsc::{Receiver, UnboundedSender, unbounded_channel};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-/// Closes a model AMD created; run once, when the run's legs close, bounded by the teardown
-/// bound.
-pub type ModelCloser = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send + Sync>;
-
-/// One model a run uses, and what AMD knows of it beyond the model itself.
+/// One model a run uses, and what AMD knows of it beyond the model itself. AMD never closes it:
+/// a host that creates a model for the run closes it once the run completed.
 pub struct AmdModel<M: ?Sized> {
     pub model: Arc<M>,
     /// The model reaches only LiveKit Inference (a fallback chain only when every member does):
     /// its requests carry AMD's client feature header (spec §4.1).
     pub inference: bool,
-    /// AMD created this model from a model string, so it closes it once its legs close (spec §14
-    /// invariant 11). `None` for a model the application or the session supplied.
-    pub close: Option<ModelCloser>,
-}
-
-impl<M: ?Sized> AmdModel<M> {
-    /// A model the application or the session supplied: AMD never closes it.
-    pub fn supplied(model: Arc<M>, inference: bool) -> Self {
-        AmdModel { model, inference, close: None }
-    }
 }
 
 /// What AMD classifies with.
@@ -83,14 +67,6 @@ impl Classifier {
     /// Only an LLM reads menus.
     pub fn extracts_menus(&self) -> bool {
         matches!(self, Classifier::Llm(_))
-    }
-
-    /// The closer of the model AMD created, taken once.
-    fn take_closer(&mut self) -> Option<ModelCloser> {
-        match self {
-            Classifier::Llm(model) => model.close.take(),
-            Classifier::Decision(model) => model.close.take(),
-        }
     }
 }
 
@@ -241,44 +217,6 @@ impl std::fmt::Debug for AmdRun {
     }
 }
 
-/// The models AMD created, closed once: by the run after its legs closed, by a refused entry
-/// before it reports the refusal, or, if dropped first (an entry the session would not run),
-/// as a cleanup on the session's AMD task set, which the session's close joins.
-pub(crate) struct OwnedModels {
-    closers: Vec<ModelCloser>,
-    time: Timebase,
-    cleanup: Option<(Arc<TaskSet>, Arc<dyn Spawner>)>,
-}
-
-impl OwnedModels {
-    /// Closes every model now, each bounded by the teardown bound.
-    pub(crate) async fn close(&mut self) {
-        close_models(std::mem::take(&mut self.closers), &self.time).await;
-    }
-}
-
-impl Drop for OwnedModels {
-    fn drop(&mut self) {
-        let closers = std::mem::take(&mut self.closers);
-        if closers.is_empty() {
-            return;
-        }
-        let Some((tasks, spawner)) = &self.cleanup else { return };
-        let time = self.time.clone();
-        let close = async move { close_models(closers, &time).await };
-        tasks.cleanup(spawner.as_ref(), "amd models close", close);
-    }
-}
-
-/// Each close is bounded by [`HOST_TEARDOWN_TIMEOUT`]; one that overruns is logged and dropped.
-async fn close_models(closers: Vec<ModelCloser>, time: &Timebase) {
-    for close in closers {
-        if time.timeout(HOST_TEARDOWN_TIMEOUT, close()).await.is_err() {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, timeout_ms = HOST_TEARDOWN_TIMEOUT.as_millis() as u64; "AMD model close timed out");
-        }
-    }
-}
-
 /// `AMD.__aenter__`'s session checks, in its order, with nothing attached: the refusal an attach
 /// would get now. The host runs them before it creates the models it names by string, so a
 /// refused instance creates none and can enter later. A handoff asked before this call is seen
@@ -302,7 +240,6 @@ pub async fn check(session: &VoiceSession, amd_stt: bool) -> Result<(), AmdEnter
 
 /// `async with AMD(session, ...)`: attaches a new run to `session` and starts its executor.
 /// Returns once the session accepted the attach; the run then listens as its callee leg allows.
-/// A refused run closes the models AMD created before this returns, as `__aenter__` does.
 ///
 /// One task on the session's AMD task set owns the run from here: it routes the run, sends the
 /// attach, reads the answer and runs the executor. A caller that stops waiting therefore leaves
@@ -315,34 +252,15 @@ pub async fn enter(session: &VoiceSession, config: AmdConfig) -> Result<AmdRun, 
 /// [`enter`], with `callee` in place of the session's callee setup when given.
 async fn enter_with(
     session: &VoiceSession,
-    mut config: AmdConfig,
+    config: AmdConfig,
     callee: Option<CalleeSetup>,
 ) -> Result<AmdRun, AmdEnterError> {
-    let mut closers: Vec<ModelCloser> = config.classifier.take_closer().into_iter().collect();
-    closers.extend(config.stt.as_mut().and_then(|stt| stt.close.take()));
-    let prepared = match prepare(session, config, callee) {
-        Ok(prepared) => prepared,
-        Err(refused) => {
-            close_models(closers, session.time()).await;
-            return Err(refused);
-        }
-    };
-    let Prepared { peer, run, machine, legs, dtmf_tool, amd_stt } = prepared;
+    let Prepared { peer, run, machine, legs, dtmf_tool, amd_stt } =
+        prepare(session, config, callee)?;
     // A handoff asked before the attach reaches the loop first, which then refuses the attach.
     let handoff_turn = session.handoff_turn().await;
     let tasks = Arc::clone(peer.route.tasks());
-    let mut models = OwnedModels {
-        closers,
-        time: peer.time.clone(),
-        cleanup: Some((Arc::clone(&tasks), Arc::clone(&peer.spawner))),
-    };
-    let (call, attached) = match session.call(pick_attach) {
-        Ok(call) => call,
-        Err(refused) => {
-            models.close().await;
-            return Err(refused.into());
-        }
-    };
+    let (call, attached) = session.call(pick_attach)?;
     let (observed, observations) = unbounded_channel();
     let (reports_tx, reports) = unbounded_channel();
     let (events_tx, events) = tokio::sync::mpsc::channel(EVENTS_CAPACITY);
@@ -351,8 +269,7 @@ async fn enter_with(
     let phase = Arc::new(parking_lot::Mutex::new(lk_agents_abi::voice::amd::AmdLifecycle::Pending));
     let (producer, outcome) = signal::once();
     let (entered_tx, entered) = tokio::sync::oneshot::channel();
-    let executor =
-        Executor::new(machine, peer.clone(), Legs { models, ..legs }, reports_tx, events_tx);
+    let executor = Executor::new(machine, peer.clone(), legs, reports_tx, events_tx);
     let entry = Entry {
         run,
         peer: peer.clone(),
@@ -374,7 +291,7 @@ async fn enter_with(
         handoff_turn,
     };
     if !tasks.try_spawn(peer.spawner.as_ref(), "amd", entry.run()) {
-        // Refused: the entry was dropped unsent, and its models close on the task set.
+        // Refused: the entry was dropped unsent.
         return Err(SessionRefused::Closed.into());
     }
     // A caller that stops waiting from here closes the run: before the answer, the run's task
@@ -436,7 +353,7 @@ fn prepare(
     let run = peer.route.next_run();
     let setup = AmdSetup {
         agent,
-        session_id: format!("amd_{}", run.0),
+        session_id: lk_agents_net::strings::shortuuid("amd_"),
         entered_at: peer.time.wall(),
         session_stt,
         amd_stt,
@@ -481,14 +398,8 @@ fn prepare(
         }
         false => stt.model,
     });
-    let legs = Legs {
-        classifier: Arc::new(classifier),
-        llm_conn_options,
-        stt,
-        stt_conn_options,
-        callee,
-        models: OwnedModels { closers: Vec::new(), time: peer.time.clone(), cleanup: None },
-    };
+    let legs =
+        Legs { classifier: Arc::new(classifier), llm_conn_options, stt, stt_conn_options, callee };
     Ok(Prepared { peer, run, machine, legs, dtmf_tool, amd_stt })
 }
 
@@ -544,8 +455,6 @@ impl Entry {
         };
         if let Some(refused) = refused {
             peer.route.detach(run);
-            // `__aenter__` closes the models it created before it raises.
-            executor.close_models().await;
             let _ = entered.send(Err(refused));
             return;
         }
