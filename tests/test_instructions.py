@@ -6,7 +6,14 @@ from typing import Any
 import pytest
 
 from livekit.agents import Agent, function_tool
-from livekit.agents.llm import CacheBreakpoint, ChatContext, Tool
+from livekit.agents.llm import (
+    AgentConfigUpdate,
+    AgentHandoff,
+    CacheBreakpoint,
+    ChatContext,
+    ChatItem,
+    Tool,
+)
 from livekit.agents.llm.chat_context import DYNAMIC_INSTRUCTIONS_MESSAGE_ID, Instructions
 from livekit.agents.voice.agent_session import _append_instructions
 from livekit.agents.voice.generation import (
@@ -359,6 +366,42 @@ def test_format_folds_dynamic_into_the_system_instruction(fmt: str) -> None:
     assert system == (f"{COMMON}\n{DYNAMIC}" if fmt == "mistralai" else [f"{COMMON}\n{DYNAMIC}"])
     assert [m["role"] for m in messages] == ["user"]
     assert "<instructions>" not in str(messages)
+
+
+@pytest.mark.parametrize("fmt", ["google", "anthropic", "aws", "mistralai"])
+@pytest.mark.parametrize(
+    "leading_item",
+    [
+        AgentHandoff(old_agent_id=None, new_agent_id="agent_1"),
+        AgentConfigUpdate(instructions=COMMON),
+    ],
+    ids=["leading-handoff", "leading-config-update"],
+)
+def test_format_folds_dynamic_after_leading_non_message_items(
+    fmt: str, leading_item: ChatItem
+) -> None:
+    ctx = _dynamic_ctx()
+    ctx.items.insert(0, leading_item)
+
+    messages, extra = ctx.to_provider_format(fmt)
+
+    system = extra.instructions if fmt == "mistralai" else extra.system_messages
+    assert system == (f"{COMMON}\n{DYNAMIC}" if fmt == "mistralai" else [f"{COMMON}\n{DYNAMIC}"])
+    assert [m["role"] for m in messages] == ["user"]
+    assert "<instructions>" not in str(messages)
+
+
+def test_dynamic_after_intervening_non_message_item_is_not_folded() -> None:
+    ctx = _dynamic_ctx()
+    ctx.items.insert(1, AgentConfigUpdate(instructions=COMMON))
+
+    entries, extra = ctx.to_provider_format("mistralai")
+
+    assert extra.instructions == COMMON
+    assert [e["content"] for e in entries] == [
+        f"<instructions>\n{DYNAMIC}\n</instructions>",
+        "Hi, I need to reschedule.",
+    ]
 
 
 def test_google_format_can_keep_dynamic_as_a_turn_for_cached_content() -> None:
