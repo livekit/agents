@@ -161,9 +161,12 @@ terminal task whose stream exists gets its `Task` rather than `UnsupportedOperat
 leaves the stream open, so after the answer a replay goes on with the answer's turn. A resent
 message is answered from its task and adds nothing to the stream, and of two answers to one
 question only the first to write keeps its events there; the other's are sent without an `id:`
-to its caller. An answer whose question the stream does not hold within five seconds, even
-when the stream does not exist yet, keeps nothing, and the stream is closed there. The caller needs read on the
-thread. An event the stream failed to
+to its caller. A message to a task that is already working or submitted keeps nothing either:
+its own events have no `id:`, and the request that last wrote the task's stream adds the
+outcome. If that request's worker is lost, the stream lacks the outcome: read the answer with
+`GetTask`. An answer whose question the stream does not hold within five seconds, even when the
+stream does not exist yet, keeps nothing, and the stream is closed there. The caller needs read
+on the thread. An event the stream failed to
 keep is still sent, without an `id:`, and the stream is closed there, so a reader never resumes
 across a gap. A task can also end without its stream closing, when it is canceled or its worker
 is lost. Either way a subscription from a cursor ends with the task's stored status, without an
