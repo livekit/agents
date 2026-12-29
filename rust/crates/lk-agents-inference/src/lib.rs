@@ -12,6 +12,8 @@
 pub use lk_agents_abi as abi;
 
 // Conversation judges: model calls run concurrently on one conversation.
+pub mod decision_gateway;
+pub mod decisions;
 pub mod delegation;
 pub mod effects;
 pub mod evals;

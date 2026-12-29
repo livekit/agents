@@ -413,6 +413,7 @@ fn lost_call_settles_its_step(phase: LostIn) {
 
 fn step_end() -> crate::tool_executor::StepEnd {
     crate::tool_executor::StepEnd {
+        reply: crate::tool_executor::ToolFollowUp::Auto,
         executions: Vec::new(),
         interrupted_before_tools: false,
         interrupted: false,

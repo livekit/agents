@@ -126,7 +126,7 @@ pub enum GenerationPreparationEffect {
 
 pub enum ReplyStartupEffect {
     RequestPlan(super::ReplyPlan),
-    Run,
+    Run(Option<(lk_agents_abi::ChatMessage, super::InputCheck)>),
     Finished(Finished),
 }
 
