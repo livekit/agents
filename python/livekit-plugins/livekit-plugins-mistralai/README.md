@@ -63,16 +63,30 @@ stt = mistralai.STT(
 
 ### Text-to-Speech (TTS)
 
+The Voxtral 3 model (`voxtral-mini-tts-3`) is the default and streams PCM speech over the realtime
+WebSocket API (`use_realtime=True`) as text is generated, using a pool of reused connections.
+
 ```python
 from livekit.plugins import mistralai
 
-# Using a built-in voice
-tts = mistralai.TTS(voice="en_paul_neutral")
+# Using a built-in voice (supports Voxtral 3 multilingual `voice_<n>` voices and legacy voices)
+tts = mistralai.TTS(voice="voice_447")  # Margaret, en-US
+
+# Using expressiveness (1–5) and IPA pronunciation hints
+tts = mistralai.TTS(
+    model="voxtral-mini-tts-3-1",
+    voice="voice_3141",
+    expressiveness=3,
+    phoneme_hints={"tomato": ["t", "ə", "m", "ɑ", "t", "oʊ"]},
+)
 
 # Using zero-shot voice cloning
 import base64
 ref_audio_b64 = base64.b64encode(open("sample.mp3", "rb").read()).decode()
 tts = mistralai.TTS(ref_audio=ref_audio_b64)
+
+# Synthesize over HTTP instead of the realtime WebSocket
+tts = mistralai.TTS(use_realtime=False, response_format="mp3")
 ```
 
 ### LLM

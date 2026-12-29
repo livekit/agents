@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 
 import msgpack  # type: ignore[import-untyped]  # msgpack ships no type information
 import pytest
+from mistralai.client import Mistral
 
 from livekit.agents import APIConnectOptions, APIError, APITimeoutError, _core, tts
 from livekit.plugins import (
@@ -33,6 +34,7 @@ from livekit.plugins import (
     gradium,
     inworld,
     minimax,
+    mistralai,
     murf,
     neuphonic,
     nvidia,
@@ -189,6 +191,32 @@ def _minimax(_: Connection, message: str | bytes) -> list[Frame]:
             return [{"event": "task_continued", "data": {"audio": PCM.hex()}}]
         case "task_finish":
             return [{"event": "task_finished"}]
+    return []
+
+
+def _mistralai_on(peer: WsPeer) -> tts.TTS:
+    peer.hello = [{"type": "session.created", "session": {"request_id": "req_tts"}}]
+    return mistralai.TTS(client=Mistral(api_key="key", server_url=peer.url))
+
+
+def _mistralai(_: Connection, message: str | bytes) -> list[Frame]:
+    packet = json.loads(message)
+    kind = packet["type"]
+    if kind == "session.update":
+        return [{"type": "session.updated"}]
+    if kind == "input_text.append":
+        return [{"type": "speech.audio.delta", "audio_data": _b64(PCM * 2)}]
+    if kind == "input_text.flush":
+        frames: list[Frame] = []
+        if packet.get("text"):
+            frames.append({"type": "speech.audio.delta", "audio_data": _b64(PCM * 2)})
+        frames.append(
+            {
+                "type": "speech.audio.done",
+                "usage": {"prompt_tokens": 3, "completion_tokens": 5},
+            }
+        )
+        return frames
     return []
 
 
@@ -394,6 +422,7 @@ CASES: dict[str, TtsCase] = {
         make=lambda peer: minimax.TTS(api_key="key", audio_format="pcm", base_url=peer.url),
         answer=_minimax,
     ),
+    "mistralai": TtsCase(make=_mistralai_on, answer=_mistralai, setup=1),
     "murf": TtsCase(make=lambda peer: murf.TTS(api_key="key", base_url=peer.url), answer=_murf),
     "neuphonic": TtsCase(
         make=lambda peer: neuphonic.TTS(api_key="key", base_url=peer.url), answer=_neuphonic
