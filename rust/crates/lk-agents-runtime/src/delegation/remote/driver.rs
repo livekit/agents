@@ -28,7 +28,7 @@ pub(super) struct Driver {
 
 pub(super) struct Command {
     pub message: Message,
-    /// The call whose message this is; a control or a read has none.
+    /// The call whose message this is; a control, a read or a session's forward has none.
     pub call_id: Option<String>,
     pub origin: Option<ToolCallRef>,
     pub done: Completion,
@@ -162,12 +162,12 @@ impl RemoteTaskDriver for Driver {
 
     fn input<'a>(
         &'a self,
-        call_id: &'a str,
+        call_id: Option<&'a str>,
         input: DelegationInput,
         response_claim: Option<Arc<RemoteResponseClaim>>,
         origin: Option<ToolCallRef>,
     ) -> BoxFuture<'a, Result<(), RemoteInputFailure>> {
-        Box::pin(self.submit(Message::Input(input), Some(call_id), response_claim, origin))
+        Box::pin(self.submit(Message::Input(input), call_id, response_claim, origin))
     }
 
     fn resume<'a>(

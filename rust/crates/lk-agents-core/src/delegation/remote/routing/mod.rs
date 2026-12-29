@@ -237,7 +237,10 @@ pub fn admit(
         {
             Ok(CallAdmission::New)
         }
-        Some(Ok(CallRoute::Continue(task))) => {
+        Some(Ok(CallRoute::Answer(task))) if ended(remote, &task.task_id) => {
+            Err(invalid(crate::session::remote::TASK_ENDED))
+        }
+        Some(Ok(CallRoute::Continue(task) | CallRoute::Answer(task))) => {
             validate_task(remote, request, &task)?;
             Ok(CallAdmission::Continue(task))
         }

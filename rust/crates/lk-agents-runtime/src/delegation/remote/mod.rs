@@ -488,7 +488,7 @@ impl Delegation {
             };
             let origin = self.request.origin.clone();
             let claim = admitted.response_claim.take();
-            let sent = driver.input(self.driver.call_id(), input, claim, origin);
+            let sent = driver.input(Some(self.driver.call_id()), input, claim, origin);
             let Err(failure) = sent.await else {
                 return Ok(Some(Prepared::Settled(facts::FORWARDED)));
             };

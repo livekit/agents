@@ -130,6 +130,8 @@ impl Delegation {
         if let Some(previous) = reply.take() {
             close_observation(previous).await?;
         }
+        let answers = matches!(&command.message,
+            driver::Message::Input(input) if input.input_request.is_some());
         let sent = match command.message {
             driver::Message::Input(input) => {
                 self.send(
@@ -174,34 +176,56 @@ impl Delegation {
                 command.done.resolve(Ok(()));
                 Ok(Some(settled(facts::FORWARDED)))
             }
-            Err(error) => {
+            Err(mut error) => {
                 if !refused && !self.commands.is_empty() {
                     // A failed input does not discard a different, already-admitted message.
                     command.done.resolve(Err(error));
                     return Ok(None);
                 }
-                // A send may have committed before losing its acknowledgement, or the task
-                // may have ended while the old stream closed. Reconcile; never resend it.
+                // A send may have committed before losing its acknowledgement, or the task may
+                // have ended while the old stream closed. Read it before the sender hears of
+                // the failure, and never send to it again.
+                let asked = self.interaction.0.lock().policy.snapshot().input_request;
                 let event = self.reconcile_task().await;
                 // only the message's own id in the task's history proves that the peer took it
-                if !refused
-                    && let (Some(id), Some(read)) = (&message_id, &self.journal)
-                    && read.observed_message(id)
-                {
+                let taken = !refused
+                    && message_id.as_ref().is_some_and(|id| {
+                        self.journal.as_ref().is_some_and(|read| read.observed_message(id))
+                    });
+                let ended = matches!(event, Ok(RemoteEvent::Outcome { .. }));
+                if refused && ended {
+                    // the peer refused a message to a task that has just ended
+                    error = AgentClientError::InvalidInput(
+                        lk_agents_core::session::remote::TASK_ENDED.into(),
+                    );
+                }
+                // An answer belongs to the task that asked. A follow-up keeps its own error.
+                if answers && ended {
+                    error = AgentClientError::Ended(Box::new(error));
+                }
+                if taken {
                     self.call_forwarded(command.call_id.as_deref(), self.driver.call_id());
                     command.done.resolve(Ok(()));
-                    return event.map(Some);
-                }
-                if refused && matches!(event, Ok(RemoteEvent::Outcome { .. })) {
-                    // the peer refused a message to a task that has just ended
-                    command.done.not_taken(AgentClientError::InvalidInput(
-                        lk_agents_core::session::remote::TASK_ENDED.into(),
-                    ));
+                } else if refused && ended {
+                    command.done.not_taken(error);
                 } else {
                     command.done.resolve(Err(error));
-                    if !self.commands.is_empty() {
-                        return Ok(None);
-                    }
+                }
+                // The task still waits on the question the session already has: so does its call.
+                if self.request.live
+                    && matches!(event, Ok(RemoteEvent::InputRequired { .. }))
+                    && self.journal.as_ref().is_some_and(|read| read.observed_input().is_none())
+                {
+                    self.interaction
+                        .0
+                        .lock()
+                        .policy
+                        .retain_input_request(asked)
+                        .map_err(protocol)?;
+                    return Ok(None);
+                }
+                if !taken && !(refused && ended) && !self.commands.is_empty() {
+                    return Ok(None);
                 }
                 event.map(Some)
             }

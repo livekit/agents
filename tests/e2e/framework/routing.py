@@ -321,8 +321,10 @@ async def evaluate_call_routing(case: CallCase, model: RoutingModel, directory: 
 
     def frontend(history: llm.ChatContext) -> str | llm.FunctionToolCall:
         latest = last_input(history) or ""
-        if latest.startswith("Ask the person"):
-            return next(t.question for t in case.tasks if t.question and t.question in latest)
+        if asked := next(
+            (t.question for t in case.tasks if t.question and t.question in latest), None
+        ):
+            return asked
         human = [
             item.text_content
             for item in history.items
@@ -340,6 +342,8 @@ async def evaluate_call_routing(case: CallCase, model: RoutingModel, directory: 
             return None
         return tool_call(offered, **NOTHING_TO_DO[offered])
 
+    # a voice session forwards an answer itself, so only a text session's call is judged
+    text = case.action == "respond"
     store = ContextStore()
     model.scripted = scripted
     observed: dict[str, Any] = {"case": asdict(case)}
@@ -353,50 +357,56 @@ async def evaluate_call_routing(case: CallCase, model: RoutingModel, directory: 
                     "contextId": message.get("contextId", "travel-context"),
                 }
                 known = case.tasks[number] if number < len(case.tasks) else CallTask("")
-                state = "INPUT_REQUIRED" if known.question else "WORKING"
+                state = "INPUT_REQUIRED" if known.question else "COMPLETED" if text else "WORKING"
                 status: dict[str, Any] = {"state": f"TASK_STATE_{state}"}
-                if text := known.question or known.progress:
+                if words := known.question or known.progress:
                     status["message"] = {
                         "messageId": f"{task['id']}-status",
                         "role": "ROLE_AGENT",
-                        "parts": [{"text": text}],
+                        "parts": [{"text": words}],
                     }
-                return [{"task": {**task, "status": status}}, asyncio.Event()]
+                update = {"task": {**task, "status": status}}
+                return [update] if text else [update, asyncio.Event()]
 
             peer.events = events
             remote = RemoteAgent(peer.url, name="travel", description="Bookings and orders.")
-            async with VoiceSession(
-                context=store.bind(), vad=None, delegation=DelegationOptions(routing_model=model)
-            ) as session:
-                await session.start(
-                    Agent(
-                        name="desk",
-                        instructions="Help the person.",
-                        tools=[remote.as_tool()],
-                        llm=FakeLLM(frontend),
-                    )
-                )
-                for count, task in enumerate(case.tasks, 1):
-                    await session.generate_reply(user_input=task.human or task.request)
-                    await until(lambda n=count: len(peer.messages) == n, "a task never started")
-                    words = task.question or "OK."
+            agent = Agent(
+                name="desk",
+                instructions="Help the person.",
+                tools=[remote.as_tool()],
+                llm=FakeLLM(frontend),
+            )
+            delegation = DelegationOptions(routing_model=model)
+            if text:
+                desk = TextSession(agent=agent, delegation=delegation)
+                for words in [*(task.human or task.request for task in case.tasks), case.human]:
+                    await desk.run(words, context=store.bind())
+            else:
+                async with VoiceSession(
+                    context=store.bind(), vad=None, delegation=delegation
+                ) as session:
+                    await session.start(agent)
+                    for count, task in enumerate(case.tasks, 1):
+                        await session.generate_reply(user_input=task.human or task.request)
+                        await until(lambda n=count: len(peer.messages) == n, "a task never started")
+                        words = task.question or "OK."
+                        await until(
+                            lambda words=words: any(
+                                item.type == "message" and item.text_content == words
+                                for item in session.history.items
+                            ),
+                            "the person never heard the task's question",
+                        )
+                        await session.wait_for_idle()
+                    for human, _ in talk:
+                        await session.generate_reply(user_input=human)
+                        await session.wait_for_idle()
+                    await session.generate_reply(user_input=case.human)
                     await until(
-                        lambda words=words: any(
-                            item.type == "message" and item.text_content == words
-                            for item in session.history.items
-                        ),
-                        "the person never heard the task's question",
+                        lambda: any(offered == CALL_TOOL for offered, _ in model.durations),
+                        "the call was never judged",
+                        timeout=30,
                     )
-                    await session.wait_for_idle()
-                for human, _ in talk:
-                    await session.generate_reply(user_input=human)
-                    await session.wait_for_idle()
-                await session.generate_reply(user_input=case.human)
-                await until(
-                    lambda: any(offered == CALL_TOOL for offered, _ in model.durations),
-                    "the call was never judged",
-                    timeout=30,
-                )
         seconds = sum(seconds for offered, seconds in model.durations if offered == CALL_TOOL)
         instructions, question = model.requests[-1].items
         assert instructions.type == "message" and question.type == "message"

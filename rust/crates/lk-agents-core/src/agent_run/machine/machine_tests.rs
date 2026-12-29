@@ -30,6 +30,7 @@ pub(super) fn tool(name: &str, description: &str, schema: Value) -> FunctionTool
         duplicate_scope: DuplicateScope::Name,
         retries: None,
         remote: None,
+        remote_scope: None,
         local_agent: None,
     }
 }

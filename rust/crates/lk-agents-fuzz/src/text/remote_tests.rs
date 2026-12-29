@@ -549,7 +549,7 @@ impl lk_agents_abi::a2a::remote::DelegationHost for Presenter {
                 assert!(
                     driver
                         .input(
-                            "change",
+                            Some("change"),
                             lk_agents_abi::a2a::remote::DelegationInput {
                                 arguments: json!({"request": answer}),
                                 structured: false,
