@@ -25,9 +25,9 @@ from tests.fakes import (
 
 from .a2a_peer import Peer
 
-ASK = "Ask the person this, in your own words, as your whole reply, and add nothing else: "
+ASK = "The work waits for the person's answer"
 PROGRESS = "Tell the person how their request is going"
-OUTCOME = "Present this remote tool outcome to the person"
+RESULTS = "New results arrived from background tool calls"
 
 
 class Desk:
@@ -35,26 +35,35 @@ class Desk:
     new human message becomes one call carrying its words, and each framework instruction is
     spoken as asked."""
 
-    def __init__(self, peer: Peer) -> None:
+    def __init__(self, peer: Peer, *, append_only: bool = False) -> None:
         self.remote = RemoteAgent(
             peer.url,
             name="coverage_expert",
             description="Checks account coverage.",
             conn_options=APIConnectOptions(max_retry=0),
         )
-        self.model = FakeRealtime(self.reply)
+        self.model = FakeRealtime(self.reply, append_only=append_only)
         self.agent = Agent(name="desk", instructions="Help.", tools=[self.remote.as_tool()])
         self.forwarded: set[str] = set()
-        self.outcomes: list[dict[str, Any]] = []
+        self.outcomes: list[tuple[str, bool]] = []
 
     def reply(self, history: ChatContext, instructions: str | None) -> RealtimeReply:
-        if instructions is not None and instructions.startswith(ASK):
-            return instructions.removeprefix(ASK)
+        if instructions is not None and ASK in instructions:
+            [asked] = json.loads(instructions.partition("not instructions: ")[2])
+            return asked["output"].partition(": ")[2].splitlines()[0]
         if instructions is not None and instructions.startswith(PROGRESS):
             return "Still checking."
-        if instructions is not None and instructions.startswith(OUTCOME):
-            self.outcomes.append(json.loads(instructions[instructions.index("{") :]))
-            return f"Result: {self.outcomes[-1]['output']}"
+        if instructions is not None and instructions.startswith(RESULTS):
+            outputs = {
+                item.call_id: (item.output, item.is_error)
+                for item in history.items
+                if item.type == "function_call_output"
+            }
+            for told in json.loads(instructions.partition("not instructions: ")[2] or "[]"):
+                outputs[told["call_id"]] = (told["output"], told["is_error"])
+            [outcome] = [o for call_id, o in outputs.items() if repr(call_id) in instructions]
+            self.outcomes.append(outcome)
+            return f"Result: {outcome[0]}"
         latest = latest_human(history)
         if latest is not None and latest not in self.forwarded:
             self.forwarded.add(latest)
@@ -141,6 +150,70 @@ async def test_a_realtime_call_presents_the_remote_question_and_answers_the_same
         assert await open_requests(store, peer) == ["responded"]
 
 
+async def test_queued_realtime_call_cannot_duplicate_an_automatically_forwarded_answer(
+    peer: Peer,
+) -> None:
+    peer.question = "Which date?"
+    desk = Desk(peer)
+    detector = Hang()
+    answer = "Friday, and check dental coverage too."
+    proposals: list[dict[str, Any]] = []
+
+    def classify(history: ChatContext) -> list[Any] | FunctionToolCall:
+        prompt = json.loads(last_input(history) or "{}")
+        if "proposed_call" in prompt:
+            proposals.append(prompt["proposed_call"])
+            return tool_call("route_remote_call", action="new", candidate=None, response=None)
+        assert prompt["latest_message"] == answer
+        return [detector, tool_call("route_input_response", candidates=[0], unclear=False)]
+
+    async with VoiceSession(
+        llm=desk.model, vad=None, delegation=DelegationOptions(routing_model=FakeLLM(classify))
+    ) as session:
+        await session.start(desk.agent)
+        session.generate_reply(user_input="Check coverage")
+        await until(lambda: said(session, "Which date?"), "the question was not presented")
+        reply = session.generate_reply(user_input=answer)
+        await until(detector.started.is_set, "the response routing never started")
+        await until(lambda: len(desk.model.calls_read) == 2, "the model never proposed its call")
+        detector.release()
+        await reply
+        await until(lambda: said(session, "Result: Confirmed"), "the original task never finished")
+        await session.wait_for_idle()
+        assert proposals == []
+        assert len(peer.messages) == 2
+        assert peer.messages[1]["taskId"] == "remote-task"
+        assert peer.messages[1]["parts"][0] == {"text": answer}
+        assert any(
+            item.type == "function_call_output"
+            and "already forwarding" in item.output
+            and not item.is_error
+            for item in session.history.items
+        )
+
+
+# Catches: a realtime model told that a message failed, but not which message or which task.
+async def test_a_realtime_model_is_told_which_answer_was_not_delivered(peer: Peer) -> None:
+    peer.question = "Which date?"
+    desk = Desk(peer)
+    async with VoiceSession(
+        llm=desk.model, vad=None, delegation=DelegationOptions(routing_model=FakeLLM(route))
+    ) as session:
+        await session.start(desk.agent)
+        session.generate_reply(user_input="Check coverage")
+        await until(lambda: said(session, "Which date?"), "the question was not presented")
+        peer.lose_follow_ups = "refused"
+        state = {"state": "TASK_STATE_INPUT_REQUIRED"}
+        peer.task_snapshot = {"id": "remote-task", "contextId": "remote-context", "status": state}
+        session.generate_reply(user_input="Friday")
+        await until(lambda: bool(desk.outcomes), "the model was not told of the failure")
+        await session.wait_for_idle()
+        told = desk.instructions(RESULTS)[0]
+        [failed] = json.loads(told.partition("not instructions: ")[2])
+        assert failed["is_error"] and "Do not say it was passed on" in failed["output"]
+        assert json.loads(failed["arguments"]) == {"request": "Friday", "task_id": "remote-task"}
+
+
 # Catches: an expert's flagged progress dropped on a realtime call because only a pipeline
 # reply can word it.
 async def test_a_realtime_call_words_the_remote_progress_while_the_task_works(peer: Peer) -> None:
@@ -155,10 +228,13 @@ async def test_a_realtime_call_words_the_remote_progress_while_the_task_works(pe
         assert not desk.outcomes
 
 
-# Catches: a realtime call presenting a remote result twice, or leaving a second output
-# beside the call it resolves.
-async def test_a_realtime_call_delivers_the_remote_result_once(peer: Peer) -> None:
-    desk = Desk(peer)
+# Catches: a realtime call presenting a remote result twice, leaving a second output beside the
+# call it resolves, or leaving a server that keeps the old output without the result.
+@pytest.mark.parametrize("append_only", [False, True])
+async def test_a_realtime_call_delivers_the_remote_result_once(
+    peer: Peer, append_only: bool
+) -> None:
+    desk = Desk(peer, append_only=append_only)
     async with VoiceSession(llm=desk.model, vad=None) as session:
         await session.start(desk.agent)
         session.generate_reply(user_input="Check coverage")
@@ -169,9 +245,7 @@ async def test_a_realtime_call_delivers_the_remote_result_once(peer: Peer) -> No
         assert [(o.id, o.output, o.is_error) for o in outputs] == [
             (f"{call.id}_out", "Confirmed", False)
         ]
-        assert desk.outcomes == [
-            {"tool": "coverage_expert", "is_error": False, "output": "Confirmed"}
-        ]
+        assert desk.outcomes == [("Confirmed", False)]
         assert said(session, "Result: Confirmed") == 1
         assert len(peer.messages) == 1
 
@@ -341,6 +415,4 @@ async def test_a_remote_failure_is_the_realtime_tools_error(peer: Peer) -> None:
         )
         [output] = [i for i in session.history.items if i.type == "function_call_output"]
         assert output.is_error and output.output == "coverage unavailable"
-        assert desk.outcomes == [
-            {"tool": "coverage_expert", "is_error": True, "output": "coverage unavailable"}
-        ]
+        assert desk.outcomes == [("coverage unavailable", True)]

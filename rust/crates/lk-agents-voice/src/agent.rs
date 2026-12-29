@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Why an item exists. Carried on `ItemAdded`, in the trace, and on the record.
 #[derive(Debug, Clone, PartialEq, Eq, Vocabulary)]
 pub enum Source {
-    /// One per merged turn, stamped at the turn's onset.
+    /// One per merged turn, stamped when the turn is committed.
     UserTurn {
         turn: TurnId,
     },
@@ -124,6 +124,7 @@ fn same_payload(left: &ChatItem, right: &ChatItem) -> bool {
 /// One edit the end-of-turn hook asks for, applied to that turn's request.
 #[derive(Debug, Clone, PartialEq, Vocabulary)]
 pub enum TurnEdit {
+    Guardrail(Box<lk_agents_abi::voice::session_effects::GuardrailAction>),
     UpdateInstructions(String),
     /// Plan this request against these items instead of the record; the record is untouched.
     ReplaceItems(Vec<ChatItem>),

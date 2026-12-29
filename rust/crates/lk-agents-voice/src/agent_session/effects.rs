@@ -39,6 +39,11 @@ pub enum VoiceEffect {
     },
     /// An eligible local owner can consume a held response under the serialized checkpoint.
     CheckpointLocalInputs,
+    /// A checkpointed answer for an eligible live remote task.
+    ForwardRemoteResponse {
+        request: lk_agents_abi::session::InputRequestRef,
+        message: lk_agents_abi::ChatMessage,
+    },
     /// Classify committed human input before planning its frontend reply.
     RouteInput {
         speech: SpeechId,
@@ -58,6 +63,8 @@ pub enum VoiceEffect {
         stt: ResourceId,
         /// The activity the stream runs under; an `stt_node`'s own spans open there.
         span: Option<lk_agents_abi::telemetry::record::SpanContext>,
+        /// Since the call's first audio: the stream's timestamps continue that timeline.
+        start_offset: std::time::Duration,
     },
     OpenVadStream {
         open: u64,
@@ -78,6 +85,13 @@ pub enum VoiceEffect {
         /// The activity the session runs under.
         span: Option<lk_agents_abi::telemetry::record::SpanContext>,
     },
+    /// Keep speculative checks in the same order as recognition, even without a host hook.
+    GuardrailTranscript {
+        text: String,
+        server_turns: bool,
+    },
+    EndGuardrailTurn(Option<crate::audio_recognition::TurnId>),
+    DiscardGuardrailTurn(crate::audio_recognition::TurnId),
     Emit(SessionEvent),
     Journal(Box<Step>),
     Answer(RequestId, Answer),
@@ -238,6 +252,8 @@ pub enum Timer {
     UserTurnEnd,
     /// A released user turn's tail heard no audio for long: its input ends.
     UserTurnTail,
+    /// The session's recogniser gave up: a fresh stream opens.
+    SttReopen,
     /// A callback the driver waits on: past it, the callback counts as failed.
     Hook(crate::agent_session::HookId),
     /// `audio_recognition._bounce_eou_task`.

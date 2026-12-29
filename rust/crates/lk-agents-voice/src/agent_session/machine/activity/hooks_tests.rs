@@ -207,29 +207,76 @@ fn no_host_filler_source_refuses_once_instead_of_rescheduling_a_decline() {
     assert_eq!(stops, [FillerEnd::Refused]);
 }
 
-/// Context `on_user_turn_completed` adds is sent before the user's message it was stamped after.
-/// https://github.com/livekit/agents/issues/5053 https://github.com/livekit/agents/pull/2108
+fn checked_realtime_input(driver: &mut VoiceDriver, n: u64, text: &str) -> HookId {
+    use crate::agent_session::machine::activity::realtime::GuardedInput;
+    use crate::agent_session::machine::activity::scheduling::SpeechId;
+    use crate::agent_session::{RequestId, SpeechCall};
+
+    driver.guard_realtime_input(
+        Ts::ZERO,
+        text.into(),
+        GuardedInput::Typed {
+            text: text.into(),
+            instructions: None,
+            allow_interruptions: None,
+            tool_choice: None,
+            call: Some(SpeechCall { id: RequestId(n), speech: SpeechId(n) }),
+        },
+    );
+    *driver.activity.hooks.realtime_checks.last_key_value().unwrap().0
+}
+
 #[test]
-#[ignore = "https://github.com/livekit/agents/issues/5053 reproduces: the onset-stamped user message is inserted ahead of hook-added context"]
-fn context_injection_during_turn_callback_preserves_order() {
-    use lk_agents_abi::{ChatContext, ChatMessage, Role};
-    let at = |secs| std::time::UNIX_EPOCH + Duration::from_secs(secs);
-    let greeting = ChatMessage::text("greeting", Role::Assistant, "Hi, how can I help?", at(1));
-    // The person started speaking at 5 s; the hook ran its lookup and added the result at 9 s.
-    let user = ChatMessage::text("user", Role::User, "What is my favorite fruit?", at(5));
-    let rag = ChatMessage::text("rag", Role::Assistant, "Favorite fruit: mango.", at(9));
-    let plan = crate::generation::PlanSpec {
-        record: Some(ChatContext::new(vec![greeting.into(), rag.into()])),
-        new_message: Some(user),
-        ..Default::default()
-    };
-    let request = plan.plan(&ChatContext::default(), "Be helpful.", at(10));
-    let order: Vec<&str> = request
-        .chat_ctx
-        .items
-        .iter()
-        .map(|item| item.id())
-        .filter(|id| ["greeting", "rag", "user"].contains(id))
-        .collect();
-    assert_eq!(order, ["greeting", "rag", "user"], "the question comes after its context");
+fn realtime_checks_release_in_submission_order_and_skip_interrupted_inputs() {
+    use crate::agent_session::machine::activity::scheduling::SpeechId;
+    use lk_agents_abi::RealtimeCommand;
+
+    for (interrupted, expected) in
+        [(None, &["A", "B"][..]), (Some(SpeechId(1)), &["B"][..]), (Some(SpeechId(2)), &["A"][..])]
+    {
+        let mut driver = crate::agent_session::tests::realtime_driver();
+        driver.activity.hook_bound = Some(Duration::from_secs(1));
+        let a = checked_realtime_input(&mut driver, 1, "A");
+        let b = checked_realtime_input(&mut driver, 2, "B");
+        driver.on_hook_done(Ts::ZERO, b, HookOutcome::Returned);
+        assert!(!driver.take_outbox().iter().any(|effect| {
+            matches!(effect, VoiceEffect::Realtime { command: RealtimeCommand::PushItem(_), .. })
+        }));
+        if let Some(speech) = interrupted {
+            driver.host_interrupt_speech(Ts::ZERO, speech, false);
+        }
+        driver.on_hook_done(Ts::ZERO, a, HookOutcome::Returned);
+        let pushed: Vec<_> = driver
+            .take_outbox()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                VoiceEffect::Realtime { command: RealtimeCommand::PushItem(push), .. } => {
+                    push.item.as_message()?.raw_text_content()
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pushed, expected);
+        assert!(!driver.activity.hooks.has_realtime_checks());
+    }
+}
+
+#[test]
+fn an_idle_waiter_waits_for_a_pending_realtime_check() {
+    use crate::agent_session::machine::activity::scheduling::SpeechId;
+    use crate::agent_session::{Answer, RequestId, SpeechCommand};
+
+    let mut driver = crate::agent_session::tests::realtime_driver();
+    driver.activity.hook_bound = Some(Duration::from_secs(1));
+    checked_realtime_input(&mut driver, 1, "A");
+    let call = RequestId(2);
+    driver.on_speech(Ts::ZERO, SpeechCommand::WaitForIdle { hold: None, call: Some(call) });
+    driver.settle_waiters(Ts::ZERO);
+    assert!(driver.session.idle.has_waiters());
+
+    driver.host_interrupt_speech(Ts::ZERO, SpeechId(1), false);
+    driver.settle_waiters(Ts::ZERO);
+    assert!(driver.take_outbox().iter().any(|effect| {
+        matches!(effect, VoiceEffect::Answer(id, Answer::Idle(Ok(()))) if *id == call)
+    }));
 }

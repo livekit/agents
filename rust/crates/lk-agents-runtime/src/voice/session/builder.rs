@@ -227,6 +227,7 @@ impl DriverBuilder {
     ) -> Self {
         let view = lk_agents_voice::agent_session::SessionView {
             launch_holds: Default::default(),
+            paused: None,
             config: config.clone(),
             agent: agent.clone(),
             agent_scope: 0,
@@ -424,6 +425,8 @@ impl DriverBuilder {
                     parent: self.trace.span(),
                     job: self.trace.job().cloned(),
                     conversation: self.trace.conversation().map(str::to_owned),
+                    thread: self.trace.thread().map(str::to_owned),
+                    channel: self.trace.channel().map(str::to_owned),
                     job_ids: self.job_ids.clone(),
                     // Ids unique across processes in a job; seeded from the session id otherwise.
                     ids: (self.trace.span().is_some() || self.trace.job().is_some())
@@ -445,6 +448,7 @@ impl DriverBuilder {
             },
             toolset: std::mem::take(&mut self.toolset),
             hook_bound: self.hook_bound,
+            checks_user_turn: self.resources.guardrail().is_some_and(|g| g.checks_user_turn()),
             expressive: self.expressive.clone(),
             sinks,
             video_instance: self

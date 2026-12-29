@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from livekit.agents import Plugin
 
+from .decision_model import DecisionModel
 from .tts import (
     TTS,
     AudioFormat,
@@ -33,6 +34,7 @@ from .tts import (
 from .version import __version__
 
 __all__ = [
+    "DecisionModel",
     "TTS",
     "AudioFormat",
     "ModelVersion",

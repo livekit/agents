@@ -10,8 +10,8 @@ use lk_agents_abi::voice::io::{PlaybackEvent, PlaybackFinished, PlaybackSegment}
 use std::time::Duration;
 
 const DEFAULT_FRAME_LEN: Duration = Duration::from_millis(20);
-/// The transport allowance once all accepted audio should have played.
-const LOST_FINISH_MARGIN: Duration = Duration::from_secs(2);
+/// How much later than its audio an output may finish, for one that starts late.
+const LOST_FINISH_MARGIN: Duration = Duration::from_secs(5);
 
 /// A physical sink observation, delivered in arrival order.
 pub enum SinkReport {
@@ -35,12 +35,14 @@ pub(in crate::generation) struct Playout {
     speech: SpeechId,
     pub segment_key: Option<PlaybackSegment>,
     pub finish_due: Option<Ts>,
+    /// Since when the session holds the output paused; `finish_due` does not run meanwhile.
+    pub paused_since: Option<Ts>,
     pub started: bool,
     /// The first-frame instant owed to the segment's `started_speaking`, until it is free.
     owed: Option<f64>,
     /// The frame length `AudioPlayed` counts in.
     pub pushed: u64,
-    pushed_len: Duration,
+    pub pushed_len: Duration,
     pub played: Duration,
     /// What the segments the sink reported played out held: the forwarding's heard audio before
     /// the segment now playing.
@@ -66,6 +68,7 @@ impl Playout {
             speech,
             segment_key,
             finish_due: None,
+            paused_since: None,
             started: false,
             owed: None,
             pushed: 0,
@@ -110,6 +113,19 @@ impl Playout {
         let at = now.saturating_add(remaining).saturating_add(LOST_FINISH_MARGIN);
         self.finish_due = Some(at);
         PlayoutStep::FinishDue { speech: self.speech, at }
+    }
+
+    /// The session paused or resumed the output: the finish is due later by as long as the pause
+    /// lasted.
+    pub fn set_paused(&mut self, paused: bool, now: Ts) -> Option<PlayoutStep> {
+        if paused {
+            self.paused_since.get_or_insert(now);
+            return None;
+        }
+        let paused_for = now.saturating_duration_since(self.paused_since.take()?);
+        let at = self.finish_due?.saturating_add(paused_for);
+        self.finish_due = Some(at);
+        Some(PlayoutStep::FinishDue { speech: self.speech, at })
     }
 
     /// Settle the first-frame instant once the source is free of an outstanding read.
@@ -357,7 +373,7 @@ pub enum PlaybackReceipt {
     Finished(PlaybackFinished),
     /// The speech was interrupted first.
     Interrupted,
-    /// No report for this segment within the allowance after the accepted audio's end.
+    /// No report for this segment within the margin after the accepted audio's end.
     Lost(PlaybackSegment),
 }
 

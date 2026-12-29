@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import functools
-import weakref
 from collections import deque
 from collections.abc import AsyncIterable, Callable, Coroutine
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -14,7 +12,7 @@ from typing_extensions import TypeVar
 from livekit import rtc
 
 from .. import _core, inference, llm, stt, tts
-from .._bindings import tool_specs
+from .._bindings import _RealtimeTools, tool_specs
 from .._generated.connect import SessionConnectOptions as SessionConnectOptions
 from .._generated.keyterms import STTContextOptions
 from .._generated.remote_session import (
@@ -37,6 +35,8 @@ from ..job import get_job_context
 from ..llm import (
     LLM,
     ChatContext,
+    DuplexModel,
+    DuplexRealtimeAdapter,
     RealtimeModel,
     function_tool,
 )
@@ -100,7 +100,7 @@ def initialize(
     *,
     stt: NotGivenOr[stt.STT | str] = NOT_GIVEN,
     vad: NotGivenOr[VAD | None] = NOT_GIVEN,
-    llm: NotGivenOr[llm.LLM | llm.RealtimeModel | str] = NOT_GIVEN,
+    llm: NotGivenOr[llm.LLM | llm.RealtimeModel | llm.DuplexModel | str] = NOT_GIVEN,
     tts: NotGivenOr[tts.TTS | str] = NOT_GIVEN,
     tools: NotGivenOr[list[llm.Tool | llm.Toolset]] = NOT_GIVEN,
     context: Context_T | BoundContext[Context_T] | None = None,
@@ -115,6 +115,8 @@ def initialize(
     session._stt_context = stt_context_options if is_given(stt_context_options) else None
 
     stt_model = inference.STT.from_model_string(stt) if isinstance(stt, str) else stt or None
+    if isinstance(llm, DuplexModel):
+        llm = DuplexRealtimeAdapter(llm)
     session._llm = llm_from_model_string(llm) if isinstance(llm, str) else llm or None
     tts_model = inference.TTS.from_model_string(tts) if isinstance(tts, str) else tts or None
     session._tools = tools if is_given(tools) else []
@@ -165,6 +167,10 @@ def initialize(
     session._hooks = None
     session._room = None
     session._amd = None
+    session._guardrail = None
+    session._floor_speech_id = None
+    session._rt_turn_detection_enabled = False
+    session._duplex_session = None
     session._event_settled = set()
     # the native options own the providers: `session.stt`, `tts` and `vad` read them
     session._options.update_providers({"stt": stt_model, "tts": tts_model, "vad": vad_model})
@@ -200,19 +206,19 @@ class SessionAdapter:
         has_vad = session.vad is not None
         realtime = isinstance(model, RealtimeModel)
         options = session._options
+        session._rt_turn_detection_enabled = realtime and _core.rt_server_turn_detection(
+            caps_turn_detection=model.capabilities.turn_detection,
+            can_disable_turn_detection=model.capabilities.can_disable_turn_detection,
+            vad=has_vad,
+            turn_detection=options.turn_detection,
+            streaming_detector=session._turn_detector is not None,
+            interruption_given=options.interruption_mode is not None,
+        )
         verdict = _core.resolve_interruption_detector(
             stt_aligned_transcript=bool(stt_caps.aligned_transcript) if stt_caps else None,
             stt_streaming=stt_caps.streaming if stt_caps else None,
             realtime=realtime,
-            rt_server_turn_detection=realtime
-            and _core.rt_server_turn_detection(
-                caps_turn_detection=model.capabilities.turn_detection,
-                can_disable_turn_detection=model.capabilities.can_disable_turn_detection,
-                vad=has_vad,
-                turn_detection=options.turn_detection,
-                streaming_detector=session._turn_detector is not None,
-                interruption_given=options.interruption_mode is not None,
-            ),
+            rt_server_turn_detection=session._rt_turn_detection_enabled,
             has_vad=has_vad,
             turn_detection=options.turn_detection,
             allow_interruptions=session.options["interruption"]["enabled"],
@@ -253,9 +259,9 @@ class SessionAdapter:
     def _frame(self, agent: Agent, *, task: bool = False) -> UpdateAgentArgs:
         session = self.session
         agent._config.freeze()
-        # give every leg a node may wrap, so the previous frame's node never stays on it
         binding = _VoiceBinding(session, agent)
         model = binding.llm
+        nodes = self._nodes(agent)
         return UpdateAgentArgs(
             instructions=agent._config.instructions,
             dynamic_instructions=(
@@ -265,13 +271,14 @@ class SessionAdapter:
             agent_host=agent,
             tools_host=self._pool(agent),
             voice_agent=self._voice_agent(agent, task=task),
-            stt=binding.stt,
+            # given, a leg is wrapped again in the agent's own node; an STT given reopens its stream
+            stt=binding.stt if "stt_node" in nodes else NOT_GIVEN,
             # the model the agent runs on, its own or the session's: an agent on another
             # realtime model than the connected one replaces the connection
             llm=NOT_GIVEN if isinstance(model, llm.RealtimeModel) else model,
             realtime=model if isinstance(model, llm.RealtimeModel) else None,
             tts=binding.tts,
-            **self._nodes(agent),
+            **nodes,
         )
 
     def _nodes(self, agent: Agent) -> dict[str, Any]:
@@ -349,12 +356,6 @@ def _detection_llm(stt_context: STTContextOptions | None) -> LLM | None:
             "keyterm detection: could not create detection LLM %r; skipping", model, exc_info=True
         )
         return None
-
-
-def _realtime_tools(session: weakref.ref[VoiceSession[Any]]) -> list[llm.Tool | llm.Toolset]:
-    # a realtime session keeps this past the session's close: it must not keep the session
-    current = session()
-    return current._adapter._pool(current.current_agent) if current is not None else []
 
 
 class SessionHost:
@@ -448,11 +449,12 @@ class SessionHost:
             session_sink=session._session_binding._native
             if session._session_binding is not None
             else None,
-            stt=frame.stt if is_given(frame.stt) else None,
+            stt=session.stt,
             vad=session.vad,
             llm=None if isinstance(model, llm.RealtimeModel) else model,
             realtime=realtime,
-            realtime_tools=functools.partial(_realtime_tools, weakref.ref(session)),
+            realtime_tools=_RealtimeTools(session),
+            guardrail=session._guardrail._native if session._guardrail is not None else None,
             tts=frame.tts if is_given(frame.tts) else None,
             host_audio_input=session._input.audio,
             host_video_input=session._input.video,
@@ -510,6 +512,8 @@ class SessionHost:
 
     async def closed(self) -> None:
         session = self.session
+        if session._guardrail is not None:
+            await session._guardrail.aclose()
         await session._tasks.aclose()
         if self._owns_io:
             assert self.io is not None

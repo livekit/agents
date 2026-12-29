@@ -92,7 +92,7 @@ def job_main(args: JobArgs) -> None:
 
         logger.warning(
             f"non-daemon thread `{t.name}` may prevent the process from exiting",
-            extra={"thread_id": t.native_id, "thread_name": t.name},
+            extra={"os_thread_id": t.native_id, "thread_name": t.name},
         )
 
         if frame is not None:
@@ -125,6 +125,8 @@ class _JobProc:
 
     async def _core_start_job(self, job: StartJob) -> _core.JobRun:
         run = self._start_job(job.info)
+        # The core calls this on the job's channel: kept for the lines its own thread forwards.
+        self._job_ctx._channel = telemetry._log_scope.get()[1]
         if self._args.storage is not None:
             self._job_ctx._thread = await _call_thread(
                 self._args.storage, job.info.job, partition_key=self._args.partition_key

@@ -31,7 +31,7 @@ impl CoreJudgeRunner {
         let llm =
             llm.map(|v| crate::generated::llm::LlmProxy::from_host(v.as_any())).transpose()?;
         let host = crate::generated::evals::EvaluationHostProxy::from_host(host.as_any())?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreJudgeRunnerImpl as ::lk_agents_abi::evals::JudgeRunner>::new(&env, llm, host)
         });
         ::pyo3::PyResult::Ok(CoreJudgeRunner(::std::sync::Arc::new(out)))
@@ -113,7 +113,9 @@ pub fn _core_evaluation_score<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     crate::py_calls::check_pid()?;
     let result = crate::generated::records::evals::evaluation_result_from_py(result.as_any())?;
-    let out = py.detach(|| <EvaluationsImpl as ::lk_agents_abi::evals::Evaluations>::score(result));
+    let out = crate::py_calls::detached(py, || {
+        <EvaluationsImpl as ::lk_agents_abi::evals::Evaluations>::score(result)
+    });
     crate::generated::records::evals::evaluation_score_to_py(py, out)
 }
 
@@ -123,7 +125,7 @@ pub fn _core_evaluation_score<'py>(
 pub fn _core_judgment_passed(py: Python<'_>, judgment: Bound<'_, PyAny>) -> PyResult<bool> {
     crate::py_calls::check_pid()?;
     let judgment = crate::generated::records::evals::judgment_result_from_py(judgment.as_any())?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <EvaluationsImpl as ::lk_agents_abi::evals::Evaluations>::judgment_passed(judgment)
     });
     ::pyo3::PyResult::Ok(out)
@@ -135,7 +137,7 @@ pub fn _core_judgment_passed(py: Python<'_>, judgment: Bound<'_, PyAny>) -> PyRe
 pub fn _core_judgment_failed(py: Python<'_>, judgment: Bound<'_, PyAny>) -> PyResult<bool> {
     crate::py_calls::check_pid()?;
     let judgment = crate::generated::records::evals::judgment_result_from_py(judgment.as_any())?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <EvaluationsImpl as ::lk_agents_abi::evals::Evaluations>::judgment_failed(judgment)
     });
     ::pyo3::PyResult::Ok(out)
@@ -147,7 +149,7 @@ pub fn _core_judgment_failed(py: Python<'_>, judgment: Bound<'_, PyAny>) -> PyRe
 pub fn _core_judgment_uncertain(py: Python<'_>, judgment: Bound<'_, PyAny>) -> PyResult<bool> {
     crate::py_calls::check_pid()?;
     let judgment = crate::generated::records::evals::judgment_result_from_py(judgment.as_any())?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <EvaluationsImpl as ::lk_agents_abi::evals::Evaluations>::judgment_uncertain(judgment)
     });
     ::pyo3::PyResult::Ok(out)

@@ -61,7 +61,7 @@ impl InferenceEot {
         let on_metrics = on_metrics
             .map(|v| crate::generated::turn::EotMetricsObserverProxy::from_host(v.as_any()))
             .transpose()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <InferenceEotImpl as ::lk_agents_abi::turn::inference::InferenceEot>::new(
                 &env,
                 model,
@@ -83,7 +83,7 @@ impl InferenceEot {
     #[getter]
     fn model<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <InferenceEotImpl as ::lk_agents_abi::turn::inference::InferenceEot>::model(&self.0)
         });
         crate::generated::records::turn_events::turn_detector_model_to_py(py, out)
@@ -96,7 +96,7 @@ impl InferenceEot {
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <InferenceEotImpl as ::lk_agents_abi::turn::inference::InferenceEot>::overrides(&self.0)
         });
         out.map(|value| crate::generated::records::turn_events::threshold_override_to_py(py, value))
@@ -109,7 +109,9 @@ impl InferenceEot {
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <InferenceEotImpl as ::lk_agents_abi::turn::inference::InferenceEot>::backchannel_overrides(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <InferenceEotImpl as ::lk_agents_abi::turn::inference::InferenceEot>::backchannel_overrides(&self.0)
+        });
         out.map(|value| crate::generated::records::turn_events::threshold_override_to_py(py, value))
             .transpose()
     }
@@ -124,7 +126,7 @@ impl InferenceEot {
         let overrides = overrides
             .map(|v| crate::generated::records::turn_events::threshold_override_from_py(v.as_any()))
             .transpose()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <InferenceEotImpl as ::lk_agents_abi::turn::inference::InferenceEot>::update_overrides(
                 &self.0, overrides,
             )
@@ -142,7 +144,9 @@ impl InferenceEot {
         let overrides = overrides
             .map(|v| crate::generated::records::turn_events::threshold_override_from_py(v.as_any()))
             .transpose()?;
-        py.detach(|| <InferenceEotImpl as ::lk_agents_abi::turn::inference::InferenceEot>::update_backchannel_overrides(&self.0, overrides));
+        crate::py_calls::detached(py, || {
+            <InferenceEotImpl as ::lk_agents_abi::turn::inference::InferenceEot>::update_backchannel_overrides(&self.0, overrides)
+        });
         Ok(())
     }
 
@@ -158,7 +162,18 @@ impl InferenceEot {
         let cx = crate::py_calls::entry_cx()?;
         let conn_options =
             crate::generated::records::connect::api_connect_options_from_py(conn_options.as_any())?;
-        let out = py.detach(|| <InferenceEotImpl as ::lk_agents_abi::turn::inference::InferenceEot>::stream(&self.0, cx, conn_options)).map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <InferenceEotImpl as ::lk_agents_abi::turn::inference::InferenceEot>::stream(
+                &self.0,
+                cx,
+                conn_options,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::ProviderError| {
+            <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok(super::turn::TurnDetectorStream(::std::sync::Arc::new(out)))
     }
 }
@@ -178,7 +193,7 @@ impl TurnDetectorStream {
     #[getter]
     fn model<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TurnDetectorStreamImpl as ::lk_agents_abi::turn::inference::EotStream>::model(&self.0)
         });
         crate::generated::records::turn_events::turn_detector_model_to_py(py, out)
@@ -187,7 +202,7 @@ impl TurnDetectorStream {
     #[getter]
     fn is_fallback(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TurnDetectorStreamImpl as ::lk_agents_abi::turn::inference::EotStream>::is_fallback(
                 &self.0,
             )
@@ -199,7 +214,7 @@ impl TurnDetectorStream {
     #[getter]
     fn is_degraded(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TurnDetectorStreamImpl as ::lk_agents_abi::turn::inference::EotStream>::is_degraded(
                 &self.0,
             )
@@ -226,7 +241,9 @@ impl TurnDetectorStream {
     #[pyo3(signature = (*, timed_out = false))]
     fn cancel_inference(&self, py: Python<'_>, timed_out: bool) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <TurnDetectorStreamImpl as ::lk_agents_abi::turn::inference::EotStream>::cancel_inference(&self.0, timed_out));
+        crate::py_calls::detached(py, || {
+            <TurnDetectorStreamImpl as ::lk_agents_abi::turn::inference::EotStream>::cancel_inference(&self.0, timed_out)
+        });
         Ok(())
     }
 
@@ -237,7 +254,7 @@ impl TurnDetectorStream {
         let reason = reason
             .map(|v| crate::generated::records::turn_events::flush_reason_from_py(v.as_any()))
             .transpose()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TurnDetectorStreamImpl as ::lk_agents_abi::turn::inference::EotStream>::flush(
                 &self.0, reason,
             )
@@ -249,7 +266,7 @@ impl TurnDetectorStream {
     fn push_audio(&self, py: Python<'_>, frame: Bound<'_, PyAny>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let frame = crate::generated::records::rtc_frames::audio_frame_from_py(frame.as_any())?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TurnDetectorStreamImpl as ::lk_agents_abi::turn::inference::EotStream>::push_audio(
                 &self.0, frame,
             )
@@ -259,7 +276,7 @@ impl TurnDetectorStream {
 
     fn end_input(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TurnDetectorStreamImpl as ::lk_agents_abi::turn::inference::EotStream>::end_input(
                 &self.0,
             )
@@ -419,7 +436,7 @@ impl AdaptiveInterruptionDetector {
         let conn_options = conn_options
             .map(|v| crate::generated::records::connect::api_connect_options_from_py(v.as_any()))
             .transpose()?;
-        let out = py.detach(|| <AdaptiveInterruptionDetectorImpl as ::lk_agents_abi::turn::inference::InterruptionDetector>::new(&env, threshold, min_interruption_duration, max_audio_duration, audio_prefix_duration, detection_interval, inference_timeout, base_url, api_key, api_secret, conn_options, token_ttl_secs)).map_err(|e: ::lk_agents_abi::errors::Invalid| <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <AdaptiveInterruptionDetectorImpl as ::lk_agents_abi::turn::inference::InterruptionDetector>::new(&env, threshold, min_interruption_duration, max_audio_duration, audio_prefix_duration, detection_interval, inference_timeout, base_url, api_key, api_secret, conn_options, token_ttl_secs)).map_err(|e: ::lk_agents_abi::errors::Invalid| <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(AdaptiveInterruptionDetector(::std::sync::Arc::new(out)))
     }
 
@@ -433,7 +450,9 @@ impl AdaptiveInterruptionDetector {
         #[pyo3(from_py_with = _extract_interruption_detector_update_options_min_interruption_duration)] min_interruption_duration: InterruptionDetectorUpdateOptionsMinInterruptionDurationInput,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <AdaptiveInterruptionDetectorImpl as ::lk_agents_abi::turn::inference::InterruptionDetector>::update_options(&self.0, threshold, min_interruption_duration));
+        crate::py_calls::detached(py, || {
+            <AdaptiveInterruptionDetectorImpl as ::lk_agents_abi::turn::inference::InterruptionDetector>::update_options(&self.0, threshold, min_interruption_duration)
+        });
         Ok(())
     }
 }
@@ -467,7 +486,9 @@ pub fn resolve_keyterm_detection<'py>(
     let config = config
         .map(|v| crate::generated::records::keyterms::keyterm_detection_options_from_py(v.as_any()))
         .transpose()?;
-    let out = py.detach(|| <KeytermFunctionsImpl as ::lk_agents_abi::turn::keyterms::KeytermFunctions>::resolve_keyterm_detection(config));
+    let out = crate::py_calls::detached(py, || {
+        <KeytermFunctionsImpl as ::lk_agents_abi::turn::keyterms::KeytermFunctions>::resolve_keyterm_detection(config)
+    });
     crate::generated::records::keyterms::resolved_keyterm_detection_to_py(py, out)
 }
 

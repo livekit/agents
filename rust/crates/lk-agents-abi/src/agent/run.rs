@@ -445,12 +445,15 @@ pub trait AgentRunner: Send + Sync + Sized + 'static {
     #[host(call)]
     fn run(&self, request: RunRequest) -> Result<Self::Updates, Invalid>;
 
+    // `cx`: the caller's context, whose thread the run keeps unless `resources` resolved its
+    // own. The run stays outside the caller's job and under `request.parent`.
     #[host(call)]
     fn run_stream(
         &self,
         request: RunRequest,
         stream: Arc<Self::Stream>,
         resources: Arc<Self::Resources>,
+        cx: crate::telemetry::Cx,
     ) -> Result<(), Invalid>;
 
     /// The latest usage snapshot of invocation `invocation_id`; never advances it.

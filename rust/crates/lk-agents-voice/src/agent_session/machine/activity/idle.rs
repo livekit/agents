@@ -1,6 +1,7 @@
 use super::AgentActivity;
 use crate::agent_session::machine::activity::scheduling::{SpeechId, Status};
 use crate::agent_session::{IdleRefused, IdleWaiter, RequestId, VoiceDriver};
+use crate::tool_executor::ToolReply;
 use crate::trace::{SpeechStep, TurnStep};
 use lk_agents_abi::Ts;
 
@@ -27,7 +28,13 @@ impl VoiceDriver {
         self.try_present_experts(now);
         self.pump_fillers(now);
         self.settle_turn_limit(now);
-        if !self.session.idle.has_waiters() || !self.is_idle() {
+        // idle is not reached while the deferred reply's instructions render
+        let rendering = matches!(self.activity.tools.reply, Some(ToolReply::Rendering { .. }));
+        if !self.session.idle.has_waiters()
+            || !self.is_idle()
+            || rendering
+            || self.activity.hooks.has_realtime_checks()
+        {
             return;
         }
         // Idle reached during a close grants nothing, or a hold would outlive the session.
@@ -35,7 +42,14 @@ impl VoiceDriver {
             self.refuse_idle_waiters();
             return;
         }
-        for waiter in self.session.idle.admit() {
+        // A correction keeps the host waiting, but its own tools may need the floor to finish.
+        let predecessors: Vec<_> = self
+            .activity
+            .speech_scheduler
+            .waiting_for_tools()
+            .map(|(_, previous)| previous)
+            .collect();
+        for waiter in self.session.idle.admit(&predecessors) {
             self.record_trace(SpeechStep::IdleAnswered { hold: waiter.grant, closing: false });
             self.answer(waiter.call, waiter.answer(Ok(())));
         }
@@ -91,12 +105,13 @@ impl AgentActivity {
     pub(crate) fn is_idle(&self) -> bool {
         let activity = self;
         // Busy: every held handle is in flight, except one whose tools run (the current speech is
-        // released for `foreground()` from inside a tool) and a live preemptive generation.
+        // released for `foreground()` from inside a tool), a correction waiting for those tools,
+        // and a live preemptive generation.
         let scheduling = &activity.speech_scheduler;
         let winding_down = scheduling.speech_ids().any(|id| match scheduling.status(id) {
             None => true,
             Some(Status::Working) => !activity.tools_in_flight.contains(&id),
-            Some(Status::Preemptive) => false,
+            Some(Status::Preemptive | Status::WaitingForTools(_)) => false,
             Some(Status::Current | Status::Queued | Status::Discarded) => true,
         });
         scheduling.no_current_speech()

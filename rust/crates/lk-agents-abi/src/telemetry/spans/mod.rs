@@ -19,6 +19,7 @@ pub const SPANS: &[Declared] = &[
     Declared::of::<agent_turn::RealtimeInference>(),
     Declared::of::<agent_turn::RealtimeMetrics>(),
     Declared::of::<agent_turn::FunctionTool>(),
+    Declared::of::<inference::DecisionEvaluation>(),
     Declared::of::<inference::LlmRequest>(),
     Declared::of::<inference::LlmRequestRun>(),
     Declared::of::<inference::LlmFallbackAdapter>(),

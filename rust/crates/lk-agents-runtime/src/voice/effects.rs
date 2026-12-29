@@ -85,6 +85,12 @@ impl VoiceRuntime {
         let mut operations = Vec::with_capacity(effects.len());
         for effect in effects {
             match effect {
+                // Enabling early interruption drains pending requests. Run it after
+                // releasing the request list and before delivering the input hook.
+                VoiceEffect::Speech(
+                    _,
+                    lk_agents_voice::speech_handle::SpeechUpdate::CheckingInput,
+                ) => operations.push(effect),
                 VoiceEffect::SessionView(_)
                 | VoiceEffect::ChatContext(_)
                 | VoiceEffect::ConversationHistory { .. }
@@ -124,6 +130,9 @@ impl VoiceRuntime {
             }
             E::CloseLocalInputs { requests } => self.close_local_inputs(requests),
             E::CheckpointLocalInputs => self.local_inputs_checkpoint_pending = true,
+            E::ForwardRemoteResponse { request, message } => {
+                self.forward_remote_response(request, message)
+            }
             E::RouteInput { speech, request_id, message } => {
                 self.route_input(speech, request_id, message)
             }
@@ -291,6 +300,26 @@ impl VoiceRuntime {
                 }
             }
             // Not traced here: VoiceDriver journalled it where it was decided.
+            E::GuardrailTranscript { text, server_turns } => {
+                if let Some(guard) = self.shared.resources.guardrail() {
+                    guard.on_transcript(
+                        &self.shared.trace,
+                        text,
+                        &self.shared.chat_ctx.get().items,
+                        server_turns,
+                    );
+                }
+            }
+            E::EndGuardrailTurn(turn) => {
+                if let Some(guard) = self.shared.resources.guardrail() {
+                    guard.on_turn_end(turn.map(|id| id.0));
+                }
+            }
+            E::DiscardGuardrailTurn(turn) => {
+                if let Some(guard) = self.shared.resources.guardrail() {
+                    guard.on_turn_dropped(turn.0);
+                }
+            }
             E::Emit(ev) => self.deliver_session_event(ev),
             E::FlushStream(sink) => {
                 if let Some(sink) = self.shared.resources.audio_sink(sink) {
@@ -310,10 +339,14 @@ impl VoiceRuntime {
             }
             E::InterruptionSignal { overlap, signal } => self.signal_interruption(overlap, signal),
             // Opens off the loop; the stream comes back as `VoiceEvent::StreamOpened`.
-            E::OpenSttStream { open, stt, span } => {
+            E::OpenSttStream { open, stt, span, start_offset } => {
                 let stt = self.shared.resources.stt(stt);
                 let cx = self.shared.trace.clone().continuing(span);
-                self.open_stream(open, StreamKind::Stt, stt.map(|stt| PendingOpen::Stt(stt, cx)));
+                self.open_stream(
+                    open,
+                    StreamKind::Stt,
+                    stt.map(|stt| PendingOpen::Stt(stt, cx, start_offset)),
+                );
             }
             E::OpenVadStream { open, vad } => {
                 let vad = self.shared.resources.vad(vad);
@@ -857,8 +890,8 @@ async fn reload_history(
 
 /// A provider whose stream is being opened.
 enum PendingOpen {
-    /// The STT, and the activity its stream runs under.
-    Stt(Arc<dyn lk_agents_abi::Stt>, telemetry::Cx),
+    /// The STT, the activity its stream runs under, and where its timestamps start.
+    Stt(Arc<dyn lk_agents_abi::Stt>, telemetry::Cx, std::time::Duration),
     /// The VAD, and the session its stream runs under.
     Vad(Arc<dyn lk_agents_abi::Vad>, telemetry::Cx),
 }
@@ -871,11 +904,17 @@ impl PendingOpen {
         background: lk_agents_net::owned::Background,
     ) -> Result<Opened, ProviderError> {
         let (channel, sink, source) = match self {
-            PendingOpen::Stt(stt, cx) => {
+            PendingOpen::Stt(stt, cx, start_offset) => {
                 let options = stt.conn_options().unwrap_or_default();
-                let Some(stream) =
-                    lk_agents_inference::stt::stream(stt, options, time.clock(), &cx, None, None)
-                        .await?
+                let Some(stream) = lk_agents_inference::stt::stream(
+                    stt,
+                    options,
+                    time.clock(),
+                    &cx,
+                    None,
+                    Some(start_offset.as_secs_f64()),
+                )
+                .await?
                 else {
                     return Err(ProviderError::Local(ApiError::new(
                         lk_agents_abi::errors::ErrorKind::InvalidRequest,

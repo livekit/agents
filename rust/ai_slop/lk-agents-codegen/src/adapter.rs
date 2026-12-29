@@ -587,11 +587,12 @@ fn method(decls: &Declarations, c: &Class, m: &Method) -> Result<String, String>
             let native_args: Vec<_> = this.into_iter().chain(passed).collect();
             let invocation = format!("{call}({})", native_args.join(", "));
             // The native call runs without the GIL: a Rust task holding a lock it waits for may
-            // itself be waiting for the GIL.
+            // itself be waiting for the GIL. It runs in its caller's log scope, which a task it
+            // spawns inherits.
             let value = if detach {
                 let operation =
                     if native_args.is_empty() { call.clone() } else { format!("|| {invocation}") };
-                format!("py.detach({operation}){err}")
+                format!("crate::py_calls::detached(py, {operation}){err}")
             } else {
                 format!("{invocation}{err}")
             };

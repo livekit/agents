@@ -120,6 +120,7 @@ impl Session {
             true,
             false,
             VoiceRunParticipation::Outside,
+            None,
         );
         assert!(admitted, "the speech is queued");
         self.d.agent_turn_started(speech, reply)
@@ -258,6 +259,7 @@ fn info(turn: u64, transcript: &str) -> EndOfTurnInfo {
         late: false,
         snapshot: Default::default(),
         promoted: None,
+        stamped_at: None,
     }
 }
 

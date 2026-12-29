@@ -38,7 +38,7 @@ pub fn http_error_display(
     status: ApiErrorFunctionsHttpErrorMessageStatusInput,
     reason: ::std::option::Option<::std::string::String>,
 ) -> PyResult<::std::string::String> {
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <ApiErrorFunctionsImpl as ::lk_agents_abi::errors::ApiErrorFunctions>::http_error_message(
             &message, status, reason,
         )
@@ -58,7 +58,12 @@ pub fn error_kind_for_status<'py>(
     let kind = kind
         .map(|v| crate::generated::records::types::error_kind_from_py(v.as_any()))
         .transpose()?;
-    let out = py.detach(|| <ApiErrorFunctionsImpl as ::lk_agents_abi::errors::ApiErrorFunctions>::error_kind_for_status(status_code, kind));
+    let out = crate::py_calls::detached(py, || {
+        <ApiErrorFunctionsImpl as ::lk_agents_abi::errors::ApiErrorFunctions>::error_kind_for_status(
+            status_code,
+            kind,
+        )
+    });
     crate::generated::records::types::error_kind_to_py(py, out)
 }
 
@@ -67,7 +72,7 @@ pub fn error_kind_for_status<'py>(
 #[pyo3(signature = (kind))]
 pub fn error_kind_retryable(py: Python<'_>, kind: Bound<'_, PyAny>) -> PyResult<bool> {
     let kind = crate::generated::records::types::error_kind_from_py(kind.as_any())?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <ApiErrorFunctionsImpl as ::lk_agents_abi::errors::ApiErrorFunctions>::error_kind_retryable(
             kind,
         )
@@ -99,7 +104,9 @@ pub fn websocket_close_kind<'py>(
     #[pyo3(from_py_with = _extract_web_socket_functions_websocket_close_kind_code)]
     code: WebSocketFunctionsWebsocketCloseKindCodeInput,
 ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
-    let out = py.detach(|| <WebSocketFunctionsImpl as ::lk_agents_abi::errors::WebSocketFunctions>::websocket_close_kind(code));
+    let out = crate::py_calls::detached(py, || {
+        <WebSocketFunctionsImpl as ::lk_agents_abi::errors::WebSocketFunctions>::websocket_close_kind(code)
+    });
     out.map(|value| crate::generated::records::types::error_kind_to_py(py, value)).transpose()
 }
 
@@ -171,6 +178,17 @@ impl crate::py_errors::HostException for ::lk_agents_abi::errors::ApiError {
                                     Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
                                 },
                             )?;
+                            ::pyo3::types::PyDictMethods::set_item(
+                                kwargs,
+                                "body",
+                                match ::std::clone::Clone::clone(&self.body) {
+                                    None => py.None().into_bound(py),
+                                    Some(x) => {
+                                        let value = *x;
+                                        crate::py_values::value_to_py(py, &value)?
+                                    }
+                                },
+                            )?;
                             ::std::result::Result::Ok(())
                         },
                     )
@@ -204,6 +222,17 @@ impl crate::py_errors::HostException for ::lk_agents_abi::errors::ApiError {
                                 match ::std::clone::Clone::clone(&self.request_id) {
                                     None => py.None().into_bound(py),
                                     Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+                                },
+                            )?;
+                            ::pyo3::types::PyDictMethods::set_item(
+                                kwargs,
+                                "body",
+                                match ::std::clone::Clone::clone(&self.body) {
+                                    None => py.None().into_bound(py),
+                                    Some(x) => {
+                                        let value = *x;
+                                        crate::py_values::value_to_py(py, &value)?
+                                    }
                                 },
                             )?;
                             ::std::result::Result::Ok(())

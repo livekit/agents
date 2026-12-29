@@ -203,11 +203,12 @@ throughout routing and generation.
 
 ## Responding to questions
 
-Text, pipeline voice and realtime voice share the same delegation admission rules. The
-frontend can generate a grounded conversational reply or propose a tool call while response
-recognition runs. Relevant tool execution waits for the required routing decision, validation
-and reservation. Speech claiming delivery or completion waits for the corresponding observed
-outcome; a tool proposal alone establishes neither.
+Text, pipeline voice and realtime voice recognize and reserve responses by the same rules.
+Delivery differs: a voice session forwards a matched answer itself, while a text session
+sends it with the frontend's tool call. [Select work](#select-work-through-the-same-tool) gives the details.
+A tool call waits for the required routing decision, validation and reservation. Speech
+claiming delivery or completion waits for the corresponding observed outcome; a tool proposal
+alone establishes neither.
 
 Response recognition considers canonical human input, presented unresolved requests and the
 person's delivered conversation. It does not inspect another agent's private model history
@@ -225,10 +226,10 @@ forwarded when an eligible agent returns. Changing the speaking agent does not r
 `VoiceTask` input stays with its own temporary interaction and does not automatically answer
 an earlier remote question.
 
-A correction can replace a reserved response before dispatch. Once the earlier request may
-have been sent, reconcile that request before assuming it failed. A correction to ongoing
-business work can be sent as another task message; it cannot imply that an already completed
-external action was undone. Recognition itself never grants business approval.
+A correction can replace a held remote response until the session prepares its outgoing
+message. Preparation fixes the answer and removes the question from response recognition.
+A later correction can reach the same task as a follow-up. If delivery is uncertain, the
+framework reconciles the original send. Recognition itself never grants business approval.
 
 ### Answer routing and backend validation
 
@@ -286,7 +287,21 @@ model's arguments.
 With `task_id` omitted or null, the owner routes the proposed tool call separately from human
 response recognition. It can forward a captured response, continue known work or start new
 work. One human turn can answer a flight question and start an independent hotel search.
-An earlier forwarding decision does not disable the remote tool for the rest of the turn.
+
+When a voice session automatically forwards an answer to a live task, the task gets
+the caller's entire message, including any additional request. For this reply a
+pipeline frontend omits that remote's delegation tool and tells the model that
+forwarding is underway. Realtime providers use session-wide tools and can propose
+a call before routing finishes. The session acknowledges a call to the same remote
+without sending it again. Other remotes remain available. The restriction expires
+on the next turn. Text sessions still route each proposed call.
+
+A final transcript that corrects the answer before it is sent changes the words the task gets.
+
+If the session cannot deliver the answer, the model gets it back as a failed call of that
+remote's tool, with the caller's words and the `task_id`, and tells the caller. The task still
+waits for an answer, and its own call stays open. A task that ended first reports its own outcome
+instead. The session never sends the answer again by itself.
 
 `DelegationOptions(routing_model=None)` explicitly disables automatic routing. An explicit
 `task_id` then continues known work; omitting it starts new work. Unknown, foreign and terminal
@@ -327,13 +342,15 @@ request) so "the export" maps to an ID:
 | --- | --- |
 | A voice call's output while the task runs | `Remote task <id> is running ("<request>"). ... pass task_id "<id>"; never say the ID to the person.` |
 | Before the peer assigned an ID | The request was sent, but has no task ID yet, so it cannot be continued or cancelled by ID. |
+| A voice call's output while its task waits for an answer | The same question output a text run records |
 | A text run's question output | `waiting for the person's answer to: <question>`, then `Asked by remote task <id>: ... pass task_id "<id>"` |
 | Questions asked together in a call | Each question's JSON carries its `task_id`; the prompt says IDs are for tool calls only |
 | The remote tool's `task_id` and `cancel_<tool name>`'s `task_id` | Described as the ID exactly as the remote tool's results gave it |
 
 IDs are for tool calls only. Presentation prompts that carry them tell the model never to say
 them; verbatim questions, exact output and spoken results never include them. A finished
-task's result replaces its running fact: ended work cannot be targeted.
+task's result replaces its running fact when it arrives, not when it is spoken: ended work
+cannot be targeted.
 
 Beside the remote tool, `.as_tool()` offers a sibling `cancel_<tool name>` tool for the person's
 "stop that" requests:
@@ -383,7 +400,7 @@ waiter does not cancel admitted delivery.
 | `ctx.update(text)` | Progress was admitted; the frontend may word or batch it later |
 | `ctx.update(text, silent=True)` | Status was admitted without requesting conversational wording |
 | `ctx.say(text)` in voice | The exact text completed the configured local output boundary: audio playout when audio is attached, or text delivery in a text-only session |
-| `ctx.say(text)` in text/A2A | The exact text reached that execution's live output boundary |
+| `ctx.say(text)` in text/A2A | The exact text reached that execution's live output boundary; with durable streams, it was kept in the task's stream while its caller was still reading, so a caller detached since gets it when it resumes |
 
 Awaiting `ctx.say()` returns how the exact text ended at that boundary, like a speech
 handle's interrupted state, and never raises for undelivered output:
@@ -622,20 +639,23 @@ was canceled, so I couldn't change it to four." It does not say both bookings ar
 
 #### Q7. A question is interrupted
 
-Presentation is tracked per question using delivered words. A question counts as presented
-when those words make the requested information and its destination clear. An unheard or
-incomplete question stays pending. In text, the same rule uses content actually delivered to
-the person, not generated tokens.
+A question counts as presented when the reply that was told to ask it is heard to its end. The
+session does not compare the words with the question, so any phrasing or language works. The
+routing model reads those words together with the person's answer. Words before a tool call do
+not count: the reply after the tool call is told to ask again. If a reply is cut off or says
+nothing, none of its questions counts as presented, and they stay pending. In text, the same
+rule uses content actually delivered to the person, not generated tokens.
 
-After handling the interruption, the frontend asks only the missing question or clarification
-at the next eligible opportunity. It does not restart an entire grouped prompt or repeat a
-question already answered. Verbatim questions retain their exact-wording guarantee. Reminder
-and deferral policy still apply.
+After handling the interruption, the frontend is told to ask the questions that are still open
+at the next eligible opportunity, and to use what the person already heard to avoid repetition.
+A question already answered is not asked again. Verbatim questions retain their exact-wording
+guarantee. Reminder and deferral policy still apply.
 
 **Example:** "How many people for Friday? And for Saturday?" is interrupted after the first
-question. "Six for Friday" answers Friday. Saturday stays pending; the frontend can later ask
-"And for Saturday?" without repeating Friday. If only "How many..." was heard, the question
-has not been presented clearly and can be asked again.
+question, and the person says "Six for Friday". Neither question counts as presented. The
+frontend passes the answer to Friday's task through the remote tool. Saturday stays pending;
+the frontend can ask "And for Saturday?" without repeating Friday. If only "How many..." was
+heard, the frontend asks both again.
 
 ### Changing a request
 
@@ -666,13 +686,13 @@ those words and can search Saturday or ask which time.
 
 #### C3. The person corrects an answer
 
-A correction can replace a reserved answer before dispatch. Once the earlier answer may
-have been sent, the framework retains its identity and reconciles admission. Corrections do
-not undo committed effects. Continuation versus replacement after dispatch is unspecified
-as described in C1.
+A held answer can change until local delivery or remote send preparation. A prepared
+send keeps its identity even if a routing decision started earlier and finished before
+dispatch. Corrections do not undo committed effects.
 
-**Example:** "Six" is followed by "Sorry, seven". If six definitely has not left, only seven
-is sent. Otherwise, the framework reconciles the earlier send and handles seven as a correction.
+**Example** — The person says "Six" and then "Sorry, seven". If the session still holds
+the answer, it sends only seven. If it already prepared the message for six, that send
+proceeds and the frontend can send seven as a follow-up to the same task.
 
 #### C4. Several tasks are running when a change arrives
 
@@ -687,9 +707,11 @@ dinner bookings. "Seven" requires clarification if either booking is plausible.
 
 #### R1. A result arrives during a human turn
 
-In voice, results do not take the floor while the person is speaking. The frontend includes
-an available result in a relevant reply or presents it afterward. It does not describe work
-as still pending when its observed result is available to that reply.
+In voice, results do not take the floor while the person is speaking. A result is in the
+conversation once it arrives: the frontend includes it in a relevant reply or presents it
+afterward, and does not describe that work as still pending. A realtime server that only takes
+new items is the exception: it learns the result with the reply that presents it, and if the
+person asks first, it answers from the output that the call first had.
 
 In text, the reply accounts for available results. A result that misses the reply's inclusion
 boundary remains pending for later presentation.
@@ -856,8 +878,8 @@ keeps the questions pending so the frontend can clarify.
 
 #### A4. One turn answers a question and requests unrelated work
 
-The answer reaches its original task, and independent work can start through another tool
-call. Forwarding the answer does not disable tools for the rest of the turn.
+The answer reaches its original task. A voice frontend can still start independent
+work through another remote or local tool in the same reply.
 
 **Example:** After Friday's task asks for the party size, the person says "Six for Friday,
 and book a taxi there too". Friday receives the party-size answer, and the frontend can start
@@ -865,9 +887,8 @@ the taxi task in the same turn.
 
 #### A5. The speaking agent lacks the remote tool
 
-A recognized answer is retained. Dispatch waits for an eligible agent and revalidates
-access. A tool rename does not change remote identity; a matching name does not grant
-access.
+A recognized answer is retained. Dispatch waits until the active agent has a tool
+with the original remote ID, endpoint and credentials. The tool name can change.
 
 **Example:** A restaurant question has been presented, but a local agent without the
 restaurant tool is now speaking. "Six for Friday" is recognized and retained. It is dispatched

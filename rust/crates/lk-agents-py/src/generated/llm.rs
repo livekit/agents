@@ -34,7 +34,7 @@ pub fn _core_payload_to_item<'py>(
         ::serde_json::Value::Object(map) => Ok(map),
         _ => Err(::pyo3::exceptions::PyTypeError::new_err(concat!("payload", ": expected a dict"))),
     }?;
-    let out = py.detach(|| <ChatContextPlansImpl as ::lk_agents_abi::llm::chat_context::ChatContextPlans>::_core_payload_to_item(payload)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <ChatContextPlansImpl as ::lk_agents_abi::llm::chat_context::ChatContextPlans>::_core_payload_to_item(payload)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
     crate::generated::records::chat_items::chat_item_to_py(py, out)
 }
 
@@ -59,7 +59,7 @@ pub fn chat_ctx_copy_plan(
             })
             .collect::<PyResult<Vec<_>>>()
     })?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <ChatContextPlansImpl as ::lk_agents_abi::llm::chat_context::ChatContextPlans>::copy_plan(
             items,
             exclude_function_call,
@@ -90,7 +90,9 @@ pub fn chat_ctx_truncate_plan(
             })
             .collect::<PyResult<Vec<_>>>()
     })?;
-    let out = py.detach(|| <ChatContextPlansImpl as ::lk_agents_abi::llm::chat_context::ChatContextPlans>::truncate_plan(items, max_items));
+    let out = crate::py_calls::detached(py, || {
+        <ChatContextPlansImpl as ::lk_agents_abi::llm::chat_context::ChatContextPlans>::truncate_plan(items, max_items)
+    });
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -121,7 +123,7 @@ pub fn chat_ctx_merge_plan<'py>(
             })
             .collect::<PyResult<Vec<_>>>()
     })?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <ChatContextPlansImpl as ::lk_agents_abi::llm::chat_context::ChatContextPlans>::merge_plan(
             mine,
             theirs,
@@ -149,7 +151,9 @@ pub fn remove_instructions(
     py: Python<'_>,
     item_ids: ::std::vec::Vec<::std::string::String>,
 ) -> PyResult<ChatContextPlansRemoveInstructionsOutput> {
-    let out = py.detach(|| <ChatContextPlansImpl as ::lk_agents_abi::llm::chat_context::ChatContextPlans>::remove_instructions(item_ids));
+    let out = crate::py_calls::detached(py, || {
+        <ChatContextPlansImpl as ::lk_agents_abi::llm::chat_context::ChatContextPlans>::remove_instructions(item_ids)
+    });
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -182,8 +186,354 @@ pub fn compute_chat_ctx_diff<'py>(
             })
             .collect::<PyResult<Vec<_>>>()
     })?;
-    let out = py.detach(|| <ChatContextDiffsImpl as ::lk_agents_abi::llm::chat_context::ChatContextDiffs>::compute_chat_ctx_diff(old, new));
+    let out = crate::py_calls::detached(py, || {
+        <ChatContextDiffsImpl as ::lk_agents_abi::llm::chat_context::ChatContextDiffs>::compute_chat_ctx_diff(old, new)
+    });
     crate::generated::records::chat_diff::diff_ops_to_py(py, out)
+}
+
+// Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+type DecisionToolsImpl =
+    <crate::generated::implementations::Selected as super::Implementations>::DecisionTools;
+
+#[pyfunction]
+#[pyo3(signature = (items, include_context_events))]
+pub fn decision_transcript(
+    py: Python<'_>,
+    items: Bound<'_, PyAny>,
+    include_context_events: bool,
+) -> PyResult<::std::string::String> {
+    crate::py_calls::check_pid()?;
+    let items = items.try_iter().and_then(|items| {
+        items
+            .map(|item| {
+                let item = item?;
+                crate::generated::records::chat_items::chat_item_from_py(item.as_any())
+            })
+            .collect::<PyResult<Vec<_>>>()
+    })?;
+    let out = crate::py_calls::detached(py, || {
+        <DecisionToolsImpl as ::lk_agents_abi::llm::decisions::DecisionTools>::decision_transcript(
+            items,
+            include_context_events,
+        )
+    });
+    ::pyo3::PyResult::Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (capabilities, has_input, audio))]
+pub fn decision_input(
+    py: Python<'_>,
+    capabilities: Bound<'_, PyAny>,
+    has_input: bool,
+    audio: bool,
+) -> PyResult<()> {
+    crate::py_calls::check_pid()?;
+    let capabilities =
+        crate::generated::records::decisions::decision_capabilities_from_py(capabilities.as_any())?;
+    crate::py_calls::detached(py, || {
+        <DecisionToolsImpl as ::lk_agents_abi::llm::decisions::DecisionTools>::decision_input(
+            capabilities,
+            has_input,
+            audio,
+        )
+    })
+    .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+        <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+    })?;
+    Ok(())
+}
+
+#[pyfunction]
+#[pyo3(signature = (definition))]
+pub fn decision_question<'py>(
+    py: Python<'py>,
+    definition: Bound<'_, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    crate::py_calls::check_pid()?;
+    let definition = crate::generated::records::decisions::decision_from_py(definition.as_any())?;
+    let out = crate::py_calls::detached(py, || {
+        <DecisionToolsImpl as ::lk_agents_abi::llm::decisions::DecisionTools>::decision_question(
+            definition,
+        )
+    });
+    ::pyo3::PyResult::Ok(crate::py_values::extra_to_py(py, &out)?.into_any())
+}
+
+#[pyfunction]
+#[pyo3(signature = (answers, invalid))]
+pub fn decision_answers<'py>(
+    py: Python<'py>,
+    answers: Bound<'_, PyAny>,
+    invalid: ::std::string::String,
+) -> PyResult<Bound<'py, PyAny>> {
+    crate::py_calls::check_pid()?;
+    let answers = match crate::py_values::value_from_py(answers.as_any(), "answers")? {
+        ::serde_json::Value::Object(map) => Ok(map),
+        _ => Err(::pyo3::exceptions::PyTypeError::new_err(concat!("answers", ": expected a dict"))),
+    }?;
+    let out = crate::py_calls::detached(py, || {
+        <DecisionToolsImpl as ::lk_agents_abi::llm::decisions::DecisionTools>::decision_answers(
+            answers, invalid,
+        )
+    });
+    crate::generated::records::decisions::decision_response_to_py(py, out)
+}
+
+// Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+type DecisionRequestImpl =
+    <crate::generated::implementations::Selected as super::Implementations>::DecisionRequest;
+
+#[pyclass(frozen, weakref, subclass, name = "DecisionRequest", module = "livekit.agents._core")]
+pub struct DecisionRequest(pub(crate) ::std::sync::OnceLock<::std::sync::Arc<DecisionRequestImpl>>);
+
+#[pymethods]
+impl DecisionRequest {
+    #[new]
+    #[pyo3(signature = (*_args, **_kwargs))]
+    fn new(
+        _args: &Bound<'_, ::pyo3::types::PyTuple>,
+        _kwargs: Option<&Bound<'_, ::pyo3::types::PyDict>>,
+    ) -> Self {
+        Self(::std::sync::OnceLock::new())
+    }
+
+    #[pyo3(signature = (batch, kinds))]
+    fn __init__(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        batch: Bound<'_, PyAny>,
+        kinds: Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        crate::py_calls::check_pid()?;
+        let once =
+            || ::pyo3::exceptions::PyRuntimeError::new_err("DecisionRequest.__init__ runs once");
+        if slf.get().0.get().is_some() {
+            return Err(once());
+        }
+        let env = crate::process::env();
+        let batch =
+            crate::generated::records::decision_request::decision_batch_from_py(batch.as_any())?;
+        let kinds = kinds.try_iter().and_then(|items| {
+            items
+                .map(|item| {
+                    let item = item?;
+                    crate::generated::records::decisions::decision_kind_from_py(item.as_any())
+                })
+                .collect::<PyResult<Vec<_>>>()
+        })?;
+        let out = crate::py_calls::detached(py, || {
+            <DecisionRequestImpl as ::lk_agents_abi::llm::decisions::DecisionRequest>::new(
+                &env, batch, kinds,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
+        slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
+    }
+
+    #[pyo3(signature = (model, conn_options))]
+    fn evaluate<'py>(
+        &self,
+        py: Python<'py>,
+        model: Bound<'_, PyAny>,
+        conn_options: Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::py_calls::check_pid()?;
+        let engine = self.engine()?;
+        let cx = crate::py_calls::entry_cx()?;
+        let model = crate::generated::llm::DecisionModelProxy::from_host(model.as_any())?;
+        let conn_options =
+            crate::generated::records::connect::api_connect_options_from_py(conn_options.as_any())?;
+        let this = ::std::sync::Arc::clone(engine);
+        crate::py_calls::future_into_py(py, async move {
+            let out = <DecisionRequestImpl as ::lk_agents_abi::llm::decisions::DecisionRequest>::evaluate(&this, cx, model, conn_options)
+                .await.map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
+            Python::attach(|py| {
+                ::pyo3::IntoPyObjectExt::into_py_any(
+                    crate::generated::records::decisions::decision_response_to_py(py, out)?,
+                    py,
+                )
+            })
+        })
+    }
+}
+
+impl DecisionRequest {
+    /// The implementation its `__init__` built.
+    pub(crate) fn engine(&self) -> PyResult<&::std::sync::Arc<DecisionRequestImpl>> {
+        self.0.get().ok_or_else(|| crate::py_objects::unbuilt("DecisionRequest"))
+    }
+}
+
+// Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+type FallbackDecisionImpl =
+    <crate::generated::implementations::Selected as super::Implementations>::FallbackDecision;
+
+fn _extract_fallback_decision_new_attempt_timeout(
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<FallbackDecisionNewAttemptTimeoutInput> {
+    crate::py_values::number_from_py::<f64>(obj.as_any(), "attempt_timeout")
+}
+type FallbackDecisionNewAttemptTimeoutInput = f64;
+
+fn _extract_fallback_decision_new_max_retry_per_model(
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<FallbackDecisionNewMaxRetryPerModelInput> {
+    crate::py_values::number_from_py::<u32>(obj.as_any(), "max_retry_per_model")
+}
+type FallbackDecisionNewMaxRetryPerModelInput = u32;
+
+fn _extract_fallback_decision_new_retry_interval(
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<FallbackDecisionNewRetryIntervalInput> {
+    crate::py_values::number_from_py::<f64>(obj.as_any(), "retry_interval")
+}
+type FallbackDecisionNewRetryIntervalInput = f64;
+
+#[pyclass(frozen, weakref, subclass, name = "FallbackDecision", module = "livekit.agents._core")]
+pub struct FallbackDecision(
+    pub(crate) ::std::sync::OnceLock<::std::sync::Arc<FallbackDecisionImpl>>,
+);
+
+#[pymethods]
+impl FallbackDecision {
+    #[new]
+    #[pyo3(signature = (*_args, **_kwargs))]
+    fn new(
+        _args: &Bound<'_, ::pyo3::types::PyTuple>,
+        _kwargs: Option<&Bound<'_, ::pyo3::types::PyDict>>,
+    ) -> Self {
+        Self(::std::sync::OnceLock::new())
+    }
+
+    #[pyo3(signature = (models, attempt_timeout, max_retry_per_model, retry_interval))]
+    fn __init__(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        models: Bound<'_, PyAny>,
+        #[pyo3(from_py_with = _extract_fallback_decision_new_attempt_timeout)]
+        attempt_timeout: FallbackDecisionNewAttemptTimeoutInput,
+        #[pyo3(from_py_with = _extract_fallback_decision_new_max_retry_per_model)]
+        max_retry_per_model: FallbackDecisionNewMaxRetryPerModelInput,
+        #[pyo3(from_py_with = _extract_fallback_decision_new_retry_interval)]
+        retry_interval: FallbackDecisionNewRetryIntervalInput,
+    ) -> PyResult<()> {
+        crate::py_calls::check_pid()?;
+        let once =
+            || ::pyo3::exceptions::PyRuntimeError::new_err("FallbackDecision.__init__ runs once");
+        if slf.get().0.get().is_some() {
+            return Err(once());
+        }
+        let env = crate::process::env();
+        let observer = crate::generated::llm::ChainObserverProxy::weak(slf.as_any())?;
+        let models = models.try_iter().and_then(|items| {
+            items
+                .map(|item| {
+                    let item = item?;
+                    crate::generated::llm::DecisionModelProxy::from_host(item.as_any())
+                })
+                .collect::<PyResult<Vec<_>>>()
+        })?;
+        let out = crate::py_calls::detached(py, || {
+            <FallbackDecisionImpl as ::lk_agents_abi::llm::decisions::FallbackDecision>::new(
+                &env,
+                observer,
+                models,
+                attempt_timeout,
+                max_retry_per_model,
+                retry_interval,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
+        slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
+    }
+
+    #[getter]
+    #[pyo3(name = "_core_chain_capabilities")]
+    fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        crate::py_calls::check_pid()?;
+        let engine = self.engine()?;
+        let out = crate::py_calls::detached(py, || {
+            <FallbackDecisionImpl as ::lk_agents_abi::llm::decisions::FallbackDecision>::capabilities(engine)
+        });
+        crate::generated::records::decisions::decision_capabilities_to_py(py, out)
+    }
+
+    #[getter]
+    #[pyo3(name = "_core_active_index")]
+    fn active_index(&self, py: Python<'_>) -> PyResult<usize> {
+        crate::py_calls::check_pid()?;
+        let engine = self.engine()?;
+        let out = crate::py_calls::detached(py, || {
+            <FallbackDecisionImpl as ::lk_agents_abi::llm::decisions::FallbackDecision>::active_index(engine)
+        });
+        ::pyo3::PyResult::Ok(out)
+    }
+
+    #[pyo3(name = "_core_native_evaluate")]
+    #[pyo3(signature = (batch, conn_options))]
+    fn evaluate<'py>(
+        &self,
+        py: Python<'py>,
+        batch: Bound<'_, PyAny>,
+        conn_options: Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::py_calls::check_pid()?;
+        let engine = self.engine()?;
+        let cx = crate::py_calls::entry_cx()?;
+        let batch =
+            crate::generated::records::decision_request::decision_batch_from_py(batch.as_any())?;
+        let conn_options =
+            crate::generated::records::connect::api_connect_options_from_py(conn_options.as_any())?;
+        let this = ::std::sync::Arc::clone(engine);
+        crate::py_calls::future_into_py(py, async move {
+            let out = <FallbackDecisionImpl as ::lk_agents_abi::llm::decisions::FallbackDecision>::evaluate(&this, cx, batch, conn_options)
+                .await.map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
+            Python::attach(|py| {
+                ::pyo3::IntoPyObjectExt::into_py_any(
+                    crate::generated::records::decisions::decision_response_to_py(py, out)?,
+                    py,
+                )
+            })
+        })
+    }
+
+    fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        crate::py_calls::check_pid()?;
+        let engine = self.engine()?;
+        let this = ::std::sync::Arc::clone(engine);
+        crate::py_calls::future_into_py(py, async move {
+            let () = <FallbackDecisionImpl as ::lk_agents_abi::llm::decisions::FallbackDecision>::aclose(&this, )
+                .await;
+            Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
+        })
+    }
+}
+
+impl FallbackDecision {
+    /// The implementation its `__init__` built.
+    pub(crate) fn engine(&self) -> PyResult<&::std::sync::Arc<FallbackDecisionImpl>> {
+        self.0.get().ok_or_else(|| crate::py_objects::unbuilt("FallbackDecision"))
+    }
+}
+
+// Wherever the host passes a `::lk_agents_abi::llm::decisions::DecisionModel`, an instance of this class is itself once built.
+inventory::submit! {
+    crate::py_objects::HostNative {
+        trait_id: || ::std::any::TypeId::of::<dyn ::lk_agents_abi::llm::decisions::DecisionModel>(),
+        read: |obj| match obj.cast::<FallbackDecision>() {
+            Ok(this) => {
+                let engine = this.get().0.get().cloned().map(|engine| -> ::std::sync::Arc<dyn ::lk_agents_abi::llm::decisions::DecisionModel> { engine });
+                crate::py_objects::built(obj, engine, "FallbackDecision")
+            }
+            Err(_) => Ok(crate::py_objects::Taken::Other),
+        },
+    }
 }
 
 // Declared in rust/crates/lk-agents-abi/src/llm/duplex.rs.
@@ -235,7 +585,7 @@ impl FixedGate {
         min_silence_duration: FixedGateNewMinSilenceDurationInput,
     ) -> PyResult<FixedGate> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <FixedGateImpl as ::lk_agents_abi::llm::duplex::FixedGate>::new(
                 silence,
                 activation_ratio,
@@ -251,22 +601,19 @@ impl FixedGate {
     fn update(&self, py: Python<'_>, frame: Bound<'_, PyAny>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
         let frame = crate::generated::records::rtc_frames::audio_frame_from_py(frame.as_any())?;
-        let out = py
-            .detach(|| {
-                <FixedGateImpl as ::lk_agents_abi::llm::duplex::FixedGate>::update(&self.0, frame)
-            })
-            .map_err(|e: ::lk_agents_abi::errors::HostError| {
-                <::lk_agents_abi::errors::HostError as crate::py_errors::HostException>::to_py_err(
-                    &e,
-                )
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <FixedGateImpl as ::lk_agents_abi::llm::duplex::FixedGate>::update(&self.0, frame)
+        })
+        .map_err(|e: ::lk_agents_abi::errors::HostError| {
+            <::lk_agents_abi::errors::HostError as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         ::pyo3::PyResult::Ok(out)
     }
 
     /// End the open burst, keeping whatever has been learned about the model.
     fn deactivate(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <FixedGateImpl as ::lk_agents_abi::llm::duplex::FixedGate>::deactivate(&self.0)
         });
         Ok(())
@@ -339,7 +686,7 @@ impl AdaptiveNoiseGate {
         window: AdaptiveNoiseGateNewWindowInput,
     ) -> PyResult<AdaptiveNoiseGate> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <AdaptiveNoiseGateImpl as ::lk_agents_abi::llm::duplex::AdaptiveNoiseGate>::new(
                 activation_ratio,
                 deactivation_ratio,
@@ -355,24 +702,21 @@ impl AdaptiveNoiseGate {
     fn update(&self, py: Python<'_>, frame: Bound<'_, PyAny>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
         let frame = crate::generated::records::rtc_frames::audio_frame_from_py(frame.as_any())?;
-        let out = py
-            .detach(|| {
-                <AdaptiveNoiseGateImpl as ::lk_agents_abi::llm::duplex::AdaptiveNoiseGate>::update(
-                    &self.0, frame,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::errors::HostError| {
-                <::lk_agents_abi::errors::HostError as crate::py_errors::HostException>::to_py_err(
-                    &e,
-                )
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <AdaptiveNoiseGateImpl as ::lk_agents_abi::llm::duplex::AdaptiveNoiseGate>::update(
+                &self.0, frame,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::HostError| {
+            <::lk_agents_abi::errors::HostError as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         ::pyo3::PyResult::Ok(out)
     }
 
     /// End the open burst, keeping whatever has been learned about the model.
     fn deactivate(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <AdaptiveNoiseGateImpl as ::lk_agents_abi::llm::duplex::AdaptiveNoiseGate>::deactivate(
                 &self.0,
             )
@@ -410,8 +754,9 @@ impl DuplexInput {
     fn new(py: Python<'_>) -> PyResult<DuplexInput> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
-        let out =
-            py.detach(|| <DuplexInputImpl as ::lk_agents_abi::llm::duplex::DuplexInput>::new(&env));
+        let out = crate::py_calls::detached(py, || {
+            <DuplexInputImpl as ::lk_agents_abi::llm::duplex::DuplexInput>::new(&env)
+        });
         ::pyo3::PyResult::Ok(DuplexInput(::std::sync::Arc::new(out)))
     }
 
@@ -419,7 +764,7 @@ impl DuplexInput {
     fn push(&self, py: Python<'_>, frame: Bound<'_, PyAny>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let frame = crate::generated::records::rtc_frames::audio_frame_from_py(frame.as_any())?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <DuplexInputImpl as ::lk_agents_abi::llm::duplex::DuplexInput>::push(&self.0, frame)
         });
         Ok(())
@@ -429,7 +774,7 @@ impl DuplexInput {
     #[pyo3(signature = (muted))]
     fn mute(&self, py: Python<'_>, muted: bool) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <DuplexInputImpl as ::lk_agents_abi::llm::duplex::DuplexInput>::mute(&self.0, muted)
         })
         .map_err(|e: ::lk_agents_abi::errors::ApiError| {
@@ -441,7 +786,7 @@ impl DuplexInput {
     /// Drops the queued audio: what is pulled next is the newest.
     fn flush(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <DuplexInputImpl as ::lk_agents_abi::llm::duplex::DuplexInput>::flush(&self.0)
         })
         .map_err(|e: ::lk_agents_abi::errors::ApiError| {
@@ -532,20 +877,17 @@ impl DuplexRealtimeModel {
         let gate = gate
             .map(|v| crate::generated::llm::AudioGateFactoryProxy::from_host(v.as_any()))
             .transpose()?;
-        let out = py
-            .detach(|| {
-                <DuplexRealtimeModelImpl as ::lk_agents_abi::llm::duplex::DuplexRealtimeModel>::new(
-                    &env,
-                    duplex_model,
-                    gate,
-                    audio_timeout,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::errors::HostError| {
-                <::lk_agents_abi::errors::HostError as crate::py_errors::HostException>::to_py_err(
-                    &e,
-                )
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <DuplexRealtimeModelImpl as ::lk_agents_abi::llm::duplex::DuplexRealtimeModel>::new(
+                &env,
+                duplex_model,
+                gate,
+                audio_timeout,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::HostError| {
+            <::lk_agents_abi::errors::HostError as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
     }
 
@@ -554,7 +896,9 @@ impl DuplexRealtimeModel {
     fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| <DuplexRealtimeModelImpl as ::lk_agents_abi::llm::duplex::DuplexRealtimeModel>::capabilities(engine));
+        let out = crate::py_calls::detached(py, || {
+            <DuplexRealtimeModelImpl as ::lk_agents_abi::llm::duplex::DuplexRealtimeModel>::capabilities(engine)
+        });
         crate::generated::records::realtime::realtime_capabilities_to_py(py, out)
     }
 }
@@ -650,22 +994,21 @@ impl FallbackLlm {
                 })
                 .collect::<PyResult<Vec<_>>>()
         })?;
-        let out = py
-            .detach(|| {
-                <FallbackLlmImpl as ::lk_agents_abi::llm::fallback::FallbackLlm>::new(
-                    &env,
-                    label,
-                    observer,
-                    llm,
-                    attempt_timeout,
-                    max_retry_per_llm,
-                    retry_interval,
-                    sticky,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::errors::Invalid| {
-                <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <FallbackLlmImpl as ::lk_agents_abi::llm::fallback::FallbackLlm>::new(
+                &env,
+                label,
+                observer,
+                llm,
+                attempt_timeout,
+                max_retry_per_llm,
+                retry_interval,
+                sticky,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
     }
 
@@ -675,7 +1018,7 @@ impl FallbackLlm {
     fn active_index(&self, py: Python<'_>) -> PyResult<usize> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <FallbackLlmImpl as ::lk_agents_abi::llm::fallback::FallbackLlm>::active_index(engine)
         });
         ::pyo3::PyResult::Ok(out)
@@ -867,21 +1210,20 @@ impl FallbackTts {
                 })
                 .collect::<PyResult<Vec<_>>>()
         })?;
-        let out = py
-            .detach(|| {
-                <FallbackTtsImpl as ::lk_agents_abi::llm::fallback::FallbackTts>::new(
-                    &env,
-                    label,
-                    observer,
-                    tts,
-                    max_retry_per_tts,
-                    attempt_timeout,
-                    sample_rate,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::errors::Invalid| {
-                <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <FallbackTtsImpl as ::lk_agents_abi::llm::fallback::FallbackTts>::new(
+                &env,
+                label,
+                observer,
+                tts,
+                max_retry_per_tts,
+                attempt_timeout,
+                sample_rate,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
     }
 
@@ -891,7 +1233,7 @@ impl FallbackTts {
     fn active_index(&self, py: Python<'_>) -> PyResult<usize> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <FallbackTtsImpl as ::lk_agents_abi::llm::fallback::FallbackTts>::active_index(engine)
         });
         ::pyo3::PyResult::Ok(out)
@@ -901,7 +1243,7 @@ impl FallbackTts {
     fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <FallbackTtsImpl as ::lk_agents_abi::llm::fallback::FallbackTts>::capabilities(engine)
         });
         crate::generated::records::tts::tts_capabilities_to_py(py, out)
@@ -911,7 +1253,7 @@ impl FallbackTts {
     fn sample_rate(&self, py: Python<'_>) -> PyResult<u32> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <FallbackTtsImpl as ::lk_agents_abi::llm::fallback::FallbackTts>::sample_rate(engine)
         });
         ::pyo3::PyResult::Ok(out)
@@ -921,7 +1263,7 @@ impl FallbackTts {
     fn num_channels(&self, py: Python<'_>) -> PyResult<u16> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <FallbackTtsImpl as ::lk_agents_abi::llm::fallback::FallbackTts>::num_channels(engine)
         });
         ::pyo3::PyResult::Ok(out)
@@ -1037,7 +1379,7 @@ impl RealtimeFallbackModel {
                 })
                 .collect::<PyResult<Vec<_>>>()
         })?;
-        let out = py.detach(|| <RealtimeFallbackModelImpl as ::lk_agents_abi::llm::fallback::RealtimeFallbackModel>::new(&env, label, observer, models, cooldown, attempt_timeout, regenerate_on_swap)).map_err(|e: ::lk_agents_abi::llm::realtime::RealtimeConfigurationError| <::lk_agents_abi::llm::realtime::RealtimeConfigurationError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <RealtimeFallbackModelImpl as ::lk_agents_abi::llm::fallback::RealtimeFallbackModel>::new(&env, label, observer, models, cooldown, attempt_timeout, regenerate_on_swap)).map_err(|e: ::lk_agents_abi::llm::realtime::RealtimeConfigurationError| <::lk_agents_abi::llm::realtime::RealtimeConfigurationError as crate::py_errors::HostException>::to_py_err(&e))?;
         slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
     }
 
@@ -1047,7 +1389,9 @@ impl RealtimeFallbackModel {
     fn active_index(&self, py: Python<'_>) -> PyResult<usize> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| <RealtimeFallbackModelImpl as ::lk_agents_abi::llm::fallback::RealtimeFallbackModel>::active_index(engine));
+        let out = crate::py_calls::detached(py, || {
+            <RealtimeFallbackModelImpl as ::lk_agents_abi::llm::fallback::RealtimeFallbackModel>::active_index(engine)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -1056,7 +1400,9 @@ impl RealtimeFallbackModel {
     fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| <RealtimeFallbackModelImpl as ::lk_agents_abi::llm::fallback::RealtimeFallbackModel>::capabilities(engine));
+        let out = crate::py_calls::detached(py, || {
+            <RealtimeFallbackModelImpl as ::lk_agents_abi::llm::fallback::RealtimeFallbackModel>::capabilities(engine)
+        });
         crate::generated::records::realtime::realtime_capabilities_to_py(py, out)
     }
 
@@ -1158,25 +1504,24 @@ impl InferenceLlm {
                 )
             })
             .transpose()?;
-        let out = py
-            .detach(|| {
-                <InferenceLlmImpl as ::lk_agents_abi::llm::inference::InferenceLlm>::new(
-                    &env,
-                    label,
-                    events,
-                    model,
-                    provider,
-                    base_url,
-                    api_key,
-                    api_secret,
-                    inference_class,
-                    extra_kwargs,
-                    endpoint,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::errors::Invalid| {
-                <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <InferenceLlmImpl as ::lk_agents_abi::llm::inference::InferenceLlm>::new(
+                &env,
+                label,
+                events,
+                model,
+                provider,
+                base_url,
+                api_key,
+                api_secret,
+                inference_class,
+                extra_kwargs,
+                endpoint,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
     }
 
@@ -1184,7 +1529,7 @@ impl InferenceLlm {
     fn model(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <InferenceLlmImpl as ::lk_agents_abi::llm::inference::InferenceLlm>::model(engine)
         });
         ::pyo3::PyResult::Ok(out)
@@ -1196,7 +1541,7 @@ impl InferenceLlm {
     fn extra_kwargs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <InferenceLlmImpl as ::lk_agents_abi::llm::inference::InferenceLlm>::extra_kwargs(
                 engine,
             )
@@ -1210,7 +1555,7 @@ impl InferenceLlm {
     fn inference_class(&self, py: Python<'_>) -> PyResult<InferenceLlmInferenceClassOutput> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <InferenceLlmImpl as ::lk_agents_abi::llm::inference::InferenceLlm>::inference_class(
                 engine,
             )
@@ -1247,7 +1592,7 @@ impl InferenceLlm {
                 )
             })
             .transpose()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <InferenceLlmImpl as ::lk_agents_abi::llm::inference::InferenceLlm>::update_options(
                 engine,
                 model,
@@ -1307,26 +1652,23 @@ impl InferenceLlm {
                 ))),
             })
             .transpose()?;
-        let out = py
-            .detach(|| {
-                <InferenceLlmImpl as ::lk_agents_abi::llm::inference::InferenceLlm>::chat(
-                    engine,
-                    cx,
-                    chat_ctx,
-                    tools,
-                    conn_options,
-                    parallel_tool_calls,
-                    tool_choice,
-                    response_format,
-                    inference_class,
-                    extra_kwargs,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::errors::ApiError| {
-                <::lk_agents_abi::errors::ApiError as crate::py_errors::HostException>::to_py_err(
-                    &e,
-                )
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <InferenceLlmImpl as ::lk_agents_abi::llm::inference::InferenceLlm>::chat(
+                engine,
+                cx,
+                chat_ctx,
+                tools,
+                conn_options,
+                parallel_tool_calls,
+                tool_choice,
+                response_format,
+                inference_class,
+                extra_kwargs,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::ApiError| {
+            <::lk_agents_abi::errors::ApiError as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         ::pyo3::PyResult::Ok(InferenceLlmChunks(
             ::lk_agents_runtime::net::source::SharedStream::new(
                 ::std::boxed::Box::new(out),
@@ -1393,8 +1735,10 @@ impl LlmChoiceParser {
     #[new]
     fn new(py: Python<'_>) -> PyResult<LlmChoiceParser> {
         crate::py_calls::check_pid()?;
-        let out =
-            py.detach(<LlmChoiceParserImpl as ::lk_agents_abi::llm::inference::ChoiceParser>::new);
+        let out = crate::py_calls::detached(
+            py,
+            <LlmChoiceParserImpl as ::lk_agents_abi::llm::inference::ChoiceParser>::new,
+        );
         ::pyo3::PyResult::Ok(LlmChoiceParser(out))
     }
 
@@ -1445,7 +1789,14 @@ pub fn llm_usage_chunk<'py>(
 ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
     crate::py_calls::check_pid()?;
     let chunk = crate::py_values::value_from_py(chunk.as_any(), "chunk")?;
-    let out = py.detach(|| <CompletionWireImpl as ::lk_agents_abi::llm::inference::CompletionWire>::llm_usage_chunk(chunk)).map_err(|e: ::lk_agents_abi::errors::Invalid| <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || {
+        <CompletionWireImpl as ::lk_agents_abi::llm::inference::CompletionWire>::llm_usage_chunk(
+            chunk,
+        )
+    })
+    .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+        <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+    })?;
     out.map(|value| crate::generated::records::llm::chat_chunk_to_py(py, value)).transpose()
 }
 
@@ -1515,27 +1866,24 @@ impl McpSession {
     ) -> PyResult<McpSession> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
-        let out = py
-            .detach(|| {
-                <McpSessionImpl as ::lk_agents_abi::llm::mcp::McpSession>::new(
-                    &env,
-                    init_timeout,
-                    request_timeout,
-                    read_timeout,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::llm::mcp::McpError| {
-                <::lk_agents_abi::llm::mcp::McpError as crate::py_errors::HostException>::to_py_err(
-                    &e,
-                )
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <McpSessionImpl as ::lk_agents_abi::llm::mcp::McpSession>::new(
+                &env,
+                init_timeout,
+                request_timeout,
+                read_timeout,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::llm::mcp::McpError| {
+            <::lk_agents_abi::llm::mcp::McpError as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         ::pyo3::PyResult::Ok(McpSession(::std::sync::Arc::new(out)))
     }
 
     #[getter]
     fn connected(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <McpSessionImpl as ::lk_agents_abi::llm::mcp::McpSession>::connected(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -1545,7 +1893,7 @@ impl McpSession {
     #[getter]
     fn retry_in(&self, py: Python<'_>) -> PyResult<f64> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <McpSessionImpl as ::lk_agents_abi::llm::mcp::McpSession>::retry_in(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -1719,7 +2067,17 @@ impl CoreMcpToolsetLifecycle {
             .cast::<super::llm::McpSession>()
             .map(|value| ::std::sync::Arc::clone(&value.get().0))
             .map_err(::pyo3::PyErr::from)?;
-        let out = py.detach(|| <CoreMcpToolsetLifecycleImpl as ::lk_agents_abi::llm::mcp::McpToolsetLifecycle>::new(&env, server, session, idle_timeout)).map_err(|e: ::lk_agents_abi::llm::mcp::McpError| <::lk_agents_abi::llm::mcp::McpError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <CoreMcpToolsetLifecycleImpl as ::lk_agents_abi::llm::mcp::McpToolsetLifecycle>::new(
+                &env,
+                server,
+                session,
+                idle_timeout,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::llm::mcp::McpError| {
+            <::lk_agents_abi::llm::mcp::McpError as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         ::pyo3::PyResult::Ok(CoreMcpToolsetLifecycle(::std::sync::Arc::new(out)))
     }
 
@@ -1771,13 +2129,12 @@ pub fn resolve_mcp_tool_options<'py>(
     let config = config
         .map(|v| crate::generated::records::mcp::mcp_tool_options_from_py(v.as_any()))
         .transpose()?;
-    let out = py
-        .detach(|| {
-            <McpToolsImpl as ::lk_agents_abi::llm::mcp::McpTools>::resolve_tool_options(config)
-        })
-        .map_err(|e: ::lk_agents_abi::llm::mcp::McpError| {
-            <::lk_agents_abi::llm::mcp::McpError as crate::py_errors::HostException>::to_py_err(&e)
-        })?;
+    let out = crate::py_calls::detached(py, || {
+        <McpToolsImpl as ::lk_agents_abi::llm::mcp::McpTools>::resolve_tool_options(config)
+    })
+    .map_err(|e: ::lk_agents_abi::llm::mcp::McpError| {
+        <::lk_agents_abi::llm::mcp::McpError as crate::py_errors::HostException>::to_py_err(&e)
+    })?;
     crate::generated::records::mcp::resolved_tool_options_to_py(py, out)
 }
 
@@ -1787,7 +2144,9 @@ pub fn resolve_mcp_tool_options<'py>(
 pub fn mcp_raw_schema<'py>(py: Python<'py>, tool: Bound<'_, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     crate::py_calls::check_pid()?;
     let tool = crate::generated::records::mcp::mcp_tool_from_py(tool.as_any())?;
-    let out = py.detach(|| <McpToolsImpl as ::lk_agents_abi::llm::mcp::McpTools>::raw_schema(tool));
+    let out = crate::py_calls::detached(py, || {
+        <McpToolsImpl as ::lk_agents_abi::llm::mcp::McpTools>::raw_schema(tool)
+    });
     ::pyo3::PyResult::Ok({
         let scalar: ::serde_json::Value = out.into();
         crate::py_values::value_to_py(py, &scalar)?
@@ -1803,13 +2162,12 @@ pub fn mcp_render_result(
 ) -> PyResult<::std::string::String> {
     crate::py_calls::check_pid()?;
     let result = crate::generated::records::mcp::call_tool_result_from_py(result.as_any())?;
-    let out = py
-        .detach(|| {
-            <McpToolsImpl as ::lk_agents_abi::llm::mcp::McpTools>::render_result(tool_name, result)
-        })
-        .map_err(|e: ::lk_agents_abi::llm::mcp::McpError| {
-            <::lk_agents_abi::llm::mcp::McpError as crate::py_errors::HostException>::to_py_err(&e)
-        })?;
+    let out = crate::py_calls::detached(py, || {
+        <McpToolsImpl as ::lk_agents_abi::llm::mcp::McpTools>::render_result(tool_name, result)
+    })
+    .map_err(|e: ::lk_agents_abi::llm::mcp::McpError| {
+        <::lk_agents_abi::llm::mcp::McpError as crate::py_errors::HostException>::to_py_err(&e)
+    })?;
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -1925,7 +2283,9 @@ pub fn convert_mid_conversation_instructions<'py>(
             .collect::<PyResult<Vec<_>>>()
     })?;
     let role = crate::generated::records::chat_items::chat_role_from_py(role.as_any())?;
-    let out = py.detach(|| <LlmAlgorithmsImpl as ::lk_agents_abi::llm::provider_format::host::LlmAlgorithms>::convert_mid_conversation_instructions(items, role, &template));
+    let out = crate::py_calls::detached(py, || {
+        <LlmAlgorithmsImpl as ::lk_agents_abi::llm::provider_format::host::LlmAlgorithms>::convert_mid_conversation_instructions(items, role, &template)
+    });
     ::pyo3::PyResult::Ok(
         ::pyo3::types::PyList::new(
             py,
@@ -1960,7 +2320,7 @@ pub fn to_fnc_ctx<'py>(
     let tool_behavior = tool_behavior
         .map(|v| crate::generated::records::provider_data::tool_behavior_from_py(v.as_any()))
         .transpose()?;
-    let out = py.detach(|| <LlmAlgorithmsImpl as ::lk_agents_abi::llm::provider_format::host::LlmAlgorithms>::to_fnc_ctx(format, tools, tool_behavior, use_parameters_json_schema)).map_err(|e: ::lk_agents_abi::errors::Invalid| <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <LlmAlgorithmsImpl as ::lk_agents_abi::llm::provider_format::host::LlmAlgorithms>::to_fnc_ctx(format, tools, tool_behavior, use_parameters_json_schema)).map_err(|e: ::lk_agents_abi::errors::Invalid| <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e))?;
     ::pyo3::PyResult::Ok(
         ::pyo3::types::PyList::new(
             py,
@@ -1980,7 +2340,7 @@ pub fn to_strict_json_schema<'py>(
     null_sentinel_for_defaults: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let schema = crate::py_values::value_from_py(schema.as_any(), "schema")?;
-    let out = py.detach(|| <LlmAlgorithmsImpl as ::lk_agents_abi::llm::provider_format::host::LlmAlgorithms>::to_strict_json_schema(&schema, null_sentinel_for_defaults)).map_err(|e: ::lk_agents_abi::llm::provider_format::StrictError| <::lk_agents_abi::llm::provider_format::StrictError as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <LlmAlgorithmsImpl as ::lk_agents_abi::llm::provider_format::host::LlmAlgorithms>::to_strict_json_schema(&schema, null_sentinel_for_defaults)).map_err(|e: ::lk_agents_abi::llm::provider_format::StrictError| <::lk_agents_abi::llm::provider_format::StrictError as crate::py_errors::HostException>::to_py_err(&e))?;
     ::pyo3::PyResult::Ok(crate::py_values::extra_to_py(py, &out)?.into_any())
 }
 
@@ -1995,7 +2355,7 @@ pub fn inject_schema_defaults<'py>(
     let value = crate::py_values::value_from_py(value.as_any(), "value")?;
     let schema = crate::py_values::value_from_py(schema.as_any(), "schema")?;
     let root = root.map(|v| crate::py_values::value_from_py(v.as_any(), "root")).transpose()?;
-    let out = py.detach(|| <LlmAlgorithmsImpl as ::lk_agents_abi::llm::provider_format::host::LlmAlgorithms>::inject_schema_defaults(&value, &schema, root)).map_err(|e: ::lk_agents_abi::llm::schema::SchemaError| <::lk_agents_abi::llm::schema::SchemaError as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <LlmAlgorithmsImpl as ::lk_agents_abi::llm::provider_format::host::LlmAlgorithms>::inject_schema_defaults(&value, &schema, root)).map_err(|e: ::lk_agents_abi::llm::schema::SchemaError| <::lk_agents_abi::llm::schema::SchemaError as crate::py_errors::HostException>::to_py_err(&e))?;
     crate::py_values::value_to_py(py, &out)
 }
 
@@ -2009,7 +2369,9 @@ pub fn build_legacy_openai_schema<'py>(
     internally_tagged: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let parameters = crate::py_values::value_from_py(parameters.as_any(), "parameters")?;
-    let out = py.detach(|| <LlmAlgorithmsImpl as ::lk_agents_abi::llm::provider_format::host::LlmAlgorithms>::build_legacy_openai_schema(&name, description, parameters, internally_tagged));
+    let out = crate::py_calls::detached(py, || {
+        <LlmAlgorithmsImpl as ::lk_agents_abi::llm::provider_format::host::LlmAlgorithms>::build_legacy_openai_schema(&name, description, parameters, internally_tagged)
+    });
     ::pyo3::PyResult::Ok(crate::py_values::extra_to_py(py, &out)?.into_any())
 }
 
@@ -2022,7 +2384,7 @@ pub fn build_strict_openai_schema<'py>(
     parameters: Bound<'_, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let parameters = crate::py_values::value_from_py(parameters.as_any(), "parameters")?;
-    let out = py.detach(|| <LlmAlgorithmsImpl as ::lk_agents_abi::llm::provider_format::host::LlmAlgorithms>::build_strict_openai_schema(&name, description, &parameters)).map_err(|e: ::lk_agents_abi::llm::schema::SchemaError| <::lk_agents_abi::llm::schema::SchemaError as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <LlmAlgorithmsImpl as ::lk_agents_abi::llm::provider_format::host::LlmAlgorithms>::build_strict_openai_schema(&name, description, &parameters)).map_err(|e: ::lk_agents_abi::llm::schema::SchemaError| <::lk_agents_abi::llm::schema::SchemaError as crate::py_errors::HostException>::to_py_err(&e))?;
     ::pyo3::PyResult::Ok(crate::py_values::extra_to_py(py, &out)?.into_any())
 }
 
@@ -2034,7 +2396,7 @@ pub fn to_openai_response_format<'py>(
     schema: Bound<'_, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let schema = crate::py_values::value_from_py(schema.as_any(), "schema")?;
-    let out = py.detach(|| <LlmAlgorithmsImpl as ::lk_agents_abi::llm::provider_format::host::LlmAlgorithms>::to_openai_response_format(&name, &schema)).map_err(|e: ::lk_agents_abi::llm::schema::SchemaError| <::lk_agents_abi::llm::schema::SchemaError as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <LlmAlgorithmsImpl as ::lk_agents_abi::llm::provider_format::host::LlmAlgorithms>::to_openai_response_format(&name, &schema)).map_err(|e: ::lk_agents_abi::llm::schema::SchemaError| <::lk_agents_abi::llm::schema::SchemaError as crate::py_errors::HostException>::to_py_err(&e))?;
     ::pyo3::PyResult::Ok(crate::py_values::extra_to_py(py, &out)?.into_any())
 }
 
@@ -2044,7 +2406,7 @@ pub fn parse_function_arguments<'py>(
     py: Python<'py>,
     raw: ::std::string::String,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let out = py.detach(|| <LlmAlgorithmsImpl as ::lk_agents_abi::llm::provider_format::host::LlmAlgorithms>::parse_function_arguments(&raw)).map_err(|e: ::lk_agents_abi::errors::Invalid| <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <LlmAlgorithmsImpl as ::lk_agents_abi::llm::provider_format::host::LlmAlgorithms>::parse_function_arguments(&raw)).map_err(|e: ::lk_agents_abi::errors::Invalid| <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e))?;
     ::pyo3::PyResult::Ok(crate::py_values::extra_to_py(py, &out)?.into_any())
 }
 
@@ -2055,7 +2417,9 @@ pub fn inject_confirm_duplicate<'py>(
     parameters: Bound<'_, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let parameters = crate::py_values::value_from_py(parameters.as_any(), "parameters")?;
-    let out = py.detach(|| <LlmAlgorithmsImpl as ::lk_agents_abi::llm::provider_format::host::LlmAlgorithms>::inject_confirm_duplicate(&parameters));
+    let out = crate::py_calls::detached(py, || {
+        <LlmAlgorithmsImpl as ::lk_agents_abi::llm::provider_format::host::LlmAlgorithms>::inject_confirm_duplicate(&parameters)
+    });
     ::pyo3::PyResult::Ok(crate::py_values::extra_to_py(py, &out)?.into_any())
 }
 
@@ -2081,7 +2445,13 @@ pub fn _core_realtime_connection_metrics<'py>(
     #[pyo3(from_py_with = _extract_realtime_reports_connection_metrics_acquire_time)] acquire_time: RealtimeReportsConnectionMetricsAcquireTimeInput,
 ) -> PyResult<Bound<'py, PyAny>> {
     crate::py_calls::check_pid()?;
-    let out = py.detach(|| <RealtimeReportsImpl as ::lk_agents_abi::llm::realtime::RealtimeReports>::connection_metrics(model, provider, acquire_time));
+    let out = crate::py_calls::detached(py, || {
+        <RealtimeReportsImpl as ::lk_agents_abi::llm::realtime::RealtimeReports>::connection_metrics(
+            model,
+            provider,
+            acquire_time,
+        )
+    });
     crate::generated::records::metrics::realtime_model_metrics_to_py(py, out)
 }
 
@@ -2102,17 +2472,14 @@ impl HostRealtimeModel {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
         let model = crate::generated::llm::HostRealtimeProxy::from_host(model.as_any())?;
-        let out = py
-            .detach(|| {
-                <HostRealtimeModelImpl as ::lk_agents_abi::llm::realtime::HostRealtimeModel>::new(
-                    &env, model,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::errors::HostError| {
-                <::lk_agents_abi::errors::HostError as crate::py_errors::HostException>::to_py_err(
-                    &e,
-                )
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <HostRealtimeModelImpl as ::lk_agents_abi::llm::realtime::HostRealtimeModel>::new(
+                &env, model,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::HostError| {
+            <::lk_agents_abi::errors::HostError as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         ::pyo3::PyResult::Ok(HostRealtimeModel(::std::sync::Arc::new(out)))
     }
 }
@@ -2312,7 +2679,7 @@ impl OpenAIRealtimeModel {
                 crate::generated::records::realtime_options::inference_gateway_from_py(v.as_any())
             })
             .transpose()?;
-        let out = py.detach(|| <OpenAIRealtimeModelImpl as ::lk_agents_abi::llm::realtime::OpenAIRealtimeModel>::new(&env, model, voice, modalities, tool_choice, base_url, input_audio_transcription, input_audio_noise_reduction, turn_detection, speed, tracing, truncation, reasoning, max_response_output_tokens, api_key, azure_deployment, azure_endpoint, entra_token, max_session_duration, conn_options, dialect, label, gateway)).map_err(|e: ::lk_agents_abi::llm::realtime::RealtimeConfigurationError| <::lk_agents_abi::llm::realtime::RealtimeConfigurationError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <OpenAIRealtimeModelImpl as ::lk_agents_abi::llm::realtime::OpenAIRealtimeModel>::new(&env, model, voice, modalities, tool_choice, base_url, input_audio_transcription, input_audio_noise_reduction, turn_detection, speed, tracing, truncation, reasoning, max_response_output_tokens, api_key, azure_deployment, azure_endpoint, entra_token, max_session_duration, conn_options, dialect, label, gateway)).map_err(|e: ::lk_agents_abi::llm::realtime::RealtimeConfigurationError| <::lk_agents_abi::llm::realtime::RealtimeConfigurationError as crate::py_errors::HostException>::to_py_err(&e))?;
         slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
     }
 
@@ -2320,7 +2687,9 @@ impl OpenAIRealtimeModel {
     fn provider(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| <OpenAIRealtimeModelImpl as ::lk_agents_abi::llm::realtime::OpenAIRealtimeModel>::provider(engine));
+        let out = crate::py_calls::detached(py, || {
+            <OpenAIRealtimeModelImpl as ::lk_agents_abi::llm::realtime::OpenAIRealtimeModel>::provider(engine)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -2328,7 +2697,7 @@ impl OpenAIRealtimeModel {
     fn model(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <OpenAIRealtimeModelImpl as ::lk_agents_abi::llm::realtime::OpenAIRealtimeModel>::model(
                 engine,
             )
@@ -2340,7 +2709,7 @@ impl OpenAIRealtimeModel {
     fn label(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <OpenAIRealtimeModelImpl as ::lk_agents_abi::llm::realtime::OpenAIRealtimeModel>::label(
                 engine,
             )
@@ -2352,7 +2721,9 @@ impl OpenAIRealtimeModel {
     fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| <OpenAIRealtimeModelImpl as ::lk_agents_abi::llm::realtime::OpenAIRealtimeModel>::capabilities(engine));
+        let out = crate::py_calls::detached(py, || {
+            <OpenAIRealtimeModelImpl as ::lk_agents_abi::llm::realtime::OpenAIRealtimeModel>::capabilities(engine)
+        });
         crate::generated::records::realtime::realtime_capabilities_to_py(py, out)
     }
 
@@ -2456,7 +2827,9 @@ impl OpenAIRealtimeModel {
                     .map(Some)
             }
         })?;
-        py.detach(|| <OpenAIRealtimeModelImpl as ::lk_agents_abi::llm::realtime::OpenAIRealtimeModel>::update_options(engine, voice, turn_detection, tool_choice, input_audio_transcription, input_audio_noise_reduction, max_response_output_tokens, speed, tracing, truncation, reasoning));
+        crate::py_calls::detached(py, || {
+            <OpenAIRealtimeModelImpl as ::lk_agents_abi::llm::realtime::OpenAIRealtimeModel>::update_options(engine, voice, turn_detection, tool_choice, input_audio_transcription, input_audio_noise_reduction, max_response_output_tokens, speed, tracing, truncation, reasoning)
+        });
         Ok(())
     }
 }
@@ -2510,7 +2883,21 @@ pub fn chat_ctx_to_dict<'py>(
             })
             .collect::<PyResult<Vec<_>>>()
     })?;
-    let out = py.detach(|| <ChatContextDictImpl as ::lk_agents_abi::llm::to_dict::ChatContextDict>::chat_ctx_to_dict(items, exclude_image, exclude_audio, exclude_timestamp, exclude_function_call, exclude_metrics, exclude_config_update, strip_markup)).map_err(|e: ::lk_agents_abi::ToDictError| <::lk_agents_abi::ToDictError as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || {
+        <ChatContextDictImpl as ::lk_agents_abi::llm::to_dict::ChatContextDict>::chat_ctx_to_dict(
+            items,
+            exclude_image,
+            exclude_audio,
+            exclude_timestamp,
+            exclude_function_call,
+            exclude_metrics,
+            exclude_config_update,
+            strip_markup,
+        )
+    })
+    .map_err(|e: ::lk_agents_abi::ToDictError| {
+        <::lk_agents_abi::ToDictError as crate::py_errors::HostException>::to_py_err(&e)
+    })?;
     ::pyo3::PyResult::Ok(crate::py_values::extra_to_py(py, &out)?.into_any())
 }
 
@@ -2524,7 +2911,7 @@ type ToolReportsImpl =
 #[pyo3(signature = (value))]
 pub fn tool_report<'py>(py: Python<'py>, value: Bound<'_, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     let value = crate::generated::records::tool_report::tool_return_from_py(value.as_any())?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <ToolReportsImpl as ::lk_agents_abi::llm::tool_executor::ToolReports>::tool_report(value)
     });
     crate::generated::records::tool_report::tool_report_to_py(py, out)
@@ -2552,7 +2939,7 @@ impl ChatRequest {
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ChatRequestImpl as ::lk_agents_abi::llm::types::ChatRequestView>::chat_ctx_host(
                 &self.0,
             )
@@ -2565,13 +2952,12 @@ impl ChatRequest {
     #[getter]
     fn chat_ctx<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py
-            .detach(|| {
-                <ChatRequestImpl as ::lk_agents_abi::llm::types::ChatRequestView>::chat_ctx(&self.0)
-            })
-            .map_err(|e: ::lk_agents_abi::ToDictError| {
-                <::lk_agents_abi::ToDictError as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <ChatRequestImpl as ::lk_agents_abi::llm::types::ChatRequestView>::chat_ctx(&self.0)
+        })
+        .map_err(|e: ::lk_agents_abi::ToDictError| {
+            <::lk_agents_abi::ToDictError as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         ::pyo3::PyResult::Ok(crate::py_values::extra_to_py(py, &out)?.into_any())
     }
 
@@ -2579,7 +2965,7 @@ impl ChatRequest {
     #[getter]
     fn tool_names(&self, py: Python<'_>) -> PyResult<ChatRequestViewToolNamesOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ChatRequestImpl as ::lk_agents_abi::llm::types::ChatRequestView>::tool_names(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -2590,7 +2976,7 @@ impl ChatRequest {
     #[getter]
     fn function_schemas<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ChatRequestImpl as ::lk_agents_abi::llm::types::ChatRequestView>::function_schemas(
                 &self.0,
             )
@@ -2617,7 +3003,7 @@ impl ChatRequest {
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ChatRequestImpl as ::lk_agents_abi::llm::types::ChatRequestView>::tools_host(&self.0)
         });
         out.map(|value| crate::py_objects::object_ref_to_py(py, value)).transpose()
@@ -2627,7 +3013,7 @@ impl ChatRequest {
     #[getter]
     fn tools_host_extra<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ChatRequestImpl as ::lk_agents_abi::llm::types::ChatRequestView>::tools_host_extra(
                 &self.0,
             )
@@ -2649,7 +3035,7 @@ impl ChatRequest {
         py: Python<'_>,
     ) -> PyResult<ChatRequestViewParallelToolCallsOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ChatRequestImpl as ::lk_agents_abi::llm::types::ChatRequestView>::parallel_tool_calls(
                 &self.0,
             )
@@ -2663,7 +3049,7 @@ impl ChatRequest {
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ChatRequestImpl as ::lk_agents_abi::llm::types::ChatRequestView>::tool_choice(&self.0)
         });
         out.map(|value| {
@@ -2678,7 +3064,7 @@ impl ChatRequest {
     #[getter]
     fn extra<'py>(&self, py: Python<'py>) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ChatRequestImpl as ::lk_agents_abi::llm::types::ChatRequestView>::extra(&self.0)
         });
         out.map(|value| ::pyo3::PyResult::Ok(crate::py_values::extra_to_py(py, &value)?.into_any()))
@@ -2688,7 +3074,7 @@ impl ChatRequest {
     #[getter]
     fn inference_class(&self, py: Python<'_>) -> PyResult<ChatRequestViewInferenceClassOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ChatRequestImpl as ::lk_agents_abi::llm::types::ChatRequestView>::inference_class(
                 &self.0,
             )
@@ -2709,7 +3095,7 @@ pub fn check_tool_names(
     py: Python<'_>,
     names: ::std::vec::Vec<::std::string::String>,
 ) -> PyResult<()> {
-    py.detach(|| <ToolNameFunctionsImpl as ::lk_agents_abi::llm::types::ToolNameFunctions>::check_tool_names(names)).map_err(|e: ::lk_agents_abi::llm::types::DuplicateToolName| <::lk_agents_abi::llm::types::DuplicateToolName as crate::py_errors::HostException>::to_py_err(&e))?;
+    crate::py_calls::detached(py, || <ToolNameFunctionsImpl as ::lk_agents_abi::llm::types::ToolNameFunctions>::check_tool_names(names)).map_err(|e: ::lk_agents_abi::llm::types::DuplicateToolName| <::lk_agents_abi::llm::types::DuplicateToolName as crate::py_errors::HostException>::to_py_err(&e))?;
     Ok(())
 }
 
@@ -2726,7 +3112,7 @@ impl CoreToolsetLifetime {
     fn new(py: Python<'_>) -> PyResult<CoreToolsetLifetime> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreToolsetLifetimeImpl as ::lk_agents_abi::llm::toolsets::ToolsetLifetime>::new(&env)
         });
         ::pyo3::PyResult::Ok(CoreToolsetLifetime(::std::sync::Arc::new(out)))
@@ -2769,7 +3155,7 @@ impl CoreToolsetGroup {
                 })
                 .collect::<PyResult<Vec<_>>>()
         })?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreToolsetGroupImpl as ::lk_agents_abi::llm::toolsets::ToolsetGroup>::new(
                 &env, toolsets,
             )
@@ -2850,7 +3236,7 @@ impl CoreToolsetScopes {
     fn new(py: Python<'_>) -> PyResult<CoreToolsetScopes> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreToolsetScopesImpl as ::lk_agents_abi::llm::toolsets::ToolsetScopes>::new(&env)
         });
         ::pyo3::PyResult::Ok(CoreToolsetScopes(::std::sync::Arc::new(out)))
@@ -2911,6 +3297,247 @@ inventory::submit! {
             }
             Err(_) => Ok(crate::py_objects::Taken::Other),
         },
+    }
+}
+
+// Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+
+/// [`::lk_agents_abi::llm::decisions::DecisionModel`] over a host `livekit.agents.llm.DecisionModel`.
+#[derive(Clone)]
+pub struct DecisionModelProxy {
+    host: crate::py_objects::HostObject,
+    /// The host's running loop and a copy of its context, captured when it was taken;
+    /// none when taken with no running loop: each call then runs in its driving operation's.
+    context: ::std::option::Option<::lk_agents_abi::utils::host_ref::HostRef>,
+    label: ::std::string::String,
+    capabilities: ::lk_agents_abi::llm::decisions::DecisionCapabilities,
+}
+
+impl DecisionModelProxy {
+    /// A registered native class as itself, any other host object behind this proxy.
+    pub fn from_host(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::std::sync::Arc<dyn ::lk_agents_abi::llm::decisions::DecisionModel>> {
+        if let Some(native) =
+            crate::py_objects::native::<dyn ::lk_agents_abi::llm::decisions::DecisionModel>(obj)?
+        {
+            return Ok(native);
+        }
+        Ok(::std::sync::Arc::new(Self::take(obj, None, true)?))
+    }
+
+    /// A host object a call returned, owned, its calls run in a copy of the context that call ran in.
+    pub fn in_context(
+        obj: &Bound<'_, PyAny>,
+        context: &::lk_agents_abi::utils::host_ref::HostRef,
+    ) -> PyResult<::std::sync::Arc<dyn ::lk_agents_abi::llm::decisions::DecisionModel>> {
+        if let Some(native) =
+            crate::py_objects::native::<dyn ::lk_agents_abi::llm::decisions::DecisionModel>(obj)?
+        {
+            return Ok(native);
+        }
+        Ok(::std::sync::Arc::new(Self::take(obj, Some(context), true)?))
+    }
+
+    /// A host object the core owns (`Box<dyn ..>`), always behind this proxy.
+    pub fn owned(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::std::boxed::Box<dyn ::lk_agents_abi::llm::decisions::DecisionModel>> {
+        if crate::py_objects::native::<dyn ::lk_agents_abi::llm::decisions::DecisionModel>(obj)?
+            .is_some()
+        {
+            return Err(::pyo3::exceptions::PyTypeError::new_err(
+                "a native `DecisionModel` is shared, never handed over to be owned",
+            ));
+        }
+        Ok(::std::boxed::Box::new(Self::take(obj, None, true)?))
+    }
+
+    fn take(
+        obj: &Bound<'_, PyAny>,
+        context: ::std::option::Option<&::lk_agents_abi::utils::host_ref::HostRef>,
+        owned: bool,
+    ) -> PyResult<Self> {
+        let host = match owned {
+            true => crate::py_objects::HostObject::owned(obj),
+            false => crate::py_objects::HostObject::weak(obj)?,
+        };
+        let context = match context {
+            Some(context) => Some(::std::clone::Clone::clone(context)),
+            None => crate::py_calls::proxy_context(obj.py()),
+        };
+        let label = {
+            let v = crate::py_calls::read(obj, "_core_label")?;
+            v.extract::<::std::string::String>()?
+        };
+        let capabilities = {
+            let v = crate::py_calls::read(obj, "_core_capabilities")?;
+            crate::generated::records::decisions::decision_capabilities_from_py(v.as_any())?
+        };
+        Ok(DecisionModelProxy { host, context, label, capabilities })
+    }
+}
+
+impl ::lk_agents_abi::llm::decisions::DecisionModel for DecisionModelProxy {
+    fn label(&self) -> ::std::string::String {
+        ::std::clone::Clone::clone(&self.label)
+    }
+
+    fn read_id(
+        &self,
+    ) -> ::std::result::Result<
+        ::std::option::Option<::lk_agents_abi::ProviderId>,
+        ::lk_agents_abi::errors::HostError,
+    > {
+        let host = ::std::clone::Clone::clone(&self.host);
+        let context = ::lk_agents_abi::agent::HostContext::host_context(
+            &crate::py_calls::calling_context(&self.context),
+        )
+        .cloned();
+        let out = ::lk_agents_runtime::host::call_now(
+            &crate::py_calls::Entry,
+            ::std::boxed::Box::new(move |py| {
+                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 0] = [];
+                Ok((
+                    host.bind(py)?.getattr("_core_id")?,
+                    ::pyo3::types::PyTuple::new(py, args)?,
+                    None,
+                ))
+            }),
+        );
+        ::pyo3::Python::attach(|py| {
+            let out = match out {
+                Ok(out) => out,
+                Err(e) => {
+                    return Err(<::lk_agents_abi::errors::HostError as crate::py_errors::FromHostErr>::from_host(py, &e));
+                }
+            };
+            let o = out.value.bind(py);
+            let out = (context
+                .as_ref()
+                .map(|context| out.returned_context(py, context))
+                .transpose()
+                .and_then(|context| {
+                    crate::py_calls::returning(context, || {
+                        if o.is_none() {
+                            Ok(None)
+                        } else {
+                            (crate::generated::records::types::provider_id_from_py(o.as_any()))
+                                .map(Some)
+                        }
+                    })
+                }))
+            .map_err(|e| {
+                <::lk_agents_abi::errors::HostError as crate::py_errors::FromHostErr>::from_host(
+                    py, &e,
+                )
+            })?;
+            Ok(out)
+        })
+    }
+
+    fn capabilities(&self) -> ::lk_agents_abi::llm::decisions::DecisionCapabilities {
+        ::std::clone::Clone::clone(&self.capabilities)
+    }
+
+    fn metrics<'a>(
+        &'a self,
+        cx: &::lk_agents_abi::telemetry::Cx,
+        metrics: ::lk_agents_abi::metrics::base::DecisionMetrics,
+    ) -> ::lk_agents_abi::BoxFuture<'a, ::std::result::Result<(), ::lk_agents_abi::errors::HostError>>
+    {
+        let host = ::std::clone::Clone::clone(&self.host);
+        let metrics_arg = metrics;
+        let started = ::lk_agents_runtime::host::call(
+            &crate::py_calls::Entry,
+            "DecisionModel._core_metrics",
+            &crate::py_calls::calling_context(&self.context),
+            &[],
+            cx,
+            ::std::boxed::Box::new(move |py| {
+                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 1] =
+                    [crate::generated::records::metrics::decision_metrics_to_py(py, metrics_arg)?];
+                Ok((
+                    host.bind(py)?.getattr("_core_metrics")?,
+                    ::pyo3::types::PyTuple::new(py, args)?,
+                    None,
+                ))
+            }),
+        );
+        ::std::boxed::Box::pin(async move {
+            let out = started.await;
+            ::pyo3::Python::attach(|py| {
+                let out = match out {
+                    Ok(out) => out,
+                    Err(e) => {
+                        return Err(<::lk_agents_abi::errors::HostError as crate::py_errors::FromHostErr>::from_host(py, &e));
+                    }
+                };
+                let o = out.value.bind(py);
+                let () = ({ let _ = o; ::pyo3::PyResult::Ok(()) }).map_err(|e| <::lk_agents_abi::errors::HostError as crate::py_errors::FromHostErr>::from_host(py, &e))?;
+                Ok(())
+            })
+        })
+    }
+
+    fn attempt<'a>(
+        &'a self,
+        cx: &::lk_agents_abi::telemetry::Cx,
+        cancel: ::std::sync::Arc<dyn ::lk_agents_abi::invoke::Cancellation>,
+        batch: &::lk_agents_abi::llm::decisions::DecisionBatch,
+        conn_options: ::lk_agents_abi::ApiConnectOptions,
+    ) -> ::lk_agents_abi::BoxFuture<
+        'a,
+        ::std::result::Result<
+            ::lk_agents_abi::llm::decisions::DecisionResponse,
+            ::lk_agents_abi::errors::ProviderError,
+        >,
+    > {
+        let host = ::std::clone::Clone::clone(&self.host);
+        let batch_arg = ::std::clone::Clone::clone(batch);
+        let conn_options_arg = conn_options;
+        let started = ::lk_agents_runtime::host::call_cancellable(
+            &crate::py_calls::Entry,
+            "DecisionModel._core_attempt",
+            &crate::py_calls::calling_context(&self.context),
+            &[],
+            cx,
+            cancel,
+            ::std::boxed::Box::new(move |py| {
+                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 2] = [
+                    crate::generated::records::decision_request::decision_batch_to_py(
+                        py, batch_arg,
+                    )?,
+                    crate::generated::records::connect::api_connect_options_to_py(
+                        py,
+                        conn_options_arg,
+                    )?,
+                ];
+                Ok((
+                    host.bind(py)?.getattr("_core_attempt")?,
+                    ::pyo3::types::PyTuple::new(py, args)?,
+                    None,
+                ))
+            }),
+        );
+        let context = ::lk_agents_abi::agent::HostContext::host_context(
+            &crate::py_calls::calling_context(&self.context),
+        )
+        .cloned();
+        ::std::boxed::Box::pin(async move {
+            let out = started.await;
+            ::pyo3::Python::attach(|py| {
+                let out = match out {
+                    Ok(out) => out,
+                    Err(e) => {
+                        return Err(<::lk_agents_abi::errors::ProviderError as crate::py_errors::FromHostErr>::from_host(py, &e));
+                    }
+                };
+                let o = out.value.bind(py);
+                let out = (context.as_ref().map(|context| out.returned_context(py, context)).transpose().and_then(|context| crate::py_calls::returning(context, || crate::generated::records::decisions::decision_response_from_py(o.as_any())))).map_err(|e| <::lk_agents_abi::errors::ProviderError as crate::py_errors::FromHostErr>::from_host(py, &e))?;
+                Ok(out)
+            })
+        })
     }
 }
 

@@ -168,6 +168,14 @@ impl Walk<'_> {
         // `discriminator`, a variant's `const` tag identifies the branch (#6688).
         schema.shift_remove("title");
         schema.shift_remove("discriminator");
+        if schema.shift_remove("uniqueItems").is_some() {
+            log::warn!(
+                target: lk_agents_abi::LOG_TARGET,
+                schema_path = self.path().as_str();
+                "Omitting unsupported `uniqueItems` from the strict OpenAI schema. \
+                 Validate uniqueness in your application if required."
+            );
+        }
 
         if schema.shift_remove("default").is_some() && self.null_sentinel_for_defaults {
             add_null_sentinel(schema);

@@ -351,7 +351,7 @@ fn a_corrected_turn_is_classified_again_before_the_frontend_answers_it() {
 }
 
 #[test]
-fn recognition_retains_the_response_until_the_remote_tool_claims_it() {
+fn an_unprepared_response_can_be_claimed_on_the_next_reply() {
     response_handoff(false);
 }
 
@@ -360,42 +360,118 @@ fn a_reused_provider_call_id_does_not_steal_the_original_remote_result() {
     response_handoff(true);
 }
 
+/// A call whose agent delegates through the remote `travel` tool.
+async fn travel_call(
+    binding: &Arc<SessionBinding>,
+    requests: &Arc<Mutex<Vec<ChatRequest>>>,
+    reused_call_ids: bool,
+) -> (Run, Arc<lk_agents_fuzz::fakes::FakeTools>) {
+    let mut host = None;
+    let run = Run::start_with(
+        &Setup { tools: vec!["travel".into()], tts: false, ..Default::default() },
+        0,
+        Default::default(),
+        |args, registry| {
+            args.session_sink = Some(binding.clone());
+            args.delegation =
+                Some(DelegationOptions { routing_model: Some(FakeLlm::new(registry.clone())) });
+            args.llm = Some(Arc::new(ObservedLlm {
+                inner: if reused_call_ids {
+                    FakeLlm::reusing_call_ids(registry.clone())
+                } else {
+                    FakeLlm::new(registry.clone())
+                },
+                requests: requests.clone(),
+            }));
+            let frame = args.voice_agent.as_ref().unwrap();
+            let mut definition = frame.definition().clone();
+            definition.tools[0].remote = Some(REMOTE.into());
+            definition.tools[0].remote_scope = Some(0);
+            let callbacks = lk_agents_fuzz::fakes::FakeTools::new(registry.clone());
+            args.tools = Some(definition.tools.clone());
+            args.voice_agent = Some(Arc::new(VoiceAgentFrame::new(
+                definition,
+                callbacks.clone(),
+                frame.host_context().clone(),
+                frame.toolset_scope(),
+            )));
+            host = Some(callbacks);
+        },
+    )
+    .await;
+    (run, host.unwrap())
+}
+
+/// One task finishes while its step still waits for the other call: its result is told once,
+/// after the step has recorded both outputs.
+#[test]
+fn a_remote_result_before_its_calls_first_output_is_told_once() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let binding = Arc::new(SessionBinding::memory());
+    simulate(async {
+        let (mut run, _) = travel_call(&binding, &requests, false).await;
+        let call = |label: &str| Input::LlmToolCall {
+            chat: Ref::new(0),
+            name: "travel".into(),
+            args: ToolArgs(format!(r#"{{"label":"{label}"}}"#)),
+        };
+        let update = |nth, progress: Option<&str>, end| Input::ToolUpdate {
+            tool: Ref::new(nth),
+            progress: progress.map(|text| AgentText(text.into())),
+            end,
+        };
+        use lk_agents_fuzz::input::ToolAnswer;
+        for input in [
+            Input::GenerateReply { user_input: None, instructions: None, allow: None },
+            Input::Advance { ms: Millis(100) },
+            call("flight"),
+            call("hotel"),
+            Input::LlmEnd { chat: Ref::new(0) },
+            Input::Advance { ms: Millis(100) },
+            update(0, Some("The flight is with travel."), ToolAnswer::Detached),
+            Input::Advance { ms: Millis(100) },
+            Input::ToolAnswered {
+                tool: Ref::new(0),
+                answer: ToolAnswer::Value,
+                text: AgentText("Flight booked.".into()),
+            },
+            Input::Advance { ms: Millis(500) },
+        ] {
+            run.apply(&input).await;
+        }
+        assert_eq!(requests.lock().len(), 1, "the result was told ahead of its call's output");
+        for input in [
+            update(1, Some("The hotel is with travel."), ToolAnswer::Detached),
+            Input::Advance { ms: Millis(100) },
+            Input::LlmText { chat: Ref::new(1), text: AgentText("I am checking.".into()) },
+            Input::LlmEnd { chat: Ref::new(1) },
+            Input::Advance { ms: Millis(500) },
+            Input::LlmText { chat: Ref::new(2), text: AgentText("Flight booked.".into()) },
+            Input::LlmEnd { chat: Ref::new(2) },
+            Input::Advance { ms: Millis(500) },
+        ] {
+            run.apply(&input).await;
+        }
+        let told = requests.lock().clone();
+        assert_eq!(told.len(), 3, "the step's next reply, then one for the result");
+        assert_eq!(told[2].tool_choice, Some(lk_agents_abi::ToolChoice::Forbidden));
+        assert!(told[2].chat_ctx.items.iter().any(|item| matches!(
+            item,
+            lk_agents_abi::ChatItem::FunctionCallOutput(output) if output.output == "Flight booked."
+        )));
+        run.apply(&Input::Close { drain: false }).await;
+        run.apply(&Input::Advance { ms: Millis(5_000) }).await;
+        run.apply(&Input::AwaitExit {}).await;
+        let (failures, _) = check_all(&run.record);
+        assert!(failures.is_empty(), "{failures:?}");
+    });
+}
+
 fn response_handoff(reused_call_ids: bool) {
-    let host = Arc::new(Mutex::new(None));
     let requests = Arc::new(Mutex::new(Vec::new()));
     let binding = waiting_for_date();
     simulate(async {
-        let mut run = Run::start_with(
-            &Setup { tools: vec!["travel".into()], tts: false, ..Default::default() },
-            0,
-            Default::default(),
-            |args, registry| {
-                args.session_sink = Some(binding.clone());
-                args.delegation =
-                    Some(DelegationOptions { routing_model: Some(FakeLlm::new(registry.clone())) });
-                args.llm = Some(Arc::new(ObservedLlm {
-                    inner: if reused_call_ids {
-                        FakeLlm::reusing_call_ids(registry.clone())
-                    } else {
-                        FakeLlm::new(registry.clone())
-                    },
-                    requests: requests.clone(),
-                }));
-                let frame = args.voice_agent.as_ref().unwrap();
-                let mut definition = frame.definition().clone();
-                definition.tools[0].remote = Some(REMOTE.into());
-                let callbacks = lk_agents_fuzz::fakes::FakeTools::new(registry.clone());
-                args.tools = Some(definition.tools.clone());
-                args.voice_agent = Some(Arc::new(VoiceAgentFrame::new(
-                    definition,
-                    callbacks.clone(),
-                    frame.host_context().clone(),
-                    frame.toolset_scope(),
-                )));
-                *host.lock() = Some(callbacks);
-            },
-        )
-        .await;
+        let (mut run, callbacks) = travel_call(&binding, &requests, reused_call_ids).await;
         for input in [
             Input::GenerateReply { user_input: None, instructions: None, allow: None },
             Input::Advance { ms: Millis(100) },
@@ -465,7 +541,6 @@ fn response_handoff(reused_call_ids: bool) {
         ] {
             run.apply(&input).await;
         }
-        let callbacks = host.lock().clone().unwrap();
         assert!(
             callbacks.expert_answers.lock().unwrap().is_empty(),
             "recognition dispatched before the tool invocation, allowing a second send"
@@ -494,15 +569,41 @@ fn response_handoff(reused_call_ids: bool) {
             held.remote_agents[REMOTE].tasks["booking"].input_requests["date-request"].state,
             InputRequestState::Responding
         );
+        // This fixture has no live transport to prepare a send. The answering reply
+        // omits travel, but a later reply can still claim the held response.
+        assert!(requests.lock().last().unwrap().tools.is_empty());
+        for input in [Input::LlmEnd { chat: Ref::new(3) }, Input::Advance { ms: Millis(500) }] {
+            run.apply(&input).await;
+        }
+        let told = requests.lock().last().unwrap().clone();
+        assert!(
+            told.chat_ctx.items.iter().any(|item| matches!(item,
+                lk_agents_abi::ChatItem::FunctionCallOutput(output)
+                    if output.is_error && output.output.contains("may not have received it"))),
+            "the model still believes that the answer was forwarded"
+        );
+        for input in [
+            Input::LlmText {
+                chat: Ref::new(4),
+                text: AgentText("That did not go through.".into()),
+            },
+            Input::LlmEnd { chat: Ref::new(4) },
+            Input::Advance { ms: Millis(500) },
+            Input::GenerateReply { user_input: None, instructions: None, allow: None },
+            Input::Advance { ms: Millis(100) },
+        ] {
+            run.apply(&input).await;
+        }
+        assert!(requests.lock().last().unwrap().tools.iter().any(|tool| tool.name == "travel"));
         // The frontend now calls the same public remote tool. Its rewritten arguments must not
         // replace the original human message, and a repeated call must not send another answer.
         for input in [
             Input::LlmToolCall {
-                chat: Ref::new(3),
+                chat: Ref::new(5),
                 name: "travel".into(),
                 args: ToolArgs(r#"{"label":"the model rewrote Friday"}"#.into()),
             },
-            Input::LlmEnd { chat: Ref::new(3) },
+            Input::LlmEnd { chat: Ref::new(5) },
             Input::Advance { ms: Millis(100) },
         ] {
             run.apply(&input).await;
@@ -664,7 +765,7 @@ fn response_handoff(reused_call_ids: bool) {
         assert_eq!(send.message.text(), Some("Friday"));
         assert_eq!(
             requests.lock().len(),
-            3,
+            5,
             "the pending foreground tool already owns a planning turn; do not wake another"
         );
         assert!(
@@ -680,14 +781,14 @@ fn response_handoff(reused_call_ids: bool) {
                 text: AgentText("The response is with the existing task.".into()),
             },
             Input::Advance { ms: Millis(100) },
-            Input::LlmText { chat: Ref::new(4), text: AgentText("I will let you know.".into()) },
-            Input::LlmEnd { chat: Ref::new(4) },
+            Input::LlmText { chat: Ref::new(6), text: AgentText("I will let you know.".into()) },
+            Input::LlmEnd { chat: Ref::new(6) },
             Input::Advance { ms: Millis(500) },
         ] {
             run.apply(&input).await;
         }
-        // The completed original task must become the presentation's subject even though a
-        // newer tool output says only that the response was forwarded.
+        // The completed original task must reach the reply on its own call even though a newer
+        // tool output says only that the response was forwarded.
         run.apply(&Input::ToolAnswered {
             tool: Ref::new(0),
             answer: lk_agents_fuzz::input::ToolAnswer::Value,
@@ -702,12 +803,11 @@ fn response_handoff(reused_call_ids: bool) {
             "a result presentation must not start new remote work"
         );
         assert!(
-            presentation.chat_ctx.items.iter().filter_map(|item| item.as_message()).any(
-                |message| message.role == Role::System
-                    && message
-                        .raw_text_content()
-                        .is_some_and(|text| text.contains("Booked for Friday."))
-            ),
+            presentation.chat_ctx.items.iter().any(|item| matches!(
+                item,
+                lk_agents_abi::ChatItem::FunctionCallOutput(output)
+                    if output.id == original_output_id && output.output == "Booked for Friday."
+            )),
             "the presentation lost the result behind a newer handoff acknowledgement"
         );
         let accepted = binding.restore().unwrap().unwrap();
