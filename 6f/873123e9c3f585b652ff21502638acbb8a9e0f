@@ -1,0 +1,24 @@
+tests/test_realtime/test_openai_realtime_model.py
+  s_450232a8042895::t_f8dcaf3cf95860 75-107
+  s_450232a8042895::t_21ee71d179cf38 116-118,129-131
+livekit-agents/livekit/agents/llm/_realtime/openai_utils.py
+  s_450232a8042895::t_f8dcaf3cf95860 46
+livekit-agents/livekit/agents/llm/_realtime/openai.py
+  s_450232a8042895::t_f8dcaf3cf95860 559-564
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6f873123e9c3f585b652ff21502638acbb8a9e0f",
+  "prompts": {},
+  "sessions": {
+    "s_450232a8042895": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c3fc-88d0-7be2-93eb-1b89433252c9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
