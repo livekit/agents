@@ -34,6 +34,8 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from livekit import rtc
 from livekit.agents import llm, utils
+from livekit.agents.metrics import RealtimeModelMetrics
+from livekit.agents.metrics.base import Metadata
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
 
@@ -60,7 +62,7 @@ class TrelisVoiceAgentError(llm.RealtimeError):
         self.retryable = retryable
 
 
-def build_prompt(instructions: str, history: list[str]) -> str:
+def _build_prompt(instructions: str, history: list[str]) -> str:
     """Add an earlier conversation to the instructions, dropping its oldest part if it is too long."""
     if not history:
         return instructions
@@ -120,9 +122,9 @@ class RealtimeModel(llm.RealtimeModel):
 
     @property
     def provider(self) -> str:
-        return "Trelis"
+        return "trelis"
 
-    def build_ws_url(self) -> str:
+    def _build_ws_url(self) -> str:
         """Return the WebSocket address for this model's settings."""
         query = {
             "model": self._model,
@@ -144,6 +146,7 @@ class _Generation:
     def __init__(self) -> None:
         self.message_id = utils.shortuuid("item_")
         self.text = ""
+        self.created_at = time.time()
         self.messages = utils.aio.Chan[llm.MessageGeneration]()
         self.functions = utils.aio.Chan[llm.FunctionCall]()
         self._text_ch: utils.aio.Chan[str] | None = None
@@ -196,8 +199,11 @@ class RealtimeSession(llm.RealtimeSession[Any]):
         self._outgoing: asyncio.Queue[bytes | dict[str, Any]] = asyncio.Queue()
         self._started = False
         self._closing = False
+        self._connected_seconds: float | None = None  # As billed, once the server confirms the end.
 
         self._caller_speaking = False
+        self._caller_text: list[str] = []  # Pieces of the caller's turn, until the server ends it.
+        self._caller_item_id = ""
         self._generation: _Generation | None = None
         self._gap_timer: asyncio.TimerHandle | None = None
         # The reply the server is sending now. LiveKit may see it as more than one generation.
@@ -328,7 +334,7 @@ class RealtimeSession(llm.RealtimeSession[Any]):
     def interrupt(self) -> None:
         if self._replying:
             self._skip_replies = 1
-            self._close_generation()
+            self._close_generation(cancelled=True)
 
     async def aclose(self) -> None:
         """End the call and wait for the server to confirm it."""
@@ -361,6 +367,7 @@ class RealtimeSession(llm.RealtimeSession[Any]):
         await self._configured.wait()
         try:
             websocket = await self._open_call(self._call_config())
+            connected_at = time.time()
             try:
                 self._started = True
                 if self._early_audio:
@@ -371,6 +378,11 @@ class RealtimeSession(llm.RealtimeSession[Any]):
                 finally:
                     await utils.aio.cancel_and_wait(sender)
             finally:
+                seconds = self._connected_seconds
+                self._emit_metrics(
+                    request_id="session_close",
+                    session_duration=time.time() - connected_at if seconds is None else seconds,
+                )
                 await websocket.close()
         except Exception as exc:
             if self._closing:
@@ -398,7 +410,7 @@ class RealtimeSession(llm.RealtimeSession[Any]):
                 history.append(f"The tool {item.name} returned: {item.output}")
         start = {
             "type": "session.start",
-            "system_prompt": build_prompt(self._instructions, history),
+            "system_prompt": _build_prompt(self._instructions, history),
             "tools": self._tools.parse_function_tools("openai", strict=False),
             "voice_preset": self._model._voice,
             "greeting": self._opening(),
@@ -432,7 +444,7 @@ class RealtimeSession(llm.RealtimeSession[Any]):
 
     async def _try_open_call(self, start: dict[str, Any]) -> ClientConnection:
         websocket = await connect(
-            self._model.build_ws_url(),
+            self._model._build_ws_url(),
             additional_headers={"Authorization": f"Bearer {self._model._api_key}"},
             open_timeout=OPEN_TIMEOUT_S,
             ping_interval=None,
@@ -470,15 +482,19 @@ class RealtimeSession(llm.RealtimeSession[Any]):
         liveness_timeout = LIVENESS_TIMEOUT_S
         ping_interval = liveness_timeout / 3
         last_received = loop.time()
-        ping_sent = False
         recv_task: asyncio.Task[str | bytes] = asyncio.create_task(websocket.recv())
-        pong_waiter: asyncio.Future[Any] | None = None
+        probe: asyncio.Task[None] | None = None
+
+        async def _probe() -> None:
+            # Sending can block too, when the peer has stopped reading and the write buffer is full.
+            await (await websocket.ping())
+
         try:
             while True:
-                deadline = last_received + (liveness_timeout if ping_sent else ping_interval)
-                tasks: list[asyncio.Future[Any]] = [recv_task]
-                if pong_waiter is not None:
-                    tasks.append(pong_waiter)
+                deadline = last_received + (liveness_timeout if probe else ping_interval)
+                tasks: list[asyncio.Task[Any]] = [recv_task]
+                if probe is not None:
+                    tasks.append(probe)
                 done, _ = await asyncio.wait(
                     tasks,
                     timeout=max(0.0, deadline - loop.time()),
@@ -490,49 +506,37 @@ class RealtimeSession(llm.RealtimeSession[Any]):
                     except ConnectionClosed:
                         break
                     last_received = loop.time()
-                    ping_sent = False
-                    if pong_waiter is not None:
-                        pong_waiter.cancel()
-                        await asyncio.gather(pong_waiter, return_exceptions=True)
-                        pong_waiter = None
+                    if probe is not None:
+                        probe.cancel()
+                        await asyncio.gather(probe, return_exceptions=True)
+                        probe = None
                     event = json.loads(message)
                     if event["type"] == "done":
-                        logger.debug(
-                            "call ended",
-                            extra={"connected_seconds": event.get("connected_seconds")},
-                        )
+                        self._connected_seconds = event.get("connected_seconds")
                         break
                     self._handle_event(event)
                     recv_task = asyncio.create_task(websocket.recv())
                     continue
 
-                if pong_waiter is not None and pong_waiter in done:
+                if probe is not None and probe in done:
                     try:
-                        pong_waiter.result()
+                        probe.result()
                     except ConnectionClosed:
                         break
                     last_received = loop.time()
-                    ping_sent = False
-                    pong_waiter = None
+                    probe = None
                     continue
 
                 if loop.time() - last_received >= liveness_timeout:
                     raise TrelisVoiceAgentError(
                         f"No messages received from the voice agent for {liveness_timeout:g} seconds."
                     )
-                ping_sent = True
-                try:
-                    pong_waiter = asyncio.ensure_future(await websocket.ping())
-                except ConnectionClosed:
-                    break
+                probe = asyncio.create_task(_probe())
         finally:
-            pending: list[asyncio.Future[Any]] = [
-                task for task in (recv_task, pong_waiter) if task is not None and not task.done()
-            ]
+            pending = [task for task in (recv_task, probe) if task is not None]
             for task in pending:
                 task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+            await asyncio.gather(*pending, return_exceptions=True)
         if not self._closing:
             raise TrelisVoiceAgentError("The server ended the call.")
 
@@ -549,12 +553,14 @@ class RealtimeSession(llm.RealtimeSession[Any]):
                 generation.add_text(event["delta"])
         elif kind == "agent.speech.pause":
             self._skip_replies = max(0, self._skip_replies - 1)
-            self._end_reply()
+            self._end_reply(cancelled=event.get("reason") == "barge_in")
             # Text sent by generate_reply also ends the current reply with a barge-in.
             if event.get("reason") == "barge_in" and not self._requests:
                 self._caller_started()
         elif kind == "user.text.delta":
-            self._on_caller_turn(event["delta"])
+            self._on_caller_text(event["delta"])
+        elif kind == "user.speech.pause":
+            self._on_caller_turn_end()
         elif kind == "agent.tool_call":
             self._on_tool_call(event)
         elif kind == "error":
@@ -568,18 +574,45 @@ class RealtimeSession(llm.RealtimeSession[Any]):
                 raise error
             self._emit_error(error, recoverable=True)
 
-    def _on_caller_turn(self, text: str) -> None:
-        # A reply the caller has not heard is dropped without a pause event, so it may still be open.
-        self._end_reply()
-        self._fail_requests("The caller spoke first.")
+    def _on_caller_text(self, delta: str) -> None:
+        """Collect one piece of the caller's turn.
+
+        A turn usually arrives whole. If the caller asks for a moment, the server sends what they have
+        said so far and the rest later, without surrounding spaces, and ends the turn only then.
+        """
+        if not self._caller_text:
+            self._caller_item_id = utils.shortuuid("item_")
+            self._drop_unheard_reply()
+            self._caller_started()
+        self._caller_text.append(delta.strip())
+        self._emit_transcript(is_final=False)
+
+    def _on_caller_turn_end(self) -> None:
+        if not self._caller_text:
+            return
+        self._drop_unheard_reply()
         self._caller_started()
         self._caller_stopped()
         self._skip_replies = 0
-        item_id = utils.shortuuid("item_")
-        self._chat_ctx.add_message(role="user", content=text, id=item_id)
+        self._chat_ctx.add_message(
+            role="user", content=" ".join(self._caller_text), id=self._caller_item_id
+        )
+        self._emit_transcript(is_final=True)
+        self._caller_text = []
+
+    def _drop_unheard_reply(self) -> None:
+        # The server drops a reply the caller has not heard without a pause event, so it may be open.
+        self._end_reply(cancelled=True)
+        self._fail_requests("The caller spoke first.")
+
+    def _emit_transcript(self, *, is_final: bool) -> None:
         self.emit(
             "input_audio_transcription_completed",
-            llm.InputTranscriptionCompleted(item_id=item_id, transcript=text, is_final=True),
+            llm.InputTranscriptionCompleted(
+                item_id=self._caller_item_id,
+                transcript=" ".join(self._caller_text),
+                is_final=is_final,
+            ),
         )
 
     def _on_tool_call(self, event: dict[str, Any]) -> None:
@@ -644,7 +677,7 @@ class RealtimeSession(llm.RealtimeSession[Any]):
             self._gap_timer.cancel()
         self._gap_timer = asyncio.get_running_loop().call_later(TOOL_GAP_S, self._close_generation)
 
-    def _close_generation(self) -> None:
+    def _close_generation(self, *, cancelled: bool = False) -> None:
         if self._gap_timer:
             self._gap_timer.cancel()
             self._gap_timer = None
@@ -655,9 +688,36 @@ class RealtimeSession(llm.RealtimeSession[Any]):
                 self._chat_ctx.add_message(
                     role="assistant", content=generation.text.strip(), id=generation.message_id
                 )
+            self._emit_metrics(
+                request_id=generation.message_id,
+                timestamp=generation.created_at,
+                duration=time.time() - generation.created_at,
+                cancelled=cancelled,
+            )
 
-    def _end_reply(self) -> None:
-        self._close_generation()
+    def _emit_metrics(self, *, request_id: str, **fields: Any) -> None:
+        """Report one reply, or the connected time the call is billed by.
+
+        There are no token counts. ``ttft`` stays unset: the server prepares a reply before it ends the
+        caller's turn, so timing it from that event would hide most of the wait.
+        """
+        self.emit(
+            "metrics_collected",
+            RealtimeModelMetrics(
+                label=self._model.label,
+                request_id=request_id,
+                timestamp=fields.pop("timestamp", time.time()),
+                input_token_details=RealtimeModelMetrics.InputTokenDetails(),
+                output_token_details=RealtimeModelMetrics.OutputTokenDetails(),
+                metadata=Metadata(
+                    model_name=self._model.model, model_provider=self._model.provider
+                ),
+                **fields,
+            ),
+        )
+
+    def _end_reply(self, *, cancelled: bool = False) -> None:
+        self._close_generation(cancelled=cancelled)
         self._replying = self._audible = False
 
     def _fail_requests(self, reason: str) -> None:

@@ -16,10 +16,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from typing import Any
 
-import httpx
+import aiohttp
 
 from livekit import rtc
 from livekit.agents import (
@@ -31,8 +32,9 @@ from livekit.agents import (
     tts as lk_tts,
     utils,
 )
+from livekit.agents.language import LanguageCode
 
-DEFAULT_MODEL = "multilingual-eu-tts"
+DEFAULT_MODEL = "tts"
 
 STREAMING_EN_TTS_MODELS = frozenset(
     {
@@ -52,7 +54,7 @@ _FORMAT_MIME_TYPES: dict[str, str] = {
 }
 
 
-def default_sample_rate_for_model(model: str) -> int:
+def _default_sample_rate(model: str) -> int:
     """Return the native mono output sample rate in Hz for a Trelis TTS model.
 
     ``streaming-text-to-speech-en`` (and its aliases) streams at ``24000`` Hz;
@@ -84,7 +86,7 @@ class TTS(lk_tts.TTS):
         response_format: str = "pcm",
         language: str | None = None,
         sample_rate: int | None = None,
-        http_client: httpx.AsyncClient | None = None,
+        http_session: aiohttp.ClientSession | None = None,
     ) -> None:
         """Create a Trelis TTS instance.
 
@@ -99,10 +101,10 @@ class TTS(lk_tts.TTS):
             language: Optional ISO-639-1 language hint for multilingual normalization.
             sample_rate: Output rate in Hz. Audio is resampled if needed. Defaults to ``24000`` for
                 ``streaming-text-to-speech-en`` and ``48000`` for ``tts`` and ``tts-egyptian``.
-            http_client: Optional externally managed ``httpx.AsyncClient``.
+            http_session: Optional ``aiohttp.ClientSession``. Defaults to the worker's shared session.
         """
         resolved_sample_rate = (
-            sample_rate if sample_rate is not None else default_sample_rate_for_model(model)
+            sample_rate if sample_rate is not None else _default_sample_rate(model)
         )
         super().__init__(
             capabilities=lk_tts.TTSCapabilities(streaming=False),
@@ -114,9 +116,8 @@ class TTS(lk_tts.TTS):
         self._model = model
         self.voice = voice
         self.response_format = response_format
-        self.language = language
-        self._http = http_client
-        self._owned_http: httpx.AsyncClient | None = None
+        self.language = LanguageCode(language) if language else None
+        self._session = http_session
 
     @property
     def model(self) -> str:
@@ -128,7 +129,7 @@ class TTS(lk_tts.TTS):
         """Provider identifier reported in LiveKit telemetry."""
         return "trelis"
 
-    def build_request_body(self, text: str, *, stream: bool = True) -> dict[str, Any]:
+    def _build_request_body(self, text: str, *, stream: bool = True) -> dict[str, Any]:
         """Construct the JSON payload for ``POST /v1/audio/speech``.
 
         Args:
@@ -149,12 +150,10 @@ class TTS(lk_tts.TTS):
             body["language"] = self.language
         return body
 
-    def _ensure_http_client(self) -> httpx.AsyncClient:
-        if self._http is not None:
-            return self._http
-        if self._owned_http is None or self._owned_http.is_closed:
-            self._owned_http = httpx.AsyncClient(base_url=self.base_url)
-        return self._owned_http
+    def _ensure_session(self) -> aiohttp.ClientSession:
+        if self._session is None:
+            self._session = utils.http_context.http_session()
+        return self._session
 
     def synthesize(
         self,
@@ -172,12 +171,6 @@ class TTS(lk_tts.TTS):
             A LiveKit :class:`ChunkedStream` emitting :class:`livekit.agents.tts.SynthesizedAudio`.
         """
         return ChunkedStream(tts=self, input_text=text, conn_options=conn_options)
-
-    async def aclose(self) -> None:
-        """Close any internally owned HTTP resources."""
-        if self._owned_http is not None and not self._owned_http.is_closed:
-            await self._owned_http.aclose()
-            self._owned_http = None
 
 
 class ChunkedStream(lk_tts.ChunkedStream):
@@ -197,31 +190,28 @@ class ChunkedStream(lk_tts.ChunkedStream):
         if not self._trelis_tts.api_key:
             raise ValueError("Missing API key. Pass api_key=... or set TRELIS_API_KEY.")
 
-        client = self._trelis_tts._ensure_http_client()
-        endpoint = (
-            "/v1/audio/speech"
-            if str(client.base_url)
-            else f"{self._trelis_tts.base_url}/v1/audio/speech"
-        )
-        body = self._trelis_tts.build_request_body(self._input_text, stream=True)
+        body = self._trelis_tts._build_request_body(self._input_text, stream=True)
         headers = {"Authorization": f"Bearer {self._trelis_tts.api_key}"}
 
         try:
-            async with client.stream(
-                "POST",
-                endpoint,
+            async with self._trelis_tts._ensure_session().post(
+                f"{self._trelis_tts.base_url}/v1/audio/speech",
                 headers=headers,
                 json=body,
-                timeout=self._conn_options.timeout,
+                timeout=aiohttp.ClientTimeout(
+                    total=None,
+                    sock_connect=self._conn_options.timeout,
+                    sock_read=self._conn_options.timeout,
+                ),
             ) as response:
-                if response.status_code >= 400:
-                    err_body = (await response.aread()).decode("utf-8", errors="replace")
+                if response.status >= 400:
+                    err_body = await response.text(errors="replace")
                     raise APIStatusError(
-                        message=err_body or f"Trelis TTS HTTP {response.status_code}",
-                        status_code=response.status_code,
+                        message=err_body or f"Trelis TTS HTTP {response.status}",
+                        status_code=response.status,
                         request_id=response.headers.get("X-Trelis-Request-Id"),
                         body=err_body,
-                        retryable=response.status_code == 429 or response.status_code >= 500,
+                        retryable=response.status == 429 or response.status >= 500,
                     )
 
                 request_id = response.headers.get("X-Trelis-Request-Id") or utils.shortuuid()
@@ -229,7 +219,7 @@ class ChunkedStream(lk_tts.ChunkedStream):
                 source_rate = (
                     int(header_sr)
                     if header_sr and header_sr.isdigit() and int(header_sr) > 0
-                    else default_sample_rate_for_model(self._trelis_tts.model)
+                    else _default_sample_rate(self._trelis_tts.model)
                 )
                 output_rate = self._trelis_tts.sample_rate
                 mime_type = _FORMAT_MIME_TYPES.get(
@@ -247,18 +237,21 @@ class ChunkedStream(lk_tts.ChunkedStream):
                 if mime_type == "audio/pcm" and source_rate != output_rate:
                     resampler = rtc.AudioResampler(source_rate, output_rate)
                     # Rechunk at 20 ms so HTTP boundaries cannot split PCM16 samples.
-                    async for chunk in response.aiter_bytes(
-                        chunk_size=max(1, source_rate // 50) * 2
-                    ):
-                        for frame in resampler.push(bytearray(chunk)):
+                    pcm = utils.audio.AudioByteStream(source_rate, 1, source_rate // 50)
+                    async for chunk, _ in response.content.iter_chunks():
+                        for source in pcm.push(chunk):
+                            for frame in resampler.push(source):
+                                output_emitter.push_frame(frame)
+                    for source in pcm.flush():
+                        for frame in resampler.push(source):
                             output_emitter.push_frame(frame)
                     for frame in resampler.flush():
                         output_emitter.push_frame(frame)
                 else:
-                    async for chunk in response.aiter_bytes():
+                    async for chunk, _ in response.content.iter_chunks():
                         if chunk:
                             output_emitter.push(chunk)
-        except httpx.TimeoutException as exc:
+        except asyncio.TimeoutError as exc:
             raise APITimeoutError("Trelis TTS request timed out") from exc
-        except httpx.HTTPError as exc:
+        except aiohttp.ClientError as exc:
             raise APIConnectionError(f"Trelis TTS connection error: {exc}") from exc

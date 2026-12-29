@@ -20,19 +20,10 @@ import asyncio
 import contextlib
 import json
 import os
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
-from enum import Enum
 from typing import Any
-from urllib.parse import urlencode, urlsplit
-from urllib.request import (  # type: ignore[attr-defined]
-    getproxies_environment,
-    proxy_bypass_environment,
-)
+from urllib.parse import urlencode
 
 import aiohttp
-import httpx
-from websockets.asyncio.client import connect as ws_connect
 
 from livekit import rtc
 from livekit.agents import (
@@ -42,7 +33,6 @@ from livekit.agents import (
     APIError,
     APIStatusError,
     APITimeoutError,
-    job,
     stt as lk_stt,
     utils,
 )
@@ -59,85 +49,6 @@ MULTISPEAKER_STREAMING_MODELS = frozenset(
     }
 )
 _NON_RETRYABLE_CLOSE_CODES = frozenset({1002, 1003, 1007, 1008, 1009, 1010, 4002})
-
-
-def _websocket_proxy(url: str) -> str | None:
-    # The shared session already applies the worker's proxy, including explicit opt-out.
-    ctx = job.get_job_context(required=False)
-    if ctx is not None and not ctx.proc.http_proxy_from_env:
-        return None
-    target = urlsplit(url)
-    proxies = getproxies_environment()
-    proxy = proxies.get(target.scheme)
-    if not proxy or proxy_bypass_environment(target.netloc, proxies):
-        return None
-    if proxy.startswith("//"):
-        proxy = "http:" + proxy
-    # aiohttp's shared connector supports HTTP tunnels only. Leave its routing
-    # intact for other schemes instead of sending HTTP CONNECT to a SOCKS server.
-    parsed = urlsplit(proxy)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        return None
-    return proxy
-
-
-class SpeechEventType(str, Enum):
-    """Legacy lightweight speech event types returned by :func:`map_trelis_asr_event`."""
-
-    START_OF_SPEECH = "start_of_speech"
-    INTERIM_TRANSCRIPT = "interim_transcript"
-    FINAL_TRANSCRIPT = "final_transcript"
-    END_OF_SPEECH = "end_of_speech"
-
-
-@dataclass(frozen=True)
-class SpeechEvent:
-    """Legacy lightweight speech event returned by :func:`map_trelis_asr_event` and :meth:`STT.stream_pcm16`."""
-
-    type: SpeechEventType
-    text: str = ""
-    language: str | None = None
-    is_eager_end: bool = False
-    raw: dict[str, Any] | None = None
-
-
-def map_trelis_asr_event(event: dict[str, Any]) -> SpeechEvent | None:
-    """Convert a Trelis Streaming ASR WebSocket JSON frame into a lightweight :class:`SpeechEvent`.
-
-    Args:
-        event: Decoded JSON object received from ``WS /v1/audio/transcriptions/stream``.
-
-    Returns:
-        A mapped :class:`SpeechEvent`, or ``None`` for non-transcript control frames.
-    """
-    etype = event.get("type")
-    if etype == "turn.start":
-        return SpeechEvent(type=SpeechEventType.START_OF_SPEECH, raw=event)
-    if etype in ("turn.update", "turn.resume", "transcript.partial"):
-        return SpeechEvent(
-            type=SpeechEventType.INTERIM_TRANSCRIPT,
-            text=str(event.get("text") or ""),
-            language=event.get("language"),
-            raw=event,
-        )
-    if etype == "turn.eager_end":
-        return SpeechEvent(
-            type=SpeechEventType.INTERIM_TRANSCRIPT,
-            text=str(event.get("text") or ""),
-            language=event.get("language"),
-            is_eager_end=True,
-            raw=event,
-        )
-    if etype in ("turn.end", "transcript.final"):
-        return SpeechEvent(
-            type=SpeechEventType.FINAL_TRANSCRIPT,
-            text=str(event.get("text") or ""),
-            language=event.get("language"),
-            raw=event,
-        )
-    if etype == "done":
-        return SpeechEvent(type=SpeechEventType.END_OF_SPEECH, raw=event)
-    return None
 
 
 def _language_code(value: Any, fallback: str | None = None) -> LanguageCode:
@@ -187,7 +98,7 @@ class STT(lk_stt.STT):
         script: str | None = None,
         keywords: list[str] | None = None,
         mode: str | None = None,
-        http_client: httpx.AsyncClient | None = None,
+        http_session: aiohttp.ClientSession | None = None,
     ) -> None:
         """Create a Trelis STT instance.
 
@@ -203,7 +114,7 @@ class STT(lk_stt.STT):
             script: Optional output script preference when supported by the selected language.
             keywords: Optional list of domain terms to bias recognition when provided.
             mode: Optional multi-speaker decoding mode (``"verbatim"`` or ``"clean"``).
-            http_client: Optional externally managed ``httpx.AsyncClient`` for ``recognize()``.
+            http_session: Optional ``aiohttp.ClientSession``. Defaults to the worker's shared session.
         """
         is_multispeaker = model.strip().lower() in MULTISPEAKER_STREAMING_MODELS
         super().__init__(
@@ -218,15 +129,14 @@ class STT(lk_stt.STT):
         self.api_key = (api_key or os.environ.get("TRELIS_API_KEY", "")).strip()
         self.base_url = base_url.rstrip("/")
         self._model = model
-        self.language = language
+        self.language = LanguageCode(language) if language else None
         self.turn_detection = turn_detection
         self.include_fillers = include_fillers
         self.sample_rate = sample_rate
         self.script = script
         self.keywords = list(keywords) if keywords else None
         self.mode = mode
-        self._http = http_client
-        self._owned_http: httpx.AsyncClient | None = None
+        self._session = http_session
 
     @property
     def model(self) -> str:
@@ -241,7 +151,7 @@ class STT(lk_stt.STT):
     def _is_multispeaker(self) -> bool:
         return self._model.strip().lower() in MULTISPEAKER_STREAMING_MODELS
 
-    def build_ws_url(self, *, language: str | None = None) -> str:
+    def _build_ws_url(self, *, language: str | None = None) -> str:
         """Build the authenticated WebSocket URL for ``WS /v1/audio/transcriptions/stream``.
 
         Args:
@@ -264,8 +174,8 @@ class STT(lk_stt.STT):
             params["turn_detection"] = self.turn_detection
 
         resolved_lang = language if language is not None else self.language
-        if resolved_lang and resolved_lang.strip().lower() != "auto":
-            params["language"] = resolved_lang.strip()
+        if resolved_lang and resolved_lang != "auto":
+            params["language"] = LanguageCode(resolved_lang)
         if self.script and self.script.strip() and self.script.strip().lower() != "default":
             params["script"] = self.script.strip()
         if self.keywords:
@@ -274,12 +184,10 @@ class STT(lk_stt.STT):
                 params["keywords"] = ",".join(cleaned)
         return f"{ws_base}/v1/audio/transcriptions/stream?{urlencode(params)}"
 
-    def _ensure_http_client(self) -> httpx.AsyncClient:
-        if self._http is not None:
-            return self._http
-        if self._owned_http is None or self._owned_http.is_closed:
-            self._owned_http = httpx.AsyncClient(base_url=self.base_url)
-        return self._owned_http
+    def _ensure_session(self) -> aiohttp.ClientSession:
+        if self._session is None:
+            self._session = utils.http_context.http_session()
+        return self._session
 
     async def _recognize_impl(
         self,
@@ -295,50 +203,43 @@ class STT(lk_stt.STT):
         merged = utils.merge_frames(buffer)
         wav_bytes = merged.to_wav_bytes()
 
-        resolved_lang = language if is_given(language) else self.language
+        resolved_lang = LanguageCode(language) if is_given(language) and language else self.language
         sync_model = "multispeaker-transcription-1" if self._is_multispeaker() else self._model
-        form_data: dict[str, str] = {
-            "model": sync_model,
-            "include_fillers": "true" if self.include_fillers else "false",
-        }
-        if resolved_lang and resolved_lang.strip().lower() != "auto":
-            form_data["language"] = resolved_lang.strip()
+        form = aiohttp.FormData()
+        form.add_field("model", sync_model)
+        form.add_field("include_fillers", "true" if self.include_fillers else "false")
+        if resolved_lang and resolved_lang != "auto":
+            form.add_field("language", resolved_lang)
+        form.add_field("file", wav_bytes, filename="audio.wav", content_type="audio/wav")
 
-        client = self._ensure_http_client()
-        endpoint = (
-            "/v1/audio/transcriptions"
-            if str(client.base_url)
-            else f"{self.base_url}/v1/audio/transcriptions"
-        )
         try:
-            response = await client.post(
-                endpoint,
+            async with self._ensure_session().post(
+                f"{self.base_url}/v1/audio/transcriptions",
                 headers={"Authorization": f"Bearer {self.api_key}"},
-                data=form_data,
-                files={"file": ("audio.wav", wav_bytes, "audio/wav")},
-                timeout=conn_options.timeout,
-            )
-            response.raise_for_status()
-        except httpx.TimeoutException as exc:
+                data=form,
+                timeout=aiohttp.ClientTimeout(
+                    total=None, sock_connect=conn_options.timeout, sock_read=conn_options.timeout
+                ),
+            ) as response:
+                header_request_id = response.headers.get("X-Trelis-Request-Id")
+                if response.status >= 400:
+                    err_body = await response.text(errors="replace")
+                    raise APIStatusError(
+                        message=err_body or f"Trelis STT HTTP {response.status}",
+                        status_code=response.status,
+                        request_id=header_request_id,
+                        body=err_body,
+                        retryable=response.status == 429 or response.status >= 500,
+                    )
+                payload = await response.json()
+        except asyncio.TimeoutError as exc:
             raise APITimeoutError("Trelis STT request timed out") from exc
-        except httpx.HTTPStatusError as exc:
-            code = exc.response.status_code
-            raise APIStatusError(
-                message=exc.response.text or f"Trelis STT HTTP {code}",
-                status_code=code,
-                request_id=exc.response.headers.get("X-Trelis-Request-Id"),
-                body=exc.response.text,
-                retryable=code == 429 or code >= 500,
-            ) from exc
-        except httpx.HTTPError as exc:
+        except aiohttp.ClientError as exc:
             raise APIConnectionError(f"Trelis STT connection error: {exc}") from exc
 
-        payload = response.json()
         text = str(payload.get("text") or "")
         resp_lang = _language_code(payload.get("language"), resolved_lang)
-        request_id = str(
-            payload.get("request_id") or response.headers.get("X-Trelis-Request-Id") or ""
-        )
+        request_id = str(payload.get("request_id") or header_request_id or "")
         return lk_stt.SpeechEvent(
             type=lk_stt.SpeechEventType.FINAL_TRANSCRIPT,
             request_id=request_id,
@@ -360,70 +261,12 @@ class STT(lk_stt.STT):
         Returns:
             An active :class:`RecognizeStream` instance.
         """
-        resolved_lang = language if is_given(language) else self.language
+        resolved_lang = LanguageCode(language) if is_given(language) and language else self.language
         return RecognizeStream(
             stt=self,
             conn_options=conn_options,
             language=resolved_lang,
         )
-
-    async def aclose(self) -> None:
-        """Close any internally owned HTTP resources."""
-        if self._owned_http is not None and not self._owned_http.is_closed:
-            await self._owned_http.aclose()
-            self._owned_http = None
-
-    async def stream_pcm16(self, frames: AsyncIterator[bytes]) -> AsyncIterator[SpeechEvent]:
-        """Stream 16 kHz mono PCM16 frames over Trelis Streaming ASR and yield :class:`SpeechEvent` items.
-
-        Preserved for lightweight direct streaming outside a LiveKit ``AgentSession``.
-        """
-        if not self.api_key:
-            raise ValueError("Missing API key. Pass api_key=... or set TRELIS_API_KEY.")
-        headers = {"Authorization": f"Bearer {self.api_key}"}
-        ws = await ws_connect(
-            self.build_ws_url(), additional_headers=headers, open_timeout=30.0, close_timeout=1.0
-        )
-
-        async def _send() -> None:
-            async for frame in frames:
-                if frame:
-                    await ws.send(frame)
-            await ws.send("done")
-
-        sender = asyncio.create_task(_send())
-        messages = aiter(ws)
-        recv_task: asyncio.Future[str | bytes] | None = None
-        try:
-            while True:
-                # The input may have failed while the caller handled a previous event.
-                recv_task = asyncio.ensure_future(anext(messages))
-                if not sender.done():
-                    await asyncio.wait({sender, recv_task}, return_when=asyncio.FIRST_COMPLETED)
-                if sender.done():
-                    sender.result()
-                try:
-                    msg = await recv_task
-                except StopAsyncIteration:
-                    break
-                recv_task = None
-                if isinstance(msg, bytes):
-                    continue
-                parsed = map_trelis_asr_event(json.loads(msg))
-                if parsed is not None:
-                    yield parsed
-                    if parsed.type is SpeechEventType.END_OF_SPEECH:
-                        break
-            if sender.done() and not sender.cancelled():
-                sender.result()
-        finally:
-            sender.cancel()
-            if recv_task is not None:
-                recv_task.cancel()
-                await asyncio.gather(recv_task, return_exceptions=True)
-            await asyncio.gather(sender, return_exceptions=True)
-            with contextlib.suppress(Exception):
-                await ws.close()
 
 
 class RecognizeStream(lk_stt.RecognizeStream):
@@ -449,17 +292,14 @@ class RecognizeStream(lk_stt.RecognizeStream):
         if not self._trelis_stt.api_key:
             raise ValueError("Missing API key. Pass api_key=... or set TRELIS_API_KEY.")
 
-        async with utils.http_context.open() as session:
-            await self._run_ws(session)
+        await self._run_ws(self._trelis_stt._ensure_session())
 
     async def _run_ws(self, session: aiohttp.ClientSession) -> None:
-        url = self._trelis_stt.build_ws_url(language=self._language)
+        url = self._trelis_stt._build_ws_url(language=self._language)
         headers = {"Authorization": f"Bearer {self._trelis_stt.api_key}"}
         try:
             ws = await asyncio.wait_for(
-                session.ws_connect(
-                    url, headers=headers, autoping=False, proxy=_websocket_proxy(url)
-                ),
+                session.ws_connect(url, headers=headers, autoping=False),
                 timeout=self._conn_options.timeout,
             )
         except aiohttp.WSServerHandshakeError as exc:

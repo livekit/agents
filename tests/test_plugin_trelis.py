@@ -7,14 +7,13 @@ import base64
 import contextlib
 import json
 import time
-from collections.abc import AsyncIterator, Callable
-from types import SimpleNamespace
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from unittest.mock import AsyncMock
 
 import aiohttp
-import httpx
 import pytest
+from aiohttp import web
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
@@ -27,21 +26,11 @@ from livekit.agents import (
     RunContext,
     function_tool,
     llm,
+    metrics,
     stt as lk_stt,
-    tts as lk_tts,
 )
 from livekit.agents.voice import io
-from livekit.plugins.trelis import (
-    STT,
-    TTS,
-    ChunkedStream,
-    RecognizeStream,
-    SpeechEventType,
-    __version__,
-    default_sample_rate_for_model,
-    map_trelis_asr_event,
-    realtime,
-)
+from livekit.plugins.trelis import STT, TTS, realtime
 
 pytestmark = pytest.mark.unit
 
@@ -49,7 +38,7 @@ CHUNK = 1920  # 80 ms at 24 kHz, as the server sends it.
 
 
 class _FakeWebSocket:
-    """Minimal in-memory WebSocket double for testing RecognizeStream and stream_pcm16."""
+    """Minimal in-memory WebSocket double for testing RecognizeStream."""
 
     def __init__(self, script: list[dict[str, Any]]) -> None:
         self.sent: list[Any] = []
@@ -94,57 +83,32 @@ def _pcm_frame(samples: int = 1600, sample_rate: int = 16000) -> rtc.AudioFrame:
     )
 
 
-def test_stt_inheritance_url_and_event_mapping() -> None:
-    stt = STT(
-        api_key="tk_live_test",
-        language="en",
-        turn_detection="auto",
-        script="hinglish",
-        keywords=["Trelis", "LiveKit"],
-    )
-    assert isinstance(stt, lk_stt.STT)
-    assert stt.model == "streaming-transcription-1"
-    assert stt.provider == "trelis"
-    assert stt.capabilities.streaming is True
-    assert stt.capabilities.interim_results is True
-    assert stt.capabilities.diarization is False
-    assert stt.capabilities.offline_recognize is True
-    assert stt.capabilities.manual_flush is False
-
-    url = stt.build_ws_url()
-    assert url.startswith("wss://api.trelis.com/v1/audio/transcriptions/stream?")
-    assert "model=streaming-transcription-1" in url
-    assert "language=en" in url
-    assert "script=hinglish" in url
-    assert "keywords=Trelis%2CLiveKit" in url
-
-    ms_stt = STT(
-        api_key="tk_live_test",
-        model="streaming-multispeaker-transcription-1",
-        mode="clean",
-    )
-    assert ms_stt.capabilities.diarization is True
-    ms_url = ms_stt.build_ws_url()
-    assert "model=streaming-multispeaker-transcription-1" in ms_url
-    assert "mode=clean" in ms_url
-
-    manual_stt = STT(api_key="tk_live_test", turn_detection="manual")
-    assert manual_stt.capabilities.manual_flush is True
-
-    ev_partial = map_trelis_asr_event({"type": "turn.eager_end", "text": "check my balance"})
-    assert ev_partial is not None
-    assert ev_partial.type is SpeechEventType.INTERIM_TRANSCRIPT
-    assert ev_partial.is_eager_end is True
-
-    ev_final = map_trelis_asr_event(
-        {"type": "turn.end", "text": "Check my balance.", "language": "en"}
-    )
-    assert ev_final is not None
-    assert ev_final.type is SpeechEventType.FINAL_TRANSCRIPT
-    assert ev_final.text == "Check my balance."
+_Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
 
 
-async def test_stt_recognize_stream_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+async def http_session() -> AsyncIterator[aiohttp.ClientSession]:
+    async with aiohttp.ClientSession() as session:
+        yield session
+
+
+@contextlib.asynccontextmanager
+async def _api(path: str, handler: _Handler) -> AsyncIterator[str]:
+    """Serve one endpoint on localhost and yield its base URL."""
+    app = web.Application()
+    app.router.add_post(path, handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        yield f"http://127.0.0.1:{runner.addresses[0][1]}"
+    finally:
+        await runner.cleanup()
+
+
+async def test_stt_recognize_stream_lifecycle(
+    monkeypatch: pytest.MonkeyPatch, http_session: aiohttp.ClientSession
+) -> None:
     fake_ws = _FakeWebSocket(
         [
             {"type": "connected", "request_id": "req_stream_1"},
@@ -155,14 +119,16 @@ async def test_stt_recognize_stream_lifecycle(monkeypatch: pytest.MonkeyPatch) -
             {"type": "done", "audio_s": 0.2},
         ]
     )
-    stt = STT(api_key="tk_live_test", language="en", turn_detection="manual")
+    stt = STT(
+        api_key="tk_live_test",
+        language="english",
+        turn_detection="manual",
+        http_session=http_session,
+    )
     connect = AsyncMock(return_value=fake_ws)
     monkeypatch.setattr(aiohttp.ClientSession, "ws_connect", connect)
 
     stream = stt.stream(conn_options=APIConnectOptions(max_retry=0))
-    assert isinstance(stream, RecognizeStream)
-    assert isinstance(stream, lk_stt.RecognizeStream)
-
     stream.push_frame(_pcm_frame(1600, 16000))
     stream.flush()
     stream.end_input()
@@ -171,6 +137,7 @@ async def test_stt_recognize_stream_lifecycle(monkeypatch: pytest.MonkeyPatch) -
     await stream.aclose()
 
     connect.assert_awaited_once()
+    assert "language=en&" in connect.await_args.args[0] + "&"
     assert connect.await_args.kwargs["headers"]["Authorization"] == "Bearer tk_live_test"
     assert connect.await_args.kwargs["autoping"] is False
     assert "finalize" in fake_ws.sent
@@ -195,149 +162,38 @@ async def test_stt_recognize_stream_lifecycle(monkeypatch: pytest.MonkeyPatch) -
     assert events[5].recognition_usage.audio_duration == pytest.approx(0.2)
 
 
-async def test_stt_sync_recognize_and_legacy_stream_pcm16(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured_path: list[str] = []
+async def test_stt_recognize(http_session: aiohttp.ClientSession) -> None:
+    forms: list[dict[str, Any]] = []
 
-    def handler(req: httpx.Request) -> httpx.Response:
-        captured_path.append(req.url.path)
-        assert req.headers["Authorization"] == "Bearer tk_live_test"
-        return httpx.Response(
-            200,
-            json={
-                "request_id": "req_sync_1",
-                "model": "streaming-transcription-1",
-                "language": "en",
-                "text": "Hello Trelis.",
-                "duration_s": 0.1,
-                "cost_usd": 0.0001,
-            },
+    async def handler(request: web.Request) -> web.Response:
+        assert request.headers["Authorization"] == "Bearer tk_live_test"
+        forms.append(dict(await request.post()))
+        return web.json_response({"request_id": "req_1", "language": "en", "text": "Hello Trelis."})
+
+    async with _api("/v1/audio/transcriptions", handler) as url:
+        stt = STT(
+            api_key="tk_live_test", base_url=url, language="english", http_session=http_session
         )
-
-    http = httpx.AsyncClient(
-        base_url="https://api.trelis.com", transport=httpx.MockTransport(handler)
-    )
-    stt = STT(api_key="tk_live_test", language="en", http_client=http)
-    event = await stt.recognize(
-        _pcm_frame(1600, 16000), conn_options=APIConnectOptions(max_retry=0)
-    )
-    assert captured_path == ["/v1/audio/transcriptions"]
+        event = await stt.recognize(_pcm_frame(), conn_options=APIConnectOptions(max_retry=0))
+    [form] = forms
+    assert form["model"] == "streaming-transcription-1"
+    assert form["language"] == "en"
+    assert form["file"].filename == "audio.wav"
     assert event.type is lk_stt.SpeechEventType.FINAL_TRANSCRIPT
-    assert event.request_id == "req_sync_1"
+    assert event.request_id == "req_1"
     assert event.alternatives[0].text == "Hello Trelis."
-    assert str(event.alternatives[0].language) == "en"
-
-    fake_ws = _FakeWebSocket(
-        [
-            {"type": "turn.end", "text": "Legacy stream.", "language": "en"},
-            {"type": "done"},
-        ]
-    )
-
-    monkeypatch.setattr("livekit.plugins.trelis.stt.ws_connect", AsyncMock(return_value=fake_ws))
-
-    async def _frames() -> AsyncIterator[bytes]:
-        yield b"\x00\x01" * 160
-
-    legacy_events = [ev async for ev in stt.stream_pcm16(_frames())]
-    assert [ev.type for ev in legacy_events] == [
-        SpeechEventType.FINAL_TRANSCRIPT,
-        SpeechEventType.END_OF_SPEECH,
-    ]
-    assert legacy_events[0].text == "Legacy stream."
-    await http.aclose()
-
-
-async def test_stt_stream_pcm16_emits_before_input_ends_and_supports_base_url_free_http(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    seen_urls: list[str] = []
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        seen_urls.append(str(req.url))
-        return httpx.Response(
-            200, json={"request_id": "req_sync_2", "text": "Hi.", "language": "en"}
-        )
-
-    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    stt = STT(api_key="tk_live_test", http_client=http)
-    ev = await stt.recognize(_pcm_frame(1600, 16000), conn_options=APIConnectOptions(max_retry=0))
-    assert seen_urls == ["https://api.trelis.com/v1/audio/transcriptions"]
-    assert ev.alternatives[0].text == "Hi."
-    await http.aclose()
-
-    release_input = asyncio.Event()
-    incoming: asyncio.Queue[str | None] = asyncio.Queue()
-
-    class _LiveFakeWS:
-        async def send(self, data: Any) -> None:
-            if isinstance(data, bytes):
-                await incoming.put(json.dumps({"type": "turn.update", "text": "live partial"}))
-            elif data == "done":
-                await incoming.put(json.dumps({"type": "done"}))
-                await incoming.put(None)
-
-        async def close(self) -> None:
-            await incoming.put(None)
-
-        def __aiter__(self) -> _LiveFakeWS:
-            return self
-
-        async def __anext__(self) -> str:
-            item = await incoming.get()
-            if item is None:
-                raise StopAsyncIteration
-            return item
-
-    monkeypatch.setattr(
-        "livekit.plugins.trelis.stt.ws_connect", AsyncMock(return_value=_LiveFakeWS())
-    )
-
-    async def _live_frames() -> AsyncIterator[bytes]:
-        yield b"\x00\x01" * 160
-        await release_input.wait()
-
-    got: list[SpeechEventType] = []
-    async for item in stt.stream_pcm16(_live_frames()):
-        got.append(item.type)
-        if item.type is SpeechEventType.INTERIM_TRANSCRIPT:
-            assert item.text == "live partial"
-            release_input.set()
-    assert got == [SpeechEventType.INTERIM_TRANSCRIPT, SpeechEventType.END_OF_SPEECH]
-
-
-@pytest.mark.virtual_time
-async def test_stt_pcm_input_failure_between_reads(monkeypatch: pytest.MonkeyPatch) -> None:
-    stt = STT(api_key="test-key")
-    ws = _FakeWebSocket([])
-    monkeypatch.setattr("livekit.plugins.trelis.stt.ws_connect", AsyncMock(return_value=ws))
-    release = asyncio.Event()
-    failed = asyncio.Event()
-
-    async def frames() -> AsyncIterator[bytes]:
-        yield b"\x00\x01"
-        ws._incoming.put_nowait(json.dumps({"type": "turn.update", "text": "hello"}))
-        await release.wait()
-        failed.set()
-        raise OSError("microphone disconnected")
-
-    events = stt.stream_pcm16(frames())
-    assert (await anext(events)).text == "hello"
-    release.set()
-    await failed.wait()
-    with pytest.raises(OSError, match="microphone disconnected"):
-        await asyncio.wait_for(anext(events), 1)
-    assert ws.closed
+    assert event.alternatives[0].language == "en"
 
 
 @pytest.mark.virtual_time
 async def test_stt_transcripts_keep_connection_alive_without_pongs(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, http_session: aiohttp.ClientSession
 ) -> None:
     ws = _FakeWebSocket([{"type": "done"}])
     ping = AsyncMock()
     monkeypatch.setattr(ws, "ping", ping, raising=False)
     monkeypatch.setattr(aiohttp.ClientSession, "ws_connect", AsyncMock(return_value=ws))
-    stt = STT(api_key="test-key")
+    stt = STT(api_key="test-key", http_session=http_session)
     options = APIConnectOptions(max_retry=0, liveness_timeout=6)
     async with stt.stream(conn_options=options) as stream:
         stream.push_frame(_pcm_frame())
@@ -356,190 +212,84 @@ async def test_stt_transcripts_keep_connection_alive_without_pongs(
     ]
 
 
-@pytest.mark.parametrize(
-    ("proxy", "bypass", "explicit", "expected"),
-    [
-        ("http://proxy.test:8080", False, False, "http://proxy.test:8080"),
-        ("//proxy.test:8080", False, False, "http://proxy.test:8080"),
-        ("//proxy.test:8080", True, False, None),
-        ("http://proxy.test:8080", True, False, None),
-        ("http://proxy.test:8080", False, True, None),
-        ("socks5://proxy.test:1080", False, False, None),
-    ],
-)
-async def test_stt_websocket_proxy(
-    monkeypatch: pytest.MonkeyPatch, proxy: str, bypass: bool, explicit: bool, expected: str | None
-) -> None:
-    monkeypatch.setenv("wss_proxy", proxy)
-    monkeypatch.setenv("no_proxy", "api.trelis.com" if bypass else "")
-    if explicit:
-        proc = SimpleNamespace(http_proxy="http://worker.test:8080", http_proxy_from_env=False)
-        monkeypatch.setattr(
-            "livekit.agents.job.get_job_context", lambda **kw: SimpleNamespace(proc=proc)
-        )
-    connect = AsyncMock(return_value=_FakeWebSocket([{"type": "done"}]))
-    monkeypatch.setattr(aiohttp.ClientSession, "ws_connect", connect)
-    stt = STT(api_key="test-key")
-    async with stt.stream(conn_options=APIConnectOptions(max_retry=0)) as stream:
-        stream.push_frame(_pcm_frame())
-        stream.end_input()
-        _ = [event async for event in stream]
-    assert connect.await_args.args[0].startswith("wss://api.trelis.com/")
-    # No per-request override lets the session retain its explicit worker proxy.
-    assert connect.await_args.kwargs.get("proxy") == expected
+async def test_tts_chunked_stream(http_session: aiohttp.ClientSession) -> None:
+    bodies: list[dict[str, Any]] = []
+    pcm = b"\x01\x02\x03\x04" * 240
 
-
-def test_tts_model_aware_sample_rates_and_request_body() -> None:
-    assert isinstance(__version__, str) and len(__version__) > 0
-
-    for model_24k in (
-        "streaming-text-to-speech-en",
-        "streaming-text-to-speech-1-en",
-        "streaming-tts-en",
-        "streaming-tts-1-en",
-        "tts-en",
-        "tts-en-1",
-    ):
-        assert default_sample_rate_for_model(model_24k) == 24000
-
-    for model_48k in (
-        "tts",
-        "tts-1",
-        "multilingual-eu-tts",
-        "text-to-speech",
-        "text-to-speech-1",
-        "tts-egyptian",
-        "tts-egyptian-1",
-        "egyptian-arabic-tts",
-        "text-to-speech-egyptian",
-        "text-to-speech-egyptian-1",
-    ):
-        assert default_sample_rate_for_model(model_48k) == 48000
-
-    tts_en = TTS(api_key="tk_live_test", model="streaming-text-to-speech-en", voice="aoife")
-    assert isinstance(tts_en, lk_tts.TTS)
-    assert tts_en.sample_rate == 24000
-    assert tts_en.num_channels == 1
-    assert tts_en.model == "streaming-text-to-speech-en"
-    assert tts_en.provider == "trelis"
-
-    tts_eu = TTS(api_key="tk_live_test", model="multilingual-eu-tts", language="fr")
-    assert tts_eu.sample_rate == 48000
-    assert tts_eu.build_request_body("Bonjour!") == {
-        "model": "multilingual-eu-tts",
-        "voice": "default",
-        "input": "Bonjour!",
-        "response_format": "pcm",
-        "stream": True,
-        "language": "fr",
-    }
-
-    tts_override = TTS(api_key="tk_live_test", model="multilingual-eu-tts", sample_rate=24000)
-    assert tts_override.sample_rate == 24000
-
-
-async def test_tts_chunked_stream() -> None:
-    seen_bodies: list[dict[str, Any]] = []
-    pcm_payload = b"\x01\x02\x03\x04" * 240
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        assert req.url.path == "/v1/audio/speech"
-        assert req.headers["Authorization"] == "Bearer tk_live_test"
-        seen_bodies.append(json.loads(req.content.decode("utf-8")))
-        return httpx.Response(
-            200,
-            content=pcm_payload,
-            headers={
-                "X-Trelis-Request-Id": "req_tts_1",
-                "X-Trelis-Sample-Rate": "24000",
-            },
+    async def handler(request: web.Request) -> web.Response:
+        assert request.headers["Authorization"] == "Bearer tk_live_test"
+        bodies.append(await request.json())
+        return web.Response(
+            body=pcm, headers={"X-Trelis-Request-Id": "req_1", "X-Trelis-Sample-Rate": "24000"}
         )
 
-    http = httpx.AsyncClient(
-        base_url="https://api.trelis.com", transport=httpx.MockTransport(handler)
-    )
-    tts = TTS(
-        api_key="tk_live_test",
-        model="streaming-text-to-speech-en",
-        voice="aoife",
-        http_client=http,
-    )
-    stream = tts.synthesize("Hello from Trelis!", conn_options=APIConnectOptions(max_retry=0))
-    assert isinstance(stream, ChunkedStream)
-    assert isinstance(stream, lk_tts.ChunkedStream)
-
-    audio_events = [ev async for ev in stream]
-    await stream.aclose()
-
-    assert len(seen_bodies) == 1
-    assert seen_bodies[0]["model"] == "streaming-text-to-speech-en"
-    assert seen_bodies[0]["voice"] == "aoife"
-    assert seen_bodies[0]["input"] == "Hello from Trelis!"
-    assert seen_bodies[0]["response_format"] == "pcm"
-    assert seen_bodies[0]["stream"] is True
-
-    combined = b"".join(bytes(ev.frame.data) for ev in audio_events)
-    assert combined == pcm_payload
-    assert all(ev.frame.sample_rate == 24000 for ev in audio_events)
-    assert all(ev.frame.num_channels == 1 for ev in audio_events)
-    assert audio_events[0].request_id == "req_tts_1"
-    await http.aclose()
-
-
-async def test_tts_shared_client_without_base_url() -> None:
-    def handler(req: httpx.Request) -> httpx.Response:
-        assert str(req.url) == "https://speech.example.test/gateway/v1/audio/speech"
-        return httpx.Response(200, content=b"\x00\x01" * 480)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+    async with _api("/gateway/v1/audio/speech", handler) as url:
         tts = TTS(
-            api_key="test-key", base_url="https://speech.example.test/gateway/", http_client=client
+            api_key="tk_live_test",
+            base_url=f"{url}/gateway/",
+            model="streaming-text-to-speech-en",
+            voice="aoife",
+            language="english",
+            http_session=http_session,
         )
-        async with tts.synthesize("Hi", conn_options=APIConnectOptions(max_retry=0)) as stream:
-            assert (await stream.collect()).samples_per_channel == 480
-        await tts.aclose()
-        assert not client.is_closed
+        async with tts.synthesize("Hello!", conn_options=APIConnectOptions(max_retry=0)) as stream:
+            events = [event async for event in stream]
+    assert bodies == [
+        {
+            "model": "streaming-text-to-speech-en",
+            "voice": "aoife",
+            "input": "Hello!",
+            "response_format": "pcm",
+            "stream": True,
+            "language": "en",
+        }
+    ]
+    assert b"".join(bytes(event.frame.data) for event in events) == pcm
+    assert {event.frame.sample_rate for event in events} == {24000}
+    assert events[0].request_id == "req_1"
 
 
 @pytest.mark.parametrize("rate_header", [None, "48000", "32000"])
-async def test_tts_pcm_override_preserves_duration(rate_header: str | None) -> None:
+async def test_tts_pcm_override_preserves_duration(
+    rate_header: str | None, http_session: aiohttp.ClientSession
+) -> None:
     native_rate = int(rate_header or "48000")
     payload = b"\x01\x02" * (native_rate // 10)
 
-    class SplitPCM(httpx.AsyncByteStream):
-        async def __aiter__(self) -> AsyncIterator[bytes]:
-            # HTTP chunks may split a 16-bit PCM sample.
-            yield payload[:301]
-            yield payload[301:]
-
-    def handler(req: httpx.Request) -> httpx.Response:
+    async def handler(request: web.Request) -> web.StreamResponse:
         headers = {"X-Trelis-Sample-Rate": rate_header} if rate_header else {}
-        return httpx.Response(200, headers=headers, stream=SplitPCM())
+        response = web.StreamResponse(headers=headers)
+        await response.prepare(request)
+        # HTTP chunks may split a 16-bit PCM sample.
+        await response.write(payload[:301])
+        await asyncio.sleep(0.01)
+        await response.write(payload[301:])
+        return response
 
-    async with httpx.AsyncClient(
-        base_url="https://api.trelis.com", transport=httpx.MockTransport(handler)
-    ) as client:
-        tts = TTS(api_key="test-key", model="tts", sample_rate=24000, http_client=client)
+    async with _api("/v1/audio/speech", handler) as url:
+        tts = TTS(api_key="test-key", base_url=url, sample_rate=24000, http_session=http_session)
+        assert tts.model == "tts"
         async with tts.synthesize("Hi", conn_options=APIConnectOptions(max_retry=0)) as stream:
             audio = await stream.collect()
-        assert audio.sample_rate == tts.sample_rate
-        assert audio.samples_per_channel == 2400
+    assert audio.sample_rate == 24000
+    assert audio.samples_per_channel == 2400
 
 
-async def test_tts_http_error_raises_api_status_error() -> None:
-    def handler(_req: httpx.Request) -> httpx.Response:
-        return httpx.Response(401, text="Invalid API key.")
+async def test_http_errors_raise_api_status_error(http_session: aiohttp.ClientSession) -> None:
+    async def handler(_: web.Request) -> web.Response:
+        return web.Response(status=401, text="Invalid API key.")
 
-    http = httpx.AsyncClient(
-        base_url="https://api.trelis.com", transport=httpx.MockTransport(handler)
-    )
-    tts = TTS(api_key="tk_live_bad", model="streaming-text-to-speech-en", http_client=http)
-    stream = tts.synthesize("Hello", conn_options=APIConnectOptions(max_retry=0))
-    with pytest.raises(APIStatusError) as exc_info:
-        await stream.collect()
-    await stream.aclose()
-    assert exc_info.value.status_code == 401
-    await http.aclose()
+    options = APIConnectOptions(max_retry=0)
+    async with _api("/v1/audio/speech", handler) as url:
+        tts = TTS(api_key="bad", base_url=url, http_session=http_session)
+        async with tts.synthesize("Hello", conn_options=options) as stream:
+            with pytest.raises(APIStatusError, match="Invalid API key.") as tts_error:
+                await stream.collect()
+    async with _api("/v1/audio/transcriptions", handler) as url:
+        stt = STT(api_key="bad", base_url=url, http_session=http_session)
+        with pytest.raises(APIStatusError, match="Invalid API key.") as stt_error:
+            await stt.recognize(_pcm_frame(), conn_options=options)
+    assert tts_error.value.status_code == stt_error.value.status_code == 401
 
 
 # --- Voice Agent (cascaded) offline tests ---
@@ -715,7 +465,9 @@ async def _running(
 async def test_realtime_whole_call_with_greeting_reply_interruption_and_clean_end(
     server: _FakeServer,
 ) -> None:
+    collected: list[Any] = []
     async with _running(server, greeting="Hello.", voice="female") as call:
+        call.session.on("metrics_collected", lambda event: collected.append(event.metrics))
         await _until(lambda: server.socket)
         assert server.headers["Authorization"] == "Bearer tk_test"
         assert server.messages[0] == {
@@ -757,6 +509,39 @@ async def test_realtime_whole_call_with_greeting_reply_interruption_and_clean_en
         ]
     assert server.messages[-1] == {"type": "end"}
     assert call.errors == []
+
+    usage = [item for item in collected if isinstance(item, metrics.RealtimeModelMetrics)]
+    assert [item.cancelled for item in usage] == [False, True, False, False]
+    # The billed time comes from the server.
+    assert [item.session_duration for item in usage] == [0, 0, 0, 1.0]
+
+
+async def test_realtime_caller_turn_sent_in_pieces_is_one_message(server: _FakeServer) -> None:
+    async with _running(server) as call:
+        transcripts: list[tuple[str, bool]] = []
+        call.session.on(
+            "user_input_transcribed",
+            lambda event: transcripts.append((event.transcript, event.is_final)),
+        )
+        await _until(lambda: server.socket)
+        # The caller asks for a moment, so the server holds the turn open.
+        await server.send("user.text.delta", delta="Hold on.")
+        await _until(lambda: transcripts)
+        assert call.spoken() == []
+        await server.send("user.text.delta", delta="Where is order seven?")
+        await server.send("user.speech.pause")
+        await server.speak("It has shipped.")
+        await server.end_reply()
+        await _until(lambda: len(call.spoken()) == 2)
+        assert call.spoken() == [
+            ("user", "Hold on. Where is order seven?", False),
+            ("assistant", "It has shipped.", False),
+        ]
+        assert transcripts == [
+            ("Hold on.", False),
+            ("Hold on. Where is order seven?", False),
+            ("Hold on. Where is order seven?", True),
+        ]
 
 
 class _OrderAgent(Agent):
@@ -975,7 +760,7 @@ async def test_realtime_lost_connection_ends_the_session(server: _FakeServer) ->
 
 
 def test_realtime_long_history_keeps_its_latest_part() -> None:
-    prompt = realtime.build_prompt(
+    prompt = realtime._build_prompt(
         "Be brief.", ["Caller: " + "old " * 10_000, "Agent: the latest words"]
     )
     assert len(prompt) == realtime.MAX_PROMPT_CHARS
@@ -1020,8 +805,9 @@ async def test_realtime_messages_keep_connection_alive_without_pongs(
     assert ping_calls >= 2
 
 
+@pytest.mark.parametrize("send_blocks", [False, True])
 async def test_realtime_silent_dead_connection_times_out(
-    server: _FakeServer, monkeypatch: pytest.MonkeyPatch
+    server: _FakeServer, monkeypatch: pytest.MonkeyPatch, send_blocks: bool
 ) -> None:
     monkeypatch.setattr(realtime, "LIVENESS_TIMEOUT_S", 0.12)
     real_connect = realtime.connect
@@ -1033,6 +819,8 @@ async def test_realtime_silent_dead_connection_times_out(
         async def ignored_ping(*_pargs: Any, **_pkwargs: Any) -> asyncio.Future[float]:
             nonlocal ping_calls
             ping_calls += 1
+            if send_blocks:  # The peer has stopped reading and the write buffer is full.
+                await asyncio.Event().wait()
             return asyncio.get_running_loop().create_future()
 
         monkeypatch.setattr(ws, "ping", ignored_ping)
@@ -1044,6 +832,6 @@ async def test_realtime_silent_dead_connection_times_out(
         await _until(lambda: server.socket)
         await _until(lambda: call.errors)
 
-    assert ping_calls >= 1
+    assert ping_calls == 1
     assert [error.recoverable for error in call.errors] == [False]
     assert "No messages received" in str(call.errors[0].error)

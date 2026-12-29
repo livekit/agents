@@ -4529,14 +4529,12 @@ requires-dist = [
 name = "livekit-plugins-trelis"
 source = { editable = "livekit-plugins/livekit-plugins-trelis" }
 dependencies = [
-    { name = "httpx" },
     { name = "livekit-agents" },
     { name = "websockets" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "httpx", specifier = ">=0.27.0" },
     { name = "livekit-agents", editable = "livekit-agents" },
     { name = "websockets", specifier = ">=13.0" },
 ]

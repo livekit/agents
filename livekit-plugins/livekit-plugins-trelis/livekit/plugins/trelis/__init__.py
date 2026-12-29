@@ -21,14 +21,8 @@ See https://trelis.com/api/ for API documentation.
 """
 
 from . import realtime
-from .stt import (
-    STT,
-    RecognizeStream,
-    SpeechEvent,
-    SpeechEventType,
-    map_trelis_asr_event,
-)
-from .tts import TTS, ChunkedStream, default_sample_rate_for_model
+from .stt import STT, RecognizeStream
+from .tts import TTS, ChunkedStream
 from .version import __version__
 
 __all__ = [
@@ -36,11 +30,7 @@ __all__ = [
     "TTS",
     "ChunkedStream",
     "RecognizeStream",
-    "SpeechEvent",
-    "SpeechEventType",
     "__version__",
-    "default_sample_rate_for_model",
-    "map_trelis_asr_event",
     "realtime",
 ]
 
