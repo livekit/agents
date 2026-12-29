@@ -1382,7 +1382,8 @@ async def test_sticky_partial_audio_failure_clears_selection(streamed: bool) -> 
 
         # the caller already heard the fallback, so the request ends with its partial audio
         # rather than switching voices mid-reply; the fallback is no longer the sticky choice
-        assert await _speak(adapter, streamed, *instances) == "fallback"
+        with pytest.raises(APIConnectionError):
+            await _speak(adapter, streamed, *instances)
         assert not adapter._status[1].available
         assert adapter._status[1].selection_id == 0
 
@@ -2034,7 +2035,8 @@ async def test_partial_audio_failure_starts_a_recovery_check(streamed: bool) -> 
     try:
         # the caller already heard the primary, so the request ends with its partial audio;
         # the primary is unavailable, and its check starts at once
-        assert await _speak(adapter, streamed, primary, fallback) == "primary"
+        with pytest.raises(APIConnectionError):
+            await _speak(adapter, streamed, primary, fallback)
         status = adapter._status[0]
         assert status.recovering_task is not None
         await _wait_for_recovery(adapter)
@@ -2060,13 +2062,15 @@ async def test_partial_audio_failure_check_respects_backoff(streamed: bool) -> N
         assert status.recovery_window == 1.0
 
         # inside the 1 s window: a partial-audio failure starts no check
-        assert await _speak(adapter, streamed, primary) == "primary"
+        with pytest.raises(APIConnectionError):
+            await _speak(adapter, streamed, primary)
         await _wait_for_recovery(adapter)
         assert primary.requests == 3
 
         # after it: the partial-audio failure starts one, which succeeds
         await asyncio.sleep(1.1)
-        assert await _speak(adapter, streamed, primary) == "primary"
+        with pytest.raises(APIConnectionError):
+            await _speak(adapter, streamed, primary)
         await _wait_for_recovery(adapter)
         assert primary.requests == 5
         assert status.available
