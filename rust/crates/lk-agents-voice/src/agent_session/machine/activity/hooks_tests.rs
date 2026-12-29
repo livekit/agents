@@ -206,3 +206,77 @@ fn no_host_filler_source_refuses_once_instead_of_rescheduling_a_decline() {
         .collect();
     assert_eq!(stops, [FillerEnd::Refused]);
 }
+
+fn checked_realtime_input(driver: &mut VoiceDriver, n: u64, text: &str) -> HookId {
+    use crate::agent_session::machine::activity::realtime::GuardedInput;
+    use crate::agent_session::machine::activity::scheduling::SpeechId;
+    use crate::agent_session::{RequestId, SpeechCall};
+
+    driver.guard_realtime_input(
+        Ts::ZERO,
+        text.into(),
+        GuardedInput::Typed {
+            text: text.into(),
+            instructions: None,
+            allow_interruptions: None,
+            tool_choice: None,
+            call: Some(SpeechCall { id: RequestId(n), speech: SpeechId(n) }),
+        },
+    );
+    *driver.activity.hooks.realtime_checks.last_key_value().unwrap().0
+}
+
+#[test]
+fn realtime_checks_release_in_submission_order_and_skip_interrupted_inputs() {
+    use crate::agent_session::machine::activity::scheduling::SpeechId;
+    use lk_agents_abi::RealtimeCommand;
+
+    for (interrupted, expected) in
+        [(None, &["A", "B"][..]), (Some(SpeechId(1)), &["B"][..]), (Some(SpeechId(2)), &["A"][..])]
+    {
+        let mut driver = crate::agent_session::tests::realtime_driver();
+        driver.activity.hook_bound = Some(Duration::from_secs(1));
+        let a = checked_realtime_input(&mut driver, 1, "A");
+        let b = checked_realtime_input(&mut driver, 2, "B");
+        driver.on_hook_done(Ts::ZERO, b, HookOutcome::Returned);
+        assert!(!driver.take_outbox().iter().any(|effect| {
+            matches!(effect, VoiceEffect::Realtime { command: RealtimeCommand::PushItem(_), .. })
+        }));
+        if let Some(speech) = interrupted {
+            driver.host_interrupt_speech(Ts::ZERO, speech, false);
+        }
+        driver.on_hook_done(Ts::ZERO, a, HookOutcome::Returned);
+        let pushed: Vec<_> = driver
+            .take_outbox()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                VoiceEffect::Realtime { command: RealtimeCommand::PushItem(push), .. } => {
+                    push.item.as_message()?.raw_text_content()
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pushed, expected);
+        assert!(!driver.activity.hooks.has_realtime_checks());
+    }
+}
+
+#[test]
+fn an_idle_waiter_waits_for_a_pending_realtime_check() {
+    use crate::agent_session::machine::activity::scheduling::SpeechId;
+    use crate::agent_session::{Answer, RequestId, SpeechCommand};
+
+    let mut driver = crate::agent_session::tests::realtime_driver();
+    driver.activity.hook_bound = Some(Duration::from_secs(1));
+    checked_realtime_input(&mut driver, 1, "A");
+    let call = RequestId(2);
+    driver.on_speech(Ts::ZERO, SpeechCommand::WaitForIdle { hold: None, call: Some(call) });
+    driver.settle_waiters(Ts::ZERO);
+    assert!(driver.session.idle.has_waiters());
+
+    driver.host_interrupt_speech(Ts::ZERO, SpeechId(1), false);
+    driver.settle_waiters(Ts::ZERO);
+    assert!(driver.take_outbox().iter().any(|effect| {
+        matches!(effect, VoiceEffect::Answer(id, Answer::Idle(Ok(()))) if *id == call)
+    }));
+}

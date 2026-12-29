@@ -159,6 +159,38 @@ pub fn database_token(
     token.to_jwt().map_err(refused)
 }
 
+/// A token for one task's durable stream (`AST_...`), whose id is the task's. `write` appends to
+/// the stream and creates it; a writer also names the thread the stream belongs to, so deleting
+/// that thread deletes it, which takes write on the thread. A reader gets read on the stream
+/// alone.
+pub fn stream_token(
+    api_key: &str,
+    api_secret: &str,
+    stream_id: &str,
+    thread_id: &str,
+    write: bool,
+) -> Result<String, ApiError> {
+    require(api_key, api_secret)?;
+    let token = AccessToken::with_api_key(api_key, api_secret)
+        .with_ttl(DATABASE_TOKEN_TTL)
+        .with_agent_database_grants(AgentDatabaseGrants {
+            database_ids: vec![stream_id.to_owned()],
+            read: true,
+            write,
+            ..Default::default()
+        });
+    let token = if write {
+        token.with_agent_thread_grants(AgentThreadGrants {
+            thread_ids: vec![thread_id.to_owned()],
+            write: true,
+            ..Default::default()
+        })
+    } else {
+        token
+    };
+    token.to_jwt().map_err(refused)
+}
+
 pub const INFERENCE_TOKEN_TTL: Duration = Duration::from_secs(600);
 
 /// Returns true in token mode: a worker token is set, and no API key and no API secret. With a

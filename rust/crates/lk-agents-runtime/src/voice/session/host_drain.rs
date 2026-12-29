@@ -181,6 +181,7 @@ pub(super) async fn answer_hook(
             scope,
             chat_ctx,
             new_transcript,
+            turn,
             transcript_confidence,
             span,
             ..
@@ -191,7 +192,8 @@ pub(super) async fn answer_hook(
                     &agent,
                     chat_ctx,
                     &new_transcript,
-                    transcript_confidence,
+                    turn.map(|t| t.0),
+                    turn.map(|_| transcript_confidence),
                 )
                 .await
                 .map(|turn| {
@@ -199,6 +201,7 @@ pub(super) async fn answer_hook(
                         turn.user_text,
                         turn.items,
                         turn.stop_response,
+                        turn.guardrail,
                         &new_transcript,
                     ))
                 }),
@@ -254,12 +257,16 @@ fn turn_edits(
     user_text: Option<String>,
     items: Option<Vec<lk_agents_abi::ChatItem>>,
     stop: bool,
+    guardrail: Option<lk_agents_abi::voice::session_effects::GuardrailAction>,
     new_transcript: &str,
 ) -> Vec<lk_agents_voice::agent::TurnEdit> {
     use lk_agents_voice::agent::TurnEdit;
     let mut edits = Vec::new();
     if stop {
         edits.push(TurnEdit::StopResponse);
+    }
+    if let Some(action) = guardrail {
+        edits.push(TurnEdit::Guardrail(Box::new(action)));
     }
     if let Some(user_text) = user_text.filter(|t| t != new_transcript) {
         edits.push(TurnEdit::UpdateUserMessage(user_text));
