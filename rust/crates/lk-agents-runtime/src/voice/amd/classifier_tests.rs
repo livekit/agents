@@ -149,11 +149,11 @@ fn category(category: &str) -> String {
 }
 
 fn llm(model: Arc<FakeLlm>, inference: bool) -> Classifier {
-    Classifier::Llm(AmdModel::supplied(model as Arc<dyn Llm>, inference))
+    Classifier::Llm(AmdModel { model: model as Arc<dyn Llm>, inference })
 }
 
 fn decision(model: Arc<FakeDecision>, inference: bool) -> Classifier {
-    Classifier::Decision(AmdModel::supplied(model as Arc<dyn DecisionModel>, inference))
+    Classifier::Decision(AmdModel { model: model as Arc<dyn DecisionModel>, inference })
 }
 
 /// No retries: one attempt per request.
@@ -647,7 +647,7 @@ fn menu_request(transcript: &str) -> MenuRequest {
 }
 
 async fn extract_with(model: Arc<FakeLlm>, inference: bool, request: &MenuRequest) -> In {
-    let model = AmdModel::supplied(model as Arc<dyn Llm>, inference);
+    let model = AmdModel { model: model as Arc<dyn Llm>, inference };
     let never = CancellationToken::new();
     let got = extract_menu(&model, request, once(), clock(), &Cx::NONE, &never).await;
     got.expect("a request no one cancelled reports")
@@ -710,6 +710,27 @@ async fn a_menu_answer_is_the_menu_and_its_options() {
         options: vec![option("Sales", "1", ""), option("Support", "", "support")],
     };
     assert_eq!(got, In::MenuExtracted { req: ReqId(11), menu: Some(menu) });
+}
+
+// Catches: a menu dropped because the model answered `null` for a field with a default: the strict
+// schema an OpenAI-style request carries makes such a field required and offers `null` for it.
+#[tokio::test]
+async fn a_null_menu_field_is_its_default() {
+    let model = menu_answer(json!({
+        "menu": "Main menu",
+        "options": [{"label": "Sales", "dtmf": "1", "spoken_response": null}, {"label": "Support", "dtmf": null, "spoken_response": "support"}],
+    }));
+    let In::MenuExtracted { menu: Some(menu), .. } =
+        extract_with(model, false, &menu_request("Press 1 for sales, or say support.")).await
+    else {
+        panic!("the menu was dropped");
+    };
+    let answers: Vec<_> =
+        menu.options.iter().map(|o| (o.dtmf.as_str(), o.spoken_response.as_str())).collect();
+    assert_eq!(answers, [("1", ""), ("", "support")]);
+    let model = menu_answer(json!({"menu": "Main menu", "options": null}));
+    let got = extract_with(model, false, &menu_request("Hello.")).await;
+    assert!(matches!(got, In::MenuExtracted { menu: Some(menu), .. } if menu.options.is_empty()));
 }
 
 // Catches: an answer that fails `AMDIVRMenuResponse` validation observed anyway. At most 20

@@ -670,3 +670,34 @@ mod tests {
         assert_eq!((v["cache_read_tokens"].as_u64(), v["ttft"].as_f64()), (Some(0), Some(0.25)));
     }
 }
+
+/// One batch of decisions, including retries.
+#[span(name = "decision_model.evaluate", parent = Current, kind = Client, end = DecisionEvaluationEnd)]
+#[derive(Attrs)]
+pub struct DecisionEvaluation {
+    #[attr(otel::GEN_AI_REQUEST_MODEL, label)]
+    pub model: String,
+    #[attr(otel::GEN_AI_PROVIDER_NAME, label)]
+    pub provider: String,
+    /// Number of decisions requested.
+    #[attr("lk.decision_count")]
+    pub count: u64,
+    /// Length of the audio input in seconds.
+    #[attr("lk.decision_audio_duration")]
+    pub audio_duration: Option<f64>,
+}
+
+#[derive(Attrs)]
+pub struct DecisionEvaluationEnd {
+    #[attr(otel::GEN_AI_RESPONSE_MODEL, label)]
+    pub model: String,
+    #[attr(otel::GEN_AI_RESPONSE_ID)]
+    pub id: Option<String>,
+    /// Number of individual decisions that failed.
+    #[attr("lk.decision_error_count")]
+    pub errors: u64,
+    #[attr(otel::GEN_AI_USAGE_INPUT_TOKENS)]
+    pub input_tokens: Option<u64>,
+    #[attr(otel::GEN_AI_USAGE_OUTPUT_TOKENS)]
+    pub output_tokens: Option<u64>,
+}

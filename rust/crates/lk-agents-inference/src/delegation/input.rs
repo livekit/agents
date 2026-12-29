@@ -83,8 +83,11 @@ pub async fn classify(
             read.and_then(|()| {
                 let arguments = arguments
                     .ok_or_else(|| ApiError::protocol("routing returned no verdict", ""))?;
-                input_routing::parse(&arguments, &input.candidates)
-                    .map_err(|error| ApiError::protocol(error.to_string(), arguments).into())
+                input_routing::parse(&arguments, &input.candidates).map_err(|error| {
+                    let error = ApiError::protocol(error.to_string(), arguments);
+                    error.log_detail();
+                    error.into()
+                })
             })
         }
         Err(error) => {
@@ -97,5 +100,12 @@ pub async fn classify(
         trace.fail(error);
     }
     trace.end(Default::default());
+    let offered: Vec<_> = input.candidates.iter().map(|candidate| &candidate.reference).collect();
+    match &result {
+        Ok(route) => log::debug!(target: lk_agents_abi::LOG_TARGET,
+            "response routing: {route:?} of {offered:?}"),
+        Err(error) => log::warn!(target: lk_agents_abi::LOG_TARGET,
+            "response routing failed: {error} for {offered:?}"),
+    }
     (result, ledger.snapshot())
 }

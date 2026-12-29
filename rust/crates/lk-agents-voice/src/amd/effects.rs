@@ -8,6 +8,7 @@ use super::AmdAnswer;
 use super::events::{AmdEvent, AmdReason, Category, Stage};
 use crate::audio_recognition::TurnId;
 use lk_agents_abi::{FunctionCall, FunctionCallOutput, Ts};
+use lk_agents_core::telemetry::report::python_json;
 use std::time::Duration;
 
 /// In transition order: a cancellation precedes its replacement, and an answer precedes the
@@ -184,61 +185,5 @@ impl MenuRequest {
     /// The extraction's user message, as `extract_ivr_menu` encodes the transcript.
     pub fn user_json(&self) -> String {
         python_json(&MenuInput { transcript: &self.transcript })
-    }
-}
-
-/// `json.dumps` with its defaults: `", "` and `": "` separators, non-ASCII escaped. The model
-/// reads these strings, so they match Python's byte for byte.
-fn python_json(value: &impl serde::Serialize) -> String {
-    let mut out = Vec::new();
-    let mut serializer = serde_json::Serializer::with_formatter(&mut out, PythonFormatter);
-    match value.serialize(&mut serializer) {
-        Ok(()) => String::from_utf8(out).unwrap_or_default(),
-        Err(_) => String::new(),
-    }
-}
-
-struct PythonFormatter;
-
-impl serde_json::ser::Formatter for PythonFormatter {
-    fn begin_array_value<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        if first { Ok(()) } else { writer.write_all(b", ") }
-    }
-
-    fn begin_object_key<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        if first { Ok(()) } else { writer.write_all(b", ") }
-    }
-
-    fn begin_object_value<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-    ) -> std::io::Result<()> {
-        writer.write_all(b": ")
-    }
-
-    fn write_string_fragment<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-        fragment: &str,
-    ) -> std::io::Result<()> {
-        for c in fragment.chars() {
-            if c.is_ascii() {
-                writer.write_all(&[c as u8])?;
-            } else {
-                let mut units = [0u16; 2];
-                for unit in c.encode_utf16(&mut units) {
-                    write!(writer, "\\u{unit:04x}")?;
-                }
-            }
-        }
-        Ok(())
     }
 }

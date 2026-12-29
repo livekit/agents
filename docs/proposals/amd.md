@@ -659,20 +659,18 @@ also when the room disconnects or closes, during setup or later.
 **Entry.** `enter()` checks the options and the STT, then hands the run to one task on
 the session's AMD task set. That task routes the run's observations, sends `Attach`,
 reads the answer and runs the executor. Observations are routed by run, so a refused
-second run never displaces the attached one. A refused run closes the models AMD
-created before `enter()` returns its error, as `__aenter__` does. A caller that stops
-waiting for `enter()` cancels the run's close token: if the session accepts the
-attach, the run completes at once with `cancelled`, and its models close. An entry
-that the task set refuses never sends `Attach`, and its models close as a cleanup on
-that task set.
+second run never displaces the attached one. A caller that stops waiting for
+`enter()` cancels the run's close token: if the session accepts the attach, the run
+completes at once with `cancelled`. An entry that the task set refuses never sends
+`Attach`. The executor never closes a model: the host that creates one for a run
+closes it, on a refused entry too.
 
 **Legs.** Each leg feeds the machine through `TaskSet::scoped_feeding`. A leg that
 dies reports its death as an input: `LegFailed` for the classifier, menu and callee
 legs, `SttFailed` for AMD's STT. This matches Python's `_on_task_done`, which ends
 the run with `internal_error`. At completion the executor asks every leg to stop. The
 callee leg closes its room events within the teardown bound, and AMD's STT closes its
-stream. The executor joins the legs, then closes each model AMD created, each close
-bounded by the teardown bound, then steps `LegsClosed`.
+stream. The executor joins the legs, then steps `LegsClosed`.
 
 **Session close.** After the session's loop ends, its close joins every AMD run's
 task within the teardown bound, as `_teardown_activity` awaits `amd.aclose()`. A run
@@ -789,7 +787,7 @@ Each spec §14 invariant has one owner:
 | 8 | Stage instructions never saved | DST rule: no stage-instruction item in recorded items or storage |
 | 9 | DTMF only in `machine-ivr` | DST rule: AMD's built-in tool appears only in a reply whose decision set `dtmf`, never in a preemptive generation |
 | 10 | Cleanup on every path | DST rule after `Detached`: no gate, no hold, interruption settings equal their values at attach; host test for listener removal |
-| 11 | AMD closes only models it created | Runtime leg unit test |
+| 11 | AMD closes only models it created | Python host tests (step 5) |
 | 12 | `execute()` returns once | Python host test; DST driver asserts one `Completed`, after `Detached` |
 | 13 | A customer-handled stage never replies | DST rule `reply_follows_decision` plus the `Completed` reason, including turns settled by `Detach` |
 | 14 | Decision model: one `choice`, no menu | Leg unit test; DST decision-model fake sees no menu request |

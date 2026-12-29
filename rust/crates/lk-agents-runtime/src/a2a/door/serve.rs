@@ -14,6 +14,10 @@ use crate::telemetry;
 
 type Headers = Vec<(Vec<u8>, Vec<u8>)>;
 
+/// An event stream with nothing to send this long writes an SSE comment: a client that left is
+/// noticed only by a write failing, so a subscription to a quiet task still ends with its caller.
+const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(15);
+
 enum Route {
     Card,
     Rpc,
@@ -154,15 +158,32 @@ async fn rpc<E: HttpExchange>(
     headers.push((b"content-type".to_vec(), b"text/event-stream".to_vec()));
     headers.push((b"cache-control".to_vec(), b"no-cache".to_vec()));
     send(exchange, ExchangeMessage::Start { status: 200, headers }).await?;
-    let mut frame = first;
+    let mut pending = Some(first);
     loop {
+        let frame = match pending.take() {
+            Some(frame) => frame,
+            None => {
+                // Receiving is cancel-safe: a frame that arrives at the deadline is the next one.
+                let next = loop {
+                    match lk_agents_abi::timeout(&*door.env.clock, KEEP_ALIVE, responses.next())
+                        .await
+                    {
+                        Ok(next) => break next,
+                        Err(_) => {
+                            let data = super::KEEP_ALIVE_COMMENT.as_bytes().to_vec();
+                            send(exchange, ExchangeMessage::Body { data, more: true }).await?;
+                        }
+                    }
+                };
+                match next {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(error) => return Err(HostError::new(error.to_string())),
+                }
+            }
+        };
         let data = frame.sse.into_bytes();
         send(exchange, ExchangeMessage::Body { data, more: true }).await?;
-        frame = match responses.next().await {
-            Ok(Some(frame)) => frame,
-            Ok(None) => break,
-            Err(error) => return Err(HostError::new(error.to_string())),
-        };
     }
     responses.aclose().await;
     send(exchange, ExchangeMessage::Body { data: Vec::new(), more: false }).await

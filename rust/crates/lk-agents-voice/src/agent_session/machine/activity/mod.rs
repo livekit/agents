@@ -50,6 +50,8 @@ struct SpeechRecord {
     origin: Option<(String, SpeechKind)>,
     finished: bool,
     tools_committed: bool,
+    /// Direct tools that declined a reply before any interruption or forced choice.
+    silent_calls: Vec<String>,
 }
 
 impl SpeechHistory {
@@ -90,9 +92,9 @@ impl SpeechHistory {
     }
 }
 
-/// What the STT and VAD legs are fed: every model in the tree wants 16 kHz mono.
 pub use config::{ConfigDiff, DriverConfig};
 
+/// What the STT and VAD legs are fed: every model in the tree wants 16 kHz mono.
 pub const PIPELINE_SAMPLE_RATE: u32 = 16_000;
 
 /// The running agent's state. What spans two of its components is the `VoiceDriver`'s to answer.
@@ -128,6 +130,7 @@ pub(crate) struct AgentActivity {
         Vec<crate::agent_session::machine::activity::false_interruption::InterruptWaiter>,
     /// How long a hook whose answer is needed is waited on; `None` when no host runs hooks.
     hook_bound: Option<Duration>,
+    checks_user_turn: bool,
     hooks: crate::agent_session::machine::activity::hooks::Hooks,
     handoff: crate::agent_session::machine::activity::handoff::Handoff,
     on_exit: crate::agent_session::machine::activity::hooks::OnExit,
@@ -737,6 +740,7 @@ impl AgentActivity {
             announced_current_speech: None,
             interrupt_waiters: Vec::new(),
             hook_bound: initial.hook_bound,
+            checks_user_turn: initial.checks_user_turn,
             hooks: Default::default(),
             handoff: Default::default(),
             on_exit: Default::default(),

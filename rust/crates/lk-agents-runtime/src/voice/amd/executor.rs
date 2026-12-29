@@ -18,10 +18,10 @@
 //! bounded by their producers: one classification and one menu in flight, the callee's few
 //! reports, and AMD's STT finals at speech rate, each consumed as the executor steps.
 
+use super::Classifier;
 use super::callee::{self, CalleeSetup};
 use super::classifier;
 use super::stt;
-use super::{Classifier, OwnedModels};
 use crate::telemetry;
 use crate::voice::legs::OpeningLeg;
 use crate::voice::resources::Resources;
@@ -83,8 +83,6 @@ pub(crate) struct Legs {
     pub stt: Option<Arc<dyn Stt>>,
     pub stt_conn_options: ApiConnectOptions,
     pub callee: CalleeSetup,
-    /// The models AMD created, closed once every leg ended and before the outcome.
-    pub models: OwnedModels,
 }
 
 /// AMD's own STT, from listening to teardown.
@@ -175,11 +173,6 @@ impl Executor {
         }
     }
 
-    /// A refused entry: the models AMD created close, and nothing else ran.
-    pub(crate) async fn close_models(mut self) {
-        self.legs.models.close().await;
-    }
-
     /// Runs the run to its outcome. A session that went away first completes it as its close
     /// would.
     pub(crate) async fn run(mut self, mut inputs: Inputs) -> Outcome {
@@ -205,12 +198,11 @@ impl Executor {
             tokio::select! {
                 biased;
                 () = self.peer.time.wait_until_opt(deadline) => self.fire(self.peer.time.now()),
-                observation = inputs.observations.recv() => match observation {
-                    Some(observation) => self.step(In::Observed(observation)),
-                    // Routes are keyed by run, so no other run's attach drops this one; only the
-                    // session's end does, with its tap.
-                    None => break,
-                },
+                // Never ends while the run lives: its route, which `self.peer` shares, holds
+                // the sender. `api.closed()` tells a session gone.
+                Some(observation) = inputs.observations.recv() => {
+                    self.step(In::Observed(observation));
+                }
                 report = inputs.reports.recv() => {
                     if let Some(report) = report {
                         self.on_report(report);
@@ -225,7 +217,8 @@ impl Executor {
                     self.step(In::LegFailed);
                 }
                 _ = leg_tasks.wait_empty(clock.as_ref(), None), if joining => {
-                    self.legs_closed().await;
+                    self.teardown = Teardown::Joined;
+                    self.step(In::LegsClosed);
                 }
                 () = api.closed(), if session_open => {
                     session_open = false;
@@ -239,28 +232,6 @@ impl Executor {
                 }
             }
         }
-        self.peer.route.detach(self.run);
-        // The session is gone before `Detached`: the machine completes as if it had sent it.
-        self.step(In::Observed(AmdObservation::Detached { run: self.run }));
-        self.join_legs().await;
-        // The machine completes once detached and joined; nothing else is left to wait for.
-        self.outcome.take().unwrap_or_else(lost)
-    }
-
-    /// Joins the legs outside the loop, for a run whose session went away.
-    async fn join_legs(&mut self) {
-        if self.teardown == Teardown::Joining {
-            self.leg_tasks.wait_empty(self.peer.time.clock().as_ref(), None).await;
-            self.legs_closed().await;
-        }
-    }
-
-    /// Every leg ended: the models AMD created close, then the machine hears `LegsClosed`
-    /// (`_cleanup` closes them before it sets the completion).
-    async fn legs_closed(&mut self) {
-        self.legs.models.close().await;
-        self.teardown = Teardown::Joined;
-        self.step(In::LegsClosed);
     }
 
     /// Fires every deadline due at `now`, in order; one an earlier fire cleared is skipped.
@@ -379,14 +350,14 @@ impl Executor {
     /// Runs `work` as a leg: its death is reported as `died`.
     fn leg(
         &mut self,
-        name: &str,
+        name: &'static str,
         work: impl std::future::Future<Output = ()> + Send + 'static,
         died: LegReport,
     ) {
         let report = self.reporter();
         let spawner = Arc::clone(&self.peer.spawner);
         let lost = move || {
-            log::error!(target: lk_agents_abi::LOG_TARGET, "AMD leg died");
+            log::error!(target: lk_agents_abi::LOG_TARGET, leg = name; "AMD leg died");
             report(died);
         };
         let task = self.leg_tasks.scoped_feeding(spawner.as_ref(), name, work, lost);
@@ -477,6 +448,9 @@ impl Executor {
                     return;
                 }
                 self.classify = None;
+                if let In::Classified { result: Err(error), .. } = &input {
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, request = req.0, error:?; "AMD classification failed");
+                }
                 self.step(input);
             }
             LegReport::Menu { req, input } => {
@@ -491,6 +465,7 @@ impl Executor {
                 if matches!(self.stt, SttLeg::Done) {
                     return;
                 }
+                log::warn!(target: lk_agents_abi::LOG_TARGET, "AMD's STT failed; it goes on with the session's transcripts");
                 self.remove_stt();
                 self.step(In::SttFailed);
             }

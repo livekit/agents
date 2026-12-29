@@ -228,16 +228,16 @@ pub fn config(
     use std::sync::Arc;
     let classifier = if setup.decision {
         let model = Arc::new(FakeDecider { registry: registry.clone() }) as Arc<dyn DecisionModel>;
-        Classifier::Decision(AmdModel::supplied(model, setup.inference))
+        Classifier::Decision(AmdModel { model, inference: setup.inference })
     } else {
         let model =
             Arc::new(FakeClassifier { registry: registry.clone() }) as Arc<dyn lk_agents_abi::Llm>;
-        Classifier::Llm(AmdModel::supplied(model, setup.inference))
+        Classifier::Llm(AmdModel { model, inference: setup.inference })
     };
     let stt = setup.own_stt.then(|| {
         let model = super::FakeStt::for_amd(registry.clone(), setup.stt_connect, stt_speech)
             as Arc<dyn lk_agents_abi::Stt>;
-        AmdModel::supplied(model, setup.inference)
+        AmdModel { model, inference: setup.inference }
     });
     let once = lk_agents_abi::ApiConnectOptions {
         max_retry: 0,

@@ -248,31 +248,35 @@ fn parse_category(arguments: &str) -> Option<Category> {
     Category::from_wire(&args.category)
 }
 
+/// A strict schema makes every field required and offers `null` for one with a default, so an
+/// absent field and `null` both mean the default.
 #[derive(serde::Deserialize)]
 struct MenuArgs {
     menu: String,
-    #[serde(default)]
-    options: Vec<MenuOptionArgs>,
+    options: Option<Vec<MenuOptionArgs>>,
 }
 
 #[derive(serde::Deserialize)]
 struct MenuOptionArgs {
     label: String,
-    #[serde(default)]
-    dtmf: String,
-    #[serde(default)]
-    spoken_response: String,
+    dtmf: Option<String>,
+    spoken_response: Option<String>,
 }
 
 /// The menu as answered, or `None` when it fails `AMDIVRMenuResponse` validation: more than
 /// [`MAX_MENU_OPTIONS`] options (`max_length=20`) is invalid output, so it is never observed.
 fn parse_menu(arguments: &str) -> Option<Menu> {
     let args: MenuArgs = serde_json::from_str(arguments).ok()?;
-    if args.options.len() > MAX_MENU_OPTIONS {
+    let options = args.options.unwrap_or_default();
+    if options.len() > MAX_MENU_OPTIONS {
         return None;
     }
-    let options = (args.options.into_iter())
-        .map(|o| IvrMenuOption { label: o.label, dtmf: o.dtmf, spoken_response: o.spoken_response })
+    let options = (options.into_iter())
+        .map(|o| IvrMenuOption {
+            label: o.label,
+            dtmf: o.dtmf.unwrap_or_default(),
+            spoken_response: o.spoken_response.unwrap_or_default(),
+        })
         .collect();
     Some(Menu { menu: args.menu, options })
 }

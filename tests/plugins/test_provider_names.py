@@ -75,6 +75,7 @@ def _no_endpoint_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_a_default_endpoint_reports_the_plugins_vendor() -> None:
     # Catches: the endpoint's host (api.openai.com) reported in place of the vendor.
     assert openai.LLM(api_key="k").provider == "openai"
+    assert openai.DecisionModel(api_key="k").provider == "openai"
     assert openai.responses.LLM(api_key="k").provider == "openai"
     assert openai.TTS(api_key="k").provider == "openai"
     assert openai.STT(api_key="k").provider == "openai"
@@ -124,6 +125,7 @@ async def test_an_endpoint_the_caller_gave_reports_unknown_never_its_host() -> N
     # Catches: a self-hosted endpoint's host name reaching telemetry, or reported as the
     # plugin's vendor.
     assert openai.LLM(api_key="k", base_url=_OWN_URL).provider == "unknown"
+    assert openai.DecisionModel(api_key="k", base_url=_OWN_URL).provider == "unknown"
     assert openai.responses.LLM(api_key="k", base_url=_OWN_URL).provider == "unknown"
     assert openai.TTS(api_key="k", base_url=_OWN_URL).provider == "unknown"
     assert openai.STT(api_key="k", base_url=_OWN_URL).provider == "unknown"
