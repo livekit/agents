@@ -633,7 +633,7 @@ fn task_history_cannot_strip_context_from_a_message_only_seen_from_the_peer() {
 }
 
 #[test]
-fn task_history_may_name_another_task_only_for_a_known_message() {
+fn task_history_refuses_a_message_under_a_third_task() {
     let mut state = RemoteAgentState::new("https://booking.test".into());
     dispatched(&mut state, "first", send("first", "Book a seat", None));
     dispatched(&mut state, "start", send("start", "By the window", None));
@@ -654,7 +654,9 @@ fn task_history_may_name_another_task_only_for_a_known_message() {
     };
     apply(&mut state, owner("message_change", "booking")).unwrap();
     assert_eq!(state.messages["message_change"].task_id.as_deref(), Some("merged"));
-    assert_eq!(apply(&mut state, owner("unknown", "other")).unwrap_err(), conflict("unknown"));
+    for id in ["message_change", "unknown"] {
+        assert_eq!(apply(&mut state, owner(id, "other")).unwrap_err(), conflict(id));
+    }
 }
 
 #[test]

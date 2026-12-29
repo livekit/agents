@@ -391,6 +391,27 @@ fn a_submitted_task_whose_waiter_died_is_failed_once_the_wait_ran_out() {
     assert!(matches!(&effects[..], [A2aTaskEffect::Finished(Ok(Answer { task: Some(_), .. }))]));
 }
 
+/// A recovery spares a `working` task that a waiting message holds open: its watcher looks again
+/// after a pause, not at once.
+#[test]
+fn a_watcher_pauses_after_a_recovery_that_left_its_task_open() {
+    let mut m = machine(Policy::Queue);
+    m.handle(A2aTaskEvent::Start, Duration::ZERO);
+    let working = || Completion::Task(Some(row(TaskState::Working)));
+    assert!(matches!(step(&mut m, working()), Operation::ReadTask(_)));
+    for now in [Duration::ZERO, Duration::from_millis(100)] {
+        let open = operation(at(&mut m, now, Ok(working())));
+        assert!(matches!(open, Operation::Open { .. }), "{open:?}");
+        assert!(matches!(step(&mut m, opened(false, false)), Operation::ReadWorking));
+        assert!(matches!(step(&mut m, Completion::Tasks(Vec::new())), Operation::CloseRun));
+        assert!(matches!(step(&mut m, Completion::Done), Operation::ReadTask(_)));
+        assert!(at(&mut m, now, Ok(working())).is_empty(), "recovered again at once");
+        let wake = m.wake_at().expect("polling");
+        assert!(wake > now);
+        assert!(matches!(operation(m.handle(A2aTaskEvent::Wake, wake)), Operation::ReadTask(_)));
+    }
+}
+
 /// A2A_SEED=794 (worker_lost_only_when_it_died, Task): a resend's watcher, its own wait run out,
 /// took the free partition and failed the first send's `submitted` row `worker-lost` while that send,
 /// debounced, still waited for the partition within its wait. The row is a dead waiter's only once a

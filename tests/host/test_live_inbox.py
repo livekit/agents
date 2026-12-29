@@ -433,6 +433,54 @@ async def test_a_picked_up_change_gives_its_task_the_outcome(
         assert saved["status"]["state"] == state  # type: ignore[index]
 
 
+@pytest.fixture
+def durable_streams(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LIVEKIT_AGENT_DURABLE_STREAMS", "1")
+
+
+@pytest.mark.usefixtures("durable_streams")
+async def test_a_subscriber_reads_the_outcome_a_picked_up_change_gives(a2a_door: Door) -> None:
+    """The replaced answer does not end its subscription, and a resent change adds nothing."""
+    service = BookingService()
+    agent = front_desk(service)
+    entered, answered, go = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        app = await ctx.store.load_context(Desk())
+        if ctx.messages[0].message_id == "m-change":
+            entered.set()
+            await go.wait()
+        result = await agent.run(ctx.message, context=ctx.store.bind(app))
+        answered.set()
+        return result
+
+    async with (
+        a2a_door(handler, inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(lambda: booking.progress(), "the held tool's progress was not streamed")
+        task, thread = booking.task["id"], booking.task["contextId"]
+        params = {"id": task, "contextId": thread, "offset": "-1"}
+        subscribe = {"jsonrpc": "2.0", "id": 4, "method": "SubscribeToTask", "params": params}
+        change = send("Make it two nights.", "m-change", context_id=thread, task_id=task)
+        async with streaming(door, change) as changed:
+            await until(entered.is_set, "the change was not picked up")
+            service.gate.set()
+            await until(answered.is_set, "the booking's turn did not end")
+            subscriber = Stream(door, subscribe)
+            subscriber.reader = asyncio.create_task(subscriber.read())
+            await until(lambda: subscriber.events, "the subscription did not begin")
+            go.set()
+            await asyncio.wait_for(asyncio.gather(changed.reader, subscriber.reader), timeout=5)
+        assert subscriber.final()["status"]["state"] == "TASK_STATE_COMPLETED"  # type: ignore[index]
+        assert subscriber.answer()[-1] == "Noted: two nights."
+        async with streaming(door, change) as resend:
+            await asyncio.wait_for(resend.reader, timeout=5)
+        replay = Stream(door, subscribe)
+        await asyncio.wait_for(replay.read(), timeout=5)
+        assert replay.events == subscriber.events
+
+
 @pytest.mark.parametrize("ending", ["canceled", "rejected"])
 async def test_a_turn_that_ends_canceled_or_rejected_leaves_the_outcome_to_a_picked_up_change(
     a2a_door: Door, ending: str
@@ -615,51 +663,6 @@ async def test_a_delegating_call_ends_with_its_live_tasks_result_after_a_change(
     assert service.effects == [service.started[0]]
 
 
-async def test_a_delegated_change_of_a_merged_task_gets_the_owners_answer(a2a_door: Door) -> None:
-    """Two calls share a turn, which merges the first call's task; a change then names that task."""
-    release = asyncio.Event()
-    turns: list[str] = []
-    calls = {
-        "table": tool_call("hotel", request="table"),
-        "terrace": tool_call("hotel", request="terrace"),
-    }
-
-    async def book(ctx: A2ASessionContext) -> str:
-        turns.append(ctx.message.text_content or "")
-        if len(turns) == 1:
-            await release.wait()
-        return f"Done: {turns[-1]}"
-
-    def frontend(history: ChatContext) -> Reply:
-        last = history.items[-1]
-        return calls.get(last.text_content or "", "Okay.") if last.type == "message" else "Okay."
-
-    def outputs() -> list[str]:
-        return [i.output for i in session.history.items if i.type == "function_call_output"]
-
-    async with (
-        a2a_door(book, inbox="batch", debounce=timedelta(seconds=0.3)) as door,
-        VoiceSession(vad=None, delegation=DelegationOptions(routing_model=None)) as session,
-    ):
-        remote = RemoteAgent(str(door.base_url).rstrip("/"), name="hotel", token="t")
-        await session.start(
-            Agent(
-                name="front", instructions="Help.", tools=[remote.as_tool()], llm=FakeLLM(frontend)
-            )
-        )
-        await session.generate_reply(user_input="table")
-        await until(outputs, "the first call was not admitted")
-        merged = outputs()[0].split()[2]
-        calls["Friday"] = tool_call("hotel", request="Friday", task_id=merged)
-        await session.generate_reply(user_input="terrace")
-        await until(lambda: turns, "no shared turn")
-        await session.generate_reply(user_input="Friday")
-        await until(lambda: len(outputs()) == 3, "the change was not admitted")
-        release.set()
-        await until(lambda: "Done: Friday" in outputs()[1], "the answer never arrived", 5)
-    assert turns == ["table\nterrace", "Friday"]
-
-
 @pytest.mark.parametrize("change", ["Make it two nights.", "When is check-in?"])
 async def test_a_later_handler_of_a_live_task_saves_its_context_only_if_unchanged(
     a2a_door: Door, change: str
@@ -788,6 +791,51 @@ async def test_canceling_a_live_task_ends_the_request_that_already_got_its_reply
         side = await door.post("/v1", json=send("When is check-in?", "m-side", context_id=thread))
         assert side.json()["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
     assert service.effects == []
+
+
+async def test_a_delegated_change_of_a_merged_task_gets_the_owners_answer(a2a_door: Door) -> None:
+    """Two calls share a turn, which merges the first call's task; a change then names that task."""
+    release = asyncio.Event()
+    turns: list[str] = []
+    calls = {
+        "table": tool_call("hotel", request="table"),
+        "terrace": tool_call("hotel", request="terrace"),
+    }
+
+    async def book(ctx: A2ASessionContext) -> str:
+        turns.append(ctx.message.text_content or "")
+        if len(turns) == 1:
+            await release.wait()
+        return f"Done: {turns[-1]}"
+
+    def frontend(history: ChatContext) -> Reply:
+        last = history.items[-1]
+        return calls.get(last.text_content or "", "Okay.") if last.type == "message" else "Okay."
+
+    def outputs() -> list[str]:
+        return [i.output for i in session.history.items if i.type == "function_call_output"]
+
+    async with (
+        a2a_door(book, inbox="batch", debounce=timedelta(seconds=0.3)) as door,
+        VoiceSession(vad=None, delegation=DelegationOptions(routing_model=None)) as session,
+    ):
+        remote = RemoteAgent(str(door.base_url).rstrip("/"), name="hotel", token="t")
+        await session.start(
+            Agent(
+                name="front", instructions="Help.", tools=[remote.as_tool()], llm=FakeLLM(frontend)
+            )
+        )
+        await session.generate_reply(user_input="table")
+        await until(outputs, "the first call was not admitted")
+        merged = outputs()[0].split()[2]
+        calls["Friday"] = tool_call("hotel", request="Friday", task_id=merged)
+        await session.generate_reply(user_input="terrace")
+        await until(lambda: turns, "no shared turn")
+        await session.generate_reply(user_input="Friday")
+        await until(lambda: len(outputs()) == 3, "the change was not admitted")
+        release.set()
+        await until(lambda: "Done: Friday" in outputs()[1], "the answer never arrived", 5)
+    assert turns == ["table\nterrace", "Friday"]
 
 
 @pytest.mark.parametrize("inbox", ["queue", "live", "batch"])
@@ -1316,15 +1364,17 @@ async def test_direct_messages_to_a_delegated_live_task_each_stream_their_reply(
         side = send("Is breakfast included?", "m-side", context_id=thread, kind="delegation")
         taxi = send("Book a taxi.", "m-direct-1", context_id=thread, task_id=task)
         check_in = send("When is check-in?", "m-direct-2", context_id=thread, task_id=task)
-        async with streaming(door, side), streaming(door, taxi) as first:
+        async with streaming(door, side):
+            # a message that arrives before this turn holds the owner gets a turn of its own
             await until(service.pause.started.is_set, "the side question's turn did not start")
-            await until(lambda: first.events, "the first direct message was not admitted")
-            async with streaming(door, check_in) as last:
-                await until(lambda: last.events, "the second direct message was not admitted")
-                service.pause.release()
-                await until(lambda: first.progress() and last.progress(), "a reply was lost", 5)
-                service.gate.set()
-                await asyncio.wait_for(asyncio.gather(first.reader, last.reader), timeout=5)
+            async with streaming(door, taxi) as first:
+                await until(lambda: first.events, "the first direct message was not admitted")
+                async with streaming(door, check_in) as last:
+                    await until(lambda: last.events, "the second direct message was not admitted")
+                    service.pause.release()
+                    await until(lambda: first.progress() and last.progress(), "a reply was lost", 5)
+                    service.gate.set()
+                    await asyncio.wait_for(asyncio.gather(first.reader, last.reader), timeout=5)
         async with streaming(door, taxi) as resend:
             await asyncio.wait_for(resend.reader, timeout=5)
         for stream in (first, last, resend):

@@ -25,6 +25,8 @@ pub(super) enum Step {
     Pending {
         named: bool,
     },
+    /// Reading the pending question of the partition, which the message taken along answers.
+    Question,
     Prepare,
     Handle,
     Next,
@@ -48,6 +50,8 @@ pub(super) enum Settles {
 /// One turn's inputs and what it learned so far.
 #[derive(Debug, Clone)]
 pub(super) struct Turning {
+    /// The message of the task this turn continues, when that task did not have its turn yet.
+    waiting: Option<Message>,
     batch: Vec<Message>,
     /// One received task per message, in order.
     pub(super) task_ids: Vec<String>,
@@ -86,6 +90,7 @@ impl TaskMachine {
         let named = batch.last().and_then(|m| m.task_id.clone());
         let answer_task = task_ids.last().cloned().unwrap_or_default();
         self.turn = Some(Turning {
+            waiting: None,
             batch,
             task_ids,
             drain,
@@ -135,7 +140,24 @@ impl TaskMachine {
                 self.phase = Phase::Turn(Step::Settle);
                 Operation::Stage(Box::new(Stage { transitions, ..Stage::default() }))
             }
-            (Step::Pending { .. }, Completion::Task(pending)) => self.prepare(pending.as_ref()),
+            (Step::Pending { .. }, Completion::Task(pending)) => {
+                let waiting = pending.as_ref().filter(|row| row.status == TaskState::Submitted);
+                if let Some(message) = waiting.and_then(|row| row.data.history.first()) {
+                    let turn = self.turning();
+                    let message = Message::from_a2a(message, turn.at, None);
+                    turn.waiting = Some(message.map_err(Finish::Error)?);
+                }
+                self.prepare(pending.as_ref())
+            }
+            (Step::Question, Completion::Task(question)) => {
+                let turn = self.turning();
+                let waiting = turn.waiting.as_ref().expect("a message taken along");
+                let answer = answer_pending(question.as_ref(), waiting, &turn.answer_task);
+                // merged before the named task is written, so a waiting reply to it holds that task
+                let named = std::mem::replace(&mut turn.staged.transitions, answer.transitions);
+                turn.staged.transitions.extend(named);
+                self.prepared()
+            }
             (Step::Prepare, Completion::Done) => self.open_handler(),
             (Step::Handle, Completion::Done) => {
                 self.phase = Phase::Turn(Step::Next);
@@ -254,6 +276,16 @@ impl TaskMachine {
         turn.answer_task = answer.answer_task.clone();
         turn.continued = answer.continued;
         turn.staged = Stage { transitions: answer.transitions, ..Stage::default() };
+        let unaddressed = turn.waiting.as_ref().is_some_and(|message| message.task_id.is_none());
+        if unaddressed && self.policy != Policy::Live {
+            self.phase = Phase::Turn(Step::Question);
+            return Operation::ReadPending(None);
+        }
+        self.prepared()
+    }
+
+    fn prepared(&mut self) -> Operation {
+        let turn = self.turning();
         if turn.staged == Stage::default() {
             return self.open_handler();
         }
@@ -273,7 +305,8 @@ impl TaskMachine {
         };
         let live = self.policy == Policy::Live;
         let turn = self.turning();
-        let message = batch_to_chat_message(&turn.batch, turn.at, id);
+        let batch: Vec<_> = turn.waiting.iter().chain(&turn.batch).cloned().collect();
+        let message = batch_to_chat_message(&batch, turn.at, id);
         turn.user_message = Some(message.clone());
         let saved = live.then(|| (message.id.clone(), turn.clone()));
         let handle = Handle {
@@ -283,7 +316,7 @@ impl TaskMachine {
             read_only,
             recent_tasks: TASKS_IN_CONTEXT,
             message,
-            batch: turn.batch.clone(),
+            batch,
             task_id: turn.answer_task.clone(),
             policy: self.policy,
         };

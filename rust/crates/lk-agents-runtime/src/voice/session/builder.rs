@@ -426,6 +426,7 @@ impl DriverBuilder {
                     job: self.trace.job().cloned(),
                     conversation: self.trace.conversation().map(str::to_owned),
                     thread: self.trace.thread().map(str::to_owned),
+                    channel: self.trace.channel().map(str::to_owned),
                     job_ids: self.job_ids.clone(),
                     // Ids unique across processes in a job; seeded from the session id otherwise.
                     ids: (self.trace.span().is_some() || self.trace.job().is_some())
