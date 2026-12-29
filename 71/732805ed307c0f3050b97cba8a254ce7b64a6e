@@ -1,0 +1,26 @@
+docs/telemetry.md
+  h_a827ab16c3c189 376-378
+python/livekit-agents/livekit/agents/cli.py
+  h_a827ab16c3c189 82,89-91,112-119,159-160
+rust/crates/lk-agents-core/src/usage.rs
+  h_a827ab16c3c189 401,406-414
+rust/crates/lk-agents-core/src/usage_tests.rs
+  h_a827ab16c3c189 119-146
+rust/crates/lk-agents-net/src/export/host.rs
+  h_a827ab16c3c189 30-33
+tests/host/test_callback_contexts.py
+  h_a827ab16c3c189 1908,1922-1926,1928-1930
+tests/host/test_logging_regressions.py
+  h_a827ab16c3c189 67-93
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "71732805ed307c0f3050b97cba8a254ce7b64a6e",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
