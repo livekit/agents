@@ -28,6 +28,7 @@ from .._generated import (
 )
 from .._generated.delegation import DelegationOptions
 from .._generated.public_voice_agent_session import *  # noqa: F403
+from .._generated.public_voice_amd import AMDLifecycle
 from .._generated.session_options import SessionKwargs
 from .._generated.session_wire import (
     FloorChangedWire,
@@ -238,8 +239,10 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
 
     @property
     def amd(self) -> AMD | None:
-        """The running ``AMD``, or ``None``."""
-        return self._amd
+        """The running ``AMD``, or ``None``. ``None`` from its completing prediction on: the session
+        takes direct speech and handoffs again before AMD's models close."""
+        amd = self._amd
+        return None if amd is None or amd.lifecycle is AMDLifecycle.FINISHED else amd
 
     @property
     def input(self) -> io.AgentInput:
@@ -436,7 +439,7 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
     ) -> io.SpeechHandle:
         """Speak ``text`` without the LLM; see ``_facades.VoiceSession.say``. Raises
         ``RuntimeError`` while AMD runs: its opening options are the way to speak first."""
-        if self._amd is not None:
+        if self.amd is not None:
             # AMD would hold the speech and play it after detection
             raise RuntimeError("say() is not supported while AMD is running")
         return super().say(
@@ -458,7 +461,7 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
     ) -> io.SpeechHandle:
         """Reply now; see ``_facades.VoiceSession.generate_reply``. Raises ``RuntimeError`` while
         AMD runs: AMD decides each reply."""
-        if self._amd is not None:
+        if self.amd is not None:
             # AMD would hold the reply and play it after detection
             raise RuntimeError("generate_reply() is not supported while AMD is running")
         return super().generate_reply(
@@ -475,7 +478,7 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
         the context ``agent`` works on instead of the conversation carried forward; before
         ``start()``, the history the session starts on unless ``start()`` names its own. Raises
         ``RuntimeError`` while AMD runs."""
-        if self._amd is not None:
+        if self.amd is not None:
             raise RuntimeError("agent handoffs are not supported while AMD is running")
         frame = self._frame(agent) if self._core is not None else None
         items = chat_ctx.items if chat_ctx is not None else None

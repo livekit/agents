@@ -15,11 +15,11 @@ import asyncio
 import json
 import time
 import traceback
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from aiohttp import web
@@ -841,26 +841,84 @@ async def test_failing_listener_of_the_completing_prediction_keeps_finished() ->
         assert (result.category, result.reason) == (AMDCategory.HUMAN, AMDReason.FINISHED)
 
 
-async def test_listener_without_a_signature_gets_the_event() -> None:
-    """A listener ``inspect.signature`` cannot read is called with the event, as
-    ``rtc.EventEmitter.emit`` calls it, instead of failing the run."""
+async def test_a_listener_error_other_than_a_type_error_keeps_detection_going() -> None:
+    """``rtc.EventEmitter`` logs what a listener raises, so a bug in an application's listener
+    does not end the call's detection. Only a ``TypeError`` does, as on ``main``."""
+    async with calling(
+        ["Leave a message.", "Hi, this is Sam."],
+        {"Leave a message.": "machine-vm", "Hi, this is Sam.": "human"},
+    ) as call:
 
-    class Unreadable:
-        __signature__ = "not a signature"
+        def fail(_event: AMDPredictionEvent) -> None:
+            raise KeyError("listener bug")
 
-        def __init__(self) -> None:
-            self.events: list[object] = []
-
-        def __call__(self, *args: object) -> None:
-            self.events.extend(args)
-
-    listener = Unreadable()
-    async with calling(["Leave a message."], {"Leave a message.": "machine-vm"}) as call:
-        call.amd.on("amd_prediction", listener)
+        call.amd.on("amd_prediction", fail)
         call.speak()
-        prediction = await call.predicted(1)
-        assert listener.events == [prediction]
+        await call.predicted(1)
         assert call.amd.lifecycle is AMDLifecycle.ACTIVE
+        await call.amd.aclose()
+        assert (await call.result()).reason == AMDReason.CANCELLED
+
+
+@pytest.mark.parametrize("action", ["say", "generate_reply", "update_agent"])
+async def test_the_completing_predictions_listener_can_speak_and_hand_off(action: str) -> None:
+    """The run is over when its completing prediction reaches the listeners: ``session.amd`` is
+    ``None`` and the session takes speech and handoffs, before ``execute()`` returns."""
+    replacement = Agent(instructions="Take over.", name="replacement")
+    async with calling(["Hi, this is Sam."], {"Hi, this is Sam.": "human"}) as call:
+        done = asyncio.ensure_future(call.amd.execute())
+        heard: list[tuple[AMDLifecycle, AMD | None, bool]] = []
+        speech: list[SpeechHandle] = []
+
+        def on_prediction(_event: AMDPredictionEvent) -> None:
+            heard.append((call.amd.lifecycle, call.session.amd, done.done()))
+            if action == "say":
+                speech.append(call.session.say("Hello Sam."))
+            elif action == "generate_reply":
+                speech.append(call.session.generate_reply(instructions="Greet them."))
+            else:
+                call.session.update_agent(replacement)
+
+        call.amd.on("amd_prediction", on_prediction)
+        call.speak()
+        assert (await asyncio.wait_for(done, 2)).reason == AMDReason.FINISHED
+        assert heard == [(AMDLifecycle.FINISHED, None, False)]
+        if action == "update_agent":
+            await until(lambda: handed_to(call.session, replacement), "the handoff was refused")
+        else:
+            await asyncio.wait_for(speech[0], 2)
+            assert "AMD" not in str(speech[0].exception()), "refused as during AMD"
+
+
+async def test_a_cancelled_event_pump_ends_the_waiters() -> None:
+    """``asyncio.run`` cancels every task when a script returns during AMD: ``execute()`` and
+    ``aclose()`` end too, so the process exits."""
+    async with calling([]) as call:
+        waiting = asyncio.ensure_future(call.amd.execute())
+        await asyncio.sleep(0)
+        for pump in list(call.session._amd_runs):
+            pump.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiting, 2)
+        assert call.session.amd is None
+        await asyncio.wait_for(call.amd.aclose(), 2)
+
+
+async def test_aclose_waits_for_an_entry_in_progress() -> None:
+    """``aclose()`` while another task still enters AMD closes the run that entry starts."""
+    session, _ = voice_session([])
+    async with session:
+        await session.start(Agent(instructions=AGENT_INSTRUCTIONS))
+        amd = AMD(session, llm=Classifier(), stt=None)
+        entering = asyncio.ensure_future(amd.__aenter__())
+        while amd.lifecycle is AMDLifecycle.INITIALIZED:
+            await asyncio.sleep(0)
+        assert not entering.done()
+        await asyncio.wait_for(amd.aclose(), 2)
+        assert await entering is amd
+        assert amd.lifecycle is AMDLifecycle.FINISHED
+        assert (await amd.execute()).reason == AMDReason.CANCELLED
+        assert session.amd is None
 
 
 async def test_prediction_listener_cannot_mutate_saved_decision() -> None:
@@ -950,14 +1008,20 @@ async def test_unexpected_inference_errors_finish_with_internal_error(
 # -- decision models (§4.1, §8.1, §11.2)
 
 
-def _choice_model(*kinds: llm.DecisionKind) -> Any:
+def _choice_model(
+    *kinds: llm.DecisionKind, modalities: Sequence[Literal["text", "audio"]] = ("text",)
+) -> Any:
     """A decision model answering each request with the next queued category; ``None`` answers
     with an error for the choice, an exception raises it. Built on ``main``'s
     ``llm.DecisionModel``."""
 
     class ChoiceModel(llm.DecisionModel):
         def __init__(self) -> None:
-            super().__init__(capabilities=llm.DecisionCapabilities(decision_kinds=list(kinds)))
+            super().__init__(
+                capabilities=llm.DecisionCapabilities(
+                    decision_kinds=list(kinds), input_modalities=list(modalities)
+                )
+            )
             self.requests: list[tuple[str, Mapping[str, Any], Mapping[str, str]]] = []
             self.answers: asyncio.Queue[str | BaseException | None] = asyncio.Queue()
 
@@ -968,6 +1032,7 @@ def _choice_model(*kinds: llm.DecisionKind) -> Any:
             decisions: Mapping[str, Any],
             conn_options: APIConnectOptions,
             extra_headers: Mapping[str, str],
+            audio: Any = None,
         ) -> Any:
             self.requests.append((input, decisions, dict(extra_headers)))
             category = await self.answers.get()
@@ -1042,6 +1107,18 @@ async def test_decision_model_without_choice_is_rejected() -> None:
         await session.start(Agent(instructions=AGENT_INSTRUCTIONS))
         with refused(ValueError, "choice decisions"):
             await AMD(session, llm=_choice_model("probability"), stt=None).__aenter__()
+        assert session.amd is None
+
+
+async def test_decision_model_without_text_input_is_rejected() -> None:
+    """``test_audio_only_decision_model_is_rejected`` on ``main``: AMD sends a transcript."""
+    session, _ = voice_session([])
+    async with session:
+        await session.start(Agent(instructions=AGENT_INSTRUCTIONS))
+        with refused(ValueError, "text input"):
+            await AMD(
+                session, llm=_choice_model("choice", modalities=("audio",)), stt=None
+            ).__aenter__()
         assert session.amd is None
 
 

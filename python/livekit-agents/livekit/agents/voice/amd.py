@@ -8,7 +8,6 @@ closes the models it created, runs the DTMF tool and delivers the run's events t
 from __future__ import annotations
 
 import asyncio
-import inspect
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -38,7 +37,7 @@ from .._generated.public_voice_amd import (
 from ..log import logger
 from ..stt import STT
 from ..types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
-from ..utils import aio, is_given
+from ..utils import is_given
 
 if TYPE_CHECKING:
     from .._core import AmdRun
@@ -76,7 +75,7 @@ def _reaches_inference(model: object) -> bool:
     when each member does): those carry AMD's client feature header."""
     if isinstance(model, llm.FallbackAdapter):
         return all(_reaches_inference(member) for member in model._members)
-    return isinstance(model, (inference.LLM, inference.STT))
+    return isinstance(model, (inference.LLM, inference.DecisionModel, inference.STT))
 
 
 def _label(model: Any) -> str:
@@ -120,8 +119,8 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
             always use the current Agent's LLM, for example to keep AMD within
             the quota of the session's models. A string selects a LiveKit
             Inference model. AMD logs the selected models when it starts.
-            A decision model that supports choice decisions classifies, but AMD
-            then skips menu extraction. Calls use
+            A decision model that supports choice decisions and text input
+            classifies, but AMD then skips menu extraction. Calls use
             ``session.conn_options.llm_conn_options``. Supplied models stay
             open when AMD completes.
         stt: Optional streaming STT model for AMD. When omitted, use
@@ -177,8 +176,8 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
         self._lifecycle = AMDLifecycle.INITIALIZED
         self._run: AmdRun | None = None
         self._completion: asyncio.Future[AMDCompletedEvent] | None = None
-        self._tasks = aio.TaskSet()
-        self._pump: asyncio.Task[None] | None = None
+        # resolved once ``__aenter__`` returned or raised: a close waits for it
+        self._entered: asyncio.Future[None] | None = None
 
     @property
     def lifecycle(self) -> AMDLifecycle:
@@ -206,6 +205,11 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
         ):
             raise ValueError("amd requires a decision model that supports choice decisions")
         if (
+            isinstance(classifier, llm.DecisionModel)
+            and "text" not in classifier.capabilities.input_modalities
+        ):
+            raise ValueError("amd requires a decision model that takes text input")
+        if (
             self._options.opening_text is not None
             and session.tts is None
             and not (
@@ -221,6 +225,15 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
             raise RuntimeError("use a new AMD instance for each run")
 
         self._lifecycle = AMDLifecycle.PENDING
+        self._entered = asyncio.get_running_loop().create_future()
+        try:
+            await self._attach(native, agent_llm)
+        finally:
+            self._entered.set_result(None)
+        return self
+
+    async def _attach(self, native: Any, agent_llm: Any) -> None:
+        session = self._session
         try:
             if self._llm_model is not None:
                 self._llm = inference.LLM.from_model_string(self._llm_model)
@@ -249,9 +262,9 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
             session._amd = self
             session._amd_tools = _amd_tools()
             # the pump ends with the run's completion, which the session's close also brings
-            self._pump = self._tasks.spawn(self._deliver(run), name="amd_events")
-            session._amd_runs.add(self._pump)
-            self._pump.add_done_callback(session._amd_runs.discard)
+            pump = session._tasks.spawn(self._deliver(run), name="amd_events")
+            session._amd_runs.add(pump)
+            pump.add_done_callback(session._amd_runs.discard)
         except BaseException:
             # the run is accepted: close it, so the session is not left gated
             self._detach()
@@ -272,7 +285,6 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
                 "stt_source": stt_source,
             },
         )
-        return self
 
     def _entry(self, classifier: Any) -> AmdEntry:
         from .._bindings import tool_specs
@@ -283,7 +295,7 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
                 model=classifier, inference=_reaches_inference(classifier)
             )
         else:
-            model = AmdDecision(model=classifier, inference=False)
+            model = AmdDecision(model=classifier, inference=_reaches_inference(classifier))
         return AmdEntry(
             options=self._options,
             classifier=model,
@@ -309,36 +321,21 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Complete AMD with ``cancelled`` if it is still running, and wait for its cleanup."""
+        """Complete AMD with ``cancelled`` if it is still running, and wait for its cleanup. An
+        entry still in progress in another task finishes first."""
+        if self._entered is not None:
+            await asyncio.shield(self._entered)
         if self._run is None or self._completion is None:
             return
         await self._run.aclose()
-        await asyncio.shield(self._completion)
+        # an error, or a cancelled pump, is `execute()`'s to raise
+        await asyncio.gather(asyncio.shield(self._completion), return_exceptions=True)
 
     async def execute(self) -> AMDCompletedEvent:
         """Wait for completion and cleanup; every call returns the same ``AMDCompletedEvent``."""
         if self._completion is None:
             raise RuntimeError("enter AMD before use")
         return await asyncio.shield(self._completion)
-
-    def emit(self, event: AMDEventTypes, *args: Any) -> None:
-        """Call each listener of ``event``. Unlike ``rtc.EventEmitter``, a listener's error
-        propagates: a failing prediction or menu listener ends the run with
-        ``internal_error``."""
-        for callback in list(self._events.get(event, ())):
-            try:
-                params = inspect.signature(callback).parameters.values()
-            except (TypeError, ValueError):
-                # no signature to read (some builtins): pass every argument
-                callback(*args)
-                continue
-            if any(p.kind is p.VAR_POSITIONAL for p in params):
-                callback(*args)
-                continue
-            positional = [
-                p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-            ]
-            callback(*args[: len(positional)])
 
     async def _deliver(self, run: AmdRun) -> None:
         """Hands each event to the listeners, in order, until the completion."""
@@ -352,15 +349,8 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
                     if isinstance(event, AMDPredictionEvent)
                     else "amd_menu_observed"
                 )
-                try:
-                    self.emit(name, event)
-                except Exception as error:
-                    logger.error(
-                        f"amd {name.removeprefix('amd_')} handler failed",
-                        extra={"error_type": type(error).__name__},
-                    )
-                    run.listener_failed()
                 if isinstance(event, AMDPredictionEvent):
+                    # before the listeners, which can change the event
                     logger.info(
                         "amd prediction",
                         extra={
@@ -369,9 +359,24 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
                             "reason": event.reason.value,
                         },
                     )
+                try:
+                    self.emit(name, event)
+                except Exception as error:
+                    # `rtc.EventEmitter` logs what a listener raises, all but a `TypeError`
+                    logger.error(
+                        f"amd {name.removeprefix('amd_')} handler failed",
+                        extra={"error_type": type(error).__name__},
+                    )
+                    run.listener_failed()
             # the run's events ended without the completion (its queue overflowed)
             await self._complete(await run.execute())
         except asyncio.CancelledError:
+            # the loop is stopping, or a listener raised this: nothing else would end the run,
+            # `execute()` or `aclose()`
+            run.listener_failed()
+            self._detach()
+            if self._completion is not None:
+                self._completion.cancel()
             raise
         except BaseException as error:
             if self._completion is not None and not self._completion.done():
@@ -380,7 +385,7 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
 
     async def _complete(self, result: AMDCompletedEvent) -> None:
         self._lifecycle = AMDLifecycle.FINISHED
-        # the session takes direct speech again before the models close, as `_finish` does
+        # a new AMD can enter before this one's models close
         self._detach()
         await self._close_owned()
         if self._completion is not None and not self._completion.done():
@@ -397,8 +402,7 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
             self._session._amd = None
 
     async def _close_owned(self) -> None:
-        """Closes the models AMD created from strings. The host owns them: the core's
-        ``OwnedModels`` closes only the models another host hands it to close."""
+        """Closes the models AMD created from strings; the core never closes one."""
         owned, self._owned = self._owned, []
         for error in await asyncio.gather(
             *(model.aclose() for model in owned), return_exceptions=True

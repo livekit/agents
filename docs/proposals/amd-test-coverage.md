@@ -1,6 +1,8 @@
 # AMD test coverage: `tests/test_amd.py` on `main` in v2.0
 
-Where each of the 228 tests of `tests/test_amd.py` on `main` is covered on `v2.0`, for
+Where each of the 228 tests of `tests/test_amd.py` on `main` at `4de940988`, the commit the
+proposal ports, is covered on `v2.0`. The 23 tests `main` added since are not in the table; 19 of
+them test `gate_replies=False`, which is not ported. The table serves
 [step 5](amd.md#implementation-order) of the AMD proposal. "Python" names the new host tests,
 each named after the test it ports (`tests/host/test_amd.py`, and `tests/smoke/test_amd_console.py`
 for the remote session host). "Rust" names the existing unit tests, DST rules and authored stories
@@ -21,20 +23,25 @@ names the arriving agent at once).
 
 | Status | Tests |
 | --- | --- |
-| Python and Rust | 30 |
-| Python only | 31 |
+| Python and Rust | 29 |
+| Python only | 32 |
 | Rust only | 150 |
 | Out of scope | 17 |
 | Gap | 0 |
+
+Ten covered rows are partial: their note names what is not tested or not asserted.
 
 `tests/smoke/test_amd_console.py::test_a_completion_without_a_prediction_is_forwarded_without_one`
 ports no single test: it checks the §13 rule that a completion without a prediction is forwarded
 with the prediction unset.
 
-Four host tests from the review of step 5 port no single test either:
+These host tests from the reviews of step 5 port no single test either:
 `test_failing_listener_of_the_completing_prediction_keeps_finished` (a listener of the prediction
 that completes the run cannot change its reason, as on `main`),
-`test_listener_without_a_signature_gets_the_event`,
+`test_a_listener_error_other_than_a_type_error_keeps_detection_going`,
+`test_the_completing_predictions_listener_can_speak_and_hand_off`,
+`test_a_cancelled_event_pump_ends_the_waiters`, `test_aclose_waits_for_an_entry_in_progress`,
+`test_decision_model_without_text_input_is_rejected`,
 `test_failing_model_label_after_creation_leaves_nothing_attached` and
 `test_dtmf_tool_propagates_a_publish_cancelled_by_the_room`.
 
@@ -199,7 +206,7 @@ that completes the run cannot change its reason, as on `main`),
 | `test_correction_uses_current_turn_and_persists` | Rust | Rust unit `voice/src/amd/machine/replies_tests.rs` (`test_correction_uses_current_turn_and_persists`) |  |
 | `test_reused_turns_keep_the_corrected_stage` | Rust | Rust unit `voice/src/amd/machine/turns_tests.rs` (`test_reused_turns_keep_the_corrected_stage`) |  |
 | `test_correction_preserves_delivered_voicemail_and_dtmf_history` | Rust | Rust unit `voice/src/amd/machine/voicemail_tests.rs` (`test_correction_preserves_delivered_voicemail_and_dtmf_history`) |  |
-| `test_default_models_are_auto_selected_and_closed` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `runtime/src/voice/amd/executor_tests.rs` (`the_models_amd_created_are_closed_once_before_the_outcome`) |  |
+| `test_default_models_are_auto_selected_and_closed` | Python | Python `tests/host/test_amd.py` |  |
 | `test_auto_selection_requires_cloud_credentials` | Python | Python `tests/host/test_amd.py` |  |
 | `test_auto_selection_does_not_use_cloud_models_for_a_local_server` | Python | Python `tests/host/test_amd.py` |  |
 | `test_none_always_inherits_the_active_agent_models` | Python | Python `tests/host/test_amd.py` |  |
@@ -218,7 +225,7 @@ that completes the run cannot change its reason, as on `main`),
 | `test_cleanup_closes_the_run_stream_and_does_not_close_supplied_stt` | Python | Python `tests/host/test_amd.py` |  |
 | `test_owned_model_cleanup_failure_still_detaches_and_releases_turn_hooks` | Python | Python `tests/host/test_amd.py` |  |
 | `test_finish_detaches_before_task_cleanup_and_preserves_a_new_run` | Rust | Rust unit `voice/src/amd/machine/limits_tests.rs` (`test_completion_waits_for_detached_and_legs_closed`); Rust unit `runtime/src/voice/amd/amd_tests.rs` (`another_runs_attach_leaves_a_runs_route_alone`) |  |
-| `test_slow_resource_close_does_not_keep_amd_attached` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/amd/machine/limits_tests.rs` (`test_completion_waits_for_detached_and_legs_closed`); Rust unit `runtime/src/voice/amd/executor_tests.rs` (`the_models_amd_created_are_closed_once_before_the_outcome`) | Python: `owned_stt` and `owned_llm`, as the host closes the models it created after it clears `session.amd`. `main`'s `run_stt` case is the executor's bounded stream close, before the completion reaches the host. |
+| `test_slow_resource_close_does_not_keep_amd_attached` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/amd/machine/limits_tests.rs` (`test_completion_waits_for_detached_and_legs_closed`) | Python: `owned_stt` and `owned_llm`. Partial: `main`'s `run_stt` case (AMD's own STT stream slow to close) is not tested; `test_the_completing_predictions_listener_can_speak_and_hand_off` checks that the session takes speech before the completion. |
 | `test_nonstreaming_stt_is_rejected` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `runtime/src/voice/amd/executor_tests.rs` (`invalid_options_and_a_batch_stt_are_refused_at_entry`) |  |
 | `test_machine_silence_default_and_validation` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/amd/machine/limits_tests.rs` (`test_machine_silence_default_and_validation`) |  |
 | `test_machine_prediction_updates_state_before_reply_silence` | Rust | Rust unit `voice/src/amd/machine/replies_tests.rs` (`test_machine_prediction_updates_state_before_reply_silence`) |  |

@@ -296,6 +296,9 @@ impl Executor {
                         });
                         self.outcome = Some(outcome.clone());
                     }
+                    // Whoever hears the event reads the lifecycle it left. A completing
+                    // transition sent its `Detach` first, so the session takes speech again.
+                    self.publish_phase();
                     // The remote session host hears a prediction and the completion before the
                     // run's host does.
                     if let Some(remote) = &self.peer.remote {
@@ -328,8 +331,8 @@ impl Executor {
         let _ = self.peer.api.send(VoiceEvent::Amd(answer));
     }
 
-    /// Opens AMD's STT once listening starts, and stops every leg once the run completed.
-    fn after_step(&mut self) {
+    /// The lifecycle the host reads.
+    fn publish_phase(&self) {
         if let Some(phase) = &self.phase {
             *phase.lock() = match self.machine.lifecycle() {
                 Lifecycle::Pending => AmdLifecycle::Pending,
@@ -337,6 +340,11 @@ impl Executor {
                 Lifecycle::Finished(_) => AmdLifecycle::Finished,
             };
         }
+    }
+
+    /// Opens AMD's STT once listening starts, and stops every leg once the run completed.
+    fn after_step(&mut self) {
+        self.publish_phase();
         match self.machine.lifecycle() {
             Lifecycle::Active => {
                 if matches!(self.stt, SttLeg::Held)

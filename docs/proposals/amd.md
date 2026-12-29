@@ -3,7 +3,8 @@
 This is a design proposal for answering-machine detection (AMD) in the voice core.
 The behavior it ports is specified by the Python implementation on `main`:
 [spec/amd.md](https://github.com/livekit/agents/blob/4de940988/spec/amd.md) (cited
-below as "spec §N") and `voice/amd/detector.py`. Nothing here is implemented.
+below as "spec §N") and `voice/amd/detector.py`. The gated design is implemented;
+`main`'s later `gate_replies=False` (detection without holding replies) is not ported.
 Existing contracts remain in [VoiceSession](../voice-session.md) and
 [internal testing](../internals/testing.md). After implementation, move accepted
 public behavior and internal contracts into their owning guides and retire this
@@ -728,13 +729,9 @@ remain, and why:
   `AMDLifecycle`'s members have the string values `"initialized"`, `"pending"`,
   `"active"` and `"finished"` instead of `auto()` numbers, and `str()` of a member is its
   value. Identity comparisons are unchanged.
-- **Decision models.** `llm.DecisionModel`, `llm.Choice` and their result types are a
-  thin host type (`llm/decisions.py`), and AMD accepts only an `llm.DecisionModel`, as
-  `main` does. `evaluate()` validates the decisions and the response as `main` does, but
-  makes one attempt: it does not retry, and it does not bound the attempt with
-  `conn_options`. It emits no `metrics_collected` events and records no span. `main`'s
-  decision plugins, `inference.DecisionModel` and `DecisionFallbackAdapter` are not
-  ported.
+- **Decision models.** AMD classifies with v2.0's own `llm.DecisionModel`
+  ([models](../models.md#decision-models)). It needs `choice` decisions and text input,
+  as on `main`.
 - **Entry checks.** There is no session-level `ivr_detection` in v2.0, so its check
   does not exist. Entering on a session that is not running raises `RuntimeError("start
   VoiceSession before entering AMD")`, `main`'s message with v2.0's class name.
@@ -759,21 +756,19 @@ remain, and why:
   never reaches the model or a log. A publish the host cancels is
   `SendDtmfError::Cancelled`, raised as `asyncio.CancelledError`. v2.0's tool used to ask
   for a follow-up reply after a send; it no longer does (`docs/tools.md`).
-- **Listeners.** `AMD.emit` passes a listener's error up, so any error of a prediction
-  or menu listener completes the run with `internal_error`, as spec §12.1 says. `main`'s
-  code does so only for a `TypeError`: its `rtc.EventEmitter.emit` logs any other error
-  and detection goes on. An `amd_completed` listener's error is logged on both. A
-  listener whose signature `inspect` cannot read gets every argument. A prediction that
-  completes the run (`human`, `machine-unavailable`, a customer-handled stage, the
-  uncertain limit) completes it before its listeners hear it, as on `main`, whose
-  `_record_prediction` runs the `COMPLETE` effect first: such a listener's error is
-  logged and the reason stays. The host hears each event after the executor stepped
-  past it, so a later input, such as a deadline, can complete the run before a
-  listener's failure on a non-completing prediction arrives; `main` runs listeners
-  inside the transition, so it has no such window.
+- **Listeners.** As on `main`, `rtc.EventEmitter.emit` logs what a listener raises and
+  detection goes on, except for a `TypeError`: one from a prediction or menu listener
+  completes the run with `internal_error`. An `amd_completed` listener's error is only
+  logged. A prediction that completes the run (`human`, `machine-unavailable`, a
+  customer-handled stage, the uncertain limit) completes it before its listeners hear
+  it, so such a listener's error leaves the reason. The host hears each event after the
+  executor stepped past it, so a later input, such as a deadline, can complete the run
+  before a listener's failure on a non-completing prediction arrives; `main` runs
+  listeners inside the transition, so it has no such window.
 - **Speech after completion.** `session.amd` is `None`, and `say()`, `generate_reply()`
-  and `update_agent()` work, from the moment the host reads the completion, before the
-  models AMD created close (`main`'s `_finish` detaches before `_cleanup` closes them).
+  and `update_agent()` work, from the completing prediction on: its listeners can speak or
+  hand off, before AMD's STT stream and the models AMD created close (`main`'s `_finish`
+  detaches before `_cleanup` closes them).
 - **Logs.** A classifier failure outside the provider taxonomy logs "amd task failed" at
   ERROR with only `error_type`, the exception's class name, as `main`'s `_on_task_done`.
 
