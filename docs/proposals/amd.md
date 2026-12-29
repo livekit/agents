@@ -401,6 +401,11 @@ returns early when session STT is disabled. With the gate attached and `!skip_re
   own items. A later `UpdateChatCtx`, such as a host `update_chat_ctx` or a transcript
   correction, does not send the turn again
 
+**Known limit: guardrails.** A gated turn commits its audio before its hook and
+guardrail run. When a guardrail blocks the turn, the session asks for no reply, but the
+audio stays in the server's conversation, as a denied turn's does, so a later reply can
+use it. Clearing the input buffer would drop newer speech instead.
+
 The opening also works on a realtime model (spec §10.6). Opening text uses the model's
 `say()` when it supports it and the session has no TTS. Opening instructions ask the
 model for a reply with `tool_choice = none`. Both bypass the hold like a pipeline
