@@ -101,6 +101,9 @@ pub struct RealtimeCapabilities {
     // The core neither holds the model's speech back nor cuts it by itself on it.
     #[host(default = false)]
     pub supports_overlapping_speech: bool,
+    /// Whether an automatic tool reply can be suppressed with `reply_required=False`.
+    #[host(default = false)]
+    pub supports_silent_tool_replies: bool,
 }
 
 /// `RealtimeError` (`llm/realtime.py:88`): the failure a request reports.

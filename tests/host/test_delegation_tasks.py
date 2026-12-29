@@ -3260,8 +3260,10 @@ async def test_a_streamed_answer_is_saved_whole_without_a_write_for_each_chunk(p
 
 # Catches: a second reply that repeats "I'm checking" right after the model said it, or silence
 # after a delegation without a word.
-@pytest.mark.parametrize("spoke", [True, False], ids=["words", "call-only"])
-async def test_a_delegation_is_acknowledged_once(peer: Peer, spoke: bool) -> None:
+@pytest.mark.parametrize(
+    "preamble", ["Let me check.", "", " \n"], ids=["words", "call-only", "blank"]
+)
+async def test_a_delegation_is_acknowledged_once(peer: Peer, preamble: str) -> None:
     def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
         [working] = travel_task(message, "flight", "")
         working["task"]["status"] = {"state": "TASK_STATE_WORKING"}
@@ -3273,7 +3275,7 @@ async def test_a_delegation_is_acknowledged_once(peer: Peer, spoke: bool) -> Non
         if any(item.type == "function_call" for item in history.items):
             return "I'm still checking."
         call = tool_call("travel", request="Book a flight")
-        return ["Let me check.", call] if spoke else call
+        return [preamble, call] if preamble else call
 
     async with VoiceSession(
         context=ContextStore().bind(), vad=None, delegation=DelegationOptions(routing_model=None)
@@ -3289,8 +3291,8 @@ async def test_a_delegation_is_acknowledged_once(peer: Peer, spoke: bool) -> Non
         await session.generate_reply(user_input="Book a flight")
         await until(lambda: len(peer.messages) == 1, "the work was not delegated")
         await session.wait_for_idle()
-        assert said(session, "Let me check.") is spoke
-        assert said(session, "I'm still checking.") is not spoke
+        assert said(session, "Let me check.") is bool(preamble.strip())
+        assert said(session, "I'm still checking.") is not bool(preamble.strip())
 
 
 # Catches: a report made while the person's turn still runs a tool. Its model sees the new request

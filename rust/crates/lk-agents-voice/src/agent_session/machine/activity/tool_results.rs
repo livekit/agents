@@ -61,7 +61,12 @@ impl VoiceDriver {
         }
         // The model spoke, then delegated: it knows nothing new until the task reports, so a
         // second reply only repeats the first or makes something up.
-        if !end.forwarded_text_empty {
+        // Keep a mandatory server reply on this speech until the provider sends it.
+        let must_reply = self.activity.realtime_activity().is_some_and(|rt| {
+            let caps = rt.session.capabilities;
+            caps.auto_tool_reply_generation && !caps.supports_silent_tool_replies
+        });
+        if !end.forwarded_text_empty && !must_reply {
             let delegations = self.activity.expert_tools();
             for output in &mut event.function_call_outputs {
                 let running = end.executions.iter().any(|execution| {
