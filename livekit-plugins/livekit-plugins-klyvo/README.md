@@ -35,7 +35,8 @@ The avatar plays the agent's voice in sync with its mouth and mutes the page's c
 `{ play: false }` as a third argument to keep the page playing it). Call `stop()` and
 `document.querySelector("#avatar").end()` when you leave the room.
 
-Everyone in the room can read the agent's attributes, so any participant can end the avatar session. Use it in rooms with your agent and the people it talks to.
+Everyone in the room can read the agent's attributes, so any participant can end the avatar session or make the agent
+open a new one (up to `max_sessions`). Use it in rooms with your agent and the people it talks to.
 
 See the [Klyvo player reference](https://klyvo-ai.com/docs/player/?utm_source=livekit) for
 player events and options.
@@ -55,10 +56,29 @@ avatar = klyvo.AvatarSession()  # reads KLYVO_API_KEY and KLYVO_AVATAR_ID
 await avatar.start(session, room=ctx.room)
 ```
 
-`avatar_id`, `api_key`, `max_duration_s`, `max_idle_s` and `mood` (`"receptive"`,
-`"neutral"` or `"irritated"`) can also be passed to the constructor. The API key stays on your
+`avatar_id`, `api_key`, `max_duration_s`, `max_idle_s`, `max_sessions` and `mood`
+(`"receptive"`, `"neutral"` or `"irritated"`) can also be passed to the constructor. The API key stays on your
 server; the page only receives a short-lived session. Outside a job (tests or scripts), pass
 your own `http_session`. In console mode there is no frontend, so `start()` does nothing.
+
+When a session is over (the page was refreshed, a long silence, or `max_duration_s`), the page asks
+the agent for a new one and the avatar comes back; after a silence, when someone talks again. Each
+new session uses at least one minute of your plan, so `max_sessions` limits how many
+one agent opens (default 10; `1` never opens another).
+
+By default, `AgentSession` closes when the person leaves the room, and refreshing the page counts as
+leaving: a closed agent gets no new avatar session. To keep the same conversation after a refresh,
+start it with `close_on_disconnect` off:
+
+```python
+from livekit.agents import room_io
+
+await session.start(
+    agent=MyAgent(),
+    room=ctx.room,
+    room_options=room_io.RoomOptions(close_on_disconnect=False),
+)
+```
 
 If Klyvo refuses the session (for example, no minutes left on the free plan) or does not
 answer within 15 seconds, `start()` raises `klyvo.KlyvoException` with `code`, `status`
