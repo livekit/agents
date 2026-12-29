@@ -360,6 +360,11 @@ class RealtimeModel(llm.RealtimeModel):
                 per_response_tool_choice=False,
             )
         )
+        if "nova-sonic-v1" in model:
+            logger.warning(
+                "Nova Sonic 1.0 reached end of life on 2026-09-14, so Bedrock rejects it",
+                extra={"model": model, "hint": "use RealtimeModel.with_nova_sonic_2_5()"},
+            )
         self._model = model
         self._generate_reply_timeout = generate_reply_timeout
         # note: temperature and top_p do not follow industry standards and are defined slightly differently for Sonic  # noqa: E501

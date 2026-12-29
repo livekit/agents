@@ -108,3 +108,18 @@ class TestRealtimeModelDefaults:
         assert not hasattr(RealtimeModel, "with_nova_sonic_1")
         assert not hasattr(realtime, "SONIC1_VOICES")
         assert "amazon.nova-sonic-v1:0" not in get_args(REALTIME_MODELS)
+
+    @pytest.mark.parametrize("model_id", ["amazon.nova-sonic-v1:0", "us.amazon.nova-sonic-v1:0"])
+    def test_nova_sonic_1_id_warns(self, model_id, caplog):
+        from livekit.plugins.aws.experimental.realtime import RealtimeModel
+
+        with caplog.at_level("WARNING", logger="livekit.plugins.aws"):
+            RealtimeModel(model=model_id)
+        assert any("end of life" in r.getMessage() for r in caplog.records)
+
+    def test_supported_model_does_not_warn(self, caplog):
+        from livekit.plugins.aws.experimental.realtime import RealtimeModel
+
+        with caplog.at_level("WARNING", logger="livekit.plugins.aws"):
+            RealtimeModel()
+        assert not any("end of life" in r.getMessage() for r in caplog.records)
