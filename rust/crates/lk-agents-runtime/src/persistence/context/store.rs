@@ -175,12 +175,20 @@ impl Database {
         let mut run = SessionRun::new(run).await?;
         // The lease serializes direct and conversational saves for this scope's partition.
         // Check before any writes so a stale direct save has a typed refusal.
-        if let Some(write) = run.conflict(&writes) {
-            run.abandon(RunOutcome::Failed, AbandonReason::ContextVersionConflict.as_str()).await?;
-            return Err(StorageError::VersionConflict {
-                partition_key: self.partition_key.clone(),
-                expected: write.expected_revision,
-            });
+        for write in &writes {
+            let revision = run
+                .context_scopes()
+                .iter()
+                .find(|scope| scope.scope_id == write.scope.scope_id)
+                .map_or(0, |scope| scope.revision);
+            if revision != write.expected_revision {
+                run.abandon(RunOutcome::Failed, AbandonReason::ContextVersionConflict.as_str())
+                    .await?;
+                return Err(StorageError::VersionConflict {
+                    partition_key: self.partition_key.clone(),
+                    expected: write.expected_revision,
+                });
+            }
         }
         run.stage_scopes(writes);
         Ok(run)

@@ -2,6 +2,7 @@ use super::*;
 use lk_agents_abi::agent::run::{Output, RunQuestion};
 use lk_agents_abi::llm::chat_context::protocol::encode_chat_item;
 use lk_agents_abi::storage::journal::JournalEvent;
+use lk_agents_abi::storage::thread::AbandonReason;
 use lk_agents_abi::text_session::{LiveTurnReport, TextSessionError};
 
 #[derive(Debug, Default)]
@@ -174,6 +175,7 @@ impl TaskMachine {
             Finish::Error(StorageError::Invalid("a live result lost its original handler".into()))
         })?;
         if turn.settles == Settles::Writes {
+            self.check_saves(&mut output);
             let HandlerOutput { mut scope_writes, mut app_writes, error, interrupted, .. } =
                 *output;
             let outcome = match &error {
@@ -194,7 +196,6 @@ impl TaskMachine {
                     state: None,
                     scope_writes,
                     app_writes,
-                    after_outcome: true,
                     usage: Default::default(),
                 }),
                 ..Stage::default()
@@ -212,6 +213,25 @@ impl TaskMachine {
             Ok(Some(Operation::ReadTask(task)))
         } else {
             self.settle_turn(false, now)
+        }
+    }
+
+    /// Drops saves equal to the stored context. The handler fails when another of its saves is
+    /// stale: storage would refuse the commit, and with it every handler of this owner.
+    pub(super) fn check_saves(&self, output: &mut HandlerOutput) {
+        let saved = |id: &str| self.scopes.iter().find(|scope| scope.scope_id == id);
+        output.scope_writes.retain(|write| {
+            saved(&write.scope.scope_id).is_none_or(|saved| {
+                *saved != ContextScope { revision: saved.revision, ..write.scope.clone() }
+            })
+        });
+        let stale = output.scope_writes.iter().find(|write| {
+            saved(&write.scope.scope_id).map_or(0, |saved| saved.revision)
+                != write.expected_revision
+        });
+        if let (None, Some(stale)) = (&output.error, stale) {
+            log::warn!(target: lk_agents_abi::LOG_TARGET, scope_id = stale.scope.scope_id.as_str(); "a live handler saved a context that changed since it was loaded: none of its writes are kept");
+            output.error = Some(AbandonReason::ContextVersionConflict.as_str().into());
         }
     }
 

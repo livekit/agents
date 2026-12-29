@@ -841,6 +841,61 @@ async def test_a_later_handler_of_a_live_task_saves_its_context_only_if_unchange
         assert stored == [1, [[1], [1]]]
 
 
+@pytest.mark.parametrize("order", ["after-the-outcome", "before-the-outcome"])
+@pytest.mark.parametrize("nights", [1, 2])
+async def test_overlapping_saves_of_a_live_task_end_it(
+    a2a_door: Door, order: str, nights: int
+) -> None:
+    """Equal saves are both kept; the later of two that differ fails, and so does an open task."""
+    service = BookingService()
+    agent = front_desk(service)
+    loaded, go, replied = (asyncio.Event() for _ in range(3))
+    stored: list[object] = []
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        app = await ctx.store.load_context(Desk())
+        async with ctx.store.independent_transaction() as tx:
+            await tx.execute("CREATE TABLE IF NOT EXISTS returns (nights INTEGER)")
+        async with ctx.store.transaction() as tx:
+            stored[:] = [app.nights, await tx.fetch("SELECT nights FROM returns")]
+        if ctx.messages[0].message_id == "m-change":
+            loaded.set()
+            await go.wait()
+            app.nights = nights
+            await ctx.store.save_context(app)
+            return "Noted."
+        result = await agent.run(ctx.message, context=ctx.store.bind(app))
+        await ctx.store.save_context(app)
+        async with ctx.store.transaction() as tx:
+            await tx.execute("INSERT INTO returns VALUES (?)", [app.nights])
+        replied.set()
+        return result
+
+    async with (
+        a2a_door(handler, inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(service.acknowledged.is_set, "the booking's first turn did not reply")
+        named = {"context_id": booking.task["contextId"], "task_id": booking.task["id"]}
+        async with streaming(door, send("Never mind.", "m-change", **named)) as change:  # type: ignore[arg-type]
+            await until(loaded.is_set, "the change was not picked up")
+            if order == "before-the-outcome":
+                service.gate.set()
+                await until(replied.is_set, "the tool's turn did not end")
+            go.set()
+            await asyncio.wait_for(change.reader, timeout=5)
+            service.gate.set()
+            await asyncio.wait_for(booking.reader, timeout=5)
+        fails = order == "before-the-outcome" and nights == 2
+        for stream in (change, booking):
+            state = "TASK_STATE_FAILED" if fails else "TASK_STATE_COMPLETED"
+            assert stream.final()["status"]["state"] == state  # type: ignore[index]
+        side = send("When is check-in?", "m-side", context_id=named["context_id"])  # type: ignore[arg-type]
+        await asyncio.wait_for(door.post("/v1", json=side), timeout=5)
+    kept = nights == 1 or order == "before-the-outcome"
+    assert stored == ([1, [[1]]] if kept else [2, []])
+
+
 @pytest.mark.parametrize("ending", ["failed", "canceled"])
 async def test_every_handler_of_a_live_task_gets_the_way_it_ended(
     a2a_door: Door, ending: str

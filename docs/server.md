@@ -643,9 +643,9 @@ The last turn to end gives the outcome: while a picked-up message has not had it
 another turn is sent, whether an answer, a question, a failure, a rejection or a handler's own
 cancellation. A handler that returns or raises without `agent.run` has had its turn; one that never
 returns keeps the task open until a client cancels the task, which stops all of its handlers.
-A handler that returns after that outcome keeps all of its context and application writes, or
-none when another handler saved that context after this one loaded it and the two differ: its
-run then ends `failed` with `context-version-conflict`.
+A handler keeps all of its context and application writes, or none when another handler saved
+that context after this one loaded it and the two differ: its run then ends `failed` with
+`context-version-conflict`, and so does the task when this handler was to give its outcome.
 Canceling one task targets that task's owned work; it does not cancel other admitted tasks.
 An opaque handler that has not entered managed execution still owns its own cancellation and
 output. Its committed dialogue is observed by the managed conversation without replaying it
