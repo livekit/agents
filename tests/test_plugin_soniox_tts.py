@@ -64,7 +64,7 @@ async def test_websocket_authenticates_once_for_multiple_streams() -> None:
                 text = json.loads(await asyncio.wait_for(sent.get(), timeout=1.0))
 
                 assert "api_key" not in config
-                assert config["model"] == tts.model
+                assert config["model"] == "tts-rt-v2"
                 assert config["stream_id"] == stream_id
                 assert text == {"stream_id": stream_id, "text": "Hello!", "text_end": True}
             finally:
@@ -338,13 +338,12 @@ async def test_reduce_silence_propagates_to_options() -> None:
 
 
 async def test_reduce_silence_rejected_on_unsupported_model() -> None:
-    # default model is tts-rt-v1-preview, which lacks supports_silence_reduction
     with pytest.raises(ValueError, match="reduce_silence"):
-        soniox.TTS(api_key="fake-key", reduce_silence=True)
+        soniox.TTS(api_key="fake-key", model="tts-rt-v1-preview", reduce_silence=True)
     with pytest.raises(ValueError, match="reduce_silence"):
         soniox.TTS(api_key="fake-key", model="tts-rt-v1", reduce_silence=True)
 
-    tts = soniox.TTS(api_key="fake-key")
+    tts = soniox.TTS(api_key="fake-key", model="tts-rt-v1-preview")
     with pytest.raises(ValueError, match="reduce_silence"):
         tts.update_options(reduce_silence=True)
     assert tts._opts.reduce_silence is False
