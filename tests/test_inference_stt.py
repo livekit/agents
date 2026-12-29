@@ -956,7 +956,9 @@ async def test_connection_session_id_becomes_the_request_id(
 ) -> None:
     gateway = _Gateway()
     monkeypatch.setattr(
-        inference_stt, "get_inference_headers", lambda: {HEADER_SESSION_ID: "inference_connection"}
+        inference_stt,
+        "get_inference_headers",
+        lambda **_kwargs: {HEADER_SESSION_ID: "inference_connection"},
     )
     stream = _gateway_stt(gateway).stream(conn_options=_no_retry())
     try:
@@ -971,7 +973,9 @@ async def test_extra_headers_go_out_below_the_sdk_headers(
 ) -> None:
     gateway = _Gateway()
     monkeypatch.setattr(
-        inference_stt, "get_inference_headers", lambda: {HEADER_SESSION_ID: "inference_sdk"}
+        inference_stt,
+        "get_inference_headers",
+        lambda **_kwargs: {HEADER_SESSION_ID: "inference_sdk"},
     )
     monkeypatch.setattr(inference_stt, "create_access_token", lambda *_args: "token")
     stream = _gateway_stt(gateway).stream(
@@ -987,6 +991,14 @@ async def test_extra_headers_go_out_below_the_sdk_headers(
     assert headers[HEADER_CLIENT_FEATURE] == "AMD"
     assert headers[HEADER_SESSION_ID] == "inference_sdk"
     assert headers["Authorization"] == "Bearer token"
+
+
+async def test_region_restriction_is_sent_on_the_dial() -> None:
+    gateway = _Gateway(_final_then_hang_up)
+
+    await _run_to_end(_gateway_stt(gateway, region_restrictions="eu"))
+
+    assert gateway.headers[0]["X-LiveKit-Deployment-Tags"] == "eu"
 
 
 @pytest.mark.parametrize(
@@ -2341,3 +2353,39 @@ async def test_initial_language_hint_is_judged_on_the_snapshot_sent() -> None:
     created = gateway.messages("session.create")[0]["settings"]
     assert created["language"] == "multi"
     assert created["extra"]["language_hint"] == ["en", "es"]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "assemblyai/universal-streaming",
+        "assemblyai/universal-streaming-multilingual",
+        "assemblyai/universal-3-5-pro",
+    ],
+)
+def test_retiring_assemblyai_models_warn(model: str, caplog: pytest.LogCaptureFixture) -> None:
+    def deprecation_records() -> list[logging.LogRecord]:
+        return [r for r in caplog.records if getattr(r, "retirement_date", None) == "2027-02-01"]
+
+    with caplog.at_level(logging.WARNING):
+        _make_stt(model)
+    (record,) = deprecation_records()
+    assert record.model == model
+    assert record.replacement_model == "assemblyai/assemblyai-stt-3-7-realtime-agent"
+
+    caplog.clear()
+    stt = _make_stt("deepgram/nova-3")
+    with caplog.at_level(logging.WARNING):
+        stt.update_options(model=model)
+    assert len(deprecation_records()) == 1
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        _make_stt("deepgram/nova-3", fallback=[model])
+    assert len(deprecation_records()) == 1
+
+
+def test_the_voice_agent_assemblyai_model_does_not_warn(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING):
+        _make_stt("assemblyai/assemblyai-stt-3-7-realtime-agent")
+    assert not [r for r in caplog.records if hasattr(r, "retirement_date")]
