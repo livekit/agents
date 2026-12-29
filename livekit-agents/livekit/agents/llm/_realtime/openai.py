@@ -556,6 +556,12 @@ class RealtimeModel(llm.RealtimeModel):
             else:
                 base_url_val = os.getenv("OPENAI_BASE_URL", OPENAI_BASE_URL)
 
+        # Compatible servers and Azure deployments have their own model lifecycles.
+        if not is_given(input_audio_transcription) and (
+            is_azure or urlparse(base_url_val).hostname != "api.openai.com"
+        ):
+            input_audio_transcription = AudioTranscription(model="gpt-4o-mini-transcribe")
+
         self._opts = _RealtimeOptions(
             model=resolved_model,
             voice=voice,

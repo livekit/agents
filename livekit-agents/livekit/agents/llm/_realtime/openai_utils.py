@@ -43,7 +43,7 @@ DEFAULT_TOOL_CHOICE: responses.ToolChoiceOptions = "auto"
 DEFAULT_MAX_RESPONSE_OUTPUT_TOKENS = "inf"
 
 DEFAULT_INPUT_AUDIO_TRANSCRIPTION = AudioTranscription(
-    model="gpt-4o-mini-transcribe",
+    model="gpt-transcribe",
 )
 
 # use beta version TurnDetection and InputAudioTranscription for compatibility
