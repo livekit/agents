@@ -1055,8 +1055,9 @@ class RealtimeSession(llm.RealtimeSession):
                     _warn_applies_to_new_session(self._opts.model, "instructions")
                     return
 
-                if not self._active_session:
-                    # No active session yet — restart will pick up new instructions via _build_connect_config
+                if not self._active_session or self._session_should_close.is_set():
+                    # No active session yet or a restart is already pending — next session picks
+                    # up new instructions via _build_connect_config (or context_update on resume)
                     if self._live1 and self._session_resumption_handle is not None:
                         self._context_updated = True
                     self._mark_restart_needed(keep_resumption=self._live1)
@@ -1323,7 +1324,7 @@ class RealtimeSession(llm.RealtimeSession):
                     self._mark_restart_needed()
                     return
 
-            if not self._active_session:
+            if not self._active_session or self._session_should_close.is_set():
                 if self._live1 and self._session_resumption_handle is not None:
                     self._context_updated = True
                 self._mark_restart_needed(keep_resumption=self._live1)

@@ -1131,6 +1131,7 @@ async def _make_connected_session(
         if non_blocking_tools:
             session._opts.tool_behavior = types.Behavior.NON_BLOCKING
         session._msg_ch = utils.aio.Chan[ClientEvents]()
+        session._session_should_close.clear()
         session._active_session = object()  # type: ignore[assignment]
         session._has_connected = True
         try:
@@ -4226,6 +4227,7 @@ async def test_gemini_live_1_above_minimal_tracks_preconnect_cleared_functions(
         await session.update_tools([end_call])
         await session.update_tools([])
         session._msg_ch = utils.aio.Chan[ClientEvents]()
+        session._session_should_close.clear()
         session._active_session = object()  # type: ignore[assignment]
         session._has_connected = True
         try:
@@ -4250,6 +4252,7 @@ async def test_gemini_live_1_above_minimal_allows_mid_session_tools_when_started
     async with _make_session(monkeypatch, **_live_1_high()) as session:
         await session.update_tools([initial_tool])
         session._msg_ch = utils.aio.Chan[ClientEvents]()
+        session._session_should_close.clear()
         session._active_session = object()  # type: ignore[assignment]
         session._has_connected = True
         try:
@@ -4281,6 +4284,7 @@ async def test_gemini_live_1_above_minimal_resumed_handle_starts_fresh_for_mid_s
         assert session._session_resumption_handle == "saved"
 
         session._msg_ch = utils.aio.Chan[ClientEvents]()
+        session._session_should_close.clear()
         session._active_session = object()  # type: ignore[assignment]
         session._has_connected = True
         try:
@@ -4359,6 +4363,24 @@ async def test_gemini_live_1_above_minimal_handoff_starts_fresh_session_with_fun
         assert sent_tools[0].function_declarations[0].name == "_restart_tool"
     finally:
         await session.aclose()
+
+
+async def test_gemini_live_1_above_minimal_add_clear_readd_does_not_queue_stale_clear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Consecutive add -> clear -> re-add calls while a restart is already pending must not
+    leave a stale clear context_update on _msg_ch that erases the fresh session's tools."""
+    async with _make_connected_session(monkeypatch, **_live_1_high()) as session:
+        await session.update_tools([end_call])
+        await session.update_tools([])
+        await session.update_tools([_restart_tool])
+        await session.update_instructions("Be concise.")
+
+        assert session._fresh_session_needed is True
+        assert session._session_should_close.is_set()
+        assert list(session.tools.function_tools) == ["_restart_tool"]
+        assert session._opts.instructions == "Be concise."
+        assert await _drain_sent(session) == []
 
 
 async def test_gemini_live_1_context_update_order_and_resume_resend(
