@@ -123,7 +123,7 @@ class _FrameSink:
             self._format_mismatches += 1
             if self._format_mismatches == 1:
                 logger.error(
-                    "ojin returned audio in an unexpected format; dropping it",
+                    "Ojin returned audio in an unexpected format; the avatar's speech is not played",
                     extra={
                         "expected": (self._audio_sample_rate, NUM_CHANNELS),
                         "got": (frame.sample_rate, frame.num_channels),
@@ -167,7 +167,7 @@ class _FrameSink:
             self._geometry_mismatches += 1
             if self._geometry_mismatches == 1:
                 logger.error(
-                    "ojin frame geometry changed mid-session; dropping mismatched frames",
+                    "Ojin changed the video frame size mid-session; dropping the mismatched frames",
                     extra={"expected": self._geometry, "got": (frame.width, frame.height)},
                 )
             return
@@ -290,19 +290,6 @@ class _FrameSink:
     def render_deadline_expired(self) -> bool:
         return self._segments.render_deadline_expired()
 
-    @property
-    def owes_segment_end(self) -> bool:
-        """A captured segment has no completion report on the way to the runner.
-
-        Either the marker has not been decided yet, or it is decided and sitting
-        in the queue: the tracker clears its flag when the marker is *queued*,
-        while only the runner draining that queue turns it into a report. A
-        teardown between the two loses it.
-        """
-        if self._segments.owes_segment_end:
-            return True
-        return any(isinstance(item, AudioSegmentEnd) for item in self._deque)
-
     def force_segment_end(self) -> None:
         """Close a fed turn the server never rendered, so the session can proceed."""
         if self._segments.force_end():
@@ -338,10 +325,11 @@ class _FrameSink:
                         del self._deque[i]
                         self._video_count -= 1
                         self._dropped_video += 1
-                        if self._dropped_video % self._video_queue_size == 1:
+                        if self._dropped_video == 1:
+                            # Once: this runs per frame. aclose() logs the total.
                             logger.warning(
-                                "avatar video queue full, dropping oldest frames",
-                                extra={"dropped_video_frames": self._dropped_video},
+                                "avatar video queue is full; dropping the oldest frames, "
+                                "so the avatar's video may stutter"
                             )
                         break
             self._video_count += 1
@@ -370,6 +358,7 @@ class OjinVideoGenerator(VideoGenerator):
         self._turn_started = False
         self._turn_had_real_audio = False
         self._gap_interrupt_logged = False
+        self._drop_logged = False  # a failure in this turn was already logged
         self._last_interrupt_true = 0.0
         self._fade_s = fade_s
         self._sample_rate = sample_rate
@@ -388,6 +377,7 @@ class OjinVideoGenerator(VideoGenerator):
                 # either vanish with this turn or open the next one.
                 await self._flush_resampler()
             self._turn_started = False
+            self._drop_logged = False
             self._sink.note_input_segment_end(had_real_audio=self._turn_had_real_audio)
             return
 
@@ -408,8 +398,15 @@ class OjinVideoGenerator(VideoGenerator):
 
         try:
             await self._client.send_tts_audio(pcm, self._sample_rate, NUM_CHANNELS)
-        except Exception:
-            logger.exception("ojin send_tts_audio failed; dropping this chunk")
+        except Exception as e:
+            self._log_dropped_audio("failed to send speech to Ojin; dropping the audio", e)
+
+    def _log_dropped_audio(self, message: str, error: Exception) -> None:
+        """Log the first failure of a turn. A dead connection fails on every chunk."""
+        if self._drop_logged:
+            return
+        self._drop_logged = True
+        logger.error(message, exc_info=error)
 
     async def _open_turn(self) -> bool:
         """Open a turn on the client and the sink. False means drop this chunk."""
@@ -430,11 +427,11 @@ class OjinVideoGenerator(VideoGenerator):
 
         try:
             await self._client.start_turn()
-        except Exception:
+        except Exception as e:
             self._turn_started = False
             # Never raise: an escape kills the runner's _read_audio task for the
             # rest of the session (it is only guarded by log_exceptions).
-            logger.exception("ojin start_turn failed; dropping this chunk")
+            self._log_dropped_audio("failed to start a turn on Ojin; dropping the audio", e)
             return False
         return True
 
@@ -449,8 +446,8 @@ class OjinVideoGenerator(VideoGenerator):
                 # frame, so an off-rate frame can still reach us mid-stream.
                 pcm = self._resample(pcm, frame.sample_rate)
             return pcm
-        except Exception:
-            logger.exception("ojin audio conversion failed; dropping this chunk")
+        except Exception as e:
+            self._log_dropped_audio("failed to convert speech for Ojin; dropping the audio", e)
             return None
 
     async def _flush_resampler(self) -> None:
@@ -466,8 +463,8 @@ class OjinVideoGenerator(VideoGenerator):
 
         try:
             pcm = b"".join(bytes(out.data) for out in resampler.flush())
-        except Exception:
-            logger.exception("ojin resampler flush failed; dropping the tail")
+        except Exception as e:
+            self._log_dropped_audio("failed to resample the end of the speech; dropping it", e)
             return
 
         if not pcm:
@@ -479,8 +476,8 @@ class OjinVideoGenerator(VideoGenerator):
 
         try:
             await self._client.send_tts_audio(pcm, self._sample_rate, NUM_CHANNELS)
-        except Exception:
-            logger.exception("ojin send_tts_audio failed; dropping the resampled tail")
+        except Exception as e:
+            self._log_dropped_audio("failed to send the end of the speech to Ojin; dropping it", e)
 
     def _resample(self, pcm: bytes, input_rate: int) -> bytes:
         tail = b""
@@ -517,6 +514,7 @@ class OjinVideoGenerator(VideoGenerator):
         """
         turn_was_open = self._turn_started
         self._turn_started = False
+        self._drop_logged = False
         # Do not let samples buffered by the cancelled turn lead the next one.
         self._resampler = None
         self._resampler_input_rate = 0
@@ -527,7 +525,9 @@ class OjinVideoGenerator(VideoGenerator):
             else:
                 self._on_interrupt_refused(turn_was_open)
         except Exception:
-            logger.exception("ojin interrupt failed; continuing teardown-safe")
+            logger.exception(
+                "failed to interrupt the Ojin avatar; its current reply may keep playing"
+            )
         finally:
             self._sink.finish_clear()
 
@@ -537,7 +537,7 @@ class OjinVideoGenerator(VideoGenerator):
             # Our own recent interrupt is still fading out. Whatever the SDK's
             # reason for refusing this one, keeping the mute is what matters:
             # lifting it would leak that fade into the room.
-            logger.debug("ojin barge-in refused while a fade is in flight")
+            logger.debug("Ojin refused an interruption while the previous one was fading out")
             return
 
         # Nothing was cancelled and no fade is coming, so the mute is pure harm:
@@ -555,8 +555,8 @@ class OjinVideoGenerator(VideoGenerator):
         # here. Either way this turn was not cancelled.
         self._gap_interrupt_logged = True
         logger.warning(
-            "ojin refused a barge-in and the pending turn was not cancelled, "
-            "so that reply will play (SDK limitation)"
+            "Ojin cannot interrupt a reply before the avatar starts speaking; "
+            "the reply will play in full"
         )
 
     def __aiter__(self) -> AsyncIterator[_FrameOrEnd]:
@@ -593,26 +593,52 @@ def _build_avatar_options(
 
 
 class _RunnerOutput(QueueAudioOutput):
-    """Output the avatar runner reads, whose clear events can be switched off for good.
+    """Output the avatar runner reads, which can outlive that runner.
 
-    Swapping the agent's audio tail clears the output it replaces. After a degrade the
-    runner is closed but its clear handler is still attached, so that one clear would
-    reach a closed client.
+    After a degrade nothing consumes this queue any more, but the agent session can still
+    be waiting on it: a reply holds the output it started with until it ends. Once retired,
+    the output reports its own segments, and its clear events no longer reach the closed
+    runner's handler.
     """
 
     def __init__(self, *, sample_rate: int | None = None, wait_playback_start: bool = False):
         super().__init__(sample_rate=sample_rate, wait_playback_start=wait_playback_start)
-        self._detached = False
+        self._retired = False
+        self._cleared_segments = 0  # segments captured when the last clear landed
 
-    def detach(self) -> None:
-        self._detached = True
+    def retire(self) -> None:
+        """Report every flushed segment the closed runner left without a report."""
+        self._retired = True
+        self._report_segments(self.captured_playout_segments - int(self._capturing))
 
     @property
-    def capturing(self) -> bool:
-        return self._capturing
+    def mid_segment(self) -> bool:
+        """The agent is still writing a segment that has no report yet."""
+        return self._capturing and self._pending_playback_count > 0
+
+    def flush(self) -> None:
+        super().flush()
+        if self._retired:
+            # On the next iteration: core clears an interrupted segment right after its
+            # flush, and that decides how the segment is reported.
+            asyncio.get_running_loop().call_soon(
+                self._report_segments, self.captured_playout_segments
+            )
+
+    def clear_buffer(self) -> None:
+        self._cleared_segments = self.captured_playout_segments
+        super().clear_buffer()
+
+    def _report_segments(self, up_to: int) -> None:
+        # The position is reported as zero: the runner tracked the real one and is closed.
+        reported = self.captured_playout_segments - self._pending_playback_count
+        for segment in range(reported + 1, up_to + 1):
+            self.notify_playback_finished(
+                playback_position=0.0, interrupted=segment <= self._cleared_segments
+            )
 
     def emit(self, event: str, *args: object) -> None:
-        if self._detached and event == "clear_buffer":
+        if self._retired and event == "clear_buffer":
             return
         super().emit(event, *args)  # type: ignore[arg-type]
 
@@ -744,13 +770,14 @@ class AvatarSession(BaseAvatarSession):
 
         self._client: OjinSTVClient | None = None
         self._sink: _FrameSink | None = None
-        self._audio_output: QueueAudioOutput | None = None
+        self._audio_output: _RunnerOutput | None = None
         self._agent_session: AgentSession | None = None
         self._avatar_runner: AvatarRunner | None = None
 
         self._ready = asyncio.Event()
         self._fatal = asyncio.Event()
         self._fatal_error: str | None = None
+        self._attached = False  # start() handed our output to the agent session
         self._closed = False
         self._render_stalls = 0
         self._last_rendered_turns = 0
@@ -928,6 +955,7 @@ class AvatarSession(BaseAvatarSession):
         # Not `output.audio = ...`: that replaces the whole chain and drops any
         # TranscriptSynchronizer or RecorderAudioOutput the session installed.
         agent_session.output.replace_audio_tail(audio_output)
+        self._attached = True
         self._start_watchdog()
 
     # --- liveness ---
@@ -947,11 +975,7 @@ class AvatarSession(BaseAvatarSession):
 
             idle = time.monotonic() - self._sink.last_server_frame_time
             if idle > self._watchdog_timeout:
-                logger.error(
-                    "no fresh frames from ojin; treating the session as dead",
-                    extra={"idle_seconds": round(idle, 1)},
-                )
-                self._on_fatal(f"no frames from ojin for {idle:.1f}s")
+                self._on_fatal(f"no frames from ojin for {idle:.1f}s", reason="no_frames")
                 return
 
             self._check_render_liveness()
@@ -974,28 +998,31 @@ class AvatarSession(BaseAvatarSession):
 
         self._render_stalls += 1
         logger.error(
-            "ojin accepted a turn but never rendered it; closing the segment",
+            "Ojin did not render a reply in time; skipping it",
             extra={"consecutive_stalls": self._render_stalls},
         )
         sink.force_segment_end()
         if self._render_stalls >= 2:
-            self._on_fatal("ojin repeatedly failed to render a turn")
+            self._on_fatal("ojin repeatedly failed to render a turn", reason="render_stalled")
 
     # --- failure handling ---
 
     def _on_error(self, message: str = "", fatal: bool = False, **kwargs: object) -> None:
         if not fatal:
             # No SDK path emits this today; handled defensively.
-            logger.warning("ojin reported an error", extra={"lk.pii.ojin_error": message})
+            logger.warning(
+                "Ojin reported a non-fatal error; the avatar keeps running",
+                extra={"lk.pii.ojin_error": message},
+            )
             return
-        self._on_fatal(message)
+        self._on_fatal(message, reason="server_error")
 
     def _on_closed(self, **kwargs: object) -> None:
         if self._closed:
             return  # our own teardown
-        self._on_fatal("ojin client closed unexpectedly")
+        self._on_fatal("ojin client closed unexpectedly", reason="connection_closed")
 
-    def _on_fatal(self, message: str) -> None:
+    def _on_fatal(self, message: str, *, reason: str) -> None:
         if self._fatal_error is not None:
             # First wins. The SDK emits ERROR(fatal) and then CLOSED for every
             # server-side fatal, and a second degrade would race a second
@@ -1003,10 +1030,12 @@ class AvatarSession(BaseAvatarSession):
             return
 
         self._fatal_error = message
-        logger.error(
-            "ojin avatar session failed; tearing down the avatar",
-            extra={"lk.pii.ojin_error": message},
-        )
+        if self._attached:
+            # Before that, start() raises the failure to its caller instead.
+            logger.error(
+                "Ojin avatar session failed; the agent keeps running without video and audio",
+                extra={"reason": reason, "lk.pii.ojin_error": message},
+            )
         self._ready.set()  # unblock a start() still waiting
         self._fatal.set()  # and a start() already past the ready gate
 
@@ -1026,49 +1055,39 @@ class AvatarSession(BaseAvatarSession):
         agent_session = self._agent_session
         await self.aclose()
 
-        # Read after teardown, not before: the runner keeps draining the audio
-        # output until aclose() cancels its reader, so a turn captured after the
-        # fatal can still become owed here. Once aclose() returns, no consumer is
-        # left to change the obligation before the null drain takes over.
-        owed = self._sink is not None and self._sink.owes_segment_end
-
         if self._drain_stopped:
             # A concurrent aclose() already finished its cleanup while this one
             # was suspended; starting the drain now would leak it.
             return
 
         previous_output = self._audio_output
-        if previous_output is None:
-            return
-        if isinstance(previous_output, _RunnerOutput):
-            # The runner is closed; its clear handler must not fire when the tail is swapped.
-            previous_output.detach()
-
-        if agent_session is None:
-            # start() had not attached the session yet, so the agent session
-            # holds no reference to our output and nothing can wait on it.
-            # Draining the old output would only share it with the closed
-            # runner's clear_buffer handler.
+        if previous_output is None or agent_session is None:
+            # start() had not attached the session yet, so the agent session holds
+            # no reference to our output and nothing can wait on it.
             return
 
-        mid_segment = isinstance(previous_output, _RunnerOutput) and previous_output.capturing
-        if owed and not mid_segment:
-            # The runner had already taken this segment's audio and its
-            # AudioSegmentEnd off the queue, so the drain below - which only ever
-            # sees what arrives next - cannot complete it, and the session would
-            # block in wait_for_playout() for good. The position is reported as
-            # zero: the runner tracked the real one and has just been closed, and
-            # the avatar carried the only audio track, so nothing was still
-            # audible to account for. A segment the agent is still writing is not owed
-            # yet: swapping the tail below flushes it, and the new tail reports it.
-            previous_output.notify_playback_finished(playback_position=0.0, interrupted=False)
+        # Only after teardown: until aclose() returns, the runner can still report.
+        previous_output.retire()
+        mid_segment = previous_output.mid_segment
 
         # The runner remains registered for clear_buffer on its original output.
         # Give the drain a fresh tail so future interruptions cannot notify both
         # the closed runner and this drain for the same event.
         audio_output = _DrainOutput(sample_rate=self._audio_sample_rate, wait_playback_start=True)
         agent_session.output.replace_audio_tail(audio_output)
-        self._audio_output = audio_output
+        if mid_segment and agent_session.output.audio is not audio_output:
+            # A wrapper moved the open segment to the new tail, which reports only what
+            # it captured. The agent may flush without sending more audio, so open the
+            # segment there with an empty frame. Without a wrapper, the reply keeps the
+            # old output, which reports it.
+            await audio_output.capture_frame(
+                rtc.AudioFrame(
+                    data=b"",
+                    sample_rate=self._audio_sample_rate,
+                    num_channels=NUM_CHANNELS,
+                    samples_per_channel=0,
+                )
+            )
 
         if self._null_drain_task is None:
             self._null_drain_task = asyncio.create_task(self._null_drain(audio_output))
@@ -1152,6 +1171,12 @@ class AvatarSession(BaseAvatarSession):
             # Safe against a double close: the SDK closes itself on server fatals.
             await self._client.close()
             self._client = None
+
+        if self._sink is not None and self._sink.dropped_video_frames:
+            logger.info(
+                "avatar video frames were dropped during the session",
+                extra={"dropped_video_frames": self._sink.dropped_video_frames},
+            )
 
         await self._stop_null_drain()
 

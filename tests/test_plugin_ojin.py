@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -22,6 +21,7 @@ from ojin.stv import FrameType, STVAudioFrame, STVEvent, STVVideoFrame
 
 from livekit import rtc
 from livekit.agents.voice.avatar import AudioReceiver, AudioSegmentEnd, QueueAudioOutput
+from livekit.agents.voice.io import AgentOutput, AudioOutput, AudioOutputCapabilities
 from livekit.plugins.ojin.avatar import (
     AvatarSession,
     OjinVideoGenerator,
@@ -339,7 +339,7 @@ async def test_interrupted_segment_end_is_not_owed_again(harness: RunnerHarness)
     harness.audio_output.flush()  # delivers AudioSegmentEnd(interrupted=True)
 
     await asyncio.sleep(0.05)
-    assert not harness.sink.owes_segment_end
+    assert not harness.sink._segments.owes_segment_end
     assert harness.markers_seen == 0
 
 
@@ -349,16 +349,18 @@ class _FakeAgentSession:
     def __init__(self) -> None:
         self.tails: list[QueueAudioOutput] = []
         self.output = self
+        self.audio: AudioOutput | None = None
 
     def replace_audio_tail(self, tail: QueueAudioOutput) -> None:
         self.tails.append(tail)
+        self.audio = tail
 
     def off(self, *_: Any) -> None:
         pass
 
 
 def _degradable_session(
-    monkeypatch: pytest.MonkeyPatch, output: QueueAudioOutput, *, attached: bool = True
+    monkeypatch: pytest.MonkeyPatch, output: _RunnerOutput, *, attached: bool = True
 ) -> tuple[AvatarSession, _FakeAgentSession]:
     monkeypatch.setenv("OJIN_API_KEY", "k")
     monkeypatch.setenv("OJIN_CONFIG_ID", "c")
@@ -373,7 +375,7 @@ async def test_degraded_session_reports_every_segment_exactly_once(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """After the avatar dies the drain owns playout; barge-ins must not double or skip reports."""
-    previous = QueueAudioOutput(sample_rate=24000, wait_playback_start=True)
+    previous = _RunnerOutput(sample_rate=24000, wait_playback_start=True)
     session, agent = _degradable_session(monkeypatch, previous)
     await session._degrade()
     try:
@@ -435,7 +437,6 @@ async def test_degrade_leaves_the_closed_runner_and_a_live_segment_alone(
     reports: list[bool] = []
     runner_output.on("clear_buffer", lambda: clears.append(1))
     runner_output.on("playback_finished", lambda ev: reports.append(ev.interrupted))
-    session._sink = SimpleNamespace(owes_segment_end=True)  # type: ignore[assignment]
     await runner_output.capture_frame(tts_chunk())  # the agent is mid-segment
 
     await session._degrade()
@@ -451,7 +452,7 @@ async def test_degrade_leaves_the_closed_runner_and_a_live_segment_alone(
 async def test_degrade_before_the_agent_session_attached_starts_no_drain(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    previous = QueueAudioOutput(sample_rate=24000, wait_playback_start=True)
+    previous = _RunnerOutput(sample_rate=24000, wait_playback_start=True)
     session, _ = _degradable_session(monkeypatch, previous, attached=False)
 
     await session._degrade()
@@ -471,3 +472,113 @@ async def test_clear_buffer_drops_samples_held_by_the_resampler(harness: RunnerH
     await harness.generator.clear_buffer()
 
     assert harness.generator._resampler is None
+
+
+class _Wrapper(AudioOutput):
+    """A pass-through wrapper, like the transcript synchronizer RoomIO installs."""
+
+    def __init__(self, sink: AudioOutput) -> None:
+        super().__init__(
+            label="wrapper",
+            next_in_chain=sink,
+            sample_rate=24000,
+            capabilities=AudioOutputCapabilities(pause=False),
+        )
+
+    async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+        await super().capture_frame(frame)
+        assert self.next_in_chain is not None
+        await self.next_in_chain.capture_frame(frame)
+
+    def flush(self) -> None:
+        super().flush()
+        assert self.next_in_chain is not None
+        self.next_in_chain.flush()
+
+    def clear_buffer(self) -> None:
+        assert self.next_in_chain is not None
+        self.next_in_chain.clear_buffer()
+
+
+@pytest.mark.parametrize("wrapped", [True, False], ids=["wrapped", "bare"])
+@pytest.mark.parametrize(
+    ("before", "after", "interrupted"),
+    [
+        ("", "flush", False),
+        ("", "capture flush", False),
+        ("", "flush clear", True),
+        ("flush clear", "", True),
+        ("flush", "", False),
+    ],
+)
+async def test_degrade_mid_reply_never_blocks_playout(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    wrapped: bool,
+    before: str,
+    after: str,
+    interrupted: bool,
+) -> None:
+    """A reply holds the output it started with; it must finish once, and so must the next one."""
+    previous = _RunnerOutput(sample_rate=24000, wait_playback_start=True)
+    session, agent = _degradable_session(monkeypatch, previous)
+    output = AgentOutput(lambda: None, lambda: None, lambda: None)
+    output.audio = _Wrapper(previous) if wrapped else previous
+    agent.output = output  # type: ignore[assignment]
+
+    async def run(audio: AudioOutput, steps: str) -> None:
+        for step in steps.split():
+            if step == "capture":
+                await audio.capture_frame(tts_chunk())
+            elif step == "flush":
+                audio.flush()
+            else:
+                audio.clear_buffer()
+
+    reply_output = output.audio
+    events: list[bool] = []
+    reply_output.on("playback_finished", lambda ev: events.append(ev.interrupted))
+    await run(reply_output, f"capture {before}")
+
+    await session._degrade()
+    try:
+        await run(reply_output, after)
+        ev = await asyncio.wait_for(reply_output.wait_for_playout(), 1)
+        assert ev.interrupted is interrupted
+        assert len(events) == 1
+
+        next_output = output.audio
+        assert next_output is not None
+        await run(next_output, "capture flush")
+        ev = await asyncio.wait_for(next_output.wait_for_playout(), 1)
+        assert ev.interrupted is False
+        assert not [r for r in caplog.records if "more times" in r.message]
+    finally:
+        await session.aclose()
+
+
+async def test_failed_sends_are_logged_once_per_turn(
+    harness: RunnerHarness, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A dead connection fails on every chunk; the log must not repeat it for each."""
+
+    async def fail(*_: Any) -> None:
+        raise ConnectionError("closed")
+
+    monkeypatch.setattr(harness.client, "send_tts_audio", fail)
+    for turn in (1, 2):
+        for _ in range(3):
+            await harness.generator.push_audio(tts_chunk())
+        await harness.generator.push_audio(AudioSegmentEnd())
+        assert len([r for r in caplog.records if "failed to send speech" in r.message]) == turn
+
+
+async def test_start_failure_is_raised_and_not_also_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    session, _ = _degradable_session(
+        monkeypatch, _RunnerOutput(sample_rate=24000, wait_playback_start=True)
+    )
+    session._on_error(message="bad key", fatal=True)
+    assert session._ready.is_set()
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
