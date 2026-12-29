@@ -87,8 +87,11 @@ pub async fn classify(
             read.and_then(|()| {
                 let arguments = arguments
                     .ok_or_else(|| ApiError::protocol("call routing returned no verdict", ""))?;
-                routing::parse(&arguments, &input)
-                    .map_err(|error| ApiError::protocol(error.to_string(), arguments).into())
+                routing::parse(&arguments, &input).map_err(|error| {
+                    let error = ApiError::protocol(error.to_string(), arguments);
+                    error.log_detail();
+                    error.into()
+                })
             })
         }
         Err(error) => {
@@ -101,5 +104,25 @@ pub async fn classify(
         trace.fail(error);
     }
     trace.end(Default::default());
+    log_answer(&input, &result);
     (result, ledger.snapshot())
+}
+
+/// Task ids, states and held-answer counts only: the words of the conversation stay out of logs.
+fn log_answer(input: &CallRoutingRequest, answer: &Result<CallRoute, ProviderError>) {
+    let selected = input.selected_task.as_ref().map(|task| task.task_id.as_str());
+    let tasks: Vec<_> = input
+        .candidates
+        .iter()
+        .map(|task| (task.task.task_id.as_str(), &task.state, task.responses.len()))
+        .collect();
+    match answer {
+        // Neither sends the call: its tool fails instead.
+        Err(error) => log::warn!(target: lk_agents_abi::LOG_TARGET,
+            "call routing failed: {error}; selected task {selected:?} of {tasks:?}"),
+        Ok(CallRoute::Unclear) => log::warn!(target: lk_agents_abi::LOG_TARGET,
+            "call routing: unclear; selected task {selected:?} of {tasks:?}"),
+        Ok(route) => log::debug!(target: lk_agents_abi::LOG_TARGET,
+            "call routing: {route:?}; selected task {selected:?} of {tasks:?}"),
+    }
 }

@@ -469,7 +469,7 @@ impl Delegation {
         {
             driver
                 .input(
-                    self.driver.call_id(),
+                    Some(self.driver.call_id()),
                     DelegationInput { arguments, structured, input_request: selected },
                     admitted.response_claim,
                     self.request.origin.clone(),

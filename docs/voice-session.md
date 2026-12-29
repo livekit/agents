@@ -830,8 +830,9 @@ places expert progress, questions, and outcomes in the conversation-owned inbox.
 The live session schedules frontend presentation around speech and interruptions.
 The fast brain phrases questions while the live session correlates replies with the
 remote task. Rephrasing keeps the same native input occurrence. A question counts as presented
-when its actual words reach the output boundary. An output failure before the first word leaves
-it available for another presentation; interrupted delivery records the delivered prefix.
+when the reply that was told to ask it is heard to its end, in any words. An output failure
+before the first word leaves it available for another presentation. An interrupted reply records
+the delivered prefix, and its questions are asked again.
 Queued wording alone never makes a question eligible for response recognition. Completion
 supplies the parent's tool result; a failed remote task becomes a tool error.
 Connection lifecycle and delegation metadata are managed internally. See

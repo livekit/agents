@@ -54,7 +54,7 @@ impl RemoteTaskDriver for Driver {
 
     fn input<'a>(
         &'a self,
-        _call_id: &'a str,
+        _call_id: Option<&'a str>,
         _input: DelegationInput,
         _response_claim: Option<Arc<RemoteResponseClaim>>,
         _origin: Option<ToolCallRef>,
