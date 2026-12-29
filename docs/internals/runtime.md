@@ -665,8 +665,9 @@ Admission bounds count unread reports and their payloads, rather than only the c
 
 Progress admission is separate from human presentation. Exact output uses a canonical message
 minted by the core, then a source-specific output receipt and checkpoint. A direct stream
-consumer's accepted read, an A2A publisher's checked handoff and voice audio playout are different
-local boundaries. A backend receipt cannot confirm downstream speech. Plain result draining
+consumer's accepted read, an A2A publisher's checked handoff (with durable streams, the task
+stream keeping it while its caller still reads) and voice audio playout are different local
+boundaries. A backend receipt cannot confirm downstream speech. Plain result draining
 supplies no exact-output sink and cannot manufacture delivery history.
 
 Live backend execution retains original handler output ports while unrelated turns run.

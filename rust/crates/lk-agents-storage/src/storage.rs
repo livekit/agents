@@ -21,6 +21,7 @@ use tokio::sync::OnceCell;
 use crate::backends::agentdb::{AgentDbOptions, AgentDbStorage, TokenMinter};
 use crate::backends::sqlite::{SqliteStorage, Workers};
 use crate::backends::with_thread;
+use crate::streams::TaskStreams;
 use crate::thread::LeaseTiming;
 use crate::thread::db::{ItemPage, TaskPage, TaskQuery};
 use crate::{CommitOptions, ItemRow, Run, RunOptions, RunOutcome, Storage, Thread, Unapplied};
@@ -29,9 +30,20 @@ use serde_json::Map;
 
 /// What the lazily opened backend is built from.
 enum Config {
-    Local { directory: PathBuf, lease: LeaseTiming, project_id: String },
+    Local { directory: PathBuf, lease: LeaseTiming, project_id: String, streams: bool },
     Cloud { opts: AgentDbOptions, minter: TokenMinter },
 }
+
+/// Set to `1` or `true`, a namespace's A2A tasks publish their events to durable streams, which
+/// `SubscribeToTask` resumes from: agentstore's for a Cloud namespace, the directory's for a local
+/// one.
+const DURABLE_STREAMS_ENV: &str = "LIVEKIT_AGENT_DURABLE_STREAMS";
+
+fn durable_streams() -> bool {
+    std::env::var(DURABLE_STREAMS_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+/// Where those streams are, instead of `<public API>/v0/agentstore/streams`.
+const STREAMS_URL_ENV: &str = "LIVEKIT_AGENT_STREAMS_URL";
 
 /// The project a local store without options belongs to.
 pub const DEFAULT_PROJECT_ID: &str = "default";
@@ -59,7 +71,7 @@ impl Config {
         };
         let directory = std::path::absolute(&directory)
             .map_err(|e| StorageError::Invalid(format!("storage directory: {e}")))?;
-        Ok(Config::Local { directory, lease, project_id })
+        Ok(Config::Local { directory, lease, project_id, streams: durable_streams() })
     }
 
     fn cloud(
@@ -75,6 +87,12 @@ impl Config {
                 "agentstore url {} is not http(s)",
                 opts.url
             )));
+        }
+        if durable_streams() {
+            opts.streams = Some(match std::env::var(STREAMS_URL_ENV) {
+                Ok(base) if !base.is_empty() => base,
+                _ => format!("{}/v0/agentstore/streams", opts.url.trim_end_matches('/')),
+            });
         }
         Ok(Config::Cloud { opts, minter: TokenMinter::new(key, secret)? })
     }
@@ -137,18 +155,30 @@ pub struct Namespace {
 const LOCAL_PAGE: i64 = 100;
 
 impl Namespace {
+    /// Keeps tasks' durable streams in a local store's directory, as
+    /// `LIVEKIT_AGENT_DURABLE_STREAMS=1` does, before its first use. A cloud store is unchanged.
+    pub fn with_durable_streams(mut self) -> Self {
+        if let Config::Local { streams, .. } = &mut self.config {
+            *streams = true;
+        }
+        self
+    }
+
     async fn backend(&self) -> Result<&Backend, StorageError> {
         self.backend
             .get_or_try_init(|| async {
                 Ok(match &self.config {
-                    Config::Local { directory, lease, .. } => {
+                    Config::Local { directory, lease, streams, .. } => {
                         let spawner = (self.env.spawner)().map_err(|e| {
                             let why = format!("storage runtime: {e}");
                             StorageError::Unavailable(Unapplied::local(why))
                         })?;
                         let clock = self.env.clock.clone();
                         let workers = Workers::threads(Background::new(Arc::default(), spawner, clock));
-                        let storage = SqliteStorage::open(directory, *lease, workers).await?;
+                        let mut storage = SqliteStorage::open(directory, *lease, workers).await?;
+                        if *streams {
+                            storage = storage.with_streams().await?;
+                        }
                         let storage = storage.with_telemetry(self.cx.clone());
                         log::info!(target: lk_agents_abi::LOG_TARGET, "local thread storage in {}", directory.display());
                         Backend::Local(Arc::new(storage))
@@ -182,6 +212,14 @@ impl Namespace {
     /// The namespace's backend, opened on first use.
     pub async fn storage(&self) -> Result<Arc<dyn Storage>, StorageError> {
         Ok(self.backend().await?.storage())
+    }
+
+    /// Tasks' durable streams, `None` when the namespace keeps none.
+    pub async fn task_streams(&self) -> Result<Option<TaskStreams>, StorageError> {
+        Ok(match self.backend().await? {
+            Backend::Local(storage) => storage.task_streams().cloned().map(TaskStreams::Local),
+            Backend::Cloud(storage) => storage.task_streams().cloned().map(TaskStreams::Cloud),
+        })
     }
 
     /// The A2A work accepted over this namespace, which [`aclose`](HostStorageClass::aclose)

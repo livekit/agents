@@ -7,6 +7,7 @@ mod effects;
 pub mod events;
 pub use events::VoiceRuntimeEvent;
 mod generation;
+pub mod guardrail;
 mod input;
 mod io;
 mod keyterm_detection;

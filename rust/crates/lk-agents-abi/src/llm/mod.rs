@@ -1,4 +1,5 @@
 pub mod chat_context;
+pub mod decisions;
 pub mod duplex;
 pub mod events;
 pub mod fallback;

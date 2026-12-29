@@ -230,7 +230,7 @@ fn a_silence_hold_waits_for_silence_measured_from_the_latest_boundary() {
 fn detach_settles_a_turn_still_in_its_hook() {
     let mut driver = attached(true);
     commit(&mut driver, 1, "is this a person?");
-    let hook = driver.activity.pending_turn.as_ref().and_then(|p| p.hook).expect("in its hook");
+    let hook = driver.activity.pending_turn.as_ref().map(|p| p.hook).expect("in its hook");
     let detach =
         AmdAnswer::Detach { run: RUN, pending: ReplyDecision::deny(), cancel: DetachCancel::Keep };
     let effects = answer(&mut driver, 10, detach);
@@ -320,7 +320,7 @@ fn detach_that_forbids_replies_cancels_the_unplayed_reply() {
 fn a_decision_before_the_hook_returns_is_applied_when_it_returns() {
     let mut driver = attached(true);
     commit(&mut driver, 1, "who is this");
-    let hook = driver.activity.pending_turn.as_ref().and_then(|p| p.hook).expect("in its hook");
+    let hook = driver.activity.pending_turn.as_ref().map(|p| p.hook).expect("in its hook");
     let effects = answer(&mut driver, 10, decide(1, ReplyDecision::allow()));
     assert!(steps(&effects).any(|s| *s
         == Step::Gate(GateStep::Decided { run: RUN, turn: TurnId(1), allow: true })));

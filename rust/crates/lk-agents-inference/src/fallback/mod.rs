@@ -1,5 +1,6 @@
 mod chain;
 mod channel;
+pub mod decisions;
 mod llm;
 pub mod machine;
 pub mod realtime;
