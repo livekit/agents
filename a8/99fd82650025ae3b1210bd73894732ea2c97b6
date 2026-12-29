@@ -1,0 +1,21 @@
+docs/internals/telemetry-reference.md
+  s_db4f301692d7b1::t_bd9921522ca54d 18
+rust/crates/lk-agents-runtime/src/agent_run/resources.rs
+  s_db4f301692d7b1::t_a483c9456ed6a2 357,374
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a899fd82650025ae3b1210bd73894732ea2c97b6",
+  "prompts": {},
+  "sessions": {
+    "s_db4f301692d7b1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "dffb06d9-49f8-467d-8631-ab2d79685ce9",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
