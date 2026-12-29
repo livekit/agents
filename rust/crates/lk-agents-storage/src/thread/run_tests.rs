@@ -526,8 +526,8 @@ async fn a_commit_never_overwrites_a_canceled_task(backend: Backend) {
     fx.cleanup(&[&s1, &s2]).await;
 }
 
-/// A row a turn answered `working` (its handler's `Working` outcome) is no run's: a pickup leaves
-/// it as the turn answered it rather than failing it as a dead holder's.
+/// A row a turn answered `working` (its handler's `Working` outcome) is no run's: a pickup and a
+/// failure leave it as the turn answered it.
 async fn a_pickup_leaves_a_row_answered_working(backend: Backend) {
     let fx = backend.fixture(None).await;
     let s = fx.thread().await;
@@ -542,6 +542,9 @@ async fn a_pickup_leaves_a_row_answered_working(backend: Backend) {
     run.commit(CommitOptions::default()).await.unwrap();
 
     assert_eq!(partition_key.pickup("AST_1").await.unwrap(), None, "no dead holder's row");
+    let failed = crate::thread::run::agent_message(Vec::new(), "AST_1", "msg_failed".into());
+    let lost = lk_agents_abi::storage::thread::TaskReason::WorkerLost;
+    assert!(!partition_key.fail_orphan("AST_1", lost, &failed).await.unwrap());
     let row = partition_key.task("AST_1").await.unwrap().unwrap();
     assert_eq!(row.status, TaskState::Working);
     assert!(row.internal.is_some_and(|i| i.answered));

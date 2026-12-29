@@ -43,8 +43,8 @@ class Peer:
         self.methods: list[str] = []
         self.cancelled: list[str] = []
         """The id of each task a ``CancelTask`` named."""
-        self.refuses: Callable[[Json], bool] = lambda message: False
-        """Whether a sent message gets an error instead of a task."""
+        self.refuses: Callable[[Json], Json | None] = lambda message: None
+        """The JSON-RPC error a sent message gets instead of a task, if any."""
         self.cancel_reply = "canceled"
         """How a ``CancelTask`` ends: ``canceled``; ``refused`` (not cancelable); ``lost``, which
         cancels the task but drops the reply; or ``lost_unconfirmed``, which drops the reply and
@@ -136,8 +136,7 @@ class Peer:
         message = params["message"]
         self.messages.append(message)
         self.received.set()
-        if self.refuses(message):
-            error = {"code": -32602, "message": "This message is refused"}
+        if (error := self.refuses(message)) is not None:
             body = json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "error": error})
             await self._respond(writer, "application/json", body.encode())
             return

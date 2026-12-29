@@ -386,7 +386,9 @@ async fn partition_writes_whose_answer_was_lost_answer_as_applied() {
 
     let failed = crate::thread::run::agent_message(Vec::new(), "AST_1", "msg_failed".into());
     faulty.fail_next_write("SET status = 'failed'", WriteFault::LoseAckAfter);
-    assert!(partition_key.fail_orphan("AST_1", &failed).await.unwrap(), "failed by this write");
+    let lost = lk_agents_abi::storage::thread::TaskReason::WorkerLost;
+    let by_this_write = partition_key.fail_orphan("AST_1", lost, &failed).await;
+    assert!(by_this_write.unwrap(), "failed by this write");
 
     let held = partition_key.open(RunOptions::new("r1", ""), &owner).await.unwrap();
 

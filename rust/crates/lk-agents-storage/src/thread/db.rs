@@ -1,4 +1,5 @@
 use lk_agents_abi::a2a::metadata::{INTERRUPTED_KEY, MERGED_INTO_KEY, VERBATIM_KEY};
+use lk_agents_abi::storage::TASK_TERMINAL;
 use lk_agents_abi::storage::context::{AppStatement, ContextScope, ContextScopeWrite};
 use lk_agents_abi::storage::journal::JournalEvent;
 pub use lk_agents_abi::storage::thread::TaskOrder;
@@ -350,9 +351,7 @@ pub(crate) async fn receive(
             first_cell(out.at(existing)?.rows()).and_then(SqlValue::as_str).map(str::to_owned);
         // An addressed task can finish between the initial lookup and the insert.
         if task_id.is_none() && message.task_id.is_some() {
-            return Err(StorageError::Invalid(
-                "a follow-up to a terminal task must start a new task".into(),
-            ));
+            return Err(StorageError::Invalid(TASK_TERMINAL.into()));
         }
         return Ok(Receive::Duplicate(task_id));
     }
