@@ -401,7 +401,6 @@ impl TaskMachine {
         let native = report.map(|report| &*report.result);
         let result = match (row.status, native) {
             (TaskState::Failed, Some(Err(_))) if !working => None,
-            (TaskState::Canceled, Some(Ok(turn))) if !working && turn.result.interrupted => None,
             (TaskState::Completed | TaskState::InputRequired, Some(Ok(_))) if !working => None,
             (TaskState::Failed, Some(Err(TextSessionError::Run(error)))) => {
                 Some(Err(error.clone()))

@@ -471,6 +471,18 @@ fn a_failed_turn_that_its_handler_answers_ends_as_its_row() {
 }
 
 #[test]
+fn a_cancel_during_the_final_release_raises_in_waiting_handlers() {
+    let mut machine = machine();
+    let mut released = report("m");
+    released.result.as_mut().as_mut().unwrap().result.interrupted = true;
+    machine.live.report = Some(released);
+
+    let ending = machine.task_ending(&saved_row(TaskState::Canceled)).unwrap();
+
+    assert_eq!(ending.result, Some(Err(RunError::Cancelled)));
+}
+
+#[test]
 fn waiting_handlers_get_a_saved_ending_before_its_turn_is_acknowledged() {
     for held in [true, false] {
         let mut machine = machine();
