@@ -151,9 +151,8 @@ class TTS(lk_tts.TTS):
         return body
 
     def _ensure_session(self) -> aiohttp.ClientSession:
-        if self._session is None:
-            self._session = utils.http_context.http_session()
-        return self._session
+        # The shared session is not kept: it closes with its context, which this object may outlive.
+        return self._session or utils.http_context.http_session()
 
     def synthesize(
         self,
@@ -203,6 +202,7 @@ class ChunkedStream(lk_tts.ChunkedStream):
                     sock_connect=self._conn_options.timeout,
                     sock_read=self._conn_options.timeout,
                 ),
+                raise_for_status=False,
             ) as response:
                 if response.status >= 400:
                     err_body = await response.text(errors="replace")

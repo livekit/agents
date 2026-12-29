@@ -41,6 +41,7 @@ from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer, is_given
 
 DEFAULT_MODEL = "streaming-transcription-1"
+RECOGNIZE_TIMEOUT_S = 60.0
 MULTISPEAKER_STREAMING_MODELS = frozenset(
     {
         "streaming-multispeaker-transcription",
@@ -185,9 +186,8 @@ class STT(lk_stt.STT):
         return f"{ws_base}/v1/audio/transcriptions/stream?{urlencode(params)}"
 
     def _ensure_session(self) -> aiohttp.ClientSession:
-        if self._session is None:
-            self._session = utils.http_context.http_session()
-        return self._session
+        # The shared session is not kept: it closes with its context, which this object may outlive.
+        return self._session or utils.http_context.http_session()
 
     async def _recognize_impl(
         self,
@@ -217,9 +217,11 @@ class STT(lk_stt.STT):
                 f"{self.base_url}/v1/audio/transcriptions",
                 headers={"Authorization": f"Bearer {self.api_key}"},
                 data=form,
+                # The total also covers a stalled upload, which the socket timeouts do not.
                 timeout=aiohttp.ClientTimeout(
-                    total=None, sock_connect=conn_options.timeout, sock_read=conn_options.timeout
+                    total=RECOGNIZE_TIMEOUT_S, sock_connect=conn_options.timeout
                 ),
+                raise_for_status=False,
             ) as response:
                 header_request_id = response.headers.get("X-Trelis-Request-Id")
                 if response.status >= 400:

@@ -23,11 +23,13 @@ from livekit.agents import (
     AgentSession,
     APIConnectOptions,
     APIStatusError,
+    APITimeoutError,
     RunContext,
     function_tool,
     llm,
     metrics,
     stt as lk_stt,
+    utils,
 )
 from livekit.agents.voice import io
 from livekit.plugins.trelis import STT, TTS, realtime
@@ -275,21 +277,57 @@ async def test_tts_pcm_override_preserves_duration(
     assert audio.samples_per_channel == 2400
 
 
-async def test_http_errors_raise_api_status_error(http_session: aiohttp.ClientSession) -> None:
+async def test_http_errors_raise_api_status_error() -> None:
     async def handler(_: web.Request) -> web.Response:
         return web.Response(status=401, text="Invalid API key.")
 
     options = APIConnectOptions(max_retry=0)
-    async with _api("/v1/audio/speech", handler) as url:
+    # An application's own session may raise on errors by itself.
+    http_session = aiohttp.ClientSession(raise_for_status=True)
+    async with http_session, _api("/v1/audio/speech", handler) as url:
         tts = TTS(api_key="bad", base_url=url, http_session=http_session)
         async with tts.synthesize("Hello", conn_options=options) as stream:
             with pytest.raises(APIStatusError, match="Invalid API key.") as tts_error:
                 await stream.collect()
-    async with _api("/v1/audio/transcriptions", handler) as url:
+    http_session = aiohttp.ClientSession(raise_for_status=True)
+    async with http_session, _api("/v1/audio/transcriptions", handler) as url:
         stt = STT(api_key="bad", base_url=url, http_session=http_session)
         with pytest.raises(APIStatusError, match="Invalid API key.") as stt_error:
             await stt.recognize(_pcm_frame(), conn_options=options)
     assert tts_error.value.status_code == stt_error.value.status_code == 401
+
+
+async def test_shared_session_is_looked_up_for_each_request() -> None:
+    async def handler(_: web.Request) -> web.Response:
+        return web.json_response({"text": "Hello."})
+
+    async with _api("/v1/audio/transcriptions", handler) as url:
+        stt = STT(api_key="test-key", base_url=url)
+        for _ in range(2):  # Each context closes its session on exit.
+            async with utils.http_context.open():
+                event = await stt.recognize(
+                    _pcm_frame(), conn_options=APIConnectOptions(max_retry=0)
+                )
+            assert event.alternatives[0].text == "Hello."
+
+
+async def test_stt_stalled_upload_times_out(
+    monkeypatch: pytest.MonkeyPatch, http_session: aiohttp.ClientSession
+) -> None:
+    monkeypatch.setattr("livekit.plugins.trelis.stt.RECOGNIZE_TIMEOUT_S", 0.2)
+    release = asyncio.Event()
+
+    async def handler(_: web.Request) -> web.Response:
+        await release.wait()  # Never reads the body.
+        return web.Response()
+
+    async with _api("/v1/audio/transcriptions", handler) as url:
+        stt = STT(api_key="test-key", base_url=url, http_session=http_session)
+        with pytest.raises(APITimeoutError):
+            await stt.recognize(
+                _pcm_frame(16000 * 600), conn_options=APIConnectOptions(max_retry=0)
+            )
+        release.set()
 
 
 # --- Voice Agent (cascaded) offline tests ---
