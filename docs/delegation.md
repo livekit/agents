@@ -425,7 +425,9 @@ message goes, and no call in the reply has sent it.
 After the last task ends, a reply to the person that can call its tool gets the task that ended
 last, with its result. That result replaced an output that can be far back in the history, and a
 model that does not see it here tells the person that the work still runs. The status also says
-that nobody has what the person said since then. A verbatim result is shown only once it was said.
+that nobody has what the person said since then. While any task is open, even one that the status
+leaves out because the reply asks its question, no ended task is shown. A verbatim result is shown
+only once the session has started to say it.
 
 Beside the remote tool, `.as_tool()` offers a sibling `cancel_<tool name>` tool for the person's
 "stop that" requests:

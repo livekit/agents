@@ -1283,6 +1283,60 @@ async def test_with_no_task_open_a_request_shows_the_one_that_ended_last(peer: P
     assert status["Is it done?"] == [{**room, "status": "ended", "result": "Room 4 is booked."}]
 
 
+# Catches: a request that asks an open task's question and also says that no work is running.
+async def test_a_reply_that_asks_for_an_open_task_shows_no_ended_one(
+    peer: Peer, reported: list[str]
+) -> None:
+    ready = asyncio.Event()
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        working = {"id": "flight", "contextId": "trip", "status": {"state": "TASK_STATE_WORKING"}}
+        return [{"task": working}, ready, *travel_task(message, "flight", "Which date?")]
+
+    peer.events = events
+    hotel = Agent(name="hotel", instructions="Book.", output_type=str, llm=FakeLLM(["Booked."]))
+    asking: list[ChatContext] = []
+
+    def desk(history: ChatContext) -> str | list[Any]:
+        if question := asked_question(history):
+            asking.append(history)
+            return question
+        if not any(item.type == "function_call" for item in history.items):
+            return [
+                tool_call("hotel", request="Find a room"),
+                tool_call("travel", request="Book a flight"),
+            ]
+        return "Okay."
+
+    microphone = FakeAudioInput()
+    async with VoiceSession(
+        context=ContextStore().bind(),
+        delegation=DelegationOptions(routing_model=None),
+        vad=FakeVAD(),
+        stt=FakeSTT(["Book both", "Hold on"]),
+        turn_handling={"turn_detection": None, "endpointing": {"min_delay": 0.1}},
+        aec_warmup_duration=None,
+    ) as session:
+        session.input.audio = microphone
+
+        @session.on_user_turn_completed
+        async def question_arrives(ctx: Any, turn_ctx: ChatContext, message: Any) -> None:
+            if message.text_content == "Hold on":
+                ready.set()
+                await until(lambda: reported, "the question did not reach the session")
+
+        tools = [hotel.as_tool(parameters=_Trip), RemoteAgent(peer.url, name="travel").as_tool()]
+        await session.start(Agent(name="desk", instructions="", tools=tools, llm=FakeLLM(desk)))
+        microphone.speak(0.4)
+        await until(lambda: "Booked." in outputs(session.history.items), "the room is not booked")
+        await session.wait_for_idle()
+        microphone.speak(0.4)
+        await until(lambda: said(session, "Which date?"), "the reply did not ask", 5)
+
+    assert latest_human(asking[0]) == "Hold on"
+    assert "No work is running now" not in str(asking[0].items)
+
+
 async def test_a_failed_task_is_shown_as_failed(peer: Peer) -> None:
     peer.question = "Which date?"
     status: dict[str, list[dict[str, Any]]] = {}

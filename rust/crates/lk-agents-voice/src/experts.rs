@@ -346,15 +346,17 @@ impl Experts {
     }
 
     /// The active agent's tool for the work behind this output, and when it ended among the
-    /// others. `None` until its result is on the record, and said if it is verbatim.
+    /// others. `None` while any work is open, until its result is on the record, and until the
+    /// session started to say it if it is verbatim.
     pub(crate) fn ended_task<'a>(
         &self,
         output_id: &str,
         floor: Floor<'a>,
     ) -> Option<(u64, &'a ExpertTool)> {
         let d = self.delegations.get(output_id)?;
+        let open = self.delegations.values().any(|d| !d.settled);
         let waits = self.queue.iter().any(|q| q.output_id == output_id);
-        d.ended.filter(|_| !waits).zip(floor.installed(&d.tool))
+        d.ended.filter(|_| !open && !waits).zip(floor.installed(&d.tool))
     }
 
     /// The remote task that asked this question, as its native occurrence names it.

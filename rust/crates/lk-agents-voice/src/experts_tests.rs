@@ -322,6 +322,8 @@ fn an_ended_task_is_shown_once_its_result_is_on_the_record_and_said_if_exact() {
         }
         assert_eq!(experts.ended_task("call_1", floor(&tools)), Some((1, &tools[0])));
         assert_eq!(experts.ended_task("call_1", floor(&[])), None, "this agent has no such tool");
+        experts.open("call_2", refunds());
+        assert_eq!(experts.ended_task("call_1", floor(&tools)), None, "other work still runs");
     }
 }
 
