@@ -12,7 +12,6 @@ pub enum SessionEffect {
         origin: lk_agents_abi::text_session::LiveTurnOrigin,
         result: Box<Result<TextSessionTurn, TextSessionError>>,
         working: bool,
-        ended_waits: std::collections::BTreeSet<String>,
     },
     /// This exact source's canonical delivered message must be checkpointed before its
     /// private reader is acknowledged. A failed write returns through ToolOutputCommitted.

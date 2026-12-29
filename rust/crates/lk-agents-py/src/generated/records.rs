@@ -20204,7 +20204,6 @@ pub mod session_snapshot {
                     v.cast::<::pyo3::types::PyDict>()?.iter().map(|(key, item)| { let (key, item) = (&key, &item); Ok((key.extract::<::std::string::String>()?, crate::generated::records::delegation_remote::remote_agent_state_from_py(item)?)) }).collect::<PyResult<::std::collections::BTreeMap<_, _>>>()
                 },
             )?,
-            ended_waits: ::std::default::Default::default(),
         })
     }
 
@@ -20222,7 +20221,6 @@ pub mod session_snapshot {
             next_id,
             chat_history,
             remote_agents,
-            ended_waits: _,
         } = value;
         let kwargs = ::pyo3::types::PyDict::new(py);
         kwargs

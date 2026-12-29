@@ -14,11 +14,19 @@ import httpx
 import pytest
 from pydantic import BaseModel
 
-from livekit.agents import Agent, APIStatusError, DelegationOptions, InputRequired, RunContext
+from livekit.agents import (
+    Agent,
+    APIStatusError,
+    DelegationOptions,
+    InputRequired,
+    RunContext,
+    VoiceSession,
+    _core,
+)
 from livekit.agents._generated.a2a_metadata import KIND, MERGED_INTO
 from livekit.agents.a2a import A2ASessionContext, RemoteAgent
 from livekit.agents.llm import ChatContext, FunctionTool
-from livekit.agents.storage import ContextStore
+from livekit.agents.storage import ContextStore, Storage, Thread
 from tests.fakes import FakeLLM, Hang, Reply, tool_call, until
 
 from .a2a_door import message_send
@@ -646,6 +654,7 @@ async def test_the_open_question_of_a_shared_remote_task_belongs_to_the_task_tha
         thread = flight["contextId"]
         body = send("A better seat", "m-seat", context_id=thread, kind="delegation")
         seat = (await door.post("/v1", json=body)).json()["result"]["task"]
+        replaced = await get_task(door, flight["id"], thread)
         for task, name in ((flight, "flight"), (seat, "seat")):
             yes = send(
                 f"Yes, the {name}",
@@ -657,8 +666,106 @@ async def test_the_open_question_of_a_shared_remote_task_belongs_to_the_task_tha
             await door.post("/v1", json=yes)
         saved = await get_task(door, seat["id"], thread)
 
+    assert replaced["status"]["state"] == "TASK_STATE_COMPLETED"  # type: ignore[index]
     assert router.offered == [("Yes, the seat", ["Pay 40 for the seat?"])]
     assert saved["artifacts"][0]["parts"][0]["text"] == "Seat paid."  # type: ignore[index]
+
+
+@asynccontextmanager
+async def waiting_booking(
+    a2a_door: Door, storage: Storage, peer: Peer, *trips: str
+) -> AsyncIterator[tuple[httpx.AsyncClient, dict[str, Any], VoiceSession]]:
+    """A typed booking waits on the card question of each trip, beside a call on the same
+    conversation."""
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any]]:
+        if (trip := message.get("taskId")) is not None:
+            ended = travel_task(message, trip, "It ended.", completed=True)
+            if message["parts"][0]["text"].startswith("Drop"):
+                ended[0]["task"]["status"]["state"] = "TASK_STATE_CANCELED"
+            return ended
+        trip = message["parts"][0]["text"]
+        return travel_task(message, trip, f"Which card for the {trip}?")
+
+    def reply(chat_ctx: ChatContext) -> Reply:
+        said = last_said(chat_ctx)
+        if chat_ctx.items[-1].type == "function_call_output" and said != "Book":
+            return "Paid."
+        if said != "Book":
+            return tool_call("travel", request=said, task_id=said.split()[-1])
+        if any(i.type == "function_call" for i in chat_ctx.items):
+            both = list(range(len(trips)))
+            return tool_call("present_input_requests", requests=both, text="Which cards?")
+        return [tool_call("travel", request=trip) for trip in trips]
+
+    def route(chat_ctx: ChatContext) -> Reply:
+        prompt = json.loads(chat_ctx.items[-1].text_content or "")  # type: ignore[union-attr]
+        if "proposed_call" in prompt:
+            if prompt["proposed_call"]["request"].startswith("Drop"):
+                return call_route(prompt, "continue", trips[0])
+            answered = [c["task_id"] for c in prompt["candidates"] if c["responses"]]
+            return call_route(prompt, "respond" if answered else "new", *answered)
+        trip = prompt["latest_message"].split()[-1]
+        visa = prompt["latest_message"].startswith("Visa")
+        picked = [n for n, c in enumerate(prompt["candidates"]) if visa and trip in c["question"]]
+        return tool_call("route_input_response", candidates=picked, unclear=False)
+
+    peer.events = events
+    remote = RemoteAgent(peer.url, name="travel")
+    desk = Agent(name="desk", instructions="Help.", llm=FakeLLM(reply), tools=[remote.as_tool()])
+    routed = DelegationOptions(routing_model=FakeLLM(route))
+    async with a2a_door(handler_for(desk, routed), inbox="live", partition_key="desk") as door:
+        asked = (await door.post("/v1", json=send("Book", "m-book"))).json()["result"]["task"]
+        assert asked["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+        thread_id = asked["contextId"]
+        stores = _core._core_ContextStores(storage.threads)
+        store = ContextStore(
+            activation=await stores.bound(thread_id, "desk"),
+            thread=Thread(storage, thread_id, partition_key="desk"),
+        )
+        async with VoiceSession(context=store.bind(), vad=None, delegation=routed) as call:
+            await call.start(desk)
+            yield door, asked, call
+        store._close()
+
+
+@pytest.mark.parametrize("closing", ["typed answer", "spoken answer", "canceled"])
+async def test_a_task_ends_when_the_remote_question_it_forwarded_closes(
+    a2a_door: Door, thread_storage: Storage, peer: Peer, closing: str
+) -> None:
+    """It names the task that answered, if a task did, and a later answer to it is refused."""
+    async with waiting_booking(a2a_door, thread_storage, peer, "flight") as booking:
+        door, asked, call = booking
+        thread, merged = asked["contextId"], None
+        if closing == "typed answer":
+            visa = send("Visa for the flight", "m-visa", context_id=thread)
+            merged = (await door.post("/v1", json=visa)).json()["result"]["task"]["id"]
+        elif closing == "spoken answer":
+            await call.generate_reply(user_input="Visa for the flight")
+            await call.wait_for_idle()
+        else:
+            await door.post("/v1", json=send("Drop the flight", "m-drop", context_id=thread))
+
+        saved = await get_task(door, asked["id"], thread)
+        late = send("Visa", "m-late", context_id=thread, task_id=asked["id"])
+        assert "terminal task" in (await door.post("/v1", json=late)).json()["error"]["message"]
+
+    assert saved["status"]["state"] == "TASK_STATE_COMPLETED"  # type: ignore[index]
+    assert saved.get("metadata", {}).get(MERGED_INTO) == merged  # type: ignore[attr-defined]
+
+
+async def test_a_task_waits_until_the_last_question_it_forwarded_closes(
+    a2a_door: Door, thread_storage: Storage, peer: Peer
+) -> None:
+    async with waiting_booking(a2a_door, thread_storage, peer, "flight", "hotel") as booking:
+        door, asked, _ = booking
+        states = []
+        for trip in ("flight", "hotel"):
+            visa = send(f"Visa for the {trip}", f"m-{trip}", context_id=asked["contextId"])
+            await door.post("/v1", json=visa)
+            saved = await get_task(door, asked["id"], asked["contextId"])
+            states.append(saved["status"]["state"])  # type: ignore[index]
+    assert states == ["TASK_STATE_INPUT_REQUIRED", "TASK_STATE_COMPLETED"]
 
 
 @pytest.mark.parametrize("inbox", ["queue", "batch"])

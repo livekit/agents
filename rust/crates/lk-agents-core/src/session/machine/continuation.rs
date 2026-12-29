@@ -148,7 +148,15 @@ impl Session {
             self.finish(Err(TextSessionError::Storage(error)), effects);
             return;
         }
-        let parent_call = match self.active_frame_mut().parent.clone() {
+        let frame = self.active_frame_mut();
+        if frame.completed && frame.parent.is_some() && !live_pending {
+            for request in frame.input_requests.values_mut() {
+                if matches!(request.state, lk_agents_abi::session::InputRequestState::Open) {
+                    request.state = lk_agents_abi::session::InputRequestState::Closed;
+                }
+            }
+        }
+        let parent_call = match frame.parent.clone() {
             Some(parent)
                 if !result.interrupted
                     && !live_pending
@@ -354,17 +362,6 @@ impl Session {
         // completed child would grow a long-lived conversation without bound.
         self.state.active_frame_id = parent_call.frame_id;
         self.state.ancestors.pop();
-        for request in child.input_requests.values() {
-            // a task keeps waiting while another of its questions is open
-            if request.state == lk_agents_abi::session::InputRequestState::Open
-                && let Some(task) =
-                    crate::agent_run::execution::recorded(&request.source_message.extra)
-                && task != self.state.execution_id
-                && self.offered(&task, true).is_empty()
-            {
-                self.state.ended_waits.insert(task);
-            }
-        }
         Ok(())
     }
 

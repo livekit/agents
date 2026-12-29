@@ -484,6 +484,85 @@ pub fn asked_on(state: &SessionSnapshot, candidate: &InputCandidate, execution: 
     found.is_empty() || found.iter().any(|on| on == execution)
 }
 
+/// The executions that asked each question which is still open.
+pub type Waits = BTreeMap<InputRequestRef, BTreeSet<String>>;
+
+/// The open questions of a conversation, by the records that the asking turns left.
+pub fn waits(state: &SessionSnapshot) -> Waits {
+    let mut waits = Waits::new();
+    for (agent_id, frame) in &state.frames {
+        let local = frame.input_requests.iter().filter_map(|(request_id, input)| {
+            let agent_id = agent_id.value.clone();
+            let question = InputRequestRef::Agent { agent_id, request_id: request_id.clone() };
+            Some((question, execution::recorded(&input.source_message.extra)?))
+        });
+        let forwarded = frame.history.iter().filter_map(|item| match item {
+            ChatItem::FunctionCall(call) => execution::question(&call.extra),
+            _ => None,
+        });
+        for (question, asked_by) in local.chain(forwarded) {
+            if let Some((InputRequestState::Open | InputRequestState::Responding, _)) =
+                occurrence(state, &question)
+            {
+                waits.entry(question).or_default().insert(asked_by);
+            }
+        }
+    }
+    waits
+}
+
+/// The executions of `before` that no longer wait on an open question, each with the execution
+/// that closed its question. A human turn without an execution, as in a call, names none.
+pub fn ended_waits(
+    before: &Waits,
+    now: &Waits,
+    state: &SessionSnapshot,
+) -> BTreeMap<String, Option<String>> {
+    let mut ended = BTreeMap::new();
+    for (question, asked_by) in before {
+        let closed_by = match (occurrence(state, question), question) {
+            (Some((InputRequestState::Open | InputRequestState::Responding, _)), _) => continue,
+            (Some((InputRequestState::Responded, Some(answer))), _) => {
+                let said = state.chat_history.iter().find(|said| said.id == answer);
+                said.and_then(|said| execution::recorded(&said.extra))
+            }
+            // the turn that ended a child agent took its questions with it
+            (None, InputRequestRef::Agent { .. }) => Some(state.execution_id.clone()),
+            _ => None,
+        };
+        for execution in asked_by {
+            if !now.values().any(|waiting| waiting.contains(execution)) {
+                let other = closed_by.clone().filter(|by| by != execution);
+                ended.insert(execution.clone(), other);
+            }
+        }
+    }
+    ended
+}
+
+/// What became of a question, and the human message that answered it. A reserved
+/// answer can still be lost, so only its delivery, or the end of the remote task, closes one.
+fn occurrence<'a>(
+    state: &'a SessionSnapshot,
+    question: &InputRequestRef,
+) -> Option<(InputRequestState, Option<&'a str>)> {
+    match question {
+        InputRequestRef::Agent { agent_id, request_id } => {
+            let id = lk_agents_abi::text_session::FrameId { value: agent_id.clone() };
+            let input = state.frames.get(&id)?.input_requests.get(request_id)?;
+            Some((input.state, input.response_message.as_ref().map(|said| said.id.as_str())))
+        }
+        InputRequestRef::RemoteTask { remote_id, task, request_id } => {
+            let task = state.remote_agents.get(remote_id)?.tasks.get(&task.task_id)?;
+            let input = task.input_requests.get(request_id)?;
+            let ended =
+                task.task.status.state.is_terminal() && input.state != InputRequestState::Responded;
+            let state = if ended { InputRequestState::Closed } else { input.state };
+            Some((state, input.human_response_id.as_deref()))
+        }
+    }
+}
+
 /// Recognition includes presented questions from inactive agents. Dispatch eligibility is
 /// a later decision; lacking a tool cannot turn a clear earlier answer into unrelated input.
 pub fn candidates(state: &SessionSnapshot) -> Vec<InputCandidate> {

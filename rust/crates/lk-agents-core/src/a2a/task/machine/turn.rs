@@ -1,7 +1,7 @@
 use super::PARTITION_POLL_PAUSE;
 use std::time::Duration;
 
-use lk_agents_abi::storage::thread::{ItemRow, TaskPatch, TaskRow};
+use lk_agents_abi::storage::thread::{ItemRow, TaskRow};
 use lk_agents_abi::storage::{Ask, StorageError, TaskState};
 
 use super::{
@@ -9,8 +9,8 @@ use super::{
     RunStep, Stage, TASKS_IN_CONTEXT, TaskMachine,
 };
 use crate::a2a::{
-    HandlerOutput, Message, Policy, Settle, Stop, TaskTransition, TurnIds, answer_pending,
-    batch_to_chat_message, merged_into, settle,
+    HandlerOutput, Message, Policy, Settle, Stop, TurnIds, answer_pending, batch_to_chat_message,
+    settle,
 };
 
 // Every storage read and the handler's stream are separate steps, so other requests and clients
@@ -300,15 +300,6 @@ impl TaskMachine {
             Ok(settled) => settled,
             Err(error) => return self.fail(error, now),
         };
-        let ended_waits = out.ended_waits.iter().map(|task_id| TaskTransition {
-            task_id: task_id.clone(),
-            status: TaskState::Completed,
-            patch: TaskPatch {
-                metadata: Some(merged_into(&turn.answer_task)),
-                ..TaskPatch::default()
-            },
-        });
-        let ended_waits = ended_waits.collect();
         // A live continuation answers with the task it continues, even when this request
         // drained its own message: the receipt only points there.
         let own_continuation =
@@ -325,7 +316,6 @@ impl TaskMachine {
         let stage = Box::new(Stage {
             edits: settled.edits,
             transitions: settled.transitions,
-            ended_waits,
             events: settled.events,
             end: Some(RunEnd {
                 outcome: settled.outcome,

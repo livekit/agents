@@ -221,11 +221,12 @@ fn decode(value: Value) -> Result<Envelope, StorageError> {
     Ok(envelope)
 }
 
-/// Takes the waits a turn ended out of its saved state: they belong to that turn alone.
-pub(crate) fn take_ended_waits(state: &mut Value) -> std::collections::BTreeSet<String> {
-    let saved = state.pointer_mut("/state").and_then(Value::as_object_mut);
-    let waits = saved.and_then(|saved| saved.remove("ended_waits"));
-    waits.and_then(|waits| serde_json::from_value(waits).ok()).unwrap_or_default()
+/// The conversation of a saved state; application state holds none.
+pub(crate) fn conversation(state: &Value) -> Option<Box<SessionSnapshot>> {
+    match Envelope::deserialize(state).ok()?.state {
+        State::Conversation { state } => Some(state),
+        State::Empty => None,
+    }
 }
 
 pub fn snapshot_value(state: SessionSnapshot) -> Result<Value, StorageError> {

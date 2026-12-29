@@ -5,6 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use lk_agents_abi::llm::chat_context::protocol::decode_chat_item;
 use serde_json::Value;
 
+use crate::persistence::session_state::conversation;
+use lk_agents_abi::storage::TaskState;
+use lk_agents_abi::storage::thread::TaskPatch;
+use lk_agents_core::a2a::merged_into;
+use lk_agents_core::session::input::{self, Waits};
 use lk_agents_storage::{CommitOptions, Committed, ItemRow, Partition, Run, StorageError};
 
 /// The stored session format. A snapshot of another version is refused, never migrated.
@@ -329,13 +334,17 @@ pub(crate) fn routing_budget(state: &Value) -> Value {
 pub struct SessionRun {
     run: Run,
     state: Option<Value>,
+    /// The open questions of the state as last read or written.
+    waits: Waits,
 }
 
 impl SessionRun {
     /// A failed read drops `run`, which ends and releases it.
     pub async fn new(run: Run) -> Result<Self, StorageError> {
         let state = hydrate(run.partition(), run.state().cloned(), run.history()).await?;
-        Ok(Self { run, state })
+        let saved = state.as_ref().and_then(conversation);
+        let waits = saved.map(|saved| input::waits(&saved)).unwrap_or_default();
+        Ok(Self { run, state, waits })
     }
 
     pub fn state(&self) -> Option<&Value> {
@@ -356,6 +365,31 @@ impl SessionRun {
         Ok(packed)
     }
 
+    /// A task's question is a copy of the one it forwards: the write that closes the original
+    /// completes a task that then waits on no open question, merged into the task that closed it.
+    async fn end_waits(&mut self, state: &Value) -> Result<(), StorageError> {
+        // a run without the lease writes no state
+        let Some(saved) = self.run.lease().and_then(|_| conversation(state)) else {
+            return Ok(());
+        };
+        let waits = input::waits(&saved);
+        for (task_id, closed_by) in input::ended_waits(&self.waits, &waits, &saved) {
+            let written = self.run.tasks().writes().iter().any(|write| write.task_id == task_id);
+            if written || self.run.tasks().pending_ask(Some(&task_id)).await?.is_none() {
+                continue;
+            }
+            let mut patch = TaskPatch::default();
+            if let Some(closed_by) = closed_by
+                && self.run.partition().task(&closed_by).await?.is_some()
+            {
+                patch.metadata = Some(merged_into(&closed_by));
+            }
+            self.run.tasks().write(&task_id, TaskState::Completed, patch).await?;
+        }
+        self.waits = waits;
+        Ok(())
+    }
+
     /// The history and the routing state, durable without ending the run.
     pub async fn checkpoint(
         &mut self,
@@ -364,6 +398,7 @@ impl SessionRun {
     ) -> Result<(), StorageError> {
         let rows: Vec<ItemRow> =
             history.iter().cloned().filter_map(|i| i.item.map(ItemRow::new)).collect();
+        self.end_waits(&state).await?;
         let packed = self.stage(&state, &rows)?;
         self.run.checkpoint(packed, history).await?;
         self.state = Some(state);
@@ -372,6 +407,7 @@ impl SessionRun {
 
     pub async fn commit(&mut self, opts: CommitOptions) -> Result<Committed, StorageError> {
         if let Some(state) = self.state.clone() {
+            self.end_waits(&state).await?;
             let rows = self.run.history().to_vec();
             let packed = self.stage(&state, &rows)?;
             self.run.set_state(packed);

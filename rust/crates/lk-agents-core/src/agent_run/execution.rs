@@ -30,6 +30,12 @@ pub fn asked(extra: &Extra, question: &InputRequestRef) -> Option<String> {
     stored(extra).filter(|state| state.question.as_ref() == Some(question)).map(|state| state.id)
 }
 
+/// The remote question that a saved call asked, with its execution.
+pub fn question(extra: &Extra) -> Option<(InputRequestRef, String)> {
+    let state = stored(extra)?;
+    Some((state.question?, state.id))
+}
+
 /// Records the execution a saved item belongs to, and the remote question a call asked.
 pub fn record(extra: &mut Extra, id: &str, question: Option<&InputRequestRef>) {
     let state = Execution { id: id.to_owned(), pending: false, question: question.cloned() };

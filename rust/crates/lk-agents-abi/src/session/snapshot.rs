@@ -95,10 +95,6 @@ pub struct SessionSnapshot {
     /// Remote communication spans local agent changes and execution modes.
     #[host(default_factory = "dict")]
     pub remote_agents: BTreeMap<String, crate::delegation::remote::RemoteAgentState>,
-    /// The tasks whose question went with a child agent that the current turn ended.
-    #[host(skip)]
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "BTreeSet::is_empty"))]
-    pub ended_waits: BTreeSet<String>,
 }
 
 impl SessionSnapshot {
@@ -129,7 +125,6 @@ impl SessionSnapshot {
             next_id: 0,
             chat_history: Vec::new(),
             remote_agents: BTreeMap::new(),
-            ended_waits: BTreeSet::new(),
         }
     }
 }
