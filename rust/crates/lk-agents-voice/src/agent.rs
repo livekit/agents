@@ -220,6 +220,10 @@ impl SessionChatCtx {
         self.server_audio.insert(id.to_owned());
     }
 
+    pub(crate) fn is_server_audio(&self, id: &str) -> bool {
+        self.server_audio.contains(id)
+    }
+
     /// The save that carried the edits up to `edits` was answered: the thread holds them. Items
     /// gone from the record are forgotten.
     pub(crate) fn saved(&mut self, edits: u64) {
