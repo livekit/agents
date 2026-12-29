@@ -174,7 +174,9 @@ class _JobLogHandler(logging.Handler):
             return
 
         try:
-            normalized = cli._log_record(record, self.formatter or logging.Formatter())
+            normalized = cli._log_record(
+                record, self.formatter or logging.Formatter(), code_location=True
+            )
             if record.exc_info and (error := record.exc_info[1]) is not None:
                 normalized.fields["exception.message"] = str(error)
             normalized.fields.pop("room", None)  # The exporter stamps lk.pii.room_name.

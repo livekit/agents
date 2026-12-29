@@ -63,6 +63,33 @@ def test_logging_keeps_scope_user_fields_and_style_without_changing_record_facto
         handler.close()
 
 
+@pytest.mark.parametrize("style", ["json", "dev", "console"])
+def test_only_json_lines_carry_the_code_location(
+    style: Literal["json", "dev", "console"], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A JSON line names the code that logged it, as in 1.x; https://github.com/livekit/agents/pull/8604.
+    A line for a person does not, and a record without a location gets no empty fields."""
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    handler = cli.setup_logging("info", style)
+    try:
+        logger = logging.getLogger("customer.location")
+        logger.info("served", extra={"code.line.number": 7})
+        native = logger.makeRecord(logger.name, logging.INFO, "", 0, "native", (), None)
+        logger.handle(native)
+    finally:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+    if style != "json":
+        assert "code.file.path" not in output.getvalue()
+        return
+    served, native_line = map(json.loads, output.getvalue().splitlines())
+    assert served["code.file.path"] == __file__
+    assert served["code.function.name"] == "test_only_json_lines_carry_the_code_location"
+    assert served["code.line.number"] == 7
+    assert not [key for key in native_line if key.startswith("code.")]
+
+
 class _Customer:
     def __str__(self) -> str:
         return "customer #42"
