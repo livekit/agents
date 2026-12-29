@@ -36,6 +36,21 @@ def _chunk_event(
     )
 
 
+class _FakeEventStream:
+    def __init__(self, events: Any) -> None:
+        self._events = events
+
+    async def __aenter__(self) -> _FakeEventStream:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        if hasattr(self._events, "aclose"):
+            await self._events.aclose()
+
+    def __aiter__(self) -> Any:
+        return self._events.__aiter__()
+
+
 class _FakeChat:
     def __init__(self, handler: Callable[[int], object]) -> None:
         self._handler = handler
@@ -48,7 +63,7 @@ class _FakeChat:
         result = self._handler(self.calls)
         if isinstance(result, BaseException):
             raise result
-        return result
+        return _FakeEventStream(result)
 
 
 def _model(chat: _FakeChat | None = None, **kwargs: Any) -> LLM:

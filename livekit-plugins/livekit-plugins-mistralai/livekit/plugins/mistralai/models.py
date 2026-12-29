@@ -23,7 +23,6 @@ DEPRECATED_MODELS: dict[str, tuple[str, str]] = {
     "voxtral-mini-realtime-latest": ("voxtral-mini-transcribe-realtime-3", "2027-04-30"),
     "voxtral-mini-2602": ("voxtral-mini-transcribe-3", "2027-04-30"),
     "voxtral-mini-latest": ("voxtral-mini-transcribe-3", "2027-04-30"),
-    "mistral-small-2603": ("mistral-5-nano", "2027-01-15"),
     "mistral-medium-3-5": ("mistral-5-flash", "2027-04-30"),
     "mistral-medium-latest": ("mistral-5-flash", "2027-04-30"),
     "mistral-large-2512": ("mistral-large-4", "2027-04-30"),
@@ -48,11 +47,6 @@ ChatModels = Literal[
     "mistral-5-nano",
     "mistral-5-flash",
     "mistral-large-4",
-    "mistral-large-latest",
-    "mistral-medium-latest",
-    "mistral-small-latest",
-    "mistral-large-2512",
-    "mistral-medium-3-5",
     "mistral-small-2603",
 ]
 

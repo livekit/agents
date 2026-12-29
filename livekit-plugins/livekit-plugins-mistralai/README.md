@@ -193,7 +193,7 @@ llm = mistralai.LLM()
 
 # With all available options
 llm = mistralai.LLM(
-    model="mistral-large-latest",
+    model="mistral-5-flash",
     temperature=0.7,
     top_p=0.9,
     max_completion_tokens=150,

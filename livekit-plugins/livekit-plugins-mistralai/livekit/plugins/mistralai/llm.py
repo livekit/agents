@@ -14,17 +14,19 @@ from livekit.agents.llm import (
     ChatContext,
     ToolChoice,
 )
+from livekit.agents.llm._provider_format.utils import convert_mid_conversation_instructions
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
     APIConnectOptions,
     NotGivenOr,
 )
-from livekit.agents.utils import is_given
+from livekit.agents.utils import is_given, shortuuid
 from mistralai.client import Mistral
 from mistralai.client.errors import HTTPValidationError, SDKError
 from mistralai.client.models import PromptTokensDetails, ReasoningEffort, TextChunk
 
+from .log import logger
 from .models import ChatModels, warn_if_deprecated_model
 
 DEFAULT_MODEL: ChatModels = "mistral-5-nano"
@@ -214,14 +216,19 @@ class LLMStream(llm.LLMStream):
 
     async def _run(self) -> None:
         if self._tool_ctx.provider_tools:
-            raise ValueError(
-                "Provider tools are no longer supported since the switch to the Chat Completions API."
+            logger.warning(
+                "Mistral Chat Completions API does not support provider tools; skipping %s",
+                [t.id for t in self._tool_ctx.provider_tools],
             )
 
         retryable = True
 
         try:
-            messages, _ = self._chat_ctx.to_provider_format(format="openai")
+            chat_ctx = convert_mid_conversation_instructions(self._chat_ctx)
+            messages, _ = chat_ctx.to_provider_format(format="openai")
+            for msg in messages:
+                if msg.get("role") == "developer":
+                    msg["role"] = "system"
             if messages and messages[-1].get("role") == "assistant":
                 messages.append({"role": "user", "content": "(empty)"})
             tools_list = self._tool_ctx.parse_function_tools("openai", strict=True)
@@ -239,40 +246,50 @@ class LLMStream(llm.LLMStream):
 
             pending_fnc_calls: dict[int, _PendingFunctionCall] = {}
 
-            async for ev in async_response:
-                chunk = ev.data
-                for choice in chunk.choices:
-                    for chat_chunk in _parse_completion_delta(
-                        chunk_id=chunk.id,
-                        delta=choice.delta,
-                        finish_reason=choice.finish_reason,
-                        pending_fnc_calls=pending_fnc_calls,
-                    ):
-                        retryable = False
-                        self._event_ch.send_nowait(chat_chunk)
+            async with async_response:
+                async for ev in async_response:
+                    chunk = ev.data
+                    for choice in chunk.choices:
+                        if choice.finish_reason == "error":
+                            raise APIStatusError(
+                                "Mistral stream terminated with finish_reason='error'",
+                                status_code=500,
+                                request_id=chunk.id,
+                                retryable=retryable,
+                            )
+                        for chat_chunk in _parse_completion_delta(
+                            chunk_id=chunk.id,
+                            delta=choice.delta,
+                            finish_reason=choice.finish_reason,
+                            pending_fnc_calls=pending_fnc_calls,
+                        ):
+                            retryable = False
+                            self._event_ch.send_nowait(chat_chunk)
 
-                if chunk.usage is not None:
-                    details = chunk.usage.prompt_tokens_details
-                    cached_tokens = (
-                        (details.cached_tokens or 0)
-                        if isinstance(details, PromptTokensDetails)
-                        else 0
-                    )
-                    self._event_ch.send_nowait(
-                        ChatChunk(
-                            id=chunk.id,
-                            usage=llm.CompletionUsage(
-                                completion_tokens=chunk.usage.completion_tokens or 0,
-                                prompt_tokens=chunk.usage.prompt_tokens or 0,
-                                prompt_cached_tokens=cached_tokens,
-                                total_tokens=chunk.usage.total_tokens or 0,
-                            ),
+                    if chunk.usage is not None:
+                        details = chunk.usage.prompt_tokens_details
+                        cached_tokens = (
+                            (details.cached_tokens or 0)
+                            if isinstance(details, PromptTokensDetails)
+                            else 0
                         )
-                    )
+                        self._event_ch.send_nowait(
+                            ChatChunk(
+                                id=chunk.id,
+                                usage=llm.CompletionUsage(
+                                    completion_tokens=chunk.usage.completion_tokens or 0,
+                                    prompt_tokens=chunk.usage.prompt_tokens or 0,
+                                    prompt_cached_tokens=cached_tokens,
+                                    total_tokens=chunk.usage.total_tokens or 0,
+                                ),
+                            )
+                        )
 
             for chat_chunk in _flush_pending_by_index(pending_fnc_calls):
                 self._event_ch.send_nowait(chat_chunk)
 
+        except (APIStatusError, APITimeoutError, APIConnectionError):
+            raise
         except (asyncio.TimeoutError, httpx2.TimeoutException) as e:
             raise APITimeoutError(retryable=retryable) from e
         except (SDKError, HTTPValidationError) as e:
@@ -318,6 +335,15 @@ def _parse_completion_delta(
                 args = json.dumps(args)
 
             existing = pending_fnc_calls.get(call_index)
+            if (
+                existing is not None
+                and call_id
+                and existing.tool_call_id
+                and existing.tool_call_id != call_id
+            ):
+                chunks.append(_pending_to_chunk(existing))
+                existing = None
+
             if existing is None:
                 pending_fnc_calls[call_index] = _PendingFunctionCall(
                     id=chunk_id, name=name, tool_call_id=call_id, arguments=args
@@ -335,22 +361,23 @@ def _parse_completion_delta(
     return chunks
 
 
+def _pending_to_chunk(fnc: _PendingFunctionCall) -> ChatChunk:
+    return ChatChunk(
+        id=fnc.id,
+        delta=llm.ChoiceDelta(
+            role="assistant",
+            tool_calls=[
+                llm.FunctionToolCall(
+                    name=fnc.name,
+                    arguments=fnc.arguments,
+                    call_id=fnc.tool_call_id or shortuuid("tool_call_"),
+                )
+            ],
+        ),
+    )
+
+
 def _flush_pending_by_index(pending: dict[int, _PendingFunctionCall]) -> list[ChatChunk]:
-    chunks = [
-        ChatChunk(
-            id=fnc.id,
-            delta=llm.ChoiceDelta(
-                role="assistant",
-                tool_calls=[
-                    llm.FunctionToolCall(
-                        name=fnc.name,
-                        arguments=fnc.arguments,
-                        call_id=fnc.tool_call_id,
-                    )
-                ],
-            ),
-        )
-        for fnc in pending.values()
-    ]
+    chunks = [_pending_to_chunk(fnc) for fnc in pending.values()]
     pending.clear()
     return chunks
