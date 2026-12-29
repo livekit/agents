@@ -68,6 +68,12 @@ pub enum MessagePart {
         ret = "dict[str, object] | None",
         hook = "_core_a2a_message_data",
         doc = "The first object data part, if any."
+    ),
+    property(
+        name = "caller_turns",
+        ret = "list[str] | None",
+        hook = "_core_a2a_caller_turns",
+        doc = "The caller's own recent turns a delegating frontend attached, oldest first."
     )
 )]
 pub struct Message {
@@ -100,6 +106,11 @@ pub trait MessageContent: Send + Sync + Sized + 'static {
     /// The first object data part of a generated A2A message.
     #[host(function)]
     fn _core_a2a_message_data(message: Message) -> Option<Map<String, Value>>;
+
+    /// The caller's own recent turns a delegating frontend attached to the message, oldest
+    /// first; `None` when it attached none.
+    #[host(function)]
+    fn _core_a2a_caller_turns(message: Message) -> Option<Vec<String>>;
 }
 
 /// A string is shorthand for a generated message with one text part.

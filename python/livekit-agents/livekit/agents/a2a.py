@@ -52,6 +52,11 @@ class RemoteAgent:
     them, and the tool's input schema, from the remote card when a run first sets the tool up.
     ``id`` is the stable saved-state and voice eligibility key; it defaults to the canonical URL.
     Give distinct IDs to configurations with different credentials at the same URL.
+
+    ``caller_turns`` attaches the caller's last N turns, verbatim, to each request that starts
+    new work, so the endpoint can check the model's summary against what the person said. It is
+    sent to endpoints that list the LiveKit extension, whose handlers read ``ctx.caller_turns``;
+    other endpoints receive text only. ``0``, the default, attaches none.
     """
 
     def __init__(
@@ -63,9 +68,13 @@ class RemoteAgent:
         description: str | None = None,
         token: str | None = None,
         conn_options: APIConnectOptions | None = None,
+        caller_turns: int = 0,
     ) -> None:
         if id is not None and not id.strip():
             raise ValueError("a remote agent id must be nonempty")
+        if caller_turns < 0:
+            raise ValueError("caller_turns must be zero or more")
+        self._caller_turns = caller_turns
         self._id = id
         self._token = token
         self._conn_options = conn_options
@@ -197,6 +206,8 @@ class _RemoteTool(Toolset):
                 )
             )
             interaction.set_partition_chain(chain)
+        if agent._caller_turns:
+            interaction.set_caller_turns(agent._caller_turns)
         thread_id = thread.id if agent._token is None and thread is not None else None
         try:
             event = await interaction.run(

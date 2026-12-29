@@ -24,7 +24,8 @@ class A2ASessionContext:
     report back. ``message`` is the batch as one user message, ``messages`` each message with its
     channel and time; ``message_history`` the partition's history; ``store`` supports explicit
     context persistence; ``caller_history`` a delegating caller's conversation when it
-    sent one."""
+    sent one; ``caller_turns`` the person's own recent words a delegating frontend attached to
+    this request, verbatim and oldest first, when it attached them."""
 
     def __init__(
         self,
@@ -43,6 +44,9 @@ class A2ASessionContext:
         self.tasks: list[TaskRecord] = list(turn.tasks)
         self.caller_history: ChatContext | None = (
             ChatContext.from_dict(turn.caller_history) if turn.caller_history is not None else None
+        )
+        self.caller_turns: list[str] | None = next(
+            (m.caller_turns for m in reversed(self.messages) if m.caller_turns is not None), None
         )
         self._events: list[ToolExecution] = []
         self._interrupted = False
