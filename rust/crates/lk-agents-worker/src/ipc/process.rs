@@ -96,12 +96,21 @@ impl ProcessControl {
         }
     }
 
+    /// Whether the signal was sent: a process that already exited takes none.
     #[cfg(unix)]
     fn signal(&self, signal: i32) -> io::Result<bool> {
         let pid = signal_pid(self.pid)?;
         if self.already_exited {
             return Ok(false);
         }
+        let sent = |rc: libc::c_long| {
+            if rc == 0 {
+                return Ok(true);
+            }
+            // The forkserver can reap its child before we observe the exit.
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) { Ok(false) } else { Err(error) }
+        };
         #[cfg(target_os = "linux")]
         if let Some(fd) = &self.pidfd {
             // SAFETY: pidfd names this process even if its PID has been reused.
@@ -114,7 +123,7 @@ impl ProcessControl {
                     0_u32,
                 )
             };
-            return if rc == 0 { Ok(true) } else { Err(io::Error::last_os_error()) };
+            return sent(rc);
         }
         #[cfg(target_os = "linux")]
         if self.method == StartMethod::ForkServer {
@@ -128,23 +137,24 @@ impl ProcessControl {
         }
         // SAFETY: a validated positive PID of our unreaped child; caller excludes reaping.
         let rc = unsafe { libc::kill(pid, signal) };
-        if rc == 0 { Ok(true) } else { Err(io::Error::last_os_error()) }
+        sent(rc.into())
     }
 
-    pub fn kill(&self) -> io::Result<()> {
+    /// Whether the kill was delivered: false for a process that already exited.
+    pub fn kill(&self) -> io::Result<bool> {
         #[cfg(unix)]
         {
-            self.signal(libc::SIGKILL).map(drop)
+            self.signal(libc::SIGKILL)
         }
         #[cfg(windows)]
         {
             signal_pid(self.pid)?;
             if self.already_exited {
-                return Ok(());
+                return Ok(false);
             }
             // SAFETY: owned process handle remains valid until monitor finishes.
             let rc = unsafe { windows::TerminateProcess(self.handle.as_raw_handle(), 1) };
-            if rc != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+            if rc != 0 { Ok(true) } else { Err(io::Error::last_os_error()) }
         }
     }
 }
@@ -634,14 +644,15 @@ impl Tracked {
         if !self.resource.poll_identity()? {
             return Ok(None);
         }
-        if self.stopping {
-            self.kill()?;
-        }
         if !self.exited {
             self.exited = self.resource.poll_exit()?;
-            if !self.exited {
-                return Ok(None);
+        }
+        // After the exit check: a kill that keeps failing must not hide the exit.
+        if !self.exited {
+            if self.stopping {
+                self.kill()?;
             }
+            return Ok(None);
         }
         let killed = self.killed;
         Ok(self.resource.poll_reaped()?.map(|code| Exit { code, killed }))
@@ -653,8 +664,7 @@ impl Tracked {
             return Ok(());
         }
         let Some(control) = self.resource.control() else { return Ok(()) };
-        control.kill()?;
-        self.killed = true;
+        self.killed = control.kill()?;
         Ok(())
     }
 }
@@ -949,6 +959,23 @@ mod tests {
         child.0.kill().unwrap();
         let exit = tokio::time::timeout(Duration::from_secs(5), runner.finished()).await.unwrap();
         assert_eq!(exit, Ok(Exit { code: 9, killed: false }));
+    }
+
+    // Catches: a stop that finds the process already reaped by the forkserver, whose failed kill
+    // then hides the exit on every poll, so the process is never released.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stopping_an_already_reaped_process_still_reports_its_exit() {
+        let mut child = OwnedChild(Command::new("sleep").arg("30").spawn().unwrap());
+        let (runner, mut receipt) = forkserver_runner(&child);
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        // The current-thread test runtime has not polled the watcher: the exit is unobserved.
+        runner.stop();
+        write_receipt(&mut receipt, -9);
+        let exit = tokio::time::timeout(Duration::from_secs(5), runner.finished()).await.unwrap();
+        assert_eq!(exit, Ok(Exit { code: -9, killed: false }));
+        assert!(!runner.process.lock().failed, "an exit before the kill is no failure");
     }
 
     // Catches: a watcher that died (a panic, a cancel) leaving finished() pending forever.
