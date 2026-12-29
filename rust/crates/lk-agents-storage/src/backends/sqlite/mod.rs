@@ -19,6 +19,7 @@ use lk_agents_net::owned::Background;
 
 mod connection;
 mod lifecycle;
+pub mod streams;
 
 use connection::Request;
 pub use connection::{FileConnection, Workers, batch, query, sqlite_error};
@@ -148,6 +149,8 @@ pub struct SqliteStorage {
     pub(crate) lease: LeaseTiming,
     workers: Workers,
     cx: Cx,
+    /// Tasks' durable streams, when enabled.
+    streams: Option<streams::LocalStreams>,
 }
 
 impl SqliteStorage {
@@ -181,7 +184,19 @@ impl SqliteStorage {
             registry.close().await;
             return Err(StorageError::Invalid("unsupported registry schema version".into()));
         }
-        Ok(Self { directory, registry, lease, workers, cx: Cx::NONE })
+        Ok(Self { directory, registry, lease, workers, cx: Cx::NONE, streams: None })
+    }
+
+    /// Its tasks keep durable streams, in the directory's `streams.sqlite`.
+    pub async fn with_streams(mut self) -> Result<Self, StorageError> {
+        self.streams =
+            Some(streams::LocalStreams::open(&self.directory, self.workers.clone()).await?);
+        Ok(self)
+    }
+
+    /// Tasks' durable streams, `None` when tasks publish none.
+    pub fn task_streams(&self) -> Option<&streams::LocalStreams> {
+        self.streams.as_ref()
     }
 
     /// Its threads record their health metrics under `cx`.
@@ -344,14 +359,28 @@ impl Storage for SqliteStorage {
         thread_record(row).map(|(record, _)| record)
     }
 
-    /// The registry row first, which makes the thread unavailable, then its files.
+    /// The registry row first, which makes the thread unavailable, then its files and its
+    /// tasks' streams.
     async fn delete_thread(&self, thread_id: &str) -> Result<(), StorageError> {
         valid_thread_id(thread_id)?;
         self.registry
             .send(|reply| {
                 Request::DeleteThread(self.directory.clone(), thread_id.to_owned(), reply)
             })
-            .await
+            .await?;
+        if let Some(streams) = &self.streams {
+            return streams.delete_thread(thread_id).await;
+        }
+        // Opened without streams, the directory may still hold the thread's from a run with them:
+        // they are its conversation too.
+        let Some(streams) =
+            streams::LocalStreams::open_existing(&self.directory, self.workers.clone()).await?
+        else {
+            return Ok(());
+        };
+        let deleted = streams.delete_thread(thread_id).await;
+        streams.close().await;
+        deleted
     }
 
     async fn open(&self, thread_id: &str) -> Result<Thread, StorageError> {
@@ -374,6 +403,9 @@ impl Storage for SqliteStorage {
     async fn close(&self) {
         crate::backends::settle(&self.workers.background).await;
         self.registry.close().await;
+        if let Some(streams) = &self.streams {
+            streams.close().await;
+        }
     }
 }
 

@@ -117,6 +117,7 @@ class _AgentHooks:
     def __init__(self, session: VoiceSession[Any]) -> None:
         self._session = session
         self._toolsets = _core._core_ToolsetScopes()
+        self._remote_scopes: dict[tuple[str, str | None], int] = {}
 
     def _core_toolset_resources(self, tools: Iterable[llm.Tool | llm.Toolset]) -> list[llm.Toolset]:
         return [tool for tool in self._for_call(tools) if isinstance(tool, llm.Toolset)]
@@ -141,8 +142,17 @@ class _AgentHooks:
             await hook(RunContext(function_call=None, session=session), ev)
 
     def _core_tool_infos(self, tools: list[llm.Tool | llm.Toolset]) -> list[FunctionToolInfo]:
+        from ..a2a import _ExpertTool
+
         tools = self._for_call(tools)
-        infos = {info.spec["name"]: info for info in tool_infos(llm.ToolContext(tools))}
+        context = llm.ToolContext(tools)
+        infos = {info.spec["name"]: info for info in tool_infos(context)}
+        for name, tool in context.function_tools.items():
+            if isinstance(tool, _ExpertTool):
+                remote = tool._agent
+                access = (_core._core_remote_id(remote._url()), remote._token)
+                scope = self._remote_scopes.setdefault(access, len(self._remote_scopes))
+                infos[name].remote_scope = scope
         return [
             infos.get(spec["name"]) or FunctionToolInfo(spec=spec) for spec in tool_specs(tools)
         ]
@@ -152,7 +162,8 @@ class _AgentHooks:
         agent: Agent,
         chat_ctx: list[llm.ChatItem],
         new_transcript: str,
-        transcript_confidence: float,
+        turn: int | None,
+        transcript_confidence: float | None,
     ) -> CompletedUserTurn:
         session = self._session
         turn_ctx = ChatContext(list(chat_ctx))
@@ -160,18 +171,39 @@ class _AgentHooks:
             role="user", content=[new_transcript], transcript_confidence=transcript_confidence
         )
         before = [i.id for i in turn_ctx.items]
-        stop = False
-        if (hook := session._steps.get("on_user_turn_completed")) is not None:
-            with _in_hook("on_user_turn_completed", session, agent):
-                try:
-                    await hook(RunContext(function_call=None, session=session), turn_ctx, message)
-                except StopResponse:
-                    stop = True
+        guardrail = session._guardrail
+        action = None
+        try:
+            stop = False
+            if (
+                transcript_confidence is not None
+                and (hook := session._steps.get("on_user_turn_completed")) is not None
+            ):
+                with _in_hook("on_user_turn_completed", session, agent):
+                    try:
+                        await hook(
+                            RunContext(function_call=None, session=session), turn_ctx, message
+                        )
+                    except StopResponse:
+                        stop = True
+            if not stop and guardrail is not None and guardrail._native.enabled("user_turn"):
+                model = agent.llm if is_given(agent.llm) else session.llm
+                action = await guardrail._native.check(
+                    turn,
+                    turn_ctx.items,
+                    message,
+                    session._adapter._pool(agent),
+                    model.capabilities if isinstance(model, llm.RealtimeModel) else None,
+                )
+        finally:
+            if guardrail is not None and turn is not None:
+                guardrail._native.discard(turn)
         changed = [i.id for i in turn_ctx.items] != before
         return CompletedUserTurn(
             user_text=message.text_content,
             items=turn_ctx.items if changed else None,
             stop_response=stop,
+            guardrail=action,
         )
 
     async def _core_function_tools_executed(

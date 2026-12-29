@@ -73,6 +73,7 @@ fn proposed_remote_call() -> (VoiceDriver, SpeechId, ModelRequestId) {
             duplicate_scope: DuplicateScope::Name,
             retries: None,
             remote: Some("https://travel.test".into()),
+            remote_scope: Some(0),
             local_agent: None,
         }],
         output: OutputSpec::Text { validated: false },
@@ -228,4 +229,24 @@ fn an_interrupted_realtime_reply_drops_its_call_still_waiting_on_response_admiss
     );
     let reply = &driver.activity.tools.replies[&speech];
     assert!(reply.run.step_call_id("wire").is_none(), "the unadmitted call never starts");
+}
+
+#[test]
+fn steered_realtime_user_turn_still_routes_the_spoken_answer() {
+    use lk_agents_abi::voice::session_effects::GuardrailAction;
+
+    let mut driver = crate::agent_session::tests::realtime_driver();
+    let action = GuardrailAction { instructions: Some("Be brief.".into()), ..Default::default() };
+    let speech = driver.realtime_checked_turn(Ts::ZERO, Some(&action)).unwrap();
+    let ReplyInputGate::Capturing { request, .. } =
+        driver.activity.tools.replies[&speech].input_gate
+    else {
+        panic!("a steered user turn captures pending questions");
+    };
+    driver.input_offers(speech, request, vec![candidate("input_1")]);
+    driver.route_realtime_input(ChatMessage::text("answer", Role::User, "Friday", UNIX_EPOCH));
+    assert!(matches!(
+        &driver.activity.tools.replies[&speech].input_gate,
+        ReplyInputGate::Routing { human_id, .. } if human_id == "answer"
+    ));
 }
