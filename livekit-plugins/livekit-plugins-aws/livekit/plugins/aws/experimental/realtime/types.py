@@ -2,20 +2,9 @@ from typing import Literal
 
 TURN_DETECTION = Literal["HIGH", "MEDIUM", "LOW"]
 MODALITIES = Literal["audio", "mixed"]
-REALTIME_MODELS = Literal["amazon.nova-sonic-v1:0", "amazon.nova-2-sonic-v1:0"]
-
-SONIC1_VOICES = Literal[
-    "matthew",  # English (US) - Masculine
-    "tiffany",  # English (US) - Feminine
-    "amy",  # English (GB) - Feminine
-    "lupe",  # Spanish - Feminine
-    "carlos",  # Spanish - Masculine
-    "ambre",  # French - Feminine
-    "florian",  # French - Masculine
-    "greta",  # German - Feminine
-    "lennart",  # German - Masculine
-    "beatrice",  # Italian - Feminine
-    "lorenzo",  # Italian - Masculine
+REALTIME_MODELS = Literal[
+    "amazon.nova-2-sonic-v1:0",
+    "amazon.nova-2-5-sonic",
 ]
 
 SONIC2_VOICES = Literal[

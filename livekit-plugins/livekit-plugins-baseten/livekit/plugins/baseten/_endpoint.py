@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared endpoint resolution for the Qwen3 WebSocket models."""
+"""Shared endpoint resolution for the Qwen3 and v2 WebSocket models."""
 
 from __future__ import annotations
 
@@ -54,8 +54,6 @@ def resolve_endpoint(
         # an Authorization header and the audio is unencrypted, so plaintext to
         # anything off-host is worth shouting about.
         logger.warning(
-            "endpoint %r is plaintext ws://: the Baseten API key and all audio will be "
-            "sent unencrypted. Use wss:// for any non-local host.",
-            endpoint,
+            "Baseten endpoint uses an unencrypted connection. Use wss:// to encrypt credentials and audio"
         )
     return endpoint

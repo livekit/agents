@@ -87,7 +87,7 @@ class _TurnTracker:
                 return
 
         elif kind == "BARGE_IN":
-            logger.debug(f"BARGE-IN DETECTED IN TURN TRACKER: {turn}")
+            logger.debug("barge-in detected in turn tracker", extra={"lk.pii.turn": turn})
             # start new turn immediately to make interruptions snappier
             self._emit("input_speech_started", llm.InputSpeechStartedEvent())
             turn.phase = _Phase.DONE
@@ -146,12 +146,15 @@ class _TurnTracker:
         if not turn.ev_generation_sent:
             turn.ev_generation_sent = True
             logger.debug(
-                f"[GEN] TurnTracker calling emit_generation_fn() for turn_id={turn.turn_id}"
+                "reporting Nova Sonic generation for turn", extra={"turn_id": turn.turn_id}
             )
             self._emit_generation_fn()
             turn.phase = _Phase.ASSISTANT_RESPONDING
         else:
-            logger.debug(f"[GEN] TurnTracker SKIPPED - already sent for turn_id={turn.turn_id}")
+            logger.debug(
+                "skipping duplicate Nova Sonic generation notification",
+                extra={"turn_id": turn.turn_id},
+            )
 
 
 def _classify(ev: dict) -> str:

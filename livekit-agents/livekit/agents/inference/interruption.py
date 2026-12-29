@@ -12,7 +12,7 @@ from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass, field
 from enum import Enum
 from time import perf_counter_ns
-from typing import Annotated, Any, Literal, TypeAlias
+from typing import Annotated, Any, Literal, Protocol, TypeAlias, runtime_checkable
 
 import aiohttp
 import numpy as np
@@ -31,17 +31,17 @@ from livekit import rtc
 
 from .. import utils
 from .._exceptions import APIConnectionError, APIError, APIStatusError
+from .._token_mode import token_mode_token
 from ..log import logger
 from ..metrics.base import InterruptionMetrics, Metadata
 from ..telemetry import trace_types
-from ..types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, APIConnectOptions, NotGivenOr
+from ..types import NOT_GIVEN, APIConnectOptions, NotGivenOr
 from ..utils import (
     AudioArrayBuffer,
     BoundedDict,
     aio,
     http_context,
     is_given,
-    shortuuid,
 )
 from ._utils import (
     create_access_token,
@@ -50,12 +50,15 @@ from ._utils import (
 )
 
 SAMPLE_RATE = 16000
-MIN_INTERRUPTION_DURATION = 0.025 * 2  # 25ms per frame, 2 consecutive frames
+MIN_INTERRUPTION_DURATION = 0.025 * 2  # The SDK default maps to two frames
 MAX_AUDIO_DURATION = 3  # 3 seconds
 DETECTION_INTERVAL = 0.1  # 0.1 second
 AUDIO_PREFIX_DURATION = 1.0  # 1.0 second
 REMOTE_INFERENCE_TIMEOUT = 0.7  # 700ms
 _FRAMES_PER_SECOND = 40
+# Do not reconnect after an error. The session falls back to VAD-based
+# interruption instead, which is faster than a reconnect to a slow backend.
+DEFAULT_INTERRUPTION_CONN_OPTIONS = APIConnectOptions(max_retry=0)
 
 
 class InterruptionDetectionError(BaseModel):
@@ -220,50 +223,88 @@ class OverlappingSpeechEvent(BaseModel):
 _EMPTY_CACHE_ENTRY = InterruptionCacheEntry(created_at=0)
 
 
-# region: Sentinel classes
-class _AgentSpeechStartedSentinel:
-    pass
+@dataclass(frozen=True)
+class AgentSpeechStartedEvent:
+    """The agent started playing audio."""
 
 
-class _AgentSpeechEndedSentinel:
-    pass
+@dataclass(frozen=True)
+class AgentSpeechEndedEvent:
+    """The agent stopped playing audio."""
 
 
-class _OverlapSpeechStartedSentinel:
-    def __init__(
-        self,
-        speech_duration: float,
-        started_at: float,
-        user_speaking_span: trace.Span | None = None,
-    ) -> None:
-        self._speech_duration = speech_duration
-        self._user_speaking_span = user_speaking_span
-        self._started_at = started_at
+@dataclass(frozen=True)
+class OverlapSpeechStartedEvent:
+    """User speech began to overlap agent speech.
+
+    ``started_at`` is the overlap start time in Unix seconds. ``speech_duration``
+    is the amount of user speech already detected, in seconds.
+    """
+
+    speech_duration: float
+    started_at: float
 
 
-class _OverlapSpeechEndedSentinel:
-    def __init__(self, ended_at: float, agent_ended: bool = False) -> None:
-        self._ended_at = ended_at
-        self._agent_ended = agent_ended
+@dataclass(frozen=True)
+class _TracedOverlapSpeechStartedEvent(OverlapSpeechStartedEvent):
+    _user_speaking_span: trace.Span = field(repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class OverlapSpeechEndedEvent:
+    """User and agent speech stopped overlapping.
+
+    ``ended_at`` is the overlap end time in Unix seconds. If the agent stopped
+    first, ``agent_ended`` is true and this event precedes
+    :class:`AgentSpeechEndedEvent`. The user may still be speaking.
+    """
+
+    ended_at: float
+    agent_ended: bool = False
 
 
 class _FlushSentinel:
     pass
 
 
-# endregion: Sentinel classes
-
 InterruptionDataFrameType: TypeAlias = (
     rtc.AudioFrame
-    | _AgentSpeechStartedSentinel
-    | _AgentSpeechEndedSentinel
-    | _OverlapSpeechStartedSentinel
-    | _OverlapSpeechEndedSentinel
-    | _FlushSentinel
+    | AgentSpeechStartedEvent
+    | AgentSpeechEndedEvent
+    | OverlapSpeechStartedEvent
+    | OverlapSpeechEndedEvent
 )
 
 
-class AdaptiveInterruptionDetector(
+@runtime_checkable
+class InterruptionStream(Protocol):
+    """I/O stream returned by :meth:`InterruptionDetector.stream`.
+
+    The session pushes user audio frames and speech boundary events, and consumes
+    one :class:`OverlappingSpeechEvent` verdict per overlap.
+    """
+
+    def push_frame(self, frame: InterruptionDataFrameType) -> None:
+        """Push a user audio frame or a speech boundary event. Called on the event loop, so
+        it must not block."""
+
+    def flush(self) -> None:
+        """Mark the end of the current segment."""
+
+    def end_input(self) -> None:
+        """Mark the end of input; no more frames will be pushed."""
+
+    async def aclose(self) -> None:
+        """Close the stream and release its resources."""
+
+    def __aiter__(self) -> AsyncIterator[OverlappingSpeechEvent]: ...
+
+    async def __anext__(self) -> OverlappingSpeechEvent:
+        """Return the next verdict: ``is_interruption=True`` interrupts the agent, ``False``
+        marks the overlap as a backchannel."""
+
+
+class InterruptionDetector(
     rtc.EventEmitter[
         Literal[
             "overlapping_speech",
@@ -271,7 +312,51 @@ class AdaptiveInterruptionDetector(
             "metrics_collected",
         ]
     ],
+    ABC,
 ):
+    """Base class for detectors that classify user speech overlapping the agent's speech
+    as a genuine interruption or a backchannel.
+
+    Pass an instance as ``turn_handling={"interruption": {"mode": detector}}`` on
+    ``AgentSession`` or ``Agent`` to use it instead of the built-in
+    :class:`AdaptiveInterruptionDetector`. An instance is used only when it is the first
+    ``mode`` set, checked on the agent and then on the session, so a session's detector
+    does not override an agent's ``"vad"`` or ``"adaptive"``. It is ignored, with a warning,
+    when the session cannot detect interruptions, for example without a VAD or an STT.
+
+    The session reads verdicts from :meth:`stream` and listens to the detector's
+    ``"metrics_collected"`` (:class:`~livekit.agents.metrics.InterruptionMetrics`) and
+    ``"error"`` (:class:`InterruptionDetectionError`) events. A non-recoverable error makes
+    the session fall back to VAD-based interruptions.
+    """
+
+    @property
+    @abstractmethod
+    def model(self) -> str:
+        """Name of the model behind the detector, e.g. for metrics metadata."""
+
+    @property
+    @abstractmethod
+    def provider(self) -> str:
+        """Name of the model's provider, e.g. for metrics metadata."""
+
+    @property
+    def label(self) -> str:
+        """Identifies the detector in :class:`InterruptionDetectionError`. Defaults to the
+        class's qualified name."""
+        return f"{type(self).__module__}.{type(self).__name__}"
+
+    @abstractmethod
+    def stream(
+        self, *, conn_options: APIConnectOptions = DEFAULT_INTERRUPTION_CONN_OPTIONS
+    ) -> InterruptionStream:
+        """Open a new stream of overlap verdicts. Called on the event loop, so it must not
+        block. If opening the stream raises, the session falls back to VAD-based
+        interruption. Report failures after opening through the detector's ``error`` event.
+        """
+
+
+class AdaptiveInterruptionDetector(InterruptionDetector):
     def __init__(
         self,
         *,
@@ -312,7 +397,7 @@ class AdaptiveInterruptionDetector(
             if api_key
             else os.getenv("LIVEKIT_INFERENCE_API_KEY", os.getenv("LIVEKIT_API_KEY", ""))
         )
-        if not lk_api_key:
+        if not lk_api_key and token_mode_token() is None:
             raise ValueError(
                 "api_key is required, either as argument or set LIVEKIT_API_KEY environmental variable"
             )
@@ -322,7 +407,7 @@ class AdaptiveInterruptionDetector(
             if api_secret
             else os.getenv("LIVEKIT_INFERENCE_API_SECRET", os.getenv("LIVEKIT_API_SECRET", ""))
         )
-        if not lk_api_secret:
+        if not lk_api_secret and token_mode_token() is None:
             raise ValueError(
                 "api_secret is required, either as argument or set LIVEKIT_API_SECRET environmental variable"
             )
@@ -389,13 +474,9 @@ class AdaptiveInterruptionDetector(
         return self._session
 
     def stream(
-        self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
+        self, *, conn_options: APIConnectOptions = DEFAULT_INTERRUPTION_CONN_OPTIONS
     ) -> InterruptionWebSocketStream:
-        try:
-            stream = InterruptionWebSocketStream(model=self, conn_options=conn_options)
-        except Exception as e:
-            self._emit_error(e, recoverable=False)
-            raise
+        stream = InterruptionWebSocketStream(model=self, conn_options=conn_options)
         self._streams.add(stream)
         return stream
 
@@ -424,7 +505,7 @@ class InterruptionStreamBase(ABC):
         self._opts = model._opts
         self._session = model._ensure_session()
 
-        self._input_ch = aio.Chan[InterruptionDataFrameType]()
+        self._input_ch = aio.Chan[InterruptionDataFrameType | _FlushSentinel]()
         self._event_ch = aio.Chan[OverlappingSpeechEvent]()
         self._audio_buffer = AudioArrayBuffer(
             buffer_size=int(self._opts.max_audio_duration * self._opts.sample_rate),
@@ -477,13 +558,13 @@ class InterruptionStreamBase(ABC):
 
                     retry_interval = self._conn_options._interval_for_retry(self._num_retries)
                     logger.warning(
-                        "failed to detect interruption, retrying in %ss: %s",
-                        retry_interval,
-                        e,
+                        "failed to detect interruption; retrying",
                         extra={
                             "model": self._model._label,
                             "attempt": self._num_retries,
+                            "retry_interval_s": retry_interval,
                         },
+                        exc_info=e,
                     )
                     await asyncio.sleep(retry_interval)
 
@@ -585,15 +666,17 @@ class InterruptionStreamBase(ABC):
             match input_frame:
                 case _FlushSentinel():
                     continue
-                case _AgentSpeechStartedSentinel() | _AgentSpeechEndedSentinel():
+                case AgentSpeechStartedEvent() | AgentSpeechEndedEvent():
                     await _reset_state()
-                    self._agent_speech_started = isinstance(
-                        input_frame, _AgentSpeechStartedSentinel
-                    )
+                    self._agent_speech_started = isinstance(input_frame, AgentSpeechStartedEvent)
                     continue
-                case _OverlapSpeechStartedSentinel() if self._agent_speech_started:
-                    self._overlap_started_at = input_frame._started_at
-                    self._user_speech_span = input_frame._user_speaking_span
+                case OverlapSpeechStartedEvent() if self._agent_speech_started:
+                    self._overlap_started_at = input_frame.started_at
+                    self._user_speech_span = (
+                        input_frame._user_speaking_span
+                        if isinstance(input_frame, _TracedOverlapSpeechStartedEvent)
+                        else None
+                    )
                     self._overlap_started = True
                     self._accumulated_samples = 0
                     self._overlap_count += 1
@@ -605,7 +688,7 @@ class InterruptionStreamBase(ABC):
                             0,
                             len(self._audio_buffer)
                             - (
-                                int(input_frame._speech_duration * self._sample_rate)
+                                int(input_frame.speech_duration * self._sample_rate)
                                 + self._prefix_size
                             ),
                         )
@@ -618,7 +701,7 @@ class InterruptionStreamBase(ABC):
                     )
                     self._cache.clear()
                     continue
-                case _OverlapSpeechEndedSentinel():
+                case OverlapSpeechEndedEvent():
                     if self._overlap_started and self._overlap_started_at is not None:
                         logger.trace("overlap speech ended, stopping interruption inference")
                         self._user_speech_span = None
@@ -633,8 +716,8 @@ class InterruptionStreamBase(ABC):
                             entry=last_entry or _EMPTY_CACHE_ENTRY,
                             is_interruption=False,
                             started_at=self._overlap_started_at,
-                            ended_at=input_frame._ended_at,
-                            agent_ended=input_frame._agent_ended,
+                            ended_at=input_frame.ended_at,
+                            agent_ended=input_frame.agent_ended,
                         )
                         ev.num_requests = await self._num_requests.get_and_reset()
                         self.send(ev)
@@ -667,7 +750,7 @@ class InterruptionStreamBase(ABC):
                 prediction_duration=ev.prediction_duration,
                 detection_delay=ev.detection_delay,
                 num_interruptions=1 if ev.is_interruption else 0,
-                num_backchannels=1 if not ev.is_interruption else 0,
+                num_backchannels=1 if not ev.is_interruption and not ev.agent_ended else 0,
                 num_requests=ev.num_requests,
                 metadata=Metadata(
                     model_name=self._model.model, model_provider=self._model.provider
@@ -769,7 +852,6 @@ class InterruptionWebSocketStream(InterruptionStreamBase):
         self, *, model: AdaptiveInterruptionDetector, conn_options: APIConnectOptions
     ) -> None:
         super().__init__(model=model, conn_options=conn_options)
-        self._request_id = str(shortuuid("interruption_request_"))
         self._reconnect_event = asyncio.Event()
 
     def update_options(
@@ -818,17 +900,29 @@ class InterruptionWebSocketStream(InterruptionStreamBase):
                 await self._num_requests.increment()
                 created_at = perf_counter_ns()
                 header = struct.pack("<Q", created_at)  # 8 bytes
-                await ws.send_bytes(header + audio_data.tobytes())
                 self._cache[created_at] = InterruptionCacheEntry(
                     created_at=created_at,
                     speech_input=audio_data,
                 )
+                try:
+                    # Register before yielding so a speech boundary can invalidate this request.
+                    await ws.send_bytes(header + audio_data.tobytes())
+                except BaseException:
+                    self._cache.pop(created_at, None)
+                    raise
 
             closing_ws = True
+            if ws.closed:
+                return
             msg = InterruptionWSSessionCloseMessage(
                 type=InterruptionWSMessageType.SESSION_CLOSE,
             )
-            await ws.send_str(msg.model_dump_json())
+            try:
+                await ws.send_str(msg.model_dump_json())
+            except ConnectionResetError:
+                # aiohttp raises ConnectionResetError (ClientConnectionResetError on newer
+                # versions) if the peer wins the close race. session.close is best-effort.
+                return
 
         async def recv_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             nonlocal closing_ws
@@ -849,8 +943,9 @@ class InterruptionWebSocketStream(InterruptionStreamBase):
                     )
 
                 if ws_msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning(
-                        "unexpected LiveKit Adaptive Interruption message type %s", ws_msg.type
+                    logger.debug(
+                        "ignored an unexpected adaptive interruption message",
+                        extra={"message_type": ws_msg.type},
                     )
                     continue
 
@@ -887,15 +982,20 @@ class InterruptionWebSocketStream(InterruptionStreamBase):
                         if (
                             overlap_started_at := self._overlap_started_at
                         ) is not None and self._overlap_started:
-                            entry = self._cache.set_or_update(
+                            entry = self._cache.update_value(
                                 created_at,
-                                lambda c=created_at: InterruptionCacheEntry(created_at=c),  # type: ignore[misc]
                                 total_duration=(perf_counter_ns() - created_at) / 1e9,
                                 probabilities=np.array(msg.probabilities, dtype=np.float32),
                                 is_interruption=True,
                                 prediction_duration=msg.prediction_duration,
                                 detection_delay=time.time() - overlap_started_at,
                             )
+                            if entry is None:
+                                logger.trace(
+                                    "ignoring interruption verdict outside the current speech",
+                                    extra={"created_at": created_at},
+                                )
+                                continue
                             if self._user_speech_span:
                                 self._update_user_speech_span(self._user_speech_span, entry)
                                 self._user_speech_span = None
@@ -922,15 +1022,20 @@ class InterruptionWebSocketStream(InterruptionStreamBase):
                         if (
                             overlap_started_at := self._overlap_started_at
                         ) is not None and self._overlap_started:
-                            entry = self._cache.set_or_update(
+                            entry = self._cache.update_value(
                                 created_at,
-                                lambda c=created_at: InterruptionCacheEntry(created_at=c),  # type: ignore[misc]
                                 total_duration=(perf_counter_ns() - created_at) / 1e9,
                                 prediction_duration=msg.prediction_duration,
                                 probabilities=np.array(msg.probabilities, dtype=np.float32),
                                 is_interruption=False,
                                 detection_delay=time.time() - overlap_started_at,
                             )
+                            if entry is None:
+                                logger.trace(
+                                    "ignoring interruption result outside the current speech",
+                                    extra={"created_at": created_at},
+                                )
+                                continue
                             logger.trace(
                                 "interruption inference done",
                                 extra={
@@ -946,9 +1051,9 @@ class InterruptionWebSocketStream(InterruptionStreamBase):
                             status_code=msg.code,
                         )
                     case _:
-                        logger.warning(
-                            "received unexpected message from LiveKit Adaptive Interruption: %s",
-                            data,
+                        logger.debug(
+                            "ignored an unexpected adaptive interruption message",
+                            extra={"lk.pii.event": data},
                         )
 
         ws: aiohttp.ClientWebSocketResponse | None = None
@@ -982,15 +1087,15 @@ class InterruptionWebSocketStream(InterruptionStreamBase):
                     self._reconnect_event.clear()
                 finally:
                     closing_ws = True
-                    if ws is not None and not ws.closed:
-                        await ws.close()
-                        ws = None
                     await aio.gracefully_cancel(*tasks, wait_reconnect_task)
                     tasks_group.cancel()
                     try:
                         tasks_group.exception()
                     except asyncio.CancelledError:
                         pass
+                    if ws is not None and not ws.closed:
+                        await ws.close()
+                        ws = None
             finally:
                 closing_ws = True
                 if ws is not None and not ws.closed:
@@ -1057,14 +1162,17 @@ class InterruptionWebSocketStream(InterruptionStreamBase):
 def _estimate_probability(
     probabilities: npt.NDArray[np.float32] | None, window_size: float = MIN_INTERRUPTION_DURATION
 ) -> float:
-    """
-    Estimate the probability of the interruption event based on the probabilities of the frames.
-    The estimated probability is the maximum of the minimum of every window_size consecutive frames.
+    """Estimate the reported interruption probability from the returned frame scores.
+
+    Return the nth-highest score across all frames. Divide ``window_size``
+    in seconds by 0.025 and round up to get n.
+    Return 0.0 if the probabilities are missing or there are fewer than n frames.
+    The server determines the interruption verdict separately.
     """
     if probabilities is None:
         return 0.0
 
-    n_th = math.ceil(window_size / 0.025)  # 25ms per frame
+    n_th = math.ceil(window_size / 0.025)
     if len(probabilities) < n_th:
         return 0.0
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import time
 from collections.abc import AsyncIterable
 from typing import TYPE_CHECKING, Any
 
@@ -34,6 +36,9 @@ class StreamAdapter(STT):
 
         # TODO(theomonnom): The segment_id needs to be populated!
         self._stt.on("metrics_collected", self._on_metrics_collected)
+        # the wrapped STT already emits metrics with its own label, model/provider and usage,
+        # which we forward above; don't emit a duplicate measurement from the adapter itself
+        self._recognize_metrics_needed = False
 
     @property
     def wrapped_stt(self) -> STT:
@@ -60,8 +65,11 @@ class StreamAdapter(STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> SpeechEvent:
+        # retries are handled by STT.recognize on this adapter, don't multiply them
         return await self._stt.recognize(
-            buffer=buffer, language=language, conn_options=conn_options
+            buffer=buffer,
+            language=language,
+            conn_options=dataclasses.replace(conn_options, max_retry=0),
         )
 
     def stream(
@@ -98,7 +106,9 @@ class StreamAdapterWrapper(RecognizeStream):
         language: NotGivenOr[str],
         conn_options: APIConnectOptions,
     ) -> None:
-        super().__init__(stt=stt, conn_options=DEFAULT_STREAM_ADAPTER_API_CONNECT_OPTIONS)
+        super().__init__(
+            stt=stt, conn_options=DEFAULT_STREAM_ADAPTER_API_CONNECT_OPTIONS, num_channels=None
+        )
         self._vad = vad
         self._wrapped_stt = wrapped_stt
         self._wrapped_stt_conn_options = conn_options
@@ -127,9 +137,13 @@ class StreamAdapterWrapper(RecognizeStream):
                 if event.type == VADEventType.START_OF_SPEECH:
                     self._event_ch.send_nowait(SpeechEvent(SpeechEventType.START_OF_SPEECH))
                 elif event.type == VADEventType.END_OF_SPEECH:
+                    speech_end_time = (
+                        time.time() - event.silence_duration - event.inference_duration
+                    )
                     self._event_ch.send_nowait(
                         SpeechEvent(
                             type=SpeechEventType.END_OF_SPEECH,
+                            speech_end_time=speech_end_time,
                         )
                     )
 
@@ -139,6 +153,7 @@ class StreamAdapterWrapper(RecognizeStream):
                         language=self._language,
                         conn_options=self._wrapped_stt_conn_options,
                     )
+                    self._mark_provider_progress()
 
                     if len(t_event.alternatives) == 0:
                         continue
@@ -149,6 +164,11 @@ class StreamAdapterWrapper(RecognizeStream):
                         SpeechEvent(
                             type=SpeechEventType.FINAL_TRANSCRIPT,
                             alternatives=[t_event.alternatives[0]],
+                            speech_end_time=(
+                                t_event.speech_end_time
+                                if t_event.speech_end_time is not None
+                                else speech_end_time
+                            ),
                         )
                     )
 

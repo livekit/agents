@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import os
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
+from opentelemetry import context as otel_context, trace
 from typing_extensions import TypedDict
 
 from livekit import rtc
@@ -13,7 +13,8 @@ from ..llm import LLM, ChatContext, FunctionToolCall, function_tool
 from ..llm.utils import parse_function_arguments
 from ..log import logger
 from ..stt.stt import STT
-from ..utils import aio
+from ..telemetry import trace_types, tracer
+from ..utils import aio, resolve_env_int
 
 if TYPE_CHECKING:
     from ..metrics import LLMMetrics
@@ -102,7 +103,7 @@ _MAX_TRANSCRIPT_MESSAGES = 12
 _DEFAULT_DETECTION_MODEL = "google/gemma-4-31b-it"
 
 # set LK_KEYTERMS_DEBUG=1 to log the input/output of every detection pass
-lk_keyterms_debug = int(os.getenv("LK_KEYTERMS_DEBUG", 0))
+lk_keyterms_debug = resolve_env_int("LK_KEYTERMS_DEBUG")
 
 
 def _resolve_detection(config: KeytermDetectionOptions | None) -> KeytermDetectionOptions:
@@ -142,7 +143,11 @@ def _resolve_detection_llm(configured: LLM | str | None) -> LLM | None:
 
         return InferenceLLM.from_model_string(model)
     except Exception:  # noqa: BLE001 — never let detection setup break the session
-        logger.warning("keyterm detection: could not create detection LLM %r; skipping", model)
+        logger.warning(
+            "failed to create the keyterm detection LLM; skipping detection",
+            exc_info=True,
+            extra={"model": model},
+        )
         return None
 
 
@@ -229,6 +234,7 @@ class KeytermDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
         # bound per agent activity (see start/aclose)
         self._stt: STT | None = None
         self._llm: LLM | None = options["llm"] if isinstance(options["llm"], LLM) else None
+        self._owns_llm = False
         self._session: AgentSession | None = None
         self._turn_count = 0
         self._detect_task: asyncio.Task[None] | None = None
@@ -267,26 +273,51 @@ class KeytermDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
             )
             return
 
-        detect_llm = _resolve_detection_llm(self._detection["llm"])
-        if detect_llm is None:
-            logger.warning(
-                "keyterm detection is enabled but no detection LLM is available; skipping"
-            )
-            return
+        if self._llm is None:
+            detect_llm = _resolve_detection_llm(self._detection["llm"])
+            if detect_llm is None:
+                logger.warning(
+                    "keyterm detection is enabled but no detection LLM is available; skipping"
+                )
+                return
+            self._llm = detect_llm
+            self._owns_llm = not isinstance(self._detection["llm"], LLM)
 
-        self._llm = detect_llm
-        detect_llm.on("metrics_collected", self._forward_metrics)
+        self._llm.on("metrics_collected", self._forward_metrics)
         self._session = session
         self._turn_count = 0
         session.on("conversation_item_added", self._on_conversation_item_added)
 
-    def swap_stt(self, stt: STT | None) -> None:
-        """Rebind the recognizer in place, keeping any running detection."""
+    def swap_stt(self, stt: STT | None, *, session: AgentSession | None = None) -> None:
+        """Rebind the recognizer in place, keeping detection in sync with its capabilities."""
         if stt is self._stt:
             return
+        if not self._detection["enabled"]:
+            self._stt = stt
+            if stt is not None and self.keyterms:
+                stt._update_session_keyterms(self.keyterms)
+            return
+        if stt is None or not stt.capabilities.keyterms:
+            self._stop_detection()
+            self._stt = stt
+            return
+        if self._session is None and session is not None:
+            # detection was skipped when the previous recognizer couldn't consume keyterms
+            self.start(session, stt=stt)
+            return
         self._stt = stt
-        if stt is not None and self.keyterms:
+        if self.keyterms:
             stt._update_session_keyterms(self.keyterms)
+
+    def _stop_detection(self) -> None:
+        if self._session is not None:
+            self._session.off("conversation_item_added", self._on_conversation_item_added)
+            self._session = None
+        if self._llm is not None:
+            self._llm.off("metrics_collected", self._forward_metrics)
+        if self._detect_task is not None:
+            self._detect_task.cancel()
+            self._detect_task = None
 
     async def aclose(self) -> None:
         """Stop detection for the current activity; keyterm state is kept."""
@@ -298,6 +329,10 @@ class KeytermDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
         if self._detect_task is not None:
             await aio.cancel_and_wait(self._detect_task)
             self._detect_task = None
+        if self._owns_llm and self._llm is not None:
+            await self._llm.aclose()
+            self._llm = None
+            self._owns_llm = False
 
     def _forward_metrics(self, ev: LLMMetrics) -> None:
         self.emit("metrics_collected", ev)
@@ -323,8 +358,15 @@ class KeytermDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
         if self._detect_task is not None and not self._detect_task.done():
             return
 
+        # under the agent_turn that answers this message when fired from its reply, else
+        # (a skipped reply, user code editing the history) under the session root
+        parent = (
+            otel_context.get_current()
+            if trace.get_current_span().is_recording()
+            else getattr(session, "_root_span_context", None)
+        )
         # snapshot the transcript now so the pass isn't affected by later turns
-        self._detect_task = asyncio.create_task(self._run_once(self._snapshot(session)))
+        self._detect_task = asyncio.create_task(self._run_once(self._snapshot(session), parent))
 
     @staticmethod
     def _snapshot(session: AgentSession) -> ChatContext:
@@ -336,25 +378,56 @@ class KeytermDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
         )
 
     @utils.log_exceptions(logger=logger)
-    async def _run_once(self, chat_ctx: ChatContext) -> None:
+    async def _run_once(
+        self, chat_ctx: ChatContext, parent: otel_context.Context | None = None
+    ) -> None:
         if not isinstance(self._llm, LLM):
             return
 
-        # show static terms as applied too, or the LLM keeps re-proposing them
-        current = (
-            [(t, True) for t in self._static_terms]
-            + [(t, True) for t in self._detected_terms]
-            + [(t, False) for t in self._pending_terms]
-        )
-        pending, confirm, remove = await _detect_keyterms(
-            llm=self._llm,
-            chat_ctx=chat_ctx,
-            current_keyterms=current,
-            instructions=self._instructions,
-            timeout=self._detection_timeout,
-        )
+        # its own span: otherwise the LLM call reads as a second inference step of the reply
+        attributes: dict[str, Any] = {trace_types.ATTR_GEN_AI_REQUEST_MODEL: self._llm.model}
+        if (provider := trace_types.gen_ai_provider_name(self._llm.provider)) is not None:
+            attributes[trace_types.ATTR_GEN_AI_PROVIDER_NAME] = provider
+        with tracer.start_as_current_span(
+            "keyterm_detection", context=parent, attributes=attributes
+        ) as span:
+            # show static terms as applied too, or the LLM keeps re-proposing them
+            current = (
+                [(t, True) for t in self._static_terms]
+                + [(t, True) for t in self._detected_terms]
+                + [(t, False) for t in self._pending_terms]
+            )
+            pending, confirm, remove = await _detect_keyterms(
+                llm=self._llm,
+                chat_ctx=chat_ctx,
+                current_keyterms=current,
+                instructions=self._instructions,
+                timeout=self._detection_timeout,
+            )
+            before = self.keyterms
+            self._apply_pass(pending, confirm, remove)
+            after = self.keyterms
+            span.set_attributes(
+                {
+                    trace_types.ATTR_KEYTERMS_COUNT: len(after),
+                    trace_types.ATTR_KEYTERMS_ADDED: len(set(after) - set(before)),
+                    trace_types.ATTR_KEYTERMS_REMOVED: len(set(before) - set(after)),
+                }
+            )
 
-        before = self.keyterms
+        # update the STT if the keyterms changed
+        if after != before and self._stt is not None:
+            self._stt._update_session_keyterms(after)
+            before_set, new_set = set(before), set(after)
+            logger.debug(
+                "keyterms changed",
+                extra={
+                    trace_types.ATTR_KEYTERMS_ADDED: len(new_set - before_set),
+                    trace_types.ATTR_KEYTERMS_REMOVED: len(before_set - new_set),
+                },
+            )
+
+    def _apply_pass(self, pending: list[str], confirm: list[str], remove: list[str]) -> None:
         self._tick += 1
 
         # update the keyterm state
@@ -384,18 +457,6 @@ class KeytermDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
             while len(self._detected_terms) > self._max_keyterms:
                 self._detected_terms.pop(0)
 
-        # update the STT if the keyterms changed
-        if (new_keyterms := self.keyterms) != before and self._stt is not None:
-            self._stt._update_session_keyterms(new_keyterms)
-            before_set, new_set = set(before), set(new_keyterms)
-            logger.debug(
-                "keyterms changed",
-                extra={
-                    "added": [t for t in new_keyterms if t not in before_set],
-                    "removed": [t for t in before if t not in new_set],
-                },
-            )
-
 
 async def _detect_keyterms(
     llm: LLM,
@@ -422,7 +483,11 @@ async def _detect_keyterms(
             timeout=timeout,
         )
     except asyncio.TimeoutError:
-        logger.warning("keyterm detection: pass timed out after %ss; skipping", timeout)
+        logger.warning(
+            "keyterm detection timed out; skipping this pass",
+            exc_info=True,
+            extra={"timeout_s": timeout},
+        )
         return [], [], []
     result = _parse_tool_call(response.tool_calls)
 
@@ -474,11 +539,20 @@ def _parse_tool_call(
         return [], [], []
     try:
         data = parse_function_arguments(fnc.arguments)
-    except ValueError:
+    except ValueError as exc:
+        logger.debug(
+            "failed to parse keyterm detection tool arguments",
+            extra={trace_types.ATTR_ERROR_TYPE: type(exc).__name__},
+        )
         return [], [], []
 
     def _terms(key: str) -> list[str]:
-        return [t for t in data.get(key, []) if isinstance(t, str) and t.strip()]
+        value = data.get(key)
+        if not isinstance(value, list):
+            # null or a bare string (also what a repaired truncated call decodes to):
+            # iterating either would raise, or yield one keyterm per character
+            return []
+        return [t for t in value if isinstance(t, str) and t.strip()]
 
     return _terms("pending"), _terms("confirm"), _terms("remove")
 
@@ -490,15 +564,11 @@ def _debug_dump(
     """Log the input/output of one detection pass (gated by ``LK_KEYTERMS_DEBUG``)."""
     pending, confirm, remove = result
     logger.debug(
-        "\n".join(
-            [
-                "──────── keyterm detection ────────",
-                user_msg,
-                "──── output ────",
-                f"pending: {pending}",
-                f"confirm: {confirm}",
-                f"remove:  {remove}",
-                "───────────────────────────────────",
-            ]
-        )
+        "keyterm detection result",
+        extra={
+            "lk.pii.user_message": user_msg,
+            "lk.pii.pending_keyterms": pending,
+            "lk.pii.confirmed_keyterms": confirm,
+            "lk.pii.removed_keyterms": remove,
+        },
     )

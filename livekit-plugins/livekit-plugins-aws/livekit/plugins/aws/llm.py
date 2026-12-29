@@ -14,14 +14,17 @@
 # limitations under the License.
 from __future__ import annotations
 
+import asyncio
 import os
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from aiobotocore.config import AioConfig  # type: ignore
 from aiobotocore.session import AioSession  # type: ignore
-from botocore.config import Config  # type: ignore
+from botocore.exceptions import ClientError  # type: ignore
 
-from livekit.agents import APIConnectionError, APIStatusError, llm
+from livekit.agents import APIConnectionError, APIStatusError, get_job_context, llm
 from livekit.agents.llm import ChatContext, FunctionToolCall, ToolChoice
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
@@ -39,6 +42,47 @@ if TYPE_CHECKING:
 
 DEFAULT_TEXT_MODEL = "amazon.nova-2-lite-v1:0"
 
+# Model IDs that reject ``temperature``/``topP`` in the Converse API's
+# ``inferenceConfig`` with a ValidationException ("... is deprecated for this
+# model"). Matched as case-insensitive substrings so region-prefixed IDs and
+# inference profile ARNs containing the model name are covered too.
+_MODELS_REJECTING_SAMPLING_PARAMS = (
+    "claude-opus-4-7",
+    "claude-opus-4-8",
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-fable-5",
+    # OpenAI GPT-5.6/GPT-6: "This model doesn't support the temperature field. Remove
+    # temperature and try again." gpt-oss still accepts both, so it stays off this list.
+    "gpt-5.6",
+    "gpt-6",
+)
+
+# Model IDs that reject a forced ``toolChoice`` (``any``/``tool``) with a
+# ValidationException ('tool_choice: type "tool" and "any" are not supported for
+# this model.'). Matched the same way as the list above.
+_MODELS_REJECTING_FORCED_TOOL_CHOICE = (
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-fable-5-1",
+)
+
+
+def _model_matches(model_id: str, names: tuple[str, ...]) -> bool:
+    lowered = model_id.lower()
+    # Application inference profiles hide the underlying model behind a
+    # user-chosen name, so a substring match would both miss rejecting models
+    # and misclassify profiles merely named after one (e.g.
+    # ".../claude-opus-4-7-prod" targeting a supporting model). Never guess for
+    # those; callers can use the explicit supports_sampling_params override.
+    if "application-inference-profile" in lowered:
+        return False
+    return any(name in lowered for name in names)
+
+
+def _model_rejects_sampling_params(model_id: str) -> bool:
+    return _model_matches(model_id, _MODELS_REJECTING_SAMPLING_PARAMS)
+
 
 @dataclass
 class _LLMOptions:
@@ -50,6 +94,7 @@ class _LLMOptions:
     additional_request_fields: NotGivenOr[dict[str, Any]]
     cache_system: bool
     cache_tools: bool
+    cache_messages: bool
 
 
 class LLM(llm.LLM):
@@ -67,6 +112,8 @@ class LLM(llm.LLM):
         additional_request_fields: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
         cache_system: bool = False,
         cache_tools: bool = False,
+        cache_messages: bool = False,
+        supports_sampling_params: NotGivenOr[bool] = NOT_GIVEN,
         session: AioSession | aioboto3.Session | None = None,
     ) -> None:
         """
@@ -77,6 +124,9 @@ class LLM(llm.LLM):
 
         See https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/bedrock-runtime/client/converse_stream.html for more details on the AWS Bedrock Runtime API.
 
+        The runtime client opens on the first turn and is reused across turns, one per event
+        loop. Inside a job it closes at job shutdown; outside one, call ``aclose()`` when finished.
+
         Args:
             model (str, optional): model or inference profile arn to use(https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-use.html).
                 Defaults to 'amazon.nova-2-lite-v1:0'.
@@ -84,18 +134,39 @@ class LLM(llm.LLM):
             api_secret(str, optional): AWS secret access key
             region (str, optional): The region to use for AWS API requests. Defaults value is "us-east-1".
             temperature (float, optional): Sampling temperature for response generation. Defaults to 0.8.
+                Ignored (with a warning) for models that reject sampling parameters, e.g. Claude
+                Opus 4.7/4.8, Opus 5, Sonnet 5, Fable 5 and OpenAI GPT-5.6/GPT-6.
             max_output_tokens (int, optional): Maximum number of tokens to generate in the output. Defaults to None.
             top_p (float, optional): The nucleus sampling probability for response generation. Defaults to None.
             tool_choice (ToolChoice, optional): Specifies whether to use tools during response generation. Defaults to "auto".
+                Forced choices ("required" or a named tool) are sent as "auto" (with a warning) for
+                models that reject them, e.g. Claude Opus 5.5 and Fable 5.1.
             additional_request_fields (dict[str, Any], optional): Additional request fields to send to the AWS Bedrock Converse API. Defaults to None.
             cache_system (bool, optional): Caches system messages to reduce token usage. Defaults to False.
             cache_tools (bool, optional): Caches tool definitions to reduce token usage. Defaults to False.
+            cache_messages (bool, optional): Caches the conversation so far by ending it with a cache
+                point (after the latest user message, tool call or tool result, before per-turn
+                instructions), so each turn reads earlier turns from the cache instead of processing
+                them again. Uses one of Bedrock's 4 cache points per request. Like cache_system, only
+                for models that support prompt caching. Defaults to False.
+            supports_sampling_params (bool, optional): Explicit override for whether the model accepts
+                'temperature'/'top_p'. By default the plugin detects known-rejecting models from the
+                model ID, which cannot cover application inference-profile ARNs that hide the
+                underlying model name — set False for those profiles to have sampling parameters
+                dropped instead of triggering a ValidationException. Defaults to NOT_GIVEN (auto-detect).
             session (AioSession, optional): Optional aiobotocore session to use. Passing a legacy
                 aioboto3.Session is deprecated but still accepted.
         """  # noqa: E501
         super().__init__()
 
+        self._sampling_params_warned = False
+        self._forced_tool_choice_warned = False
         self._session = _resolve_session(session)
+        # aiobotocore clients belong to one event loop, and threaded jobs each run their own
+        self._clients: dict[
+            asyncio.AbstractEventLoop, tuple[AbstractAsyncContextManager[Any], Any]
+        ] = {}
+        self._client_locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
         if session is None:
             if is_given(api_key) and api_key and is_given(api_secret) and api_secret:
                 self._session.set_credentials(api_key, api_secret)
@@ -118,6 +189,12 @@ class LLM(llm.LLM):
             additional_request_fields=additional_request_fields,
             cache_system=cache_system,
             cache_tools=cache_tools,
+            cache_messages=cache_messages,
+        )
+        self._supports_sampling_params = (
+            supports_sampling_params
+            if is_given(supports_sampling_params)
+            else not _model_rejects_sampling_params(bedrock_model)
         )
 
     @property
@@ -127,6 +204,36 @@ class LLM(llm.LLM):
     @property
     def provider(self) -> str:
         return "AWS Bedrock"
+
+    async def _get_client(self, connect_timeout: float) -> Any:
+        loop = asyncio.get_running_loop()
+        async with self._client_locks.setdefault(loop, asyncio.Lock()):
+            if loop not in self._clients:
+                config = AioConfig(
+                    user_agent_extra="x-client-framework:livekit-plugins-aws",
+                    # aiobotocore drops idle connections after 12 s by default, shorter than
+                    # a typical pause between turns
+                    connector_args={"keepalive_timeout": 120},
+                    # the stream retries through `conn_options`, so boto's own retries would
+                    # multiply them; connect within the caller's timeout, as the Polly TTS does
+                    connect_timeout=connect_timeout,
+                    retries={"mode": "standard", "total_max_attempts": 1},
+                )
+                context = self._session.create_client("bedrock-runtime", config=config)
+                self._clients[loop] = (context, await context.__aenter__())
+                if job_ctx := get_job_context(required=False):
+                    job_ctx.add_shutdown_callback(self.aclose)
+            return self._clients[loop][1]
+
+    async def aclose(self) -> None:
+        """Close the client of the running event loop; other loops keep theirs."""
+        await super().aclose()
+        loop = asyncio.get_running_loop()
+        async with self._client_locks.setdefault(loop, asyncio.Lock()):
+            entry = self._clients.pop(loop, None)
+        self._client_locks.pop(loop, None)
+        if entry is not None:
+            await entry[0].__aexit__(None, None, None)
 
     def chat(
         self,
@@ -176,6 +283,19 @@ class LLM(llm.LLM):
                 elif effective_tool_choice == "auto":
                     tool_config["toolChoice"] = {"auto": {}}
 
+            forced = tool_config.get("toolChoice", {}).keys() & {"any", "tool"}
+            if forced and _model_matches(self._opts.model, _MODELS_REJECTING_FORCED_TOOL_CHOICE):
+                # "auto" is the only toolChoice these models accept; warn once per
+                # instance, like the sampling params below.
+                if not self._forced_tool_choice_warned:
+                    logger.warning(
+                        "aws bedrock llm: this model does not support a forced "
+                        "tool_choice; sending 'auto' to avoid a ValidationException",
+                        extra={"lk.pii.model": self._opts.model},
+                    )
+                    self._forced_tool_choice_warned = True
+                tool_config["toolChoice"] = {"auto": {}}
+
             return tool_config
 
         tool_config = _get_tool_config()
@@ -183,7 +303,9 @@ class LLM(llm.LLM):
             opts["toolConfig"] = tool_config
         else:
             chat_ctx = chat_ctx.copy(exclude_function_call=True)
-        messages, extra_data = chat_ctx.to_provider_format(format="aws")
+        messages, extra_data = chat_ctx.to_provider_format(
+            format="aws", cache_messages=self._opts.cache_messages
+        )
         opts["messages"] = messages
         if extra_data.system_messages:
             system_messages: list[dict[str, str | dict]] = [
@@ -197,10 +319,25 @@ class LLM(llm.LLM):
         if is_given(self._opts.max_output_tokens):
             inference_config["maxTokens"] = self._opts.max_output_tokens
         temperature = temperature if is_given(temperature) else self._opts.temperature
-        if is_given(temperature):
-            inference_config["temperature"] = temperature
-        if is_given(self._opts.top_p):
-            inference_config["topP"] = self._opts.top_p
+        if not self._supports_sampling_params:
+            if is_given(temperature) or is_given(self._opts.top_p):
+                # chat() runs once per turn: warn only the first time to avoid
+                # flooding the logs over a long conversation. The model ID can
+                # contain customer data (e.g. an application inference-profile
+                # ARN), so it goes into a structured attribute, not the message.
+                if not self._sampling_params_warned:
+                    logger.warning(
+                        "aws bedrock llm: this model does not support "
+                        "'temperature'/'top_p'; ignoring them to avoid a "
+                        "ValidationException",
+                        extra={"lk.pii.model": self._opts.model},
+                    )
+                    self._sampling_params_warned = True
+        else:
+            if is_given(temperature):
+                inference_config["temperature"] = temperature
+            if is_given(self._opts.top_p):
+                inference_config["topP"] = self._opts.top_p
 
         opts["inferenceConfig"] = inference_config
         if is_given(self._opts.additional_request_fields):
@@ -210,7 +347,6 @@ class LLM(llm.LLM):
             self,
             chat_ctx=chat_ctx,
             tools=tools or [],
-            session=self._session,
             conn_options=conn_options,
             extra_kwargs=opts,
         )
@@ -222,7 +358,6 @@ class LLMStream(llm.LLMStream):
         llm: LLM,
         *,
         chat_ctx: ChatContext,
-        session: AioSession,
         conn_options: APIConnectOptions,
         tools: list[llm.Tool],
         extra_kwargs: dict[str, Any],
@@ -230,7 +365,6 @@ class LLMStream(llm.LLMStream):
         super().__init__(llm, chat_ctx=chat_ctx, tools=tools, conn_options=conn_options)
         self._llm: LLM = llm
         self._opts = extra_kwargs
-        self._session = session
         self._tool_call_id: str | None = None
         self._fnc_name: str | None = None
         self._fnc_raw_arguments: str | None = None
@@ -239,9 +373,20 @@ class LLMStream(llm.LLMStream):
     async def _run(self) -> None:
         retryable = True
         try:
-            config = Config(user_agent_extra="x-client-framework:livekit-plugins-aws")
-            async with self._session.create_client("bedrock-runtime", config=config) as client:
+            client = await self._llm._get_client(self._conn_options.timeout)
+            try:
                 response = await client.converse_stream(**self._opts)
+            except ClientError as e:
+                # Bedrock rejected the request itself, e.g. a ValidationException
+                # ("This model doesn't support the temperature field."). Keep the HTTP
+                # status so a 4xx is not retried; throttling and 5xx still are.
+                meta = e.response.get("ResponseMetadata", {})
+                raise APIStatusError(
+                    f"aws bedrock llm: error generating content: {e}",
+                    status_code=meta.get("HTTPStatusCode", -1),
+                    request_id=meta.get("RequestId"),
+                ) from e
+            try:
                 request_id = response["ResponseMetadata"]["RequestId"]
                 if response["ResponseMetadata"]["HTTPStatusCode"] != 200:
                     raise APIStatusError(
@@ -258,7 +403,11 @@ class LLMStream(llm.LLMStream):
                     if chat_chunk is not None:
                         retryable = False
                         self._event_ch.send_nowait(chat_chunk)
+            finally:
+                response["stream"].close()
 
+        except APIStatusError:
+            raise
         except Exception as e:
             raise APIConnectionError(
                 f"aws bedrock llm: error generating content: {e}",
@@ -283,8 +432,13 @@ class LLMStream(llm.LLMStream):
                     id=request_id,
                     delta=llm.ChoiceDelta(content=delta["text"], role="assistant"),
                 )
+            elif "reasoningContent" in delta:
+                # Reasoning deltas (text/signature, or the redactedContent OpenAI GPT-6
+                # streams) are not surfaced; skip them quietly, as the anthropic plugin
+                # does for thinking deltas.
+                pass
             else:
-                logger.warning(f"aws bedrock llm: unknown chunk type: {chunk}")
+                logger.warning("aws bedrock llm: unknown chunk type", extra={"lk.pii.chunk": chunk})
 
         elif "metadata" in chunk:
             usage = chunk["metadata"]["usage"]

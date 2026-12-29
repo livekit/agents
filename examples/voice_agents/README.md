@@ -16,19 +16,17 @@ session = AgentSession(
 )
 ```
 
-**Note:** Real-time voice-to-voice models (Amazon Nova Sonic, xAI Grok, etc.) are not supported by LiveKit Inference and must use the provider plugin directly.
+**Note:** OpenAI Realtime and xAI Grok Voice models are available through `inference.RealtimeModel`, and OpenAI GPT-Live through `inference.DuplexModel(model="openai/gpt-live-1")`; use provider plugin classes for direct credentials or for other real-time models such as Amazon Nova Sonic.
 
 ## Table of Contents
 
 ### Getting Started
 
-- [`basic_agent.py`](./basic_agent.py) - A fundamental voice agent with multilingual STT, turn detection, preemptive generation, and metrics collection
+- [`basic_agent.py`](./basic_agent.py) - A fundamental voice agent with STT, turn detection, preemptive generation, and metrics collection; switch its LLM to `inference.responses.LLM` for OpenAI models over the Responses API
 
-### Real-time Models
+### Guardrails
 
-> **Note:** Real-time models use provider plugins directly. These examples require provider-specific API keys.
-
-- [`grok/`](./grok/) - xAI Grok Voice Agents API with built-in X.com and web search
+- [`decision_guardrail.py`](./decision_guardrail.py) - Check user turns and agent sentences with a decision model, then block or steer the agent's replies
 
 ### MCP & External Integrations
 

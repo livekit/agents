@@ -1,19 +1,16 @@
-"""ComputerTool — Anthropic computer_use Toolset backed by browser PageActions."""
+"""ComputerTool — Anthropic computer_use Toolset backed by a page-actions object."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from livekit import rtc
 from livekit.agents import llm
 
 from .tools import ComputerUse
-
-if TYPE_CHECKING:
-    from livekit.plugins.browser import PageActions  # type: ignore[import-untyped]
 
 logger = logging.getLogger(__name__)
 
@@ -21,20 +18,20 @@ _POST_ACTION_DELAY = 0.3
 
 
 class ComputerTool(llm.Toolset):
-    """Anthropic computer_use tool backed by browser PageActions.
+    """Anthropic computer_use tool backed by a page-actions object.
+
+    ``actions`` is any object implementing the mouse, keyboard, and scroll
+    methods dispatched in :meth:`execute`, plus ``last_frame`` and ``aclose``.
 
     Usage::
 
-        from livekit.plugins.browser import PageActions
-
-        actions = PageActions(page=page)
         tool = ComputerTool(actions=actions, width=1280, height=720)
     """
 
     def __init__(
         self,
         *,
-        actions: PageActions,
+        actions: Any,
         width: int = 1280,
         height: int = 720,
     ) -> None:

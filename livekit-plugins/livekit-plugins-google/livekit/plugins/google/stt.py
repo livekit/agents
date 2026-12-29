@@ -42,6 +42,7 @@ from livekit.agents import (
     DEFAULT_API_CONNECT_OPTIONS,
     APIConnectionError,
     APIConnectOptions,
+    APIError,
     APIStatusError,
     APITimeoutError,
     LanguageCode,
@@ -98,6 +99,7 @@ class STTOptions:
     speech_start_timeout: NotGivenOr[float] = NOT_GIVEN
     speech_end_timeout: NotGivenOr[float] = NOT_GIVEN
     endpointing_sensitivity: NotGivenOr[EndpointingSensitivity] = NOT_GIVEN
+    custom_prompt_config: NotGivenOr[cloud_speech_v2.CustomPromptConfig] = NOT_GIVEN
 
     @property
     def version(self) -> int:
@@ -165,6 +167,7 @@ class STT(stt.STT):
         speech_start_timeout: NotGivenOr[float] = NOT_GIVEN,
         speech_end_timeout: NotGivenOr[float] = NOT_GIVEN,
         endpointing_sensitivity: NotGivenOr[EndpointingSensitivity] = NOT_GIVEN,
+        custom_prompt_config: NotGivenOr[cloud_speech_v2.CustomPromptConfig] = NOT_GIVEN,
         use_streaming: NotGivenOr[bool] = NOT_GIVEN,
     ):
         """
@@ -206,18 +209,19 @@ class STT(stt.STT):
                 and accuracy when detecting end-of-speech. Only supported with chirp_3.
                 Options: ENDPOINTING_SENSITIVITY_STANDARD (default),
                 ENDPOINTING_SENSITIVITY_SHORT, ENDPOINTING_SENSITIVITY_SUPERSHORT (default: None)
+            custom_prompt_config (CustomPromptConfig): custom prompt configuration for recognition (default: None)
             use_streaming(bool): whether to use streaming for recognition (default: True)
         """
         if is_given(endpointing_sensitivity) and model != "chirp_3":
             logger.warning(
-                "endpointing_sensitivity is only supported with the chirp_3 model; ignoring."
+                "endpointing_sensitivity is only supported with the chirp_3 model; ignoring"
             )
             endpointing_sensitivity = NOT_GIVEN
 
         if is_given(adaptation):
             if is_given(keywords):
                 logger.warning(
-                    "Both 'adaptation' and 'keywords' are set; 'keywords' will be ignored."
+                    "both 'adaptation' and 'keywords' are set; 'keywords' will be ignored"
                 )
             self._validate_adaptation(adaptation, 2 if model in get_args(SpeechModelsV2) else 1)
 
@@ -227,13 +231,19 @@ class STT(stt.STT):
         if model == "chirp_3":
             if is_given(enable_word_time_offsets) and enable_word_time_offsets:
                 logger.warning(
-                    "Chirp 3 does not support word timestamps, setting 'enable_word_time_offsets' to False."
+                    "Chirp 3 does not support word timestamps, setting 'enable_word_time_offsets' to False"
                 )
             enable_word_time_offsets = False
         elif is_given(enable_word_time_offsets):
             enable_word_time_offsets = enable_word_time_offsets
         else:
             enable_word_time_offsets = True
+
+        if is_given(custom_prompt_config) and model != "chirp_3":
+            logger.warning(
+                "custom_prompt_config is only supported with the chirp_3 model; ignoring"
+            )
+            custom_prompt_config = NOT_GIVEN
 
         super().__init__(
             capabilities=stt.STTCapabilities(
@@ -289,6 +299,7 @@ class STT(stt.STT):
             speech_start_timeout=speech_start_timeout,
             speech_end_timeout=speech_end_timeout,
             endpointing_sensitivity=endpointing_sensitivity,
+            custom_prompt_config=custom_prompt_config,
         )
         # user-tuned (phrase, boost) pairs, kept separate so keyterm updates can't clobber them
         self._user_keywords: list[tuple[str, float]] = list(keywords) if is_given(keywords) else []
@@ -404,6 +415,9 @@ class STT(stt.STT):
                     enable_word_time_offsets=config.enable_word_time_offsets,
                     enable_word_confidence=config.enable_word_confidence,
                     profanity_filter=config.profanity_filter,
+                    custom_prompt_config=config.custom_prompt_config
+                    if is_given(config.custom_prompt_config)
+                    else None,
                 ),
                 denoiser_config=config.denoiser_config
                 if is_given(config.denoiser_config)
@@ -509,6 +523,7 @@ class STT(stt.STT):
         speech_start_timeout: NotGivenOr[float] = NOT_GIVEN,
         speech_end_timeout: NotGivenOr[float] = NOT_GIVEN,
         endpointing_sensitivity: NotGivenOr[EndpointingSensitivity] = NOT_GIVEN,
+        custom_prompt_config: NotGivenOr[cloud_speech_v2.CustomPromptConfig] = NOT_GIVEN,
     ) -> None:
         if is_given(languages):
             if isinstance(languages, str):
@@ -549,13 +564,13 @@ class STT(stt.STT):
         if is_given(adaptation):
             if is_given(keywords) or is_given(self._config.keywords):
                 logger.warning(
-                    "Both 'adaptation' and 'keywords' are set; 'keywords' will be ignored."
+                    "both 'adaptation' and 'keywords' are set; 'keywords' will be ignored"
                 )
             self._config.adaptation = adaptation
         if is_given(keywords):
             if is_given(self._config.adaptation) and not is_given(adaptation):
                 logger.warning(
-                    "Both 'adaptation' and 'keywords' are set; 'keywords' will be ignored."
+                    "both 'adaptation' and 'keywords' are set; 'keywords' will be ignored"
                 )
             self._user_keywords = list(keywords)
             # re-merge with the active session keyterms so a user update doesn't drop them,
@@ -569,11 +584,31 @@ class STT(stt.STT):
         if is_given(endpointing_sensitivity):
             if self._config.model != "chirp_3":
                 logger.warning(
-                    "endpointing_sensitivity is only supported with the chirp_3 model; ignoring."
+                    "endpointing_sensitivity is only supported with the chirp_3 model; ignoring"
                 )
                 endpointing_sensitivity = NOT_GIVEN
             else:
                 self._config.endpointing_sensitivity = endpointing_sensitivity
+        if is_given(custom_prompt_config):
+            if self._config.model != "chirp_3":
+                logger.warning(
+                    "custom_prompt_config is only supported with the chirp_3 model; ignoring"
+                )
+                custom_prompt_config = NOT_GIVEN
+            else:
+                self._config.custom_prompt_config = custom_prompt_config
+        elif (
+            is_given(model)
+            and self._config.model != "chirp_3"
+            and is_given(self._config.custom_prompt_config)
+        ):
+            # model was switched away from chirp_3; a previously configured prompt is no
+            # longer valid for the new model and must not be sent with it.
+            logger.warning(
+                "model changed away from chirp_3; clearing previously configured "
+                "custom_prompt_config"
+            )
+            self._config.custom_prompt_config = NOT_GIVEN
 
         for stream in self._streams:
             stream.update_options(
@@ -590,6 +625,7 @@ class STT(stt.STT):
                 speech_start_timeout=speech_start_timeout,
                 speech_end_timeout=speech_end_timeout,
                 endpointing_sensitivity=endpointing_sensitivity,
+                custom_prompt_config=custom_prompt_config,
             )
 
     def _get_merged_keywords(self) -> list[tuple[str, float]]:
@@ -683,6 +719,7 @@ class SpeechStream(stt.SpeechStream):
         speech_start_timeout: NotGivenOr[float] = NOT_GIVEN,
         speech_end_timeout: NotGivenOr[float] = NOT_GIVEN,
         endpointing_sensitivity: NotGivenOr[EndpointingSensitivity] = NOT_GIVEN,
+        custom_prompt_config: NotGivenOr[cloud_speech_v2.CustomPromptConfig] = NOT_GIVEN,
     ) -> None:
         if is_given(languages):
             if isinstance(languages, str):
@@ -719,6 +756,16 @@ class SpeechStream(stt.SpeechStream):
             self._config.speech_end_timeout = speech_end_timeout
         if is_given(endpointing_sensitivity):
             self._config.endpointing_sensitivity = endpointing_sensitivity
+        if is_given(custom_prompt_config):
+            self._config.custom_prompt_config = custom_prompt_config
+        elif (
+            is_given(model)
+            and self._config.model != "chirp_3"
+            and is_given(self._config.custom_prompt_config)
+        ):
+            # model was switched away from chirp_3; a previously configured prompt is no
+            # longer valid for the new model and must not be sent with it.
+            self._config.custom_prompt_config = NOT_GIVEN
 
         self._reconnect_event.set()
 
@@ -766,6 +813,9 @@ class SpeechStream(stt.SpeechStream):
                         enable_spoken_punctuation=self._config.spoken_punctuation,
                         enable_word_confidence=self._config.enable_word_confidence,
                         profanity_filter=self._config.profanity_filter,
+                        custom_prompt_config=self._config.custom_prompt_config
+                        if is_given(self._config.custom_prompt_config)
+                        else None,
                     ),
                     denoiser_config=self._config.denoiser_config
                     if is_given(self._config.denoiser_config)
@@ -829,6 +879,7 @@ class SpeechStream(stt.SpeechStream):
 
     async def _run(self) -> None:
         audio_pushed = False
+        input_done: asyncio.Future[None]
 
         # google requires a async generator when calling streaming_recognize
         # this function basically convert the queue into a async generator
@@ -858,6 +909,7 @@ class SpeechStream(stt.SpeechStream):
                     try:
                         frame = frame_task.result()
                     except ChanClosed:
+                        input_done.set_result(None)
                         return
                     finally:
                         frame_task = None
@@ -867,8 +919,10 @@ class SpeechStream(stt.SpeechStream):
                         if not audio_pushed:
                             audio_pushed = True
 
-            except Exception:
-                logger.exception("an error occurred while streaming input to google STT")
+            except Exception as e:
+                if not input_done.done():
+                    input_done.set_exception(APIConnectionError("Google STT audio send failed"))
+                raise e
             finally:
                 await utils.aio.gracefully_cancel(
                     stop_task, *([frame_task] if frame_task is not None else [])
@@ -884,6 +938,8 @@ class SpeechStream(stt.SpeechStream):
             self._speaking = False
             last_usage_event_time: float = 0.0
             async for resp in stream:
+                if resp.results or resp.speech_event_type:
+                    self._mark_provider_progress()
                 if resp.speech_event_type == (
                     cloud_speech_v2.StreamingRecognizeResponse.SpeechEventType.SPEECH_ACTIVITY_BEGIN
                     if self._config.version == 2
@@ -927,13 +983,16 @@ class SpeechStream(stt.SpeechStream):
                             )
                         )
                         if time.time() - self._session_connected_at > _max_session_duration:
-                            logger.debug(
-                                "Google STT maximum connection time reached. Reconnecting..."
-                            )
+                            logger.debug("Google STT maximum connection time reached. Reconnecting")
                             self._pool.remove(client)
                             if self._speaking:
                                 self._event_ch.send_nowait(
-                                    stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH)
+                                    stt.SpeechEvent(
+                                        type=stt.SpeechEventType.END_OF_SPEECH,
+                                        alternatives=[speech_data]
+                                        if speech_data.end_time > self.start_time_offset
+                                        else [],
+                                    )
                                 )
                                 self._speaking = False
                                 self._on_end_of_speech()
@@ -945,13 +1004,30 @@ class SpeechStream(stt.SpeechStream):
                     if self._config.version == 2
                     else cloud_speech_v1.StreamingRecognizeResponse.SpeechEventType.SPEECH_ACTIVITY_END
                 ):
+                    end_time = _duration_to_seconds(
+                        resp.speech_event_offset
+                        if isinstance(resp, cloud_speech_v2.StreamingRecognizeResponse)
+                        else resp.speech_event_time
+                    )
                     self._event_ch.send_nowait(
-                        stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH)
+                        stt.SpeechEvent(
+                            type=stt.SpeechEventType.END_OF_SPEECH,
+                            alternatives=[
+                                stt.SpeechData(
+                                    language=LanguageCode(""),
+                                    text="",
+                                    end_time=end_time + self.start_time_offset,
+                                )
+                            ]
+                            if end_time > 0
+                            else [],
+                        )
                     )
                     self._speaking = False
                     self._on_end_of_speech()
 
                 if (audio_duration := _get_audio_duration(resp, last_usage_event_time)) > 0:
+                    self._mark_provider_progress()
                     self._event_ch.send_nowait(
                         stt.SpeechEvent(
                             type=stt.SpeechEventType.RECOGNITION_USAGE,
@@ -971,51 +1047,40 @@ class SpeechStream(stt.SpeechStream):
                     self._streaming_config = self._build_streaming_config()
 
                     should_stop = asyncio.Event()
+                    input_done = asyncio.get_running_loop().create_future()
+                    self._input_ch.restart_provider_clock()
                     stream = await client.streaming_recognize(
                         requests=input_generator(client, should_stop),
                     )
                     self._session_connected_at = time.time()
 
-                    process_stream_task = asyncio.create_task(process_stream(client, stream))
-                    wait_reconnect_task = asyncio.create_task(self._reconnect_event.wait())
-
                     try:
-                        done, _ = await asyncio.wait(
-                            [process_stream_task, wait_reconnect_task],
-                            return_when=asyncio.FIRST_COMPLETED,
+                        reconnect = await self._run_connection_tasks(
+                            input_done,
+                            asyncio.create_task(process_stream(client, stream)),
+                            reconnect=self._reconnect_event,
                         )
-                        for task in done:
-                            if task != wait_reconnect_task:
-                                task.result()
-                        if wait_reconnect_task not in done:
+                        if not reconnect:
                             break
                         self._reconnect_event.clear()
                     finally:
                         should_stop.set()
-                        # Cancel the streaming RPC so its underlying call object releases
-                        # its read/write tasks and request iterator. Without this the
-                        # call (and the input_generator that yielded into it) stays
-                        # pinned across reconnects and leaks ~0.4 MB per cycle.
+                        # Release the SDK-owned request iterator and the streaming RPC.
                         with contextlib.suppress(Exception):
                             cast(StreamStreamCall, stream).cancel()
-                        if not process_stream_task.done() and not wait_reconnect_task.done():
-                            # try to gracefully stop the process_stream_task
-                            try:
-                                await asyncio.wait_for(process_stream_task, timeout=1.0)
-                            except asyncio.TimeoutError:
-                                pass
-
-                        await utils.aio.gracefully_cancel(process_stream_task, wait_reconnect_task)
             except DeadlineExceeded:
                 raise APITimeoutError() from None
             except GoogleAPICallError as e:
                 if e.code == 409:
                     if audio_pushed:
-                        logger.debug("stream timed out, restarting.")
+                        logger.debug("stream timed out, restarting")
+                    raise APIConnectionError("Google STT stream timed out") from e
                 else:
                     raise APIStatusError(
                         f"{e.message} {e.details}", status_code=e.code or -1
                     ) from e
+            except APIError:
+                raise
             except Exception as e:
                 raise APIConnectionError() from e
 
@@ -1122,10 +1187,15 @@ def _streaming_recognize_response_to_speech_data(
 
     if text == "" or not words:
         if text and not words:
+            # No words to time the text with (e.g. chirp_3 forces
+            # enable_word_time_offsets=False): report the timing as unknown,
+            # like the REST path, instead of the stream offset. The SDK reads
+            # any end_time > 0 as the provider's end of speech, which would
+            # otherwise freeze the end-of-turn anchor in turn_detection="stt".
             data = stt.SpeechData(
                 language=lg,
-                start_time=start_time_offset,
-                end_time=start_time_offset,
+                start_time=0.0,
+                end_time=0.0,
                 confidence=confidence,
                 text=text,
             )

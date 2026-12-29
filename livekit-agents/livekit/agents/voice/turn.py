@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, runtime_checkable
 
 from typing_extensions import TypedDict
 
@@ -17,6 +17,20 @@ from ..types import (
     NotGivenOr,
 )
 from ..utils import is_given
+from .speech_handle import SpeechHandle
+
+
+class CommitUserTurnResult(NamedTuple):
+    """The transcript and reply from an explicit user turn commit."""
+
+    transcript: str
+    """The audio transcript collected by the commit, or an empty string if unavailable."""
+    speech_handle: SpeechHandle | None
+    """The scheduled reply, if the commit produced one."""
+
+
+if TYPE_CHECKING:
+    from ..inference.interruption import InterruptionDetector
 
 
 @dataclass
@@ -68,10 +82,16 @@ class _StreamingTurnDetectorStream(Protocol):
     async def backchannel_threshold(self, language: LanguageCode | None) -> float | None: ...
     async def supports_language(self, language: LanguageCode | None) -> bool: ...
 
-    def predict(self) -> asyncio.Future[TurnDetectionEvent]: ...
+    def predict(
+        self, chat_ctx: ChatContext | None = None
+    ) -> asyncio.Future[TurnDetectionEvent]: ...
     def cancel_inference(self, *, timed_out: bool = False) -> None: ...
     def flush(self, reason: str | None = None) -> None: ...
     def push_audio(self, frame: rtc.AudioFrame) -> None: ...
+    def on_start_of_agent_speech(self, started_at: float) -> None: ...
+    def on_end_of_agent_speech(self, ended_at: float) -> None: ...
+    def on_end_of_user_speech(self, ended_at: float) -> None: ...
+    def on_start_of_user_speech(self, started_at: float, *, new_turn: bool) -> None: ...
     def end_input(self) -> None: ...
     async def aclose(self) -> None: ...
 
@@ -159,10 +179,11 @@ class InterruptionOptions(TypedDict, total=False):
 
     enabled: bool
     """Whether interruptions are enabled. Defaults to ``True``."""
-    mode: Literal["adaptive", "vad"]
+    mode: Literal["adaptive", "vad"] | InterruptionDetector
     """Interruption handling strategy. ``"adaptive"`` for ML-based
-    detection, ``"vad"`` for simple voice-activity detection.
-    Absent means auto-detect."""
+    detection, ``"vad"`` for simple voice-activity detection, or an
+    :class:`~livekit.agents.inference.InterruptionDetector` instance to use a
+    custom detector. Absent means auto-detect."""
     discard_audio_if_uninterruptible: bool
     """Drop buffered audio while the agent speaks and cannot be
     interrupted. Defaults to ``True``."""
@@ -183,8 +204,8 @@ class InterruptionOptions(TypedDict, total=False):
     speech classified as a backchannel by the adaptive detector is suppressed
     (events flagged as interruptions still pass through). Use a tuple to apply
     different values for start and end separately. ``None`` disables. Defaults
-    to ``(1.0, 1.0)``. End value accounts for STT transcript timestamp
-    inaccuracy."""
+    to ``(1.0, 1.0)``. The end value preserves transcripts received near the
+    end of agent speech."""
 
 
 _INTERRUPTION_DEFAULTS: InterruptionOptions = {
@@ -344,7 +365,7 @@ def _migrate_turn_handling(
     allow_interruptions: NotGivenOr[bool] = NOT_GIVEN,
     resume_false_interruption: NotGivenOr[bool] = NOT_GIVEN,
     agent_false_interruption_timeout: NotGivenOr[float | None] = NOT_GIVEN,
-    preemptive_generation: NotGivenOr[bool] = NOT_GIVEN,
+    preemptive_generation: NotGivenOr[bool | PreemptiveGenerationOptions] = NOT_GIVEN,
 ) -> TurnHandlingOptions:
     """Build a TurnHandlingOptions from deprecated keyword arguments."""
     if is_given(agent_false_interruption_timeout):
@@ -381,7 +402,9 @@ def _migrate_turn_handling(
     if is_given(turn_detection):
         result["turn_detection"] = turn_detection
 
-    if is_given(preemptive_generation):
+    if isinstance(preemptive_generation, dict):
+        result["preemptive_generation"] = PreemptiveGenerationOptions(**preemptive_generation)
+    elif is_given(preemptive_generation):
         result["preemptive_generation"] = {"enabled": preemptive_generation}
 
     return result

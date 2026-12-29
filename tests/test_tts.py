@@ -36,7 +36,6 @@ from livekit.plugins import (
     elevenlabs,
     google,
     groq,
-    hume,
     inworld,
     lmnt,
     mistralai,
@@ -230,14 +229,7 @@ SYNTHESIZE_TTS = [
             "tts": rime.TTS(),
             "proxy-upstream": "users.rime.ai:443",
         },
-        id="rime",
-    ),
-    pytest.param(
-        lambda: {
-            "tts": rime.TTS(model="coda"),
-            "proxy-upstream": "users.rime.ai:443",
-        },
-        id="rime-coda",
+        id="rime-default-coda",
     ),
     pytest.param(
         lambda: {
@@ -245,13 +237,6 @@ SYNTHESIZE_TTS = [
             "proxy-upstream": "api.sws.speechify.com:443",
         },
         id="speechify",
-    ),
-    pytest.param(
-        lambda: {
-            "tts": hume.TTS(),
-            "proxy-upstream": "api.hume.ai:443",
-        },
-        id="hume",
     ),
     pytest.param(
         lambda: {
@@ -541,10 +526,21 @@ STREAM_TTS = [
     ),
     pytest.param(
         lambda: {
-            "tts": tts.StreamAdapter(tts=inference.TTS(model="rime/arcana")),
+            "tts": tts.StreamAdapter(tts=inference.TTS(model="rime/coda", voice="astra")),
             "proxy-upstream": "agent-gateway.livekit.cloud:443",
         },
         id="inference-rime",
+    ),
+    pytest.param(
+        lambda: {
+            "tts": rime.TTS(
+                websocket_url="wss://coda.api.rime.ai/ws",
+                model="coda",
+                speaker="astra",
+            ),
+            "proxy-upstream": "coda.api.rime.ai:443",
+        },
+        id="rime-v1",
     ),
 ]
 

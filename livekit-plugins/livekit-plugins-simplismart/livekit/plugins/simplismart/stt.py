@@ -19,11 +19,8 @@ This module provides an STT implementation that uses the SimpliSmart API.
 
 import asyncio
 import base64
-import contextlib
 import json
 import os
-import traceback
-import weakref
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -184,7 +181,10 @@ class STT(stt.STT):
         )
         self._base_url = base_url
         self._session = http_session
-        self._streams = weakref.WeakSet[SpeechStream]()
+        # Strong ownership: a stream that finishes and gets garbage collected would
+        # otherwise take its still-open per-stream aiohttp.ClientSession with it.
+        # Streams discard themselves in SpeechStream.aclose() once closed.
+        self._streams: set[SpeechStream] = set()
 
     @property
     def provider(self) -> str:
@@ -230,7 +230,6 @@ class STT(stt.STT):
             ) as res:
                 if res.status != 200:
                     error_text = await res.text()
-                    logger.error(f"Simplismart API error: {res.status} - {error_text}")
                     raise APIStatusError(
                         message=f"Simplismart API Error: {error_text}",
                         status_code=res.status,
@@ -265,15 +264,12 @@ class STT(stt.STT):
                     alternatives=alternatives,
                 )
         except asyncio.TimeoutError as e:
-            logger.error(f"Simplismart API timeout: {e}")
             raise APITimeoutError("Simplismart API request timed out") from e
         except aiohttp.ClientError as e:
-            logger.error(f"Simplismart API client error: {e}")
             raise APIConnectionError(f"Simplismart API connection error: {e}") from e
         except APIStatusError:
             raise
         except Exception as e:
-            logger.error(f"Error during Simplismart STT processing: {traceback.format_exc()}")
             raise APIConnectionError(f"Unexpected error in Simplismart STT: {e}") from e
 
     def stream(
@@ -304,6 +300,22 @@ class STT(stt.STT):
         self._streams.add(stream)
         return stream
 
+    async def aclose(self) -> None:
+        """Close every stream this instance created.
+
+        ``stream()`` gives each ``SpeechStream`` its own ``aiohttp.ClientSession``,
+        and only ``SpeechStream.aclose()`` closes it. Streams are owned strongly
+        (see ``self._streams``) so a finished, garbage-collected stream cannot take
+        its open session with it; closed streams discard themselves, so the set
+        never grows without bound.
+        """
+        closed = list(self._streams)
+        for stream in closed:
+            await stream.aclose()
+        # Remove only what this call closed: a stream created concurrently (or one
+        # whose aclose was cancelled mid-cleanup) stays tracked for a later close.
+        self._streams.difference_update(closed)
+
 
 class SpeechStream(stt.SpeechStream):
     """Simplismart streaming speech-to-text implementation."""
@@ -324,7 +336,6 @@ class SpeechStream(stt.SpeechStream):
         super().__init__(stt=stt, conn_options=conn_options, sample_rate=self._SAMPLE_RATE)
         self._api_key = api_key
         self._session = http_session
-        self._reconnect_event = asyncio.Event()
         self._request_id = str(id(self))
         self.ws_url = stt._base_url
 
@@ -351,66 +362,42 @@ class SpeechStream(stt.SpeechStream):
 
         @utils.log_exceptions(logger=logger)
         async def recv_task(ws: aiohttp.ClientWebSocketResponse) -> None:
+            monitor = utils.aio.WebSocketMonitor(
+                ws, liveness_timeout=self._conn_options.liveness_timeout
+            )
             while True:
-                msg = await ws.receive()
+                msg = await monitor.receive()
                 if msg.type in (
                     aiohttp.WSMsgType.CLOSED,
                     aiohttp.WSMsgType.CLOSE,
                     aiohttp.WSMsgType.CLOSING,
                 ):
-                    # close is expected, see SpeechStream.aclose
-                    # or when the agent session ends, the http session is closed
-                    if self._session.closed:
-                        return
-
-                    # this will trigger a reconnection, see the _run loop
-                    self._reconnect_event.set()
                     return
 
                 if msg.type != aiohttp.WSMsgType.BINARY:
-                    logger.warning("unexpected simplismart message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Simplismart message",
+                        extra={"message_type": msg.type},
+                    )
                     continue
 
                 try:
                     self._handle_transcript_data(msg.data.decode("utf-8"))
+                    self._mark_provider_progress()
                 except Exception:
                     logger.exception("failed to process simplismart message")
 
-        ws: aiohttp.ClientWebSocketResponse | None = None
-
-        while True:
-            try:
-                ws = await self._connect_ws()
-                await self._send_initial_config(ws)
-                tasks = [
-                    asyncio.create_task(send_task(ws)),
-                    asyncio.create_task(recv_task(ws)),
-                ]
-                tasks_group = asyncio.gather(*tasks)
-                wait_reconnect_task = asyncio.create_task(self._reconnect_event.wait())
-                try:
-                    done, _ = await asyncio.wait(
-                        (tasks_group, wait_reconnect_task),
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-
-                    # propagate exceptions from completed tasks
-                    for task in done:
-                        if task != wait_reconnect_task:
-                            task.result()
-
-                    if wait_reconnect_task not in done:
-                        break
-
-                    self._reconnect_event.clear()
-                finally:
-                    await utils.aio.gracefully_cancel(*tasks, wait_reconnect_task)
-                    tasks_group.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        tasks_group.exception()  # retrieve the exception
-            finally:
-                if ws is not None:
-                    await ws.close()
+        ws = await self._connect_ws()
+        self._input_ch.restart_provider_clock()
+        try:
+            await self._send_initial_config(ws)
+            await self._run_connection_tasks(
+                asyncio.create_task(send_task(ws)),
+                asyncio.create_task(recv_task(ws)),
+                require_completion=False,
+            )
+        finally:
+            await ws.close()
 
     async def _connect_ws(self) -> aiohttp.ClientWebSocketResponse:
         try:
@@ -418,17 +405,33 @@ class SpeechStream(stt.SpeechStream):
                 self._session.ws_connect(
                     self.ws_url,
                     headers={"Authorization": f"Bearer {self._api_key}"},
+                    # Let the shared monitor handle control frames and connection failures.
+                    autoping=False,
                 ),
                 self._conn_options.timeout,
             )
-        except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as e:
-            raise APIConnectionError("failed to connect to simplismart") from e
+        except asyncio.TimeoutError:
+            raise APIConnectionError("failed to connect to simplismart") from None
+        except aiohttp.ClientResponseError as e:
+            # RequestInfo carries the request headers, so chaining this error or
+            # formatting it puts the API key in the exception repr (#6739).
+            raise APIStatusError(
+                message=e.message, status_code=e.status, request_id=None, body=None
+            ) from None
+        except Exception as e:
+            raise APIConnectionError(
+                f"failed to connect to simplismart ({type(e).__name__})"
+            ) from None
         return ws
 
     async def aclose(self) -> None:
         await super().aclose()
         if self._session and not self._session.closed:
             await self._session.close()
+        # Release the STT's strong ownership only after session cleanup succeeds.
+        stt = self._stt
+        if self._session.closed and isinstance(stt, STT):
+            stt._streams.discard(self)
 
     async def _send_initial_config(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         """Send initial configuration message with language for Simplismart models."""
@@ -436,15 +439,10 @@ class SpeechStream(stt.SpeechStream):
             config_message = {"language": self._opts.language}
             await ws.send_json(config_message)
             logger.info(
-                "Sent initial config for Simplismart model",
+                "sent initial config for Simplismart model",
                 extra={"request_id": self._request_id, "language": self._opts.language},
             )
         except Exception as e:
-            logger.error(
-                f"Failed to send initial configuration: {e}",
-                extra={"request_id": self._request_id},
-                exc_info=True,
-            )
             raise APIConnectionError(f"Failed to send initial config: {e}") from e
 
     def _handle_transcript_data(self, data: str) -> None:
@@ -452,53 +450,41 @@ class SpeechStream(stt.SpeechStream):
         transcript_text = data
         request_id = self._request_id
 
-        try:
-            # Create usage event with proper metrics extraction
-            metrics: dict[str, float] = {}
-            request_data = {
-                "original_id": request_id,
-                "processing_latency": metrics.get("processing_latency", 0.0),
-            }
-            usage_event = stt.SpeechEvent(
-                type=stt.SpeechEventType.RECOGNITION_USAGE,
-                request_id=json.dumps(request_data),
-                recognition_usage=stt.RecognitionUsage(
-                    audio_duration=metrics.get("audio_duration", 0.0),
-                ),
-            )
-            self._event_ch.send_nowait(usage_event)
+        # Create usage event with proper metrics extraction
+        metrics: dict[str, float] = {}
+        request_data = {
+            "original_id": request_id,
+            "processing_latency": metrics.get("processing_latency", 0.0),
+        }
+        usage_event = stt.SpeechEvent(
+            type=stt.SpeechEventType.RECOGNITION_USAGE,
+            request_id=json.dumps(request_data),
+            recognition_usage=stt.RecognitionUsage(
+                audio_duration=metrics.get("audio_duration", 0.0),
+            ),
+        )
+        self._event_ch.send_nowait(usage_event)
 
-            # Create speech data
-            speech_data = stt.SpeechData(
-                language=LanguageCode(self._opts.language or "en"),
-                text=transcript_text,
-            )
+        # Create speech data
+        speech_data = stt.SpeechData(
+            language=LanguageCode(self._opts.language or "en"),
+            text=transcript_text,
+        )
 
-            # Create final transcript event with request_id
-            speech_event = stt.SpeechEvent(
-                type=stt.SpeechEventType.FINAL_TRANSCRIPT,
-                request_id=request_id,
-                alternatives=[speech_data],
-            )
-            self._event_ch.send_nowait(speech_event)
+        # Create final transcript event with request_id
+        speech_event = stt.SpeechEvent(
+            type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+            request_id=request_id,
+            alternatives=[speech_data],
+        )
+        self._event_ch.send_nowait(speech_event)
 
-            logger.debug(
-                "Transcript processed successfully",
-                extra={
-                    "request_id": self._request_id,
-                    "text_length": len(transcript_text),
-                    "language": self._opts.language,
-                    "confidence": speech_data.confidence,
-                },
-            )
-
-        except Exception as e:
-            logger.error(
-                f"Error processing transcript data: {e}",
-                extra={
-                    "request_id": self._request_id,
-                    "transcript_text": transcript_text,
-                },
-                exc_info=True,
-            )
-            raise
+        logger.debug(
+            "transcript processed successfully",
+            extra={
+                "request_id": self._request_id,
+                "text_length": len(transcript_text),
+                "language": self._opts.language,
+                "confidence": speech_data.confidence,
+            },
+        )

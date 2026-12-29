@@ -393,8 +393,7 @@ class _SessionMonitor:
                     report=report,
                     payload_record=payload_record,
                 )
-        except Exception as exc:
-            logger.error("unhandled exception in hamming final payload task: %r", exc)
+        except Exception:
             logger.exception("unhandled exception in hamming final payload task")
         finally:
             self._runtime.remove_monitor(self._session_key)
@@ -1057,6 +1056,7 @@ class HammingRuntime:
 
 
 _RUNTIME: HammingRuntime | None = None
+_PENDING_RUNTIME_CLOSES: set[asyncio.Task[None]] = set()
 
 
 def configure_runtime(config: HammingConfig) -> HammingRuntime:
@@ -1916,4 +1916,8 @@ def _reset_runtime_for_tests() -> None:
         asyncio.run(runtime.aclose())
         return
 
-    loop.create_task(runtime.aclose())
+    # Hold the task: the loop only keeps a weak reference, so a discarded one can be
+    # collected before the runtime is actually closed.
+    task = loop.create_task(runtime.aclose())
+    _PENDING_RUNTIME_CLOSES.add(task)
+    task.add_done_callback(_PENDING_RUNTIME_CLOSES.discard)

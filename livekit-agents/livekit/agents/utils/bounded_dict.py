@@ -44,28 +44,10 @@ class BoundedDict(OrderedDict[K, V]):
                 setattr(value, field_name, field_value)
             else:
                 logger.warning(
-                    "field %s is not set on value of type %s, skipping",
-                    field_name,
-                    type(value).__name__,
+                    "skipped value with a missing field",
+                    extra={"field": field_name, "value_type": type(value).__name__},
                 )
         return value
-
-    def set_or_update(self, key: K, factory: Callable[[], V], **kwargs: Any) -> V:
-        """Set a value for a key if it doesn't exist, or update it if it does.
-
-        Args:
-            key: The key to set or update.
-            factory: The factory function to create a new value if the key doesn't exist.
-            kwargs: The keyword arguments to update the value.
-
-        Returns:
-            The value of the key.
-        """
-        if self.get(key, None) is None:
-            self[key] = factory()
-        result = self.update_value(key, **kwargs)
-        assert result is not None
-        return result
 
     def pop_if(
         self,

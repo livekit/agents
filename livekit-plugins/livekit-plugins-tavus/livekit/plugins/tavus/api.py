@@ -13,6 +13,7 @@ from livekit.agents import (
     NotGivenOr,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 
 from .log import logger
 
@@ -22,7 +23,8 @@ class TavusException(Exception):
 
 
 DEFAULT_API_URL = "https://tavusapi.com/v2"
-# Stock Tavus PAL. Use create_pal() to create a PAL with the appearance you'd like.
+# Stock Tavus PAL, used when no pal is given. Its own default face is used unless a face is given.
+# Use create_pal() to create a PAL with the appearance you'd like.
 DEFAULT_PAL_ID = "pb87e71797da"
 
 
@@ -35,7 +37,10 @@ def _coalesce_with_deprecated(
 ) -> NotGivenOr[str]:
     # Prefer the new arg; fall back to the deprecated alias and warn only when it's used.
     if deprecated_value and not new_value:
-        logger.warning(f"`{deprecated_name}` is deprecated, use `{new_name}` instead")
+        logger.warning(
+            "Tavus option is deprecated; use the replacement option",
+            extra={"deprecated_option": deprecated_name, "replacement_option": new_name},
+        )
     return new_value or deprecated_value
 
 
@@ -43,7 +48,10 @@ def _deprecated_env(deprecated_name: str, new_name: str) -> str | None:
     # Read a deprecated env var, warning if it's set so callers migrate to `new_name`.
     value = os.getenv(deprecated_name)
     if value:
-        logger.warning(f"`{deprecated_name}` is deprecated, use `{new_name}` instead")
+        logger.warning(
+            "Tavus option is deprecated; use the replacement option",
+            extra={"deprecated_option": deprecated_name, "replacement_option": new_name},
+        )
     return value
 
 
@@ -89,20 +97,17 @@ class TavusAPI:
             or _deprecated_env("TAVUS_REPLICA_ID", "TAVUS_FACE_ID")
             or NOT_GIVEN
         )
+        # no pal supplied — use the stock pal (extra_payload may still override it below)
         pal_id = (
             pal_id
             or os.getenv("TAVUS_PAL_ID")
             or _deprecated_env("TAVUS_PERSONA_ID", "TAVUS_PAL_ID")
-            or NOT_GIVEN
+            or DEFAULT_PAL_ID
         )
-
-        if not pal_id:
-            # no pal supplied — use the default stock pal (carries its own face)
-            pal_id = DEFAULT_PAL_ID
 
         properties = properties or {}
         payload: dict[str, Any] = {"pal_id": pal_id, "properties": properties}
-        # send face_id only when given; otherwise the pal's default_face_id is used
+        # every pal carries its own default face, so only send face_id to override it
         if face_id:
             payload["face_id"] = face_id
         if utils.is_given(extra_payload):
@@ -162,21 +167,30 @@ class TavusAPI:
         response_data = await self._post("personas", payload)
         return response_data["persona_id"]  # type: ignore
 
-    async def _post(self, endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def end_conversation(self, conversation_id: str) -> None:
+        """End a conversation, releasing its replica."""
+        await self._post(f"conversations/{conversation_id}/end", {}, expect_json=False)
+
+    async def _post(
+        self, endpoint: str, payload: dict[str, Any], *, expect_json: bool = True
+    ) -> dict[str, Any]:
         """
         Make a POST request to the Tavus API with retry logic.
 
         Args:
             endpoint: API endpoint path (without leading slash)
             payload: JSON payload for the request
+            expect_json: Whether the response carries a JSON body to return
 
         Returns:
             Response data as a dictionary
 
         Raises:
+            APIStatusError: If Tavus returns a non-retryable error, or a retryable one
+                persists after all retries
             APIConnectionError: If the request fails after all retries
         """
-        for i in range(self._conn_options.max_retry):
+        for attempt in range(self._conn_options.max_retry + 1):
             try:
                 async with self._session.post(
                     f"{self._api_url}/{endpoint}",
@@ -192,14 +206,42 @@ class TavusAPI:
                         raise APIStatusError(
                             "Server returned an error", status_code=response.status, body=text
                         )
-                    return await response.json()  # type: ignore
-            except Exception as e:
-                if isinstance(e, APIConnectionError):
-                    logger.warning("failed to call tavus api", extra={"error": str(e)})
-                else:
-                    logger.exception("failed to call tavus api")
-
-                if i < self._conn_options.max_retry - 1:
-                    await asyncio.sleep(self._conn_options.retry_interval)
+                    if not expect_json:
+                        return {}
+                    try:
+                        return await response.json()  # type: ignore
+                    except ValueError as e:
+                        # Tavus already accepted the POST; retrying could create a duplicate.
+                        raise APIConnectionError(
+                            "Tavus returned an invalid response", retryable=False
+                        ) from e
+            except APIStatusError as e:
+                # A 4xx such as a bad API key will fail the same way every time.
+                if not e.retryable:
+                    raise
+                logger.warning(
+                    "failed to call tavus api",
+                    extra={
+                        "error_message": e.message,
+                        "retryable": e.retryable,
+                        "attempt": attempt + 1,
+                        "status_code": e.status_code,
+                    },
+                )
+                if attempt >= self._conn_options.max_retry:
+                    raise
+                await asyncio.sleep(self._conn_options.retry_interval)
+            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                logger.warning(
+                    "failed to call tavus api",
+                    extra={
+                        "attempt": attempt + 1,
+                        ATTR_LK_ERROR: str(e),
+                        ATTR_ERROR_TYPE: type(e).__name__,
+                    },
+                )
+                if attempt >= self._conn_options.max_retry:
+                    raise APIConnectionError("Failed to call Tavus API after all retries") from e
+                await asyncio.sleep(self._conn_options.retry_interval)
 
         raise APIConnectionError("Failed to call Tavus API after all retries")
