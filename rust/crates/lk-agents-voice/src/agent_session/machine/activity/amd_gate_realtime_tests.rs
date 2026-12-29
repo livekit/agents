@@ -417,6 +417,24 @@ fn a_client_detected_turn_commits_the_buffer_at_commit_and_asks_only_after_an_al
     assert!(responses(&run_until(&mut driver, 30, 2000, 100)).is_empty(), "asked once");
 }
 
+#[test]
+fn endpointing_reaches_amd_before_speech_end_can_expire_a_zero_wait() {
+    use lk_agents_abi::{VadEvent, VadEventType};
+
+    let mut driver = attached(CLIENT_SIDE, false);
+    let start = VadEvent::new(VadEventType::StartOfSpeech, 0, 0.1, 0.0, 0.0);
+    driver.handle(Some(VoiceEvent::Vad(start)), now(100));
+    let end = VadEvent::new(VadEventType::EndOfSpeech, 0, 0.4, 0.3, 0.0);
+    let effects = driver.handle(Some(VoiceEvent::Vad(end)), now(400));
+    let observations = observations(&effects);
+    let mut events = observations.into_iter();
+    assert!(events.any(|o| matches!(o, AmdObservation::Endpointing(true))), "{effects:?}");
+    assert!(
+        events
+            .any(|o| matches!(o, AmdObservation::UserSpeech(UserSpeechObservation::Ended { .. })))
+    );
+}
+
 // Catches: the realtime `commit_user_turn` path (no session STT) skipping the gate, as it does
 // without AMD: it forces `skip_reply` and asks the server at once (spec §5.3, proposal
 // "Realtime").
@@ -430,9 +448,11 @@ fn commit_user_turn_without_session_stt_goes_through_the_gate() {
         call: None,
     };
     let mut effects = host(&mut driver, 10, Command::Speech(commit));
+    assert!(observations(&effects).contains(&&AmdObservation::Endpointing(true)));
     // A manual commit ends the turn after the endpointing delay (`audio_recognition.py`
     // `_run_eou_detection` sleeps `endpointing_delay` for the manual trigger too).
     effects.extend(run_until(&mut driver, 10, 600, 10));
+    assert!(observations(&effects).contains(&&AmdObservation::Endpointing(false)));
     let turns = committed(&effects);
     assert_eq!(turns.len(), 1, "one gated turn: {effects:?}");
     assert_eq!(buffer_commits(&effects), 1);

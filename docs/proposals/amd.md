@@ -126,6 +126,7 @@ pub enum AmdObservation {
     /// playback, thinking, a pending false interruption, a running user-turn task or
     /// a parked turn (Python's `_is_agent_busy`). Sent at attach, then on change.
     AgentBusy { busy: bool, at: Ts },
+    Endpointing(bool),
     /// The session entered or left `Hold::Silence` for a turn. `held: false` ends the
     /// reply's hold for AMD's inference-timeout and idle rules.
     SilenceHold { turn: TurnId, held: bool, at: Ts },
@@ -572,10 +573,15 @@ Python times `classify` alone, after the late-final wait.
   yet. Counting from `ReplyCreated` instead would let the third inference timeout
   complete AMD before the reply exists, and `Detach` would then replace its silence
   and stage instructions.
-- **Idle** (`_update_idle`). The run is busy while a request is pending, the category
-  is `wait`, a reply is held, the participant speaks, or `AgentBusy` is set.
+- **Idle** (`_update_idle`). The run is busy while a request is pending, a reply is
+  held, the participant speaks, or `AgentBusy` is set. During `wait`, the optional
+  `wait_timeout` replaces the stage interval. It defaults to `None` (disabled).
+  Active endpointing and collection of a late AMD final also reset this timer.
+  If the turn ends without text, the full interval starts again. Zero completes
+  as soon as the wait is idle. Expiry returns `wait_timeout` without a reply.
+  The overall deadline still applies.
   `AgentBusy` covers every queued or playing speech except the preemptive generation.
-  When not busy, the deadline is armed once, with `voicemail_idle_timeout` in
+  Outside `wait`, the idle deadline uses `voicemail_idle_timeout` in
   `machine-vm` and `idle_timeout` otherwise. A stage change clears it, and a played
   voicemail message restarts it while the stage is `machine-vm` (`detector.py:1217`).
 - **Inference timeout limit** (`detector.py:1288`). Once `max_inference_timeouts` is
@@ -791,9 +797,9 @@ test or story before the port is done:
 
 | Spec | Rules | Owner |
 | --- | --- | --- |
-| §4.1 | Options, defaults (`idle_timeout` 10 s, `voicemail_idle_timeout` 10 s, `timeout` 60 s, `inference_timeout` 2 s, `machine_silence_threshold` 1.5 s, `max_uncertain_turns` 3, `max_inference_timeouts` 3, `wait_until_answered` true, built-in stage instructions) and every `ValueError` | Python host and AMD constructor |
+| §4.1 | Options, defaults (`idle_timeout` 10 s, `voicemail_idle_timeout` 10 s, `wait_timeout` None, `timeout` 60 s, `inference_timeout` 2 s, `machine_silence_threshold` 1.5 s, `max_uncertain_turns` 3, `max_inference_timeouts` 3, `wait_until_answered` true, built-in stage instructions) and every `ValueError` | Python host and AMD constructor |
 | §4.1 | Model selection: auto models when credentials exist, else the session's; `None` inherits a non-realtime Agent LLM; a decision model must support `choice`; the source of each model is logged; `llm_conn_options`; the `AMD` feature header only on Inference requests and Inference STT connections | Runtime legs |
-| §4.3, §12.1 | Event fields: prediction (`speech_duration`, `delay`, `inference_duration`, `transcript`), completion (`voicemail_message_played`, `last_prediction`, `is_error`, the ten reasons), menu (`session_id`, `extraction_duration`). Turn ids are local to each run, start at 1 and may skip | `AmdEffect::Emit` |
+| §4.3, §12.1 | Event fields: prediction (`speech_duration`, `delay`, `inference_duration`, `transcript`), completion (`voicemail_message_played`, `last_prediction`, `is_error`, completion reasons), menu (`session_id`, `extraction_duration`). Turn ids are local to each run, start at 1 and may skip | `AmdEffect::Emit` |
 | §5.1 | Entry checks: session started, no handoff or `AgentTask` in flight, one run at a time, realtime needs client-side turn detection, per-response tools and client tool replies, and session STT or AMD STT, opening text needs TTS or realtime `say()`, opening instructions need an LLM | Attach command (`amd_stt`) |
 | §5.2 | Listening setup: 5 s track wait (`participant_missing`), `participant_disconnected` during setup or later, the participant the room I/O links when no identity is given (waited for within the same 5 s), no timeout on the SIP answer, overall deadline armed at activation | Callee leg and `In::Callee` |
 | §5.3 | Attached rules beyond the list above: `update_agent()` and inline `AgentTask` switches raise; a realtime model without session STT drops a backchannel over agent speech | Session |

@@ -42,6 +42,12 @@ pub fn options(host: &abi::AmdOptions) -> Result<AmdOptions, Invalid> {
             [Ok(a), Ok(b), Ok(c), Ok(d)] if host.max_uncertain_turns >= 1 => [a, b, c, d],
             _ => return Err(Invalid(NOT_POSITIVE.into())),
         };
+    let wait_timeout = host
+        .wait_timeout
+        .map(|seconds| {
+            duration(seconds).ok_or_else(|| Invalid("wait_timeout must be non-negative".into()))
+        })
+        .transpose()?;
     let max_uncertain_turns = u32::try_from(host.max_uncertain_turns).unwrap_or(u32::MAX);
     if host.max_inference_timeouts < 1 {
         return Err(Invalid("max_inference_timeouts must be positive".into()));
@@ -59,6 +65,7 @@ pub fn options(host: &abi::AmdOptions) -> Result<AmdOptions, Invalid> {
         wait_until_answered: host.wait_until_answered,
         idle_timeout,
         voicemail_idle_timeout,
+        wait_timeout,
         timeout,
         inference_timeout,
         machine_silence_threshold,
@@ -159,6 +166,7 @@ fn reason(reason: AmdReason) -> abi::AmdReason {
         AmdReason::MaxUncertainTurns => abi::AmdReason::MaxUncertainTurns,
         AmdReason::Timeout => abi::AmdReason::Timeout,
         AmdReason::IdleTimeout => abi::AmdReason::IdleTimeout,
+        AmdReason::WaitTimeout => abi::AmdReason::WaitTimeout,
         AmdReason::Cancelled => abi::AmdReason::Cancelled,
         AmdReason::ParticipantMissing => abi::AmdReason::ParticipantMissing,
         AmdReason::ParticipantDisconnected => abi::AmdReason::ParticipantDisconnected,

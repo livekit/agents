@@ -368,8 +368,11 @@ async def test_max_inference_timeouts_must_be_positive(limit: int) -> None:
         AMD(VoiceSession(), llm=None, stt=None, max_inference_timeouts=limit)
 
 
-# `main` checks `voicemail_idle_timeout`; §4.1 refuses every timeout that is not positive and a
-# `max_uncertain_turns` below 1 with the same error.
+async def test_negative_wait_timeout_is_rejected() -> None:
+    with refused(ValueError, "wait_timeout must be non-negative"):
+        AMD(VoiceSession(), llm=None, stt=None, wait_timeout=-1)
+
+
 @pytest.mark.parametrize(
     ("option", "value"),
     [
@@ -2128,6 +2131,19 @@ async def test_voicemail_sends_one_delivered_message_and_records_playback() -> N
         assert result.category == AMDCategory.MACHINE_VM
         assert result.voicemail_message_played
         assert len(call.agent_model.requests) == 1
+
+
+@pytest.mark.parametrize("wait_timeout", [0, 0.1])
+async def test_wait_timeout_completes_without_reply(wait_timeout: float) -> None:
+    hold = "Please hold."
+    async with calling([hold], {hold: "wait"}, wait_timeout=wait_timeout) as call:
+        call.speak()
+        await call.predicted(1)
+        result = await call.result()
+        assert result.reason == AMDReason.WAIT_TIMEOUT
+        assert not result.is_error
+        assert result.last_prediction == call.predictions[0]
+        assert not call.replies()
 
 
 @pytest.mark.parametrize("limit", ["idle_timeout", "timeout"])

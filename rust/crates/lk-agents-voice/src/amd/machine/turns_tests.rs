@@ -817,6 +817,31 @@ fn test_a_blank_final_keeps_the_turn_waiting() {
 }
 
 #[test]
+fn wait_timeout_allows_the_current_turn_to_collect_its_final() {
+    for arrives in [true, false] {
+        let mut h = H::started_with(
+            AmdOptions { wait_timeout: Some(ms(100)), ..AmdOptions::default() },
+            amd_stt_only(),
+        );
+        h.amd_final("Please hold.");
+        h.turn("", Category::Wait);
+        let turn = h.commit("");
+        h.advance(ms(200));
+        assert!(h.detaches().is_empty());
+        if arrives {
+            h.amd_final("Hello?");
+            h.classify(turn, Category::Human);
+            assert_eq!(h.outcome().category, Stage::Human);
+        } else {
+            h.advance(ms(199));
+            assert!(h.detaches().is_empty());
+            h.advance(ms(1));
+            assert_eq!(h.outcome().reason, AmdReason::WaitTimeout);
+        }
+    }
+}
+
+#[test]
 fn test_without_session_stt_a_turn_is_classified_when_its_final_arrives() {
     let mut h = H::started_with(AmdOptions::default(), amd_stt_only());
     let turn = h.commit("");

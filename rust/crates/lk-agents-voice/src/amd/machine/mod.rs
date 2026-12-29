@@ -293,6 +293,7 @@ pub struct Amd {
     timeouts: u32,
     speech: SpeechClock,
     agent_busy: bool,
+    endpointing: bool,
     /// The turn whose allowed reply waits for silence: set by its decision, cleared by the
     /// session's `SilenceHold { held: false }` or by a turn end that prevents the reply.
     /// `TurnEnded { Replied }` keeps it: the session enters the hold after that.
@@ -344,6 +345,7 @@ impl Amd {
             timeouts: 0,
             speech: SpeechClock::default(),
             agent_busy: false,
+            endpointing: false,
             held: None,
             activated_at: None,
             overall_deadline: None,
@@ -440,6 +442,7 @@ impl Amd {
             AmdObservation::ReplyCreated { turn, speech } => self.on_reply_created(turn, speech),
             AmdObservation::Speech { speech, event, at } => self.on_speech(speech, event, at),
             AmdObservation::AgentBusy { busy, .. } => self.agent_busy = busy,
+            AmdObservation::Endpointing(active) => self.endpointing = active,
             AmdObservation::SilenceHold { turn, held: false, .. } => {
                 self.held.take_if(|held| *held == turn);
             }
@@ -992,7 +995,11 @@ impl Amd {
             }
             AmdTimer::Idle => {
                 if self.active() && self.idle_deadline.is_some_and(|at| now >= at) {
-                    self.finish(AmdReason::IdleTimeout);
+                    self.finish(if self.category == Category::Wait {
+                        AmdReason::WaitTimeout
+                    } else {
+                        AmdReason::IdleTimeout
+                    });
                 }
             }
             AmdTimer::Inference(req) => {

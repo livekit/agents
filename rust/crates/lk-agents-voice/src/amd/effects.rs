@@ -40,7 +40,7 @@ pub enum AmdTimer {
     Inference(ReqId),
     /// The turn's wait for its late AMD final (spec §6.2).
     LateFinal(TurnId),
-    /// `idle_timeout`, or `voicemail_idle_timeout` in `machine-vm`.
+    /// The wait interval or the current stage’s idle interval.
     Idle,
     /// The overall `timeout`, from activation.
     Overall,

@@ -68,6 +68,8 @@ pub enum AmdObservation {
     /// thinking, a pending false interruption, or a turn waiting on its hook or decision. Sent at
     /// attach, then on change.
     AgentBusy { busy: bool, at: Ts },
+    /// A turn decision or its endpointing delay started or settled.
+    Endpointing(bool),
     /// The session entered or left `Hold::Silence` for a turn.
     SilenceHold { turn: TurnId, held: bool, at: Ts },
     /// Participant speech boundaries and session STT finals.

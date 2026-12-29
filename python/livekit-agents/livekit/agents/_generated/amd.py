@@ -64,6 +64,8 @@ class AMDReason(StrEnum):
     """The time limit since listening started was reached."""
     IDLE_TIMEOUT = "idle_timeout"
     """The call stayed silent and inactive for the current stage's idle interval."""
+    WAIT_TIMEOUT = "wait_timeout"
+    """The call stayed silent and inactive after a wait prediction."""
     CANCELLED = "cancelled"
     """The caller closed AMD or its session before detection completed."""
     PARTICIPANT_MISSING = "participant_missing"
@@ -212,6 +214,10 @@ class AMDOptions:
     """Silent, inactive time before AMD completes outside voicemail, in seconds."""
     voicemail_idle_timeout: float = 10.0
     """Silent, inactive time in voicemail, in seconds."""
+    wait_timeout: float | None = None
+    """Seconds of inactivity after a wait prediction. None disables the timer. Zero
+    completes as soon as endpointing, late transcript collection and other activity end.
+    """
     timeout: float = 60.0
     """Hard limit from the start of listening, in seconds."""
     inference_timeout: float = 2.0
@@ -262,6 +268,10 @@ class AMDOptionsKwargs(TypedDict, total=False):
     """Silent, inactive time before AMD completes outside voicemail, in seconds."""
     voicemail_idle_timeout: float
     """Silent, inactive time in voicemail, in seconds."""
+    wait_timeout: float | None
+    """Seconds of inactivity after a wait prediction. None disables the timer. Zero
+    completes as soon as endpointing, late transcript collection and other activity end.
+    """
     timeout: float
     """Hard limit from the start of listening, in seconds."""
     inference_timeout: float

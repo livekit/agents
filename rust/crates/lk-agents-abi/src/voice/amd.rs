@@ -90,6 +90,9 @@ pub enum AmdReason {
     /// The call stayed silent and inactive for the current stage's idle interval.
     #[host(rename = "idle_timeout")]
     IdleTimeout,
+    /// The call stayed silent and inactive after a wait prediction.
+    #[host(rename = "wait_timeout")]
+    WaitTimeout,
     /// The caller closed AMD or its session before detection completed.
     #[host(rename = "cancelled")]
     Cancelled,
@@ -306,6 +309,10 @@ pub struct AmdOptions {
     /// Silent, inactive time in voicemail, in seconds.
     #[host(default = 10.0)]
     pub voicemail_idle_timeout: f64,
+    /// Seconds of inactivity after a wait prediction. None disables the timer. Zero
+    /// completes as soon as endpointing, late transcript collection and other activity end.
+    #[host(default = None)]
+    pub wait_timeout: Option<f64>,
     /// Hard limit from the start of listening, in seconds.
     #[host(default = 60.0)]
     pub timeout: f64,
