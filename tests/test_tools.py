@@ -832,6 +832,57 @@ class TestNoParametersSchema:
         assert "required" not in params
 
 
+class TestAnnotatedRunContextSchema:
+    """RunContext parameters wrapped in Annotated or Optional must stay out of the schema."""
+
+    def test_annotated_run_context_is_omitted_from_schema(self) -> None:
+        from livekit.agents.voice.events import RunContext
+
+        @function_tool
+        async def lookup(
+            ctx: Annotated[RunContext, Field(description="injected context")],
+            city: str,
+        ) -> str:
+            """Look up a city."""
+            return city
+
+        params = build_strict_openai_schema(lookup)["function"]["parameters"]
+        assert "ctx" not in params["properties"]
+        assert params["properties"]["city"]["type"] == "string"
+        assert params["required"] == ["city"]
+
+    def test_optional_run_context_is_omitted_from_schema(self) -> None:
+        from livekit.agents.voice.events import RunContext
+
+        @function_tool
+        async def lookup(ctx: RunContext | None, city: str) -> str:
+            """Look up a city."""
+            return city
+
+        params = build_strict_openai_schema(lookup)["function"]["parameters"]
+        assert "ctx" not in params["properties"]
+        assert params["required"] == ["city"]
+
+    def test_annotated_run_context_is_injected_on_call(self) -> None:
+        from livekit.agents.voice.events import RunContext
+
+        @function_tool
+        async def lookup(
+            ctx: Annotated[RunContext, Field(description="injected context")],
+            city: str,
+        ) -> str:
+            """Look up a city."""
+            return city
+
+        run_ctx = _make_run_context(name="lookup")
+        args, kwargs = prepare_function_arguments(
+            fnc=lookup, json_arguments='{"city": "Oslo"}', call_ctx=run_ctx
+        )
+        assert kwargs == {}
+        assert args[0] is run_ctx
+        assert args[1] == "Oslo"
+
+
 class _NullableEnumModel(BaseModel):
     status: Literal["active", "inactive"] | None = Field(None)
 
