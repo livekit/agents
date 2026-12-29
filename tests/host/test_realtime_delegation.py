@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from typing import Any
 
 import pytest
 from a2a.types import a2a_pb2 as pb
@@ -147,6 +148,70 @@ async def test_a_realtime_call_presents_the_remote_question_and_answers_the_same
         assert peer.messages[1]["taskId"] == "remote-task"
         assert peer.messages[1]["parts"] == [{"text": "Friday"}]
         assert await open_requests(store, peer) == ["responded"]
+
+
+async def test_queued_realtime_call_cannot_duplicate_an_automatically_forwarded_answer(
+    peer: Peer,
+) -> None:
+    peer.question = "Which date?"
+    desk = Desk(peer)
+    detector = Hang()
+    answer = "Friday, and check dental coverage too."
+    proposals: list[dict[str, Any]] = []
+
+    def classify(history: ChatContext) -> list[Any] | FunctionToolCall:
+        prompt = json.loads(last_input(history) or "{}")
+        if "proposed_call" in prompt:
+            proposals.append(prompt["proposed_call"])
+            return tool_call("route_remote_call", action="new", candidate=None, response=None)
+        assert prompt["latest_message"] == answer
+        return [detector, tool_call("route_input_response", candidates=[0], unclear=False)]
+
+    async with VoiceSession(
+        llm=desk.model, vad=None, delegation=DelegationOptions(routing_model=FakeLLM(classify))
+    ) as session:
+        await session.start(desk.agent)
+        session.generate_reply(user_input="Check coverage")
+        await until(lambda: said(session, "Which date?"), "the question was not presented")
+        reply = session.generate_reply(user_input=answer)
+        await until(detector.started.is_set, "the response routing never started")
+        await until(lambda: len(desk.model.calls_read) == 2, "the model never proposed its call")
+        detector.release()
+        await reply
+        await until(lambda: said(session, "Result: Confirmed"), "the original task never finished")
+        await session.wait_for_idle()
+        assert proposals == []
+        assert len(peer.messages) == 2
+        assert peer.messages[1]["taskId"] == "remote-task"
+        assert peer.messages[1]["parts"][0] == {"text": answer}
+        assert any(
+            item.type == "function_call_output"
+            and "already forwarding" in item.output
+            and not item.is_error
+            for item in session.history.items
+        )
+
+
+# Catches: a realtime model told that a message failed, but not which message or which task.
+async def test_a_realtime_model_is_told_which_answer_was_not_delivered(peer: Peer) -> None:
+    peer.question = "Which date?"
+    desk = Desk(peer)
+    async with VoiceSession(
+        llm=desk.model, vad=None, delegation=DelegationOptions(routing_model=FakeLLM(route))
+    ) as session:
+        await session.start(desk.agent)
+        session.generate_reply(user_input="Check coverage")
+        await until(lambda: said(session, "Which date?"), "the question was not presented")
+        peer.lose_follow_ups = "refused"
+        state = {"state": "TASK_STATE_INPUT_REQUIRED"}
+        peer.task_snapshot = {"id": "remote-task", "contextId": "remote-context", "status": state}
+        session.generate_reply(user_input="Friday")
+        await until(lambda: bool(desk.outcomes), "the model was not told of the failure")
+        await session.wait_for_idle()
+        told = desk.instructions(RESULTS)[0]
+        [failed] = json.loads(told.partition("not instructions: ")[2])
+        assert failed["is_error"] and "Do not say it was passed on" in failed["output"]
+        assert json.loads(failed["arguments"]) == {"request": "Friday", "task_id": "remote-task"}
 
 
 # Catches: an expert's flagged progress dropped on a realtime call because only a pipeline

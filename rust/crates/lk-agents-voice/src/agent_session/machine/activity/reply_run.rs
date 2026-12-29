@@ -32,7 +32,7 @@ pub struct ReplyRun {
     pub(super) input_scope: super::input::ReplyInputScope,
     deferred_spoken: Option<Option<String>>,
     /// The agent hosting the reply's callbacks.
-    agent: Option<Arc<dyn AgentFrame>>,
+    pub(super) agent: Option<Arc<dyn AgentFrame>>,
     /// What the reply's next steps are planned with.
     plan: PlanSpec,
     /// A realtime reply: its server plans each step.
@@ -64,6 +64,12 @@ impl std::fmt::Debug for ReplyRun {
 }
 
 impl ReplyRun {
+    pub(super) fn omit_remote_tools(&mut self, remote_id: &str) -> Vec<String> {
+        let names = self.run.omit_remote_tools(remote_id);
+        self.plan.tools.retain(|tool| !names.contains(&tool.name));
+        names
+    }
+
     pub(crate) fn input_offers(&mut self, offered: Vec<lk_agents_abi::session::InputCandidate>) {
         self.run.set_input_offers(offered);
     }

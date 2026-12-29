@@ -329,65 +329,42 @@ fn an_answer_is_held_through_a_child_without_its_remote_tool_and_a_native_restar
 }
 
 #[test]
-fn a_correction_retires_unsent_intent_and_preserves_its_original_journal_body() {
+fn a_late_match_cannot_cancel_a_prepared_answer_before_dispatch() {
     let mut driver = Driver::new(config(false, ChatHistory::Fresh, false), None, "Find flights");
     let reference = question(&mut driver.session);
     present(&mut driver, vec![reference.clone()]);
-    answer(&mut driver.session, vec![reference.clone()], "Friday");
-    let old = send("response", "Friday", Some(reference.clone()));
-    remote(&mut driver.session, old.clone());
-    let events = driver.session.snapshot().remote_agents["flights"].events.clone();
-    driver.session.record_dialogue(message("correction", Role::User, "Actually Saturday"));
-    driver
-        .session
-        .input(SessionInputCommand::Correct {
-            request: reference.clone(),
-            previous_message_id: "answer".into(),
-            message_id: "correction".into(),
-        })
+    let session = &mut driver.session;
+    answer(session, vec![reference.clone()], "Friday");
+
+    // The second turn starts routing while the first answer is still held.
+    let next = message("next", Role::User, "Go ahead and book the Seattle trip");
+    session.record_dialogue(next.clone());
+    let routing =
+        crate::session::input::routing_request(&session.state, "route".into(), next, vec![])
+            .unwrap();
+    assert_eq!(routing.candidates[0].response.as_ref().unwrap().id, "answer");
+    remote(session, send("response", "Friday", Some(reference.clone())));
+    let prepared = session.snapshot();
+
+    // The detector returns after Prepare but before DispatchStarted.
+    let admission = session
+        .admit_input(routing, Some(Ok(InputRoute::Matched(vec![reference.clone()]))))
         .unwrap();
-    let snapshot = driver.session.snapshot();
-    assert_eq!(snapshot.remote_agents["flights"].events, events);
-    assert!(snapshot.remote_agents["flights"].requests["response"].ended);
-    assert!(
-        driver
-            .session
-            .remote(RemoteCommand {
-                remote_id: "flights".into(),
-                endpoint: "https://flights.test".into(),
-                input: old,
-            })
-            .is_err(),
-        "the old immutable send must never be revived after a correction"
-    );
-    assert!(
-        driver
-            .session
-            .remote(RemoteCommand {
-                remote_id: "flights".into(),
-                endpoint: "https://flights.test".into(),
-                input: RemoteInput::DispatchStarted { request_id: "response".into() },
-            })
-            .is_err()
-    );
-    let restored = serde_json::from_value(serde_json::to_value(snapshot).unwrap()).unwrap();
-    let mut restored = Session::new(driver.config, input(Some(restored))).unwrap();
-    remote(&mut restored, send("corrected", "Actually Saturday", Some(reference.clone())));
-    remote(&mut restored, RemoteInput::DispatchStarted { request_id: "corrected".into() });
-    assert!(restored.snapshot().remote_agents["flights"].requests["corrected"].dispatch_started);
-    let dispatched = restored.snapshot();
-    restored
-        .input(SessionInputCommand::Correct {
-            request: reference,
-            previous_message_id: "answer".into(),
-            message_id: "correction".into(),
-        })
-        .unwrap();
-    assert_eq!(
-        restored.snapshot(),
-        dispatched,
-        "repeating admission cannot retire the unchanged send"
-    );
+    assert!(admission.requests.is_empty(), "the next turn must keep the travel tool");
+    assert!(admission.offered.is_empty());
+    assert_eq!(session.snapshot(), prepared);
+    remote(session, RemoteInput::DispatchStarted { request_id: "response".into() });
+    remote(session, RemoteInput::Response {
+        request_id: "response".into(),
+        response: Box::new(A2AResponse::Stream(serde_json::from_value(json!({
+            "task": {"id":"flight", "contextId":"trip", "status":{"state":"TASK_STATE_WORKING"}}
+        })).unwrap())),
+    });
+    let input = &session.state.remote_agents["flights"].tasks["flight"].input_requests
+        [reference.remote().unwrap().2];
+    assert_eq!(input.state, InputRequestState::Responded);
+    assert_eq!(input.human_response_id.as_deref(), Some("answer"));
+    assert_eq!(input.response_message_id.as_deref(), Some("message_response"));
 }
 
 #[test]
@@ -511,8 +488,21 @@ fn a_correction_between_reading_the_response_and_preparation_refuses_the_stale_s
             .is_err(),
         "a previously read answer must not claim the corrected reservation"
     );
-    remote(&mut driver.session, send("current", "Saturday", Some(reference)));
-    assert_eq!(driver.session.snapshot().remote_agents["flights"].requests.len(), 2);
+    remote(&mut driver.session, send("current", "Saturday", Some(reference.clone())));
+    let prepared = driver.session.snapshot();
+    assert_eq!(prepared.remote_agents["flights"].requests.len(), 2);
+    let restored = serde_json::from_value(serde_json::to_value(prepared).unwrap()).unwrap();
+    let mut session = Session::new(driver.config, input(Some(restored))).unwrap();
+    let before = session.snapshot();
+    session
+        .input(SessionInputCommand::Correct {
+            request: reference,
+            previous_message_id: "answer".into(),
+            message_id: "correction".into(),
+        })
+        .unwrap();
+    assert_eq!(session.snapshot(), before, "replaying a correction preserves the prepared send");
+    remote(&mut session, RemoteInput::DispatchStarted { request_id: "current".into() });
 }
 
 #[test]
@@ -832,4 +822,39 @@ fn a_revised_transcript_is_classified_again_before_it_can_answer_a_question() {
         .collect();
     assert_eq!(human.len(), 1);
     assert_eq!(human[0].raw_text_content().as_deref(), Some("Why do you need the date?"));
+}
+
+#[test]
+fn an_interrupted_prompt_is_recorded_only_for_the_request_the_caller_answered() {
+    use crate::session::input;
+    use lk_agents_abi::session::InputCandidate;
+    let mut driver = Driver::new(config(false, ChatHistory::Fresh, false), None, "Find flights");
+    let session = &mut driver.session;
+    let reference = question(session);
+    let mut heard = message("prefix", Role::Assistant, "Which day would you like to");
+    heard.interrupted = true;
+    session.record_dialogue(heard.clone());
+    let user = message("reply", Role::User, "Friday");
+    session.record_dialogue(user.clone());
+    let offered = [InputCandidate {
+        reference: reference.clone(),
+        presentation: heard.clone(),
+        question: "Which day?".into(),
+        response: None,
+    }];
+    let state = &mut session.state;
+    for verdict in [InputRoute::Unclear, InputRoute::NoMatch] {
+        let admission = input::route(state, &user, &offered, Some(Ok(verdict))).unwrap();
+        assert!(admission.requests.is_empty());
+        assert!(input::candidates(state).is_empty());
+    }
+    let verdict = InputRoute::Matched(vec![reference.clone()]);
+    let mut stale = offered.clone();
+    stale[0].presentation.interrupted = false;
+    assert!(input::route(state, &user, &stale, Some(Ok(verdict.clone()))).is_err());
+    assert!(input::candidates(state).is_empty());
+    let admission = input::route(state, &user, &offered, Some(Ok(verdict))).unwrap();
+    assert_eq!(admission.requests, [reference]);
+    assert_eq!(admission.offered[0].presentation, heard);
+    assert_eq!(admission.offered[0].response.as_ref(), Some(&user));
 }

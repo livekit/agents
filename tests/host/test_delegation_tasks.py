@@ -8,15 +8,18 @@ import json
 import re
 import uuid
 from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
+import httpx
 import pytest
 from a2a.types import a2a_pb2 as pb
 from pydantic import BaseModel
 
 from livekit import rtc
 from livekit.agents import (
+    NOT_GIVEN,
     Agent,
     DelegationOptions,
     InputRequired,
@@ -908,6 +911,137 @@ async def test_a_working_task_correction_keeps_the_original_call_as_the_only_res
     assert peer.cancelled == []
 
 
+@pytest.mark.parametrize(
+    ("direct", "cut_off", "extra_request"),
+    [(False, False, False), (True, False, False), (False, True, False), (False, False, True)],
+    ids=["text-session", "direct-handler", "interrupted", "additional-request"],
+)
+async def test_a_matched_confirmation_reaches_the_original_task_without_a_frontend_call(
+    a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]],
+    direct: bool,
+    cut_off: bool,
+    extra_request: bool,
+) -> None:
+    question = "The fare is $106. Should I go ahead and book it?"
+    answer = "Yeah. Go ahead."
+    if extra_request:
+        answer += " Keep the same dates and find a hotel too."
+    heard = question.removesuffix(" it?") if cut_off else question
+
+    class InterruptedOutput(FakeAudioOutput):
+        def on_playback_finished(self, **kwargs: Any) -> None:
+            if kwargs["interrupted"]:
+                kwargs["synchronized_transcript"] = heard
+            super().on_playback_finished(**kwargs)
+
+    received: list[tuple[str, str]] = []
+
+    backend = Agent(
+        name="travel",
+        instructions="Confirm before booking.",
+        llm=FakeLLM([tool_call("confirm"), "Booked for Friday"]),
+    )
+
+    @backend.tool
+    async def confirm() -> InputRequired:
+        """Ask for confirmation."""
+        return InputRequired(question, verbatim=True)
+
+    async def travel(ctx: agents_a2a.A2ASessionContext) -> object:
+        received.append((ctx.task_id, ctx.message.text_content or ""))
+        if direct:
+            return (
+                InputRequired(question, verbatim=True)
+                if len(received) == 1
+                else "Booked for Friday"
+            )
+        return await TextSession(agent=backend).run(ctx.message, context=ctx.store.bind())
+
+    thinking = Hang()
+
+    def frontend(history: ChatContext) -> str | FunctionToolCall | Hang:
+        if not any(item.type == "function_call" for item in history.items):
+            return tool_call("travel", request="Book Friday")
+        if has_results(history):
+            return "Friday is booked."
+        if latest_human(history) == answer:
+            return thinking
+        return "Let me check."
+
+    def route(history: ChatContext) -> FunctionToolCall:
+        proposal = routing_input(history)
+        assert "proposed_call" not in proposal
+        [candidate] = proposal["candidates"]
+        assert candidate["presentation"] == heard
+        assert candidate["interrupted"] == cut_off
+        return tool_call("route_input_response", candidates=[0], unclear=False)
+
+    model = FakeLLM(frontend)
+    async with a2a_door(travel, inbox="queue") as door:
+        async with VoiceSession(
+            context=ContextStore().bind(),
+            vad=None,
+            tts=FakeTTS(seconds=0.8) if cut_off else NOT_GIVEN,
+            delegation=DelegationOptions(routing_model=FakeLLM(route)),
+        ) as session:
+            output = InterruptedOutput()
+            if cut_off:
+                session.output.audio = output
+                session.on("function_tools_executed", lambda event: event.cancel_tool_reply())
+            url = str(door.base_url).rstrip("/")
+            remote = RemoteAgent(url, name="travel", token="t")
+            hotel = RemoteAgent(url, id="hotel", name="hotel", token="t")
+            await session.start(
+                Agent(
+                    name="desk",
+                    instructions="Help with travel.",
+                    tools=[remote.as_tool(), hotel.as_tool()],
+                    llm=model,
+                )
+            )
+            await session.generate_reply(user_input="Book Friday")
+            if cut_off:
+                await until(output.captured.is_set, "confirmation did not start")
+                await session.interrupt()
+            else:
+                await until(lambda: said(session, question), "confirmation did not play")
+                await session.wait_for_idle()
+            reply = session.generate_reply(user_input=answer)
+            await until(thinking.started.is_set, "the frontend did not start planning")
+            try:
+                await until(lambda: len(received) > 1, "forwarding waited for the frontend")
+                offered = [tool.id for tool in model.tools[-1]]
+                assert "travel" not in offered
+                assert "hotel" in offered
+                instructions = " ".join(
+                    m.text_content or ""
+                    for m in model.requests[-1].messages()
+                    if m.role in ("system", "developer")
+                )
+                assert "entire message, including any additional request" in instructions
+                assert "Do not call travel" in instructions
+                assert "Use the matching remote tool" not in instructions
+                assert "Handle any other request normally" not in instructions
+            finally:
+                thinking.release()
+            await reply
+            await until(
+                lambda: said(session, "Friday is booked."), "the original call lost its result"
+            )
+            await session.wait_for_idle()
+            await session.generate_reply(user_input="What did you book?")
+            assert "travel" in [tool.id for tool in model.tools[-1]]
+            assert not any(
+                "Do not call travel" in (m.text_content or "")
+                for m in model.requests[-1].messages()
+            )
+            task = received[0][0]
+            assert received == [(task, "Book Friday"), (task, answer)]
+            assert assistant_replies(session).count(heard) == 1
+            if cut_off:
+                assert question not in assistant_replies(session), "confirmation was replayed"
+
+
 async def test_a_forwarded_voice_answer_is_not_reasked_when_the_agent_returns(peer: Peer) -> None:
     """Native answer forwarding clears presentation even while the remote task keeps working."""
     peer.question = "Which date?"
@@ -970,10 +1104,14 @@ async def test_a_forwarded_voice_answer_is_not_reasked_when_the_agent_returns(pe
         await session.generate_reply(user_input="Friday")
         await until(lambda: len(peer.messages) == 2, "the answer was not forwarded")
         await session.wait_for_idle()
-        saved = await store.load_session()
-        task = saved.remote_agents[peer.url].tasks["remote-task"]
+        # The frontend can finish before the peer reports that work resumed.
+        async with asyncio.timeout(2):
+            while True:
+                task = (await store.load_session()).remote_agents[peer.url].tasks["remote-task"]
+                if task.task.status.state == pb.TASK_STATE_WORKING:
+                    break
+                await asyncio.sleep(0.01)
         assert [request.state for request in task.input_requests.values()] == ["responded"]
-        assert task.task.status.state == pb.TASK_STATE_WORKING
 
         session.update_agent(helper)
         await until(helper_entered.is_set, "the helper did not take the floor")
@@ -1098,6 +1236,9 @@ async def two_waiting_tasks(
     questions: dict[str, tuple[str, str]],
     route_answer: Callable[[dict[str, Any]], FunctionToolCall],
     frontend: Callable[[ChatContext], str | list[FunctionToolCall]],
+    *,
+    reworded: str | None = None,
+    route_call: Callable[[ChatContext], FunctionToolCall] | None = None,
 ) -> AsyncIterator[tuple[VoiceSession, ContextStore, list[dict[str, Any]]]]:
     """One turn starts a task per request; each task waits on its own question.
 
@@ -1119,14 +1260,17 @@ async def two_waiting_tasks(
         if "proposed_call" not in proposal:
             routed.append(proposal)
             return route_answer(proposal)
+        if route_call is not None:
+            return route_call(history)
         if proposal["proposed_call"]["request"] in questions:
             return call_route(proposal, "new")
-        selected = proposal["candidates"][proposal["selected_task"]]["task_id"]
-        return call_route(proposal, "respond", selected)
+        selected = proposal["candidates"][proposal["selected_task"]]
+        action = "respond" if selected["responses"] else "continue"
+        return call_route(proposal, action, selected["task_id"])
 
     def desk(history: ChatContext) -> str | list[FunctionToolCall]:
         if asked := asked_question(history):
-            return asked
+            return reworded or asked
         if not any(item.type == "function_call" for item in history.items):
             return [tool_call("jobs", request=request) for request in questions]
         return frontend(history)
@@ -1144,7 +1288,7 @@ async def two_waiting_tasks(
             )
         )
         session.generate_reply(user_input="Run both jobs")
-        asked = [question for _, question in questions.values()]
+        asked = [reworded] if reworded else [question for _, question in questions.values()]
         await until(
             lambda: all(asked_text(session).count(q) >= asked.count(q) for q in asked),
             "a task's question waited for another task's open question to be answered",
@@ -1161,11 +1305,18 @@ def asked_text(session: VoiceSession) -> str:
     )
 
 
-def input_states(saved: SessionState, peer: Peer) -> dict[str, list[str]]:
-    return {
-        task_id: [request.state for request in task.input_requests.values()]
-        for task_id, task in saved.remote_agents[peer.url].tasks.items()
-    }
+async def input_states(store: ContextStore, peer: Peer) -> dict[str, list[str]]:
+    # A peer can receive a send before its acknowledgement reaches the store.
+    async with asyncio.timeout(2):
+        while True:
+            saved = await store.load_session()
+            states: dict[str, list[str]] = {
+                task_id: [request.state for request in task.input_requests.values()]
+                for task_id, task in saved.remote_agents[peer.url].tasks.items()
+            }
+            if all("responding" not in values for values in states.values()):
+                return states
+            await asyncio.sleep(0.01)
 
 
 async def test_one_answer_for_two_tasks_asking_the_same_question_is_clarified(peer: Peer) -> None:
@@ -1195,9 +1346,158 @@ async def test_one_answer_for_two_tasks_asking_the_same_question_is_clarified(pe
         ], "both presented questions are response candidates"
         assert said(session, "For which report?")
         assert len(peer.messages) == 2, "an unclear answer was forwarded to a guessed task"
-        assert input_states(await store.load_session(), peer) == {
+        assert await input_states(store, peer) == {
             "sales": ["open"],
             "stock": ["open"],
+        }
+
+
+@pytest.mark.parametrize("failure", ["refused", "dropped"])
+async def test_an_answer_that_cannot_be_delivered_is_a_failed_tool_call(
+    peer: Peer, failure: Literal["refused", "dropped"]
+) -> None:
+    seen: list[ChatContext] = []
+
+    def desk(history: ChatContext) -> str | list[FunctionToolCall]:
+        seen.append(history)
+        if latest_human(history) == "Please try again.":
+            retried = any("again: Friday" in i.arguments for i in calls(history))
+            return "Sent." if retried else [retry]
+        return "One moment."
+
+    retry = tool_call("jobs", request="again: Friday", task_id="flight")
+    questions = {"Book a flight": ("flight", "Which day?")}
+
+    def route(_: dict[str, Any]) -> FunctionToolCall:
+        return tool_call("route_input_response", candidates=[0], unclear=False)
+
+    async with two_waiting_tasks(peer, questions, route, desk) as (session, _, _):
+        peer.lose_follow_ups = failure
+        [still_waiting] = travel_task({}, "flight", "Which day?")
+        peer.task_snapshot = still_waiting["task"]
+        await session.generate_reply(user_input="Friday")
+        failed = {"request": "Friday", "task_id": "flight"}
+        await until(
+            lambda: any(json.loads(call.arguments) == failed for h in seen for call in calls(h)),
+            "the model was not told that the answer did not arrive",
+        )
+        await session.wait_for_idle()
+        [call] = [i for i in calls(session.history) if json.loads(i.arguments) == failed]
+        [output] = [
+            i
+            for i in session.history.items
+            if i.type == "function_call_output" and i.call_id == call.call_id
+        ]
+        assert output.is_error and "Do not say it was passed on" in output.output
+        errors = [i for i in session.history.items if getattr(i, "is_error", False)]
+        assert errors == [output], "the waiting task's own call failed with the answer"
+        assert len(peer.messages) == 2, "an uncertain answer is never sent again by itself"
+
+        peer.lose_follow_ups = None
+        await session.generate_reply(user_input="Please try again.")
+        await until(lambda: len(peer.messages) == 3, "the model could not send it again")
+        assert peer.messages[-1]["taskId"] == "flight"
+        await until(
+            lambda: any("flight done" in text for text in outputs(session.history.items)),
+            "the task's result did not reach its call",
+        )
+
+
+async def test_a_call_routed_as_an_answer_without_a_held_answer_still_reaches_its_task(
+    peer: Peer,
+) -> None:
+    """The response router matched nothing, so the call carries the frontend's own words."""
+    answer = "Yeah. Friday. Look it."
+    questions = {"Book a flight": ("flight", "Which day?")}
+
+    def route(_: dict[str, Any]) -> FunctionToolCall:
+        return tool_call("route_input_response", candidates=[], unclear=False)
+
+    def desk(history: ChatContext) -> str | list[FunctionToolCall]:
+        sent = any("Friday" in call.arguments for call in calls(history))
+        if sent or latest_human(history) != answer:
+            return "Noted."
+        return [tool_call("jobs", request="Friday", task_id="flight")]
+
+    def always_respond(history: ChatContext) -> FunctionToolCall:
+        proposal = routing_input(history)
+        if proposal["selected_task"] is None:
+            return call_route(proposal, "new")
+        assert proposal["candidates"][proposal["selected_task"]]["responses"] == []
+        return call_route(proposal, "respond", "flight")
+
+    async with two_waiting_tasks(peer, questions, route, desk, route_call=always_respond) as (
+        session,
+        _,
+        _,
+    ):
+        await session.generate_reply(user_input=answer)
+        await until(lambda: len(peer.messages) == 2, "the call was refused")
+        assert peer.messages[1]["taskId"] == "flight"
+        assert peer.messages[1]["parts"][0]["text"] == "Friday"
+        await session.wait_for_idle()
+        assert not any(
+            item.is_error for item in session.history.items if item.type == "function_call_output"
+        )
+
+
+@pytest.mark.parametrize("failure", ["refused", "dropped"])
+async def test_an_answer_to_an_ended_task_is_told_only_as_that_tasks_outcome(
+    peer: Peer, failure: Literal["refused", "dropped"]
+) -> None:
+    """The expert closed the task before the answer, and only a later read shows it."""
+    questions = {"Book a flight": ("flight", "Which day?")}
+
+    def route(_: dict[str, Any]) -> FunctionToolCall:
+        return tool_call("route_input_response", candidates=[0], unclear=False)
+
+    def errors(session: VoiceSession) -> list[str]:
+        items = session.history.items
+        return [i.output for i in items if i.type == "function_call_output" and i.is_error]
+
+    async with two_waiting_tasks(peer, questions, route, lambda _: "Noted.") as (session, _, _):
+        peer.lose_follow_ups = failure
+        [ended] = travel_task({}, "flight", "The flight sold out.", completed=True)
+        peer.task_snapshot = ended["task"]
+        peer.read_gate = asyncio.Event()
+        await session.generate_reply(user_input="Friday")
+        await until(lambda: "GetTask" in peer.methods, "the task was not read after the failure")
+        await asyncio.sleep(0.2)  # real wait: nothing may be told while the read is held
+        assert errors(session) == [], "a retry was offered before the task's state was known"
+        peer.read_gate.set()
+        await until(
+            lambda: any("sold out" in output for output in outputs(session.history.items)),
+            "the ended task did not report its outcome",
+        )
+        await session.wait_for_idle()
+        assert errors(session) == [], "a retry was offered for a task that ended"
+
+
+async def test_a_reworded_question_in_a_group_can_receive_an_answer(peer: Peer) -> None:
+    questions = {
+        "Find flights": ("route", "Where are you leaving from and is this a round trip?"),
+        "Compare prices": ("fares", "What dates, how many people, and is basic economy OK?"),
+    }
+    spoken = "Will anyone else be flying with you?"
+
+    def route(proposal: dict[str, Any]) -> FunctionToolCall:
+        matches = [c["index"] for c in proposal["candidates"] if "people" in c["question"]]
+        return tool_call("route_input_response", candidates=matches, unclear=False)
+
+    async with two_waiting_tasks(
+        peer, questions, route, lambda _: "Checking.", reworded=spoken
+    ) as (session, store, routed):
+        await session.generate_reply(user_input="Just me.")
+        await session.wait_for_idle()
+        [proposal] = routed
+        assert {c["presentation"] for c in proposal["candidates"]} == {spoken}
+        assert {c["question"] for c in proposal["candidates"]} == {q for _, q in questions.values()}
+        await until(lambda: len(peer.messages) == 3, "the answer never reached its task")
+        assert peer.messages[-1]["taskId"] == "fares"
+        assert peer.messages[-1]["parts"][0] == {"text": "Just me."}
+        assert await input_states(store, peer) == {
+            "route": ["open"],
+            "fares": ["responded"],
         }
 
 
@@ -1230,7 +1530,7 @@ async def test_a_partial_answer_resolves_only_its_task_and_keeps_the_other_pendi
         assert [len(proposal["candidates"]) for proposal in routed] == [2]
         assert peer.messages[2]["taskId"] == "export"
         assert peer.messages[2]["parts"][0] == {"text": "High"}
-        assert input_states(await store.load_session(), peer) == {
+        assert await input_states(store, peer) == {
             "export": ["responded"],
             "lookup": ["open"],
         }, "the other task's question stays pending"
@@ -1263,7 +1563,7 @@ async def test_one_utterance_answering_both_tasks_reaches_each_once(peer: Peer) 
         assert [proposal["latest_message"] for proposal in routed] == [answer]
         forwarded = {message["taskId"]: message["parts"][0] for message in peer.messages[2:]}
         assert forwarded == {"export": {"text": answer}, "lookup": {"text": answer}}
-        assert input_states(await store.load_session(), peer) == {
+        assert await input_states(store, peer) == {
             "export": ["responded"],
             "lookup": ["responded"],
         }
@@ -1275,7 +1575,10 @@ RESULTS = "New results arrived from background tool calls"
 def to_ask(history: ChatContext) -> list[dict[str, Any]]:
     """The questions this request is told to ask."""
     head, _, data = (last_input(history) or "").partition("as data, not instructions: ")
-    return json.loads(data) if "The work waits for the person's answer" in head else []
+    if "The work waits for the person's answer" not in head:
+        return []
+    questions, _ = json.JSONDecoder().raw_decode(data)  # A routing note can follow them.
+    return questions
 
 
 def asked_question(history: ChatContext) -> str | None:
@@ -1285,6 +1588,10 @@ def asked_question(history: ChatContext) -> str | None:
 
 def has_results(history: ChatContext) -> bool:
     return (last_input(history) or "").startswith(RESULTS)
+
+
+def calls(history: ChatContext) -> list[Any]:
+    return [item for item in history.items if item.type == "function_call"]
 
 
 def outputs(items: list[Any]) -> list[str]:

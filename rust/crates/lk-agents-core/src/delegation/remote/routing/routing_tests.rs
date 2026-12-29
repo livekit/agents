@@ -279,9 +279,11 @@ fn a_forwarded_answer_is_recognized_once_while_the_same_turn_can_still_start_new
 fn a_spoken_correction_is_not_offered_the_answer_an_earlier_turn_already_sent() {
     let (mut state, reference) = reserved();
     apply(&mut state, send("answer", "Friday. Also find a hotel.", Some(reference.clone())));
-    apply(&mut state, RemoteInput::DispatchStarted { request_id: "answer".into() });
     // A preemptive voice reply plans against words not yet committed to the snapshot.
     let correction = message("correction", Role::User, "Actually make it Saturday");
+    assert!(offered_to(&state, &correction).is_empty(), "preparation owns the answer");
+    assert_eq!(offered(&state)[0].reference, reference);
+    apply(&mut state, RemoteInput::DispatchStarted { request_id: "answer".into() });
     assert!(
         offered(&state).iter().any(|candidate| candidate.reference == reference),
         "the snapshot's latest turn still recognizes its own forwarded answer"
@@ -328,6 +330,26 @@ fn model_verdicts_can_select_only_offered_task_and_response_indices() {
     assert!(!prompt.to_string().contains("input_0"));
     assert!(admit(&state, &request, Some(Ok(CallRoute::Unclear))).is_err());
     assert!(admit(&state, &request, None).is_err());
+}
+
+#[test]
+fn an_answer_verdict_continues_a_task_that_holds_no_answer() {
+    let (state, reference) = reserved();
+    let mut request = routing(&state, "Friday");
+    let task = reference.remote().unwrap().1.clone();
+    let verdicts = [
+        r#"{"action":"respond","candidate":0,"response":0}"#,
+        r#"{"action":"respond","candidate":0,"response":null}"#,
+    ];
+    request.candidates[0].responses.clear();
+    for selected in [None, Some(task.clone())] {
+        request.selected_task = selected;
+        for verdict in verdicts {
+            assert_eq!(parse(verdict, &request).unwrap(), CallRoute::Continue(task.clone()));
+        }
+    }
+    request.selected_task = Some(RemoteTaskRef { task_id: "another".into(), ..task });
+    assert!(parse(verdicts[0], &request).is_err(), "an explicit task is the only destination");
 }
 
 #[test]

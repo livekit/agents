@@ -70,7 +70,7 @@ pub struct InputCandidate {
     pub reference: InputRequestRef,
     pub question: String,
     pub presentation: crate::ChatMessage,
-    /// A held response can be corrected only before its dispatch starts.
+    /// A held response can be corrected until local delivery or remote send preparation.
     pub response: Option<crate::ChatMessage>,
 }
 
