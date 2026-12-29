@@ -39,7 +39,7 @@ pub fn tool() -> ToolSpec {
         description: "Correlate the human response with previously presented input requests."
             .into(),
         json_schema: json!({"type":"object", "properties":{
-            "candidates":{"type":"array", "items":{"type":"integer", "minimum":0}, "uniqueItems":true},
+            "candidates":{"type":"array", "items":{"type":"integer", "minimum":0}},
             "unclear":{"type":"boolean"}
         }, "required":["candidates", "unclear"], "additionalProperties":false}),
         flags: Default::default(),

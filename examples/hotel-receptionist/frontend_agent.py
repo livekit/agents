@@ -52,7 +52,7 @@ async def phone(ctx: JobContext) -> None:
     binding = ctx.store.bind()
     session = VoiceSession(llm=openai.realtime.RealtimeModel(), context=binding)
     await session.start(agent=voice, room=ctx.room)
-    if not session.history.items:
+    if not session.history.messages():
         await session.generate_reply(instructions="Greet the guest in one sentence.")
 
 
