@@ -153,14 +153,9 @@ fn storage_failure_in_the_turn_fails_the_receipt_before_releasing_the_lane() {
     m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
     m.pending = Some(4);
     assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(None));
-    let pickup = operation(at(
-        &mut m,
-        Duration::ZERO,
-        Err(StorageError::Unavailable(Unapplied::local("offline"))),
-    ));
-    assert!(matches!(&pickup, Operation::Pickup(t) if t == "receipt"), "{pickup:?}");
+    let offline = StorageError::Unavailable(Unapplied::local("offline"));
     assert!(matches!(
-        step(&mut m, Completion::Picked(Some(TaskState::Working))),
+        operation(at(&mut m, Duration::ZERO, Err(offline))),
         Operation::FailOrphans { reason: TaskReason::StorageUnavailable, failed }
             if failed.len() == 1 && failed[0].0 == "receipt"
     ));
@@ -188,10 +183,8 @@ fn a_refused_save_in_the_handler_fails_the_receipt() {
         let error =
             HostError { kind, class: class.into(), ..HostError::new("save_context refused") };
         let raised = StorageError::Refused(error);
-        let pickup = operation(at(&mut m, Duration::ZERO, Err(raised)));
-        assert!(matches!(&pickup, Operation::Pickup(t) if t == "receipt"), "{class}: {pickup:?}");
         assert!(matches!(
-            step(&mut m, Completion::Picked(Some(TaskState::Working))),
+            operation(at(&mut m, Duration::ZERO, Err(raised))),
             Operation::FailOrphans { reason: TaskReason::StorageUnavailable, failed }
                 if failed.len() == 1 && failed[0].0 == "receipt"
         ));
@@ -215,8 +208,8 @@ fn a_task_failure_the_database_could_not_store_answers_its_error() {
     m.pending = Some(4);
     step(&mut m, Completion::Done);
     let unavailable = || Err(StorageError::Unavailable(Unapplied::local("unreachable")));
-    let pickup = operation(at(&mut m, Duration::ZERO, unavailable()));
-    assert!(matches!(&pickup, Operation::Pickup(t) if t == "receipt"), "{pickup:?}");
+    let fail = operation(at(&mut m, Duration::ZERO, unavailable()));
+    assert!(matches!(fail, Operation::FailOrphans { .. }), "{fail:?}");
     let effects = at(&mut m, Duration::ZERO, unavailable());
     assert!(
         matches!(&effects[..], [A2aTaskEffect::Finished(Err(StorageError::Unavailable(_)))]),
@@ -225,9 +218,9 @@ fn a_task_failure_the_database_could_not_store_answers_its_error() {
 }
 
 /// A dead holder's `working` rows fail worker-lost, except the message's own task and a task a
-/// handler answered `Working`, which no run holds; a named task that already ended is not failed.
+/// handler answered `Working`, which no run holds.
 #[test]
-fn recovery_fails_exactly_the_orphans_and_never_an_ended_task() {
+fn recovery_fails_exactly_the_orphans() {
     let mut m = machine(Policy::Queue);
     m.phase = Phase::Run { path: Path::Main, step: RunStep::Open };
     m.pending = Some(1);
@@ -245,15 +238,6 @@ fn recovery_fails_exactly_the_orphans_and_never_an_ended_task() {
         "{fail:?}"
     );
     assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(None));
-    // the lease ran out: the receipt fails lease-timeout, unless a client already ended it
-    let mut m = machine(Policy::Queue);
-    m.phase = Phase::Run { path: Path::Main, step: RunStep::Open };
-    m.pending = Some(1);
-    let rejected = StorageError::Rejected { running_task_id: None };
-    assert!(matches!(operation(at(&mut m, Duration::ZERO, Err(rejected))), Operation::Pickup(_)));
-    assert!(
-        matches!(step(&mut m, Completion::Picked(None)), Operation::ReadTask(t) if t == "receipt")
-    );
 }
 
 #[test]
@@ -266,7 +250,7 @@ fn a_follow_up_waits_again_while_its_task_is_open() {
         let read = operation(at(&mut m, Duration::ZERO, rejected()));
         assert!(matches!(&read, Operation::ReadTask(t) if t == "first"), "{read:?}");
         let next = step(&mut m, Completion::Task(Some(row(target))));
-        assert_eq!(matches!(next, Operation::Pickup(t) if t == "receipt"), then_fails);
+        assert_eq!(matches!(next, Operation::FailOrphans { .. }), then_fails);
     }
 }
 
@@ -329,9 +313,8 @@ fn every_typed_storage_error_on_the_partition_claim_has_its_outcome() {
     let mut m = machine(Policy::Queue);
     m.phase = Phase::Run { path: Path::Main, step: RunStep::Open };
     m.pending = Some(1);
-    assert!(matches!(operation(at(&mut m, Duration::ZERO, Err(rejected))), Operation::Pickup(_)));
     assert!(matches!(
-        step(&mut m, Completion::Picked(Some(TaskState::Submitted))),
+        operation(at(&mut m, Duration::ZERO, Err(rejected))),
         Operation::FailOrphans { reason: TaskReason::LeaseTimeout, .. }
     ));
     // anything else ends the request with its typed error
@@ -379,9 +362,8 @@ fn a_submitted_task_whose_waiter_died_is_failed_once_the_wait_ran_out() {
     }
     assert!(reopened, "the stale submitted task was watched forever");
     assert!(now >= Duration::from_secs(2), "not before the wait ran out");
-    assert!(matches!(step(&mut m, opened(false, false)), Operation::Pickup(_)));
     assert!(matches!(
-        step(&mut m, Completion::Picked(Some(TaskState::Submitted))),
+        step(&mut m, opened(false, false)),
         Operation::FailOrphans { reason: TaskReason::WorkerLost, .. }
     ));
     assert!(matches!(step(&mut m, Completion::Done), Operation::ReadWorking));
@@ -552,9 +534,7 @@ fn a_rejected_continuation_fails_its_own_task_and_leaves_the_question_pending() 
         let mut m = continuing(Policy::Queue, Some("waiting"));
         let commit = turn(&mut m, Some(question()), answered("Tuesday"));
         assert!(matches!(commit, Operation::Commit { answer_task: Some(t), .. } if t == "waiting"));
-        let pickup = operation(at(&mut m, Duration::ZERO, Err(error)));
-        assert!(matches!(&pickup, Operation::Pickup(t) if t == "receipt"), "{pickup:?}");
-        let fail = step(&mut m, Completion::Picked(Some(TaskState::Working)));
+        let fail = operation(at(&mut m, Duration::ZERO, Err(error)));
         assert!(
             matches!(&fail, Operation::FailOrphans { reason: TaskReason::StorageUnavailable, .. }),
             "{fail:?}"
@@ -585,7 +565,8 @@ fn a_refused_drain_commit_fails_the_rows_it_picked_up() {
             if failed.len() == 1 && failed[0].0 == "drained"),
         "{fail:?}"
     );
-    assert!(matches!(step(&mut m, Completion::Done), Operation::Pickup(t) if t == "receipt"));
+    assert!(matches!(step(&mut m, Completion::Done), Operation::FailOrphans { failed, .. }
+            if failed[0].0 == "receipt"));
 }
 
 /// A2A_SEED=1 8 9 (answer_is_an_outcome, Queue): a run closed with nothing of its own whose
@@ -598,10 +579,8 @@ fn a_refused_close_fails_the_task_storage_unavailable() {
     m.pending = Some(1);
     assert!(matches!(step(&mut m, opened(true, false)), Operation::CloseRun));
     let refused = StorageError::Unavailable(Unapplied::local("sqlite: disk I/O error"));
-    let pickup = operation(at(&mut m, Duration::ZERO, Err(refused)));
-    assert!(matches!(&pickup, Operation::Pickup(t) if t == "receipt"), "{pickup:?}");
     assert!(matches!(
-        step(&mut m, Completion::Picked(Some(TaskState::Submitted))),
+        operation(at(&mut m, Duration::ZERO, Err(refused))),
         Operation::FailOrphans { reason: TaskReason::StorageUnavailable, failed }
             if failed.len() == 1 && failed[0].0 == "receipt"
     ));
@@ -620,11 +599,9 @@ fn a_refused_commit_of_an_unwritten_receipt_answers_the_error() {
     m.pending = Some(1);
     assert!(matches!(step(&mut m, opened(true, false)), Operation::CloseRun));
     let refused = StorageError::Unavailable(Unapplied::local("sqlite: disk I/O error"));
-    let pickup = operation(at(&mut m, Duration::ZERO, Err(refused)));
-    assert!(matches!(&pickup, Operation::Pickup(t) if t == "receipt"), "{pickup:?}");
-    assert!(
-        matches!(step(&mut m, Completion::Picked(None)), Operation::ReadTask(t) if t == "receipt")
-    );
+    let fail = operation(at(&mut m, Duration::ZERO, Err(refused)));
+    assert!(matches!(fail, Operation::FailOrphans { .. }), "{fail:?}");
+    assert!(matches!(step(&mut m, Completion::Done), Operation::ReadTask(t) if t == "receipt"));
     let effects = at(&mut m, Duration::ZERO, Ok(Completion::Task(None)));
     assert!(
         matches!(&effects[..], [A2aTaskEffect::Finished(Err(StorageError::Unavailable(_)))]),

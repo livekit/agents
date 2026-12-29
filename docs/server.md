@@ -605,7 +605,7 @@ so a burst has landed, under `batch` and `queue`: two seconds
 for `sms`, `whatsapp` and `email` and zero for `a2a` and `delegation` by
 default. Under `queue`, a message that has not had its turn
 after `wait_timeout` (a `timedelta`, a minute by default) fails `lease-timeout`, unless it
-names a task that is still open; under `batch` it keeps waiting, since the run that drains
+names a task that is still open or a waiting message names its task; under `batch` it keeps waiting, since the run that drains
 the inbox owns its messages. `debounce` and `wait_timeout` are `timedelta`s.
 
 ### Live managed conversations

@@ -7,7 +7,7 @@ use crate::thread::schema::*;
 use crate::{PartitionAccess, StorageError, TaskPickup, TaskWrite, WhenHeld};
 use lk_agents_abi::a2a::metadata::MERGED_INTO_KEY;
 use lk_agents_abi::storage::journal::{JournalEvent, RunStarted};
-use lk_agents_abi::storage::thread::Backoff;
+use lk_agents_abi::storage::thread::{Backoff, TaskReason};
 use lk_agents_abi::usage::Usage;
 use serde_json::{Map, Value};
 
@@ -117,11 +117,13 @@ impl Partition {
         self.thread.resend(StorageWrite::Pickup).send(pickup).await
     }
 
-    /// A `working` row whose holder died ends `failed` with the given status message. Keyed by
-    /// the message: after a lost acknowledgment a row failed with it is this write's.
+    /// A row no turn answered ends `failed` with the given status message; a lease timeout means
+    /// that it had no turn, so it leaves a `working` row to its turn. Keyed by the message: after
+    /// a lost acknowledgment a row failed with it is this write's.
     pub async fn fail_orphan(
         &self,
         task_id: &str,
+        reason: TaskReason,
         status_message: &a2a::Message,
     ) -> Result<bool, StorageError> {
         let fail = || async move {
@@ -131,6 +133,7 @@ impl Partition {
                 task_id,
                 status_message: message,
                 merged_path: &format!("$.metadata.\"{MERGED_INTO_KEY}\""),
+                only_submitted: reason == TaskReason::LeaseTimeout,
             };
             Ok(self.thread.exec(fail).await? > 0)
         };
