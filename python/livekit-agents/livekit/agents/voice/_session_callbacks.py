@@ -118,6 +118,7 @@ class _AgentHooks:
     def __init__(self, session: VoiceSession[Any]) -> None:
         self._session = session
         self._toolsets = _core._core_ToolsetScopes()
+        self._remote_scopes: dict[tuple[str, str | None], int] = {}
 
     def _core_toolset_resources(self, tools: Iterable[llm.Tool | llm.Toolset]) -> list[llm.Toolset]:
         return [tool for tool in self._for_call(tools) if isinstance(tool, llm.Toolset)]
@@ -142,8 +143,17 @@ class _AgentHooks:
             await hook(RunContext(function_call=None, session=session), ev)
 
     def _core_tool_infos(self, tools: list[llm.Tool | llm.Toolset]) -> list[FunctionToolInfo]:
+        from ..a2a import _ExpertTool
+
         tools = self._for_call(tools)
-        infos = {info.spec["name"]: info for info in tool_infos(llm.ToolContext(tools))}
+        context = llm.ToolContext(tools)
+        infos = {info.spec["name"]: info for info in tool_infos(context)}
+        for name, tool in context.function_tools.items():
+            if isinstance(tool, _ExpertTool):
+                remote = tool._agent
+                access = (_core._core_remote_id(remote._url()), remote._token)
+                scope = self._remote_scopes.setdefault(access, len(self._remote_scopes))
+                infos[name].remote_scope = scope
         return [
             infos.get(spec["name"]) or FunctionToolInfo(spec=spec) for spec in tool_specs(tools)
         ]
