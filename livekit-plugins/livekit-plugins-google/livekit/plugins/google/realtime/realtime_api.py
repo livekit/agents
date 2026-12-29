@@ -1055,15 +1055,20 @@ class RealtimeSession(llm.RealtimeSession):
                     _warn_applies_to_new_session(self._opts.model, "instructions")
                     return
 
-                if not self._active_session or self._session_should_close.is_set():
+                supports_context_update = _supports_context_update(
+                    self._opts.model, self._opts.vertexai
+                )
+                if not self._active_session or (
+                    supports_context_update and self._session_should_close.is_set()
+                ):
                     # No active session yet or a restart is already pending — next session picks
                     # up new instructions via _build_connect_config (or context_update on resume)
-                    if self._live1 and self._session_resumption_handle is not None:
+                    if supports_context_update and self._session_resumption_handle is not None:
                         self._context_updated = True
-                    self._mark_restart_needed(keep_resumption=self._live1)
+                    self._mark_restart_needed(keep_resumption=supports_context_update)
                     return
 
-                if _supports_context_update(self._opts.model, self._opts.vertexai):
+                if supports_context_update:
                     logger.debug("updating instructions mid-session via context_update")
                     self._context_updated = True
                     self._send_client_event(
@@ -1324,10 +1329,13 @@ class RealtimeSession(llm.RealtimeSession):
                     self._mark_restart_needed()
                     return
 
+            supports_context_update = _supports_context_update(
+                self._opts.model, self._opts.vertexai
+            )
             if not self._active_session or self._session_should_close.is_set():
-                if self._live1 and self._session_resumption_handle is not None:
+                if supports_context_update and self._session_resumption_handle is not None:
                     self._context_updated = True
-                self._mark_restart_needed(keep_resumption=self._live1)
+                self._mark_restart_needed(keep_resumption=supports_context_update)
                 return
 
             logger.debug("updating tools mid-session via context_update")

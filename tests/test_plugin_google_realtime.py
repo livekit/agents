@@ -4383,6 +4383,23 @@ async def test_gemini_live_1_above_minimal_add_clear_readd_does_not_queue_stale_
         assert await _drain_sent(session) == []
 
 
+async def test_gemini_4_live_instructions_during_go_away_keep_resumption_handle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Updating instructions on Gemini 4 Live while a GoAway reconnect is pending keeps the
+    resumption handle and marks context_update for the resumed session."""
+    async with _make_connected_session(monkeypatch, model="gemini-4-live") as session:
+        session._session_resumption_handle = "g4-resume-1"
+        session._handle_go_away(types.LiveServerGoAway(time_left="5s"))
+
+        await session.update_instructions("Answer briefly.")
+
+        assert session._fresh_session_needed is False
+        assert session._session_resumption_handle == "g4-resume-1"
+        assert session._context_updated is True
+        assert await _drain_sent(session) == []
+
+
 async def test_gemini_live_1_context_update_order_and_resume_resend(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
