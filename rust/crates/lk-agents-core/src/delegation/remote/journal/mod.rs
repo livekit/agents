@@ -166,17 +166,8 @@ pub fn apply(
                     .ok_or_else(|| invalid("the reserved input occurrence is missing"))?;
                 input.state = InputRequestState::Responded;
             }
-            let input_required = match response.as_ref() {
-                A2AResponse::Task(task)
-                | A2AResponse::Send(a2a::SendMessageResponse::Task(task))
-                | A2AResponse::Stream(a2a::StreamResponse::Task(task)) => {
-                    task.status.state == a2a::TaskState::InputRequired
-                }
-                A2AResponse::Stream(a2a::StreamResponse::StatusUpdate(update)) => {
-                    update.status.state == a2a::TaskState::InputRequired
-                }
-                _ => false,
-            };
+            let input_required = reported_status(&response)
+                .is_some_and(|status| status.state == a2a::TaskState::InputRequired);
             let task = projection::response(&mut next, &request_id, &request, *response)?;
             let input_request = task.as_ref().filter(|_| input_required).and_then(|reference| {
                 let task = next.tasks.get(&reference.task_id)?;
@@ -218,7 +209,18 @@ pub fn apply(
     Ok(None)
 }
 
-/// The local calls whose replies reported this input occurrence. The journal is applied again
+/// The task status that a reply carries.
+fn reported_status(response: &A2AResponse) -> Option<&a2a::TaskStatus> {
+    match response {
+        A2AResponse::Task(task)
+        | A2AResponse::Send(a2a::SendMessageResponse::Task(task))
+        | A2AResponse::Stream(a2a::StreamResponse::Task(task)) => Some(&task.status),
+        A2AResponse::Stream(a2a::StreamResponse::StatusUpdate(update)) => Some(&update.status),
+        _ => None,
+    }
+}
+
+/// The local calls whose replies carried this occurrence's question. The journal is applied again
 /// for its receipts, so a refused reply and an earlier question with the same message stay out.
 pub fn asking_calls<'a>(
     remote_id: &str,
@@ -249,8 +251,11 @@ pub fn asking_calls<'a>(
                 })
             }
             A2AJournalPayload::Response(response) => {
+                // a receipt names the open question also when the reply left its message out
+                let asked =
+                    reported_status(response).is_some_and(|status| status.message.is_some());
                 let response = RemoteInput::Response { request_id, response: response.clone() };
-                apply(remote_id, &mut replayed, response)
+                apply(remote_id, &mut replayed, response).map(|receipt| receipt.filter(|_| asked))
             }
             A2AJournalPayload::Error(_) => continue,
         };

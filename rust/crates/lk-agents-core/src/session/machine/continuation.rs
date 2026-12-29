@@ -448,14 +448,15 @@ pub(super) fn retain_input(
     execution: Option<&str>,
     stamp: std::time::SystemTime,
 ) -> lk_agents_abi::session::InputRequestRef {
-    // a remote question is saved with its remote task, so its asking call keeps both
-    if let (question @ Some(_), Some(execution)) = (&requirement.input_request, execution) {
+    // a remote question is saved with its remote task, so the call that was told it keeps both
+    if let (Some(question), Some(execution)) = (&requirement.input_request, execution) {
+        let told = (!requirement.question.is_empty()).then_some(question);
         for item in &mut frame.history {
             if let ChatItem::FunctionCall(call) = item
                 && call.id == requirement.call.id
                 && crate::agent_run::execution::recorded(&call.extra).is_none()
             {
-                crate::agent_run::execution::record(&mut call.extra, execution, question.as_ref());
+                crate::agent_run::execution::record(&mut call.extra, execution, told);
             }
         }
     }

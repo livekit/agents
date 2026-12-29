@@ -706,10 +706,19 @@ fn a_remote_question_can_be_answered_on_every_task_it_was_asked_on_and_on_no_oth
     }
     let state = &mut driver.session.state;
     let frame = state.frames.values_mut().next().unwrap();
-    let asks = [("a", "task-42", &first), ("b", "task-43", &first), ("c", "task-43", &second)];
-    for (id, task, asked) in asks {
+    let day = "Which day?";
+    let asks = [
+        ("a", "task-42", &first, day),
+        ("b", "task-43", &first, day),
+        ("c", "task-43", &second, day),
+        ("told nothing", "task-44", &first, ""),
+    ];
+    for (id, task, asked, question) in asks {
         frame.history.push(function_call(id).into());
-        let requirement = asked_by(id, Some(asked.clone()));
+        let requirement = lk_agents_abi::agent::run::RunInputRequirement {
+            question: question.into(),
+            ..asked_by(id, Some(asked.clone()))
+        };
         let stamp = std::time::UNIX_EPOCH;
         super::super::continuation::retain_input(frame, &requirement, Some(task), stamp);
     }
