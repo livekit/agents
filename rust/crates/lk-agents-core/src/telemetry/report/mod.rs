@@ -14,7 +14,7 @@ use lk_agents_abi::telemetry::report::{
 };
 use serde_json::Value as Json;
 
-pub use json::{console_json, options};
+pub use json::{console_json, options, python_json};
 pub use upload::{RecordingUpload, TRANSCRIPT_BYTES, TRANSCRIPT_ITEMS, upload};
 
 // The Cloud records (OTLP logs) must match what 1.8.10's `_upload_session_report` emitted.
