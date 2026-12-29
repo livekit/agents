@@ -1,0 +1,31 @@
+docs/proposals/amd.md
+  s_7828c1dcec3dd1::t_bd4ec75c7e51a2 605-609,616,729
+rust/crates/lk-agents-fuzz/src/fakes/amd.rs
+  s_7828c1dcec3dd1::t_62fd6112361756 217,221,226
+rust/crates/lk-agents-runtime/src/voice/amd/classifier.rs
+  s_7828c1dcec3dd1::t_84df5c684c5cf0 251-252,256,262-263,270-271,274-279
+rust/crates/lk-agents-runtime/src/voice/amd/classifier_tests.rs
+  s_7828c1dcec3dd1::t_03ba0734a2c830 152,156,650,715-735
+rust/crates/lk-agents-runtime/src/voice/amd/executor.rs
+  s_7828c1dcec3dd1::t_951dd663f48d22 21,201-205,220-221,353,360,451-453,468
+rust/crates/lk-agents-runtime/src/voice/amd/executor_tests.rs
+  s_7828c1dcec3dd1::t_c4c44b7da486b5 161-164,279,288,295-303,306,317-318,322,328-330,427-430
+rust/crates/lk-agents-runtime/src/voice/amd/mod.rs
+  s_7828c1dcec3dd1::t_df80f3585c1164 31,36,48-49,248,251,255,263,283,332,376-377
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "07b953f1894fc4d8d7b44539a84e2c79e8c41e95",
+  "prompts": {},
+  "sessions": {
+    "s_7828c1dcec3dd1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_7828c1dcec3dd1",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
