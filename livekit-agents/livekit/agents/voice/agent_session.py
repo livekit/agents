@@ -2289,10 +2289,25 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
     async def _update_activity_task(
         self, old_task: asyncio.Task[None] | None, agent: Agent
     ) -> None:
-        if old_task is not None:
-            await old_task
+        try:
+            if old_task is not None:
+                await old_task
 
-        await self._update_activity(agent, wait_on_enter=False)
+            await self._update_activity(agent, wait_on_enter=False)
+        except BaseException:
+            # update_agent blocked the source before a successor could be constructed.
+            # If construction failed, the source still owns any accepted turns.
+            if (
+                self._update_activity_atask is asyncio.current_task()
+                and self._next_activity is None
+                and (source := self._activity) is not None
+                and source._new_turns_blocked
+            ):
+                self._update_activity_atask = None
+                self._agent = source.agent
+                source._new_turns_blocked = False
+                source._persist_handoff_user_turns()
+            raise
 
         # watch on_enter so the run captures its output without awaiting it
         if (activity := self._activity) is not None and activity._on_enter_task is not None:

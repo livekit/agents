@@ -4,12 +4,13 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import itertools
 import json
 import math
 import time
 from collections import deque
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from opentelemetry import trace
@@ -81,6 +82,8 @@ class _EndOfTurnInfo:
     new_transcript: str
     transcript_confidence: float
     metrics: _EndOfTurnMetrics
+    # Endpoint order survives asynchronous callbacks and chained handoffs.
+    sequence: int = field(default_factory=itertools.count().__next__, init=False, compare=False)
     backchannel_over_agent: bool = False
     """The turn's speech overlapped agent speech and was classified a backchannel by adaptive interruption."""
     user_turn_span: trace.Span | None = None

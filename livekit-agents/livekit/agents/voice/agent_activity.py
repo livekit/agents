@@ -1156,6 +1156,9 @@ class AgentActivity(RecognitionHooks):
                     _traceable_on_enter(), name="AgentTask_on_enter"
                 )
                 _set_activity_task_info(task, inline_task=True)
+                # Give on_enter its first turn to install context and tools. It may itself
+                # wait for user input, so do not await its completion before scheduling.
+                self._schedule_handoff_user_turns()
             finally:
                 start_span.end()
 
@@ -1480,8 +1483,6 @@ class AgentActivity(RecognitionHooks):
             if self.stt.capabilities.chat_context and forward_chat_ctx:
                 self._session.on("conversation_item_added", self.stt._push_conversation_item)
 
-        self._schedule_handoff_user_turns()
-
     def _queue_handoff_user_turn(self, user_turn: _EndOfTurnInfo | _PreparedUserTurn) -> None:
         """Keep an accepted pipeline turn until this activity's scheduler is running."""
         info = user_turn.info if isinstance(user_turn, _PreparedUserTurn) else user_turn
@@ -1495,11 +1496,18 @@ class AgentActivity(RecognitionHooks):
             self._handoff_user_turns.extend(source_activity._handoff_user_turns)
             source_activity._handoff_user_turns.clear()
 
+    def _pop_handoff_user_turns(self) -> list[_EndOfTurnInfo | _PreparedUserTurn]:
+        turns, self._handoff_user_turns = self._handoff_user_turns, []
+        # A later utterance can finish while the first turn is still in the callback.
+        if len(turns) > 1:
+            turns.sort(
+                key=lambda t: t.info.sequence if isinstance(t, _PreparedUserTurn) else t.sequence
+            )
+        return turns
+
     def _persist_handoff_user_turns(self) -> None:
         """Append unconsumed handoff turns using the session-close history semantics."""
-        handoff_user_turns = self._handoff_user_turns
-        self._handoff_user_turns = []
-        for user_turn in handoff_user_turns:
+        for user_turn in self._pop_handoff_user_turns():
             if isinstance(user_turn, _PreparedUserTurn):
                 # Its metrics were initialized from ``info`` before the source
                 # callback ran; preserve that finalized message verbatim.
@@ -1527,9 +1535,7 @@ class AgentActivity(RecognitionHooks):
             self._persist_handoff_user_turns()
             return
 
-        handoff_user_turns = self._handoff_user_turns
-        self._handoff_user_turns = []
-        for turn in handoff_user_turns:
+        for turn in self._pop_handoff_user_turns():
             info = turn.info if isinstance(turn, _PreparedUserTurn) else turn
             # A prepared turn already notified the source's turn hooks.
             hooks = None if isinstance(turn, _PreparedUserTurn) else self._session._turn_hooks
@@ -1704,6 +1710,7 @@ class AgentActivity(RecognitionHooks):
             )
             try:
                 await self._start_session(reuse_resources=reuse_resources)
+                self._schedule_handoff_user_turns()
             finally:
                 span.end()
 
@@ -3570,7 +3577,9 @@ class AgentActivity(RecognitionHooks):
         await asyncio.gather(*self._interrupt_background_speeches(force=False))
 
         if prepared is not None:
-            user_message = prepared.user_message
+            # ChatContext inserts by creation time. Commit after the new agent's setup
+            # while keeping the message ID and the original speech timings in its metrics.
+            user_message = prepared.user_message.model_copy(update={"created_at": time.time()})
             metrics_report = user_message.metrics
         else:
             user_message = llm.ChatMessage(
@@ -3649,7 +3658,10 @@ class AgentActivity(RecognitionHooks):
         temp_mutable_chat_ctx = agent_ctx.copy()
         if prepared is not None:
             # The callback already ran. Only its additions belong in the new agent's context.
-            temp_mutable_chat_ctx.merge(prepared.context_additions)
+            existing_ids = {item.id for item in agent_ctx.items}
+            temp_mutable_chat_ctx.items.extend(
+                item for item in prepared.context_additions.items if item.id not in existing_ids
+            )
             on_user_turn_completed_delay = metrics_report["on_user_turn_completed_delay"]
         else:
             start_time = time.perf_counter()

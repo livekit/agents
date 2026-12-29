@@ -11,12 +11,14 @@ from livekit.agents import (
     Agent,
     AgentSession,
     AgentTask,
+    ConversationItemAddedEvent,
     EndpointingOptions,
     NotGivenOr,
     TurnHandlingOptions,
     function_tool,
     llm,
 )
+from livekit.agents.voice.audio_recognition import _EndOfTurnInfo, _EndOfTurnMetrics
 
 from .fake_io import FakeAudioInput
 from .fake_llm import FakeLLM, FakeLLMResponse
@@ -364,7 +366,19 @@ async def test_callback_handoff_continues_without_invoking_the_callback_twice() 
         ]
     )
     session, audio_input = _session_with_turn(original_transcript, delay=0.01)
-    successor = _TurnRecorder("billing", history="billing history", model=model)
+
+    @function_tool
+    async def check_balance() -> str:
+        return "paid"
+
+    class Billing(_TurnRecorder):
+        async def on_enter(self) -> None:
+            ctx = self.chat_ctx.copy()
+            ctx.add_message(role="assistant", content="billing history")
+            await self.update_chat_ctx(ctx)
+            await self.update_tools([check_balance])
+
+    successor = Billing("billing", model=model)
     source = _CallbackHandoffSource(successor)
 
     try:
@@ -386,6 +400,7 @@ async def test_callback_handoff_continues_without_invoking_the_callback_twice() 
         messages = [(m.role, m.raw_text_content) for m in ctx.messages()]
         assert ("system", "billing") in messages
         assert ("assistant", "billing history") in messages
+        assert check_balance in chat.call_args.kwargs["tools"]
         assert ("system", "callback handoff source") not in messages
         assert ("assistant", "source history") not in messages
         assert messages.count(("system", "source callback context")) == 1
@@ -432,3 +447,56 @@ async def test_turn_completed_during_tool_handoff_reaches_billing_once(start: fl
     assert _user_messages(ctx) == [question]
     assert _user_messages(session.history).count(question) == 1
     assert [m.text_content for m in session.history.messages() if m.role == "assistant"] == [reply]
+
+
+async def test_followup_during_a_handoff_supersedes_the_earlier_callback_turn() -> None:
+    session, audio = _session_with_turn("please transfer me", delay=0.01)
+    followup = "actually I need a refund"
+    billing = FakeLLM(
+        fake_responses=[
+            FakeLLMResponse(input=followup, content="refund reply", ttft=0.1, duration=0.3),
+            FakeLLMResponse(
+                input="rewritten by the source callback",
+                content="old reply",
+                ttft=0.1,
+                duration=0.3,
+            ),
+        ]
+    )
+    successor = _TurnRecorder("billing", model=billing)
+    source = _CallbackHandoffSource(successor)
+    committed: list[str | None] = []
+
+    @session.on("conversation_item_added")
+    def on_item(event: ConversationItemAddedEvent) -> None:
+        if event.item.type == "message" and event.item.role == "user":
+            committed.append(event.item.text_content)
+
+    try:
+        await session.start(source)
+        assert source._activity is not None
+        async with session._activity_lock:
+            audio.push(0.1)
+            await asyncio.wait_for(source.callback_started.wait(), timeout=2.0)
+            # This second endpoint arrives before the first callback returns.
+            assert source._activity.on_end_of_turn(
+                _EndOfTurnInfo(
+                    skip_reply=False,
+                    new_transcript=followup,
+                    transcript_confidence=1.0,
+                    metrics=_EndOfTurnMetrics(None, None, None, None),
+                )
+            )
+            source.release_callback.set()
+
+        assert session._update_activity_atask is not None
+        await asyncio.wait_for(session._update_activity_atask, timeout=3.0)
+        await asyncio.wait_for(session.wait_for_idle(), timeout=3.0)
+        assert committed == ["rewritten by the source callback", followup]
+        assert _user_messages(successor.chat_ctx) == committed
+        assert [m.text_content for m in session.history.messages() if m.role == "assistant"] == [
+            "refund reply"
+        ]
+    finally:
+        source.release_callback.set()
+        await asyncio.wait_for(session.aclose(), timeout=5.0)
