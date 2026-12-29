@@ -1,0 +1,21 @@
+livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/tts.py
+  s_450232a8042895::t_62d60e6560d07b 107,110-111,147-149,151,260,297
+tests/test_plugin_openai.py
+  s_450232a8042895::t_62d60e6560d07b 330-339,404-410,413,421
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7f252b9fc30da82aafb1eea58dda1e67fea9e74b",
+  "prompts": {},
+  "sessions": {
+    "s_450232a8042895": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c3fc-88d0-7be2-93eb-1b89433252c9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
