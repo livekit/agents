@@ -27,6 +27,10 @@ pub fn process_log(
         "CRITICAL" | "FATAL" => 21,
         _ => 0,
     };
+    // OpenTelemetry's name for the level, as 1.x exported it.
+    if record.level == "WARNING" {
+        record.level = "WARN".into();
+    }
     if let Some(trace) = record.exception {
         record.fields.insert(otel::EXCEPTION_STACKTRACE.into(), trace.into());
     }

@@ -79,14 +79,16 @@ _RECORD_ATTRIBUTES = frozenset(logging.makeLogRecord({}).__dict__) | {"asctime",
 
 
 def _job_log_record(record: logging.LogRecord, formatter: logging.Formatter) -> LogRecord:
-    normalized = _log_record(record, formatter)
+    normalized = _log_record(record, formatter, code_location=True)
     if record.exc_info and (error := record.exc_info[1]) is not None:
         normalized.fields["exception.message"] = str(error)
     normalized.fields.pop("room", None)  # The exporter stamps lk.pii.room_name.
     return normalized
 
 
-def _log_record(record: logging.LogRecord, formatter: logging.Formatter) -> LogRecord:
+def _log_record(
+    record: logging.LogRecord, formatter: logging.Formatter, *, code_location: bool
+) -> LogRecord:
     fields = {
         key: _lenient(value)
         for key, value in record.__dict__.items()
@@ -107,6 +109,14 @@ def _log_record(record: logging.LogRecord, formatter: logging.Formatter) -> LogR
                 fields.setdefault("lk.pii.provider_detail", error.detail)
         elif isinstance(error, OSError) and error.errno is not None:
             fields.setdefault("errno", error.errno)
+    if code_location:
+        for key, value in (
+            ("code.file.path", record.pathname),
+            ("code.function.name", record.funcName),  # None on a line the core logged
+            ("code.line.number", record.lineno),
+        ):
+            if value:
+                fields.setdefault(key, value)
     return LogRecord(
         level=record.levelname,
         logger=record.name,
@@ -146,7 +156,8 @@ class _LogFormatter(logging.Formatter):
         self._ensure_ascii = ensure_ascii
 
     def format(self, record: logging.LogRecord) -> str:
-        line = _core.format_log_record(_log_record(record, self), self._line_style)
+        normalized = _log_record(record, self, code_location=self._line_style == "json")
+        line = _core.format_log_record(normalized, self._line_style)
         if self._ensure_ascii and self._line_style == "json":
             return json.dumps(json.loads(line), ensure_ascii=True, separators=(",", ":"))
         return line

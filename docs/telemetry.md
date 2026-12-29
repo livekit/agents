@@ -373,7 +373,9 @@ A batch of messages is on its last message's channel, and a run started inside
 a request is on that request's. Spans and LiveKit Cloud metrics carry the same
 key; the metrics sent to your own endpoint and Prometheus keep their labels.
 
-The SDK uses `lk.pii.room_name` for the room name.
+The SDK uses `lk.pii.room_name` for the room name. JSON lines and exported job
+logs name the code that logged them in `code.file.path`, `code.function.name`
+and `code.line.number`; a line from the Rust core has no function name.
 
 A job forwards records that reach the root logger to the application OTLP endpoint
 at `/v1/logs`. Set `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` to use a separate URL.

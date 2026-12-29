@@ -1905,6 +1905,7 @@ async def test_job_logs_reach_the_application_with_its_own_policy(
             raise APIStatusError("private message", status_code=429, request_id="request-id")
         except APIStatusError:
             logger.exception("request failed", extra={"lk.pii.input": "private text"})
+        logger.warning("retrying")
         ctx.init_recording({"logs": False})
         ctx.shutdown("done")
 
@@ -1918,8 +1919,15 @@ async def test_job_logs_reach_the_application_with_its_own_policy(
         if scope.scope.name == "customer.logs"
         for record in scope.log_records
     ]
-    assert [record.body.string_value for record in logs] == ["request failed"]
+    # `WARN` is OpenTelemetry's name for the level Python calls `WARNING`
+    assert [(r.body.string_value, r.severity_text, r.severity_number) for r in logs] == [
+        ("request failed", "ERROR", 17),
+        ("retrying", "WARN", 13),
+    ]
     attrs = {a.key: a.value for a in logs[0].attributes}
+    assert attrs["code.file.path"].string_value == __file__
+    assert attrs["code.function.name"].string_value == "entrypoint"
+    assert attrs["code.line.number"].int_value > 0
     assert attrs["job_id"].string_value == "AJ_logs"
     [version] = {
         a.value.string_value
