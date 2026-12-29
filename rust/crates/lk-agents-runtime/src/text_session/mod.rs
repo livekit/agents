@@ -129,8 +129,11 @@ impl Driver {
                 continue;
             }
             // Retain work after a core cleanup deadline: its callbacks and provider requests
-            // remain owned until their real settlement, including late prepared resources.
-            self.work.retain(|id, work| self.pending.contains_key(id) || !work.idle());
+            // remain owned until their real settlement, including late prepared resources. A
+            // callback can report and end after the last look at `events`: read its report first.
+            if events.is_empty() {
+                self.work.retain(|id, work| self.pending.contains_key(id) || !work.idle());
+            }
             // A canceled owner (its endpoint failed or lost its lease) settles once its bodies
             // are joined; requests it can no longer answer fail below.
             if (self.live_requests.is_empty() || cancel_seen)
