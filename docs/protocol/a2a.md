@@ -163,7 +163,7 @@ when the stream does not exist yet, keeps nothing, and the stream is closed ther
 thread. An event the stream failed to
 keep is still sent, without an `id:`, and the stream is closed there, so a reader never resumes
 across a gap. A task can also end without its stream closing, when it is canceled, its worker
-is lost, or a direct message takes its question. In each case a subscription from a cursor ends
+is lost, or its question closes outside its own turn. In each case a subscription from a cursor ends
 with the task's stored status, without an
 `id:` (one without a cursor to a task that had already ended, or whose stream is closed, has it in
 the `Task` it begins with); a
@@ -192,8 +192,9 @@ fabricate a tool invocation. Question wording follows the
 
 - A reply with the waiting task's `taskId` selects that work, subject to validation.
 - Without a task ID, conversation routing may recognize and dispatch an answer to its
-  original waiting task. Unrelated input stays conversational. Neither case creates a
-  replacement task or automatically completes/merges the waiting work.
+  original waiting task. Unrelated input stays conversational and leaves the waiting task
+  waiting. A delivered answer completes a task that then waits on no open question, as
+  described below.
 - Multiple waiting tasks retain separate input-request identities and destinations.
 
 Under the `queue`, `batch` and `reject` request policies, a direct message without `taskId` is
@@ -204,10 +205,13 @@ readable. Batching requests is also distinct from merging business-task identiti
 
 Under the same policies, a delegated message without `taskId` is new
 work with its own task, and every waiting task keeps waiting: a delegating caller names the
-task it answers. Under every policy, when the turn of another task ends the child agent that
-holds the only open question of a waiting task, the waiting task completes with
-`livekit/mergedInto` naming the other task, also when that turn then fails or is canceled:
-the child agent is gone either way. Under every policy, a desk's saved conversation offers a
+task it answers. Under every policy, a waiting task's question is a copy of the one that its
+remote task, child agent or own tool asked: when no original is open any more, the waiting task
+completes,
+also when the turn that closed the last one then fails or is canceled. `livekit/mergedInto` names
+the task that answered it or ended the child agent; an answer given in a call, or a question that
+closed without an answer, names none. Without a routing model nothing records that a message was
+an answer, so the task completes without `livekit/mergedInto`. Under every policy, a desk's saved conversation offers a
 delegated message only the pending questions of the task it names. On `batch`, delegated
 messages share a turn only when they name the same task, or when none names a task.
 
