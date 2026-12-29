@@ -751,6 +751,7 @@ async def test_a_task_ends_when_the_remote_question_it_forwarded_closes(
         assert "terminal task" in (await door.post("/v1", json=late)).json()["error"]["message"]
 
     assert saved["status"]["state"] == "TASK_STATE_COMPLETED"  # type: ignore[index]
+    assert "message" not in saved["status"]  # type: ignore[operator]
     assert saved.get("metadata", {}).get(MERGED_INTO) == merged  # type: ignore[attr-defined]
 
 
