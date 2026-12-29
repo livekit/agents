@@ -402,15 +402,12 @@ pub fn merge_write(
         data,
         internal: {
             let answered = patch.answered;
-            let caller_transcript = if status.is_terminal() {
-                Vec::new()
-            } else {
-                patch.caller_transcript.unwrap_or_else(|| {
-                    base.and_then(|b| b.internal.as_ref())
-                        .map(|i| i.caller_transcript.clone())
-                        .unwrap_or_default()
-                })
-            };
+            // cleared by the database, which decides whether the task really ends
+            let caller_transcript = patch.caller_transcript.unwrap_or_else(|| {
+                base.and_then(|b| b.internal.as_ref())
+                    .map(|i| i.caller_transcript.clone())
+                    .unwrap_or_default()
+            });
             (ask.is_some() || answered || !caller_transcript.is_empty()).then_some(TaskInternal {
                 ask,
                 answered,
@@ -626,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_open_task_keeps_its_private_caller_transcript() {
+    fn every_write_carries_the_private_caller_transcript() {
         let lines = vec![crate::storage::CallerLine {
             id: "m".into(),
             text: "Which airport?".into(),
@@ -642,7 +639,7 @@ mod tests {
             [TaskState::Completed, TaskState::Canceled, TaskState::Failed, TaskState::Rejected]
         {
             let done = merge_write("flight", Some(&resumed), status, TaskPatch::default()).unwrap();
-            assert!(done.internal.is_none());
+            assert_eq!(done.internal.unwrap().caller_transcript, lines);
         }
     }
 

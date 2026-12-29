@@ -314,10 +314,8 @@ impl TaskMachine {
             Err(error) => return self.fail(error, now),
         };
         if !settled.interrupted
-            && let Some(answer) = settled
-                .transitions
-                .iter_mut()
-                .find(|t| t.task_id == turn.answer_task && !t.status.is_terminal())
+            && let Some(answer) =
+                settled.transitions.iter_mut().find(|t| t.task_id == turn.answer_task)
         {
             answer.patch.caller_transcript = Some(std::mem::take(&mut turn.caller_transcript));
         }
