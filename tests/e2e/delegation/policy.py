@@ -41,7 +41,7 @@ UPDATED = re.compile(
 RUNNING = (
     "Remote task ",
     "The remote request (",
-    "Follow-up forwarded to the existing task.",
+    "This request is already tracked by the existing remote task",
 )
 # What a backend's tool returns to have its model hand a request to a nested backend.
 HAND_OVER = "Hand this request to the {} backend: "

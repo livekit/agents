@@ -47,7 +47,6 @@ from tests.fakes import (
 
 from .a2a_peer import Peer
 
-FORWARDED = "Follow-up forwarded to the existing task."
 
 
 @dataclass
@@ -689,7 +688,7 @@ async def test_parallel_calls_for_one_reserved_answer_succeed_without_sending_it
                     event.type == "tool_result"
                     and event.outcome == "completed"
                     and isinstance(event.output, str)
-                    and event.output == FORWARDED
+                    and "already tracked" in event.output
                 ):
                     duplicate_tracked.set()
 
@@ -733,7 +732,7 @@ async def test_parallel_calls_for_one_reserved_answer_succeed_without_sending_it
         call_id: output.output for call_id, output in outputs.items()
     }
     assert all(
-        "Booked for Friday" in output.output or output.output == FORWARDED
+        "Booked for Friday" in output.output or "already tracked" in output.output
         for output in outputs.values()
     )
     saved = await store.load_session()
@@ -900,7 +899,7 @@ async def test_a_working_task_correction_keeps_the_original_call_as_the_only_res
         accepted = [item for item in outputs if "Confirmed" in item.output]
         assert len(accepted) == 1 and accepted[0].id == f"{original.id}_out"
         correction = next(item for item in outputs if item.id == f"{calls[1].id}_out")
-        assert not correction.is_error and correction.output == FORWARDED
+        assert not correction.is_error and "already tracked" in correction.output
         saved = await store.load_session()
         remote = saved.remote_agents[peer.url]
         assert sum(event.kind == "request_recorded" for event in remote.events) == 2
@@ -1083,7 +1082,7 @@ async def test_a_new_request_merged_into_an_idle_task_resolves_only_its_original
         final = [item for item in outputs if "Flight and hotel confirmed" in item.output]
         assert len(final) == 1 and final[0].id == f"{original.id}_out"
         merged = next(item for item in outputs if item.id == f"{calls[1].id}_out")
-        assert not merged.is_error and merged.output == FORWARDED
+        assert not merged.is_error and "already tracked" in merged.output
         assert peer.methods.count("SendStreamingMessage") == 2, "business input was resent"
         assert peer.methods.count("GetTask") == 1, "the sole owner reconciles the merged task"
         assert "SubscribeToTask" not in peer.methods

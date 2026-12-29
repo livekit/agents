@@ -624,20 +624,23 @@ was canceled, so I couldn't change it to four." It does not say both bookings ar
 
 #### Q7. A question is interrupted
 
-Presentation is tracked per question using delivered words. A question counts as presented
-when those words make the requested information and its destination clear. An unheard or
-incomplete question stays pending. In text, the same rule uses content actually delivered to
-the person, not generated tokens.
+A question counts as presented when the reply that was told to ask it is heard to its end. The
+session does not compare the words with the question, so any phrasing or language works. The
+routing model reads those words together with the person's answer. Words before a tool call do
+not count: the reply after the tool call is told to ask again. If a reply is cut off or says
+nothing, none of its questions counts as presented, and they stay pending. In text, the same
+rule uses content actually delivered to the person, not generated tokens.
 
-After handling the interruption, the frontend asks only the missing question or clarification
-at the next eligible opportunity. It does not restart an entire grouped prompt or repeat a
-question already answered. Verbatim questions retain their exact-wording guarantee. Reminder
-and deferral policy still apply.
+After handling the interruption, the frontend is told to ask the questions that are still open
+at the next eligible opportunity, and to use what the person already heard to avoid repetition.
+A question already answered is not asked again. Verbatim questions retain their exact-wording
+guarantee. Reminder and deferral policy still apply.
 
 **Example:** "How many people for Friday? And for Saturday?" is interrupted after the first
-question. "Six for Friday" answers Friday. Saturday stays pending; the frontend can later ask
-"And for Saturday?" without repeating Friday. If only "How many..." was heard, the question
-has not been presented clearly and can be asked again.
+question, and the person says "Six for Friday". Neither question counts as presented. The
+frontend passes the answer to Friday's task through the remote tool. Saturday stays pending;
+the frontend can ask "And for Saturday?" without repeating Friday. If only "How many..." was
+heard, the frontend asks both again.
 
 ### Changing a request
 
