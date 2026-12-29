@@ -1,0 +1,20 @@
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_reply_tests.rs
+  h_a827ab16c3c189 460-476,488-553
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/mod.rs
+  h_a827ab16c3c189 97
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/recognition.rs
+  h_a827ab16c3c189 314
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/speech.rs
+  h_a827ab16c3c189 403-409
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7bb50430ef32a27f3ca381d0636cb752f223f40a",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
