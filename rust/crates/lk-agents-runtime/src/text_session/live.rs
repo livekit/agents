@@ -240,13 +240,14 @@ impl Driver {
             Some(match (&request.ended, result.as_ref()) {
                 (Some(TextSessionUpdate::Finished(ended)), own) => {
                     let mut settled = ended.clone();
-                    // the outcome is the task's, the history is this request's own turn's
+                    // the outcome is the task's, the history and the usage are this request's own
                     let own = own
                         .clone()
                         .unwrap_or_else(|_| self.session.turn_without_output(Usage::default()));
                     settled.turn.state = own.state;
                     settled.turn.result.new_messages = own.result.new_messages;
                     settled.turn.result.all_messages = own.result.all_messages;
+                    settled.turn.result.usage = own.result.usage;
                     TextSessionUpdate::Finished(settled)
                 }
                 (Some(ended), _) => ended.clone(),

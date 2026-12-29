@@ -448,7 +448,7 @@ async def test_a_waiting_handler_gets_the_tasks_saved_outcome(
     a2a_door: Door, hold: str, answer: str | None
 ) -> None:
     """The newest change ends the task without `agent.run`, after the tool's turn or beside it;
-    the tool's own handler also gets the tool's result in its history."""
+    the tool's own handler also gets its turn's history and usage."""
     service = BookingService()
     if hold == "beside-the-tool-whose-turn-fails":
         service.reply = APIStatusError("refused", status_code=400)
@@ -458,6 +458,7 @@ async def test_a_waiting_handler_gets_the_tasks_saved_outcome(
         returns.set()
     got: dict[str, str] = {}
     booked: list[str] = []
+    requests: list[int] = []
 
     async def handler(ctx: A2ASessionContext) -> object:
         message = ctx.messages[0].message_id
@@ -476,6 +477,7 @@ async def test_a_waiting_handler_gets_the_tasks_saved_outcome(
         if message == "m-booking":
             history = result.all_messages()
             booked.extend(i.output for i in history if i.type == "function_call_output")
+            requests.append(result.usage.requests)
             replied.set()
             await returns.wait()
         return result
@@ -509,6 +511,8 @@ async def test_a_waiting_handler_gets_the_tasks_saved_outcome(
             await until(lambda: "m-booking" in got, "the tool's own handler got no outcome")
             assert got["m-booking"] == outcome
             assert booked == ([] if answer is None else ["Reservation R1"])
+        if hold == "beside-the-tool" and answer is not None:
+            assert requests[0] > 0, "the tool's own turn asked the model"
 
 
 async def test_a_wait_that_its_handler_gave_up_ends_with_the_task(a2a_door: Door) -> None:
