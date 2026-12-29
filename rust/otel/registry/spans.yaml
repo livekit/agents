@@ -179,6 +179,39 @@ groups:
           - lk.amd.speech_duration
           - lk.amd.delay
           - lk.pii.amd.transcript
+  - id: span.decision_model.evaluate
+    type: span
+    span_kind: client
+    stability: development
+    brief: One batch of decisions, including retries.
+    attributes:
+      - ref: gen_ai.request.model
+        requirement_level: required
+      - ref: gen_ai.provider.name
+        requirement_level: required
+      - ref: lk.decision_count
+        requirement_level: required
+      - ref: lk.decision_audio_duration
+        requirement_level: recommended
+      - ref: gen_ai.response.model
+        requirement_level: required
+      - ref: gen_ai.response.id
+        requirement_level: recommended
+      - ref: lk.decision_error_count
+        requirement_level: required
+      - ref: gen_ai.usage.input_tokens
+        requirement_level: recommended
+      - ref: gen_ai.usage.output_tokens
+        requirement_level: recommended
+    annotations:
+      livekit:
+        parents: [<current>]
+        end_attributes:
+          - gen_ai.response.model
+          - gen_ai.response.id
+          - lk.decision_error_count
+          - gen_ai.usage.input_tokens
+          - gen_ai.usage.output_tokens
   - id: span.drain_agent_activity
     type: span
     span_kind: internal

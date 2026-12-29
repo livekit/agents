@@ -288,13 +288,32 @@ impl PlanSpec {
         pending: &[ChatItem],
         now: SystemTime,
     ) -> Request {
-        let record = self.record.as_ref().unwrap_or(record);
         let instructions = self.instructions.as_deref().unwrap_or(instructions);
 
-        let mut ctx = record.copy(&CopyOptions::default());
+        let mut ctx = self.record.as_ref().unwrap_or(record).copy(&CopyOptions::default());
 
         let known: std::collections::BTreeSet<String> =
             ctx.items.iter().map(|it| it.id().to_owned()).collect();
+        // A hook's history snapshot predates the original reply's direct tools. Carry their
+        // results into the corrected request without restoring history the hook removed.
+        if self.record.is_some()
+            && let Some(check) = &self.input_check
+        {
+            ctx.insert_all(
+                record
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        let id = match item {
+                            ChatItem::FunctionCall(call) => &call.call_id,
+                            ChatItem::FunctionCallOutput(output) => &output.call_id,
+                            _ => return false,
+                        };
+                        check.direct_call_ids.contains(id) && !known.contains(item.id())
+                    })
+                    .cloned(),
+            );
+        }
         ctx.insert_all(pending.iter().filter(|it| !known.contains(it.id())).cloned());
         if let Some(msg) = &self.new_message
             && !known.contains(msg.id.as_str())
@@ -560,6 +579,7 @@ pub enum ReplySource {
 }
 
 pub struct ReplyContext {
+    pub guardrail: Option<Box<lk_agents_abi::voice::session_effects::GuardrailAction>>,
     /// Resolved from the active agent at creation.
     pub preemptive_tts: bool,
     /// Built by `plan_request`, the only planner.
@@ -643,8 +663,51 @@ pub struct Replan {
     pub spec: PlanSpec,
 }
 
+/// A typed input or late correction has no verdict from the turn hook.
+#[derive(Debug, Clone, Default)]
+pub struct InputCheck {
+    /// Wait for the superseded reply to publish the results of its direct calls.
+    pub(crate) previous: Option<SpeechId>,
+    pub(crate) direct_call_ids: Vec<String>,
+    pub(crate) silent_calls: Vec<String>,
+}
+
+impl InputCheck {
+    /// Reuse only calls dispatched for this turn. Return true if all requested calls were
+    /// reused and none wanted a model step. A new forced choice still gets its step.
+    pub fn reconcile(
+        &self,
+        action: &mut lk_agents_abi::voice::session_effects::GuardrailAction,
+        history: &[ChatItem],
+    ) -> bool {
+        if action.tool_calls.is_empty() || self.direct_call_ids.is_empty() {
+            return false;
+        }
+        let mut silent = action.tool_choice.is_none();
+        action.tool_calls.retain(|next| {
+            let previous = history.iter().find_map(|item| {
+                let ChatItem::FunctionCall(call) = item else { return None };
+                (self.direct_call_ids.contains(&call.call_id)
+                    && call.name == next.name
+                    && (call.arguments == next.arguments
+                        || matches!(
+                            (serde_json::from_str::<serde_json::Value>(&call.arguments),
+                             serde_json::from_str::<serde_json::Value>(&next.arguments)),
+                            (Ok(a), Ok(b)) if a == b
+                        )))
+                .then_some(&call.call_id)
+            });
+            let Some(id) = previous else { return true };
+            silent &= self.silent_calls.contains(id);
+            false
+        });
+        silent && action.tool_calls.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PlanSpec {
+    pub input_check: Option<InputCheck>,
     /// `None` plans against the frame's record.
     pub record: Option<lk_agents_abi::ChatContext>,
     pub new_message: Option<lk_agents_abi::ChatMessage>,
@@ -671,6 +734,7 @@ pub struct ReplyPlan {
 /// A planned model step: the core's answer to a [`ReplyPlan`], or a reply's next step.
 #[derive(Debug)]
 pub struct PlannedReply {
+    pub(crate) input_check: Option<(ChatMessage, InputCheck)>,
     pub request: Request,
     pub tool_choice: Option<lk_agents_abi::ToolChoice>,
 }
@@ -681,6 +745,42 @@ pub fn fatal(message: impl Into<String>) -> ProviderError {
         lk_agents_abi::errors::ErrorKind::InvalidRequest,
         message,
     ))
+}
+
+#[cfg(test)]
+mod input_check_tests {
+    use super::*;
+    use lk_agents_abi::FunctionToolCall;
+    use lk_agents_abi::voice::session_effects::GuardrailAction;
+
+    #[test]
+    fn only_a_direct_call_from_the_corrected_turn_counts_as_dispatched() {
+        let history = [ChatItem::FunctionCall(FunctionCall {
+            id: "item".into(),
+            call_id: "original".into(),
+            name: "book".into(),
+            arguments: r#"{"order":42,"quantity":2}"#.into(),
+            created_at: SystemTime::UNIX_EPOCH,
+            extra: Extra::default(),
+            group_id: None,
+        })];
+        let mut action = GuardrailAction {
+            tool_calls: vec![FunctionToolCall {
+                call_id: "new".into(),
+                name: "book".into(),
+                arguments: r#"{"quantity": 2, "order": 42}"#.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut check = InputCheck { direct_call_ids: vec!["other".into()], ..Default::default() };
+        assert!(!check.reconcile(&mut action, &history));
+        assert_eq!(action.tool_calls.len(), 1);
+
+        check.direct_call_ids = vec!["original".into()];
+        assert!(!check.reconcile(&mut action, &history));
+        assert!(action.tool_calls.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -791,6 +891,7 @@ mod expressive_tests {
             agent: None,
         };
         let mut planned = PlanSpec {
+            input_check: None,
             record: None,
             new_message: None,
             instructions: None,
