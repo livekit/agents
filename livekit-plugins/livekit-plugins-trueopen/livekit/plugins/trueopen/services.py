@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterator
 
 import httpx2 as httpx
@@ -16,6 +17,7 @@ from livekit.agents import (
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.plugins import openai
 
+_NUMBER = re.compile(r"[$€£¥￥₹₩]?\d+(?:[.,，．]\d+)*")
 _BASE = "https://llm.trueopen.ai/v1"
 _VOICES = ("alloy", "nova", "echo", "fable", "onyx", "shimmer")
 
@@ -53,10 +55,26 @@ def _phrases(text: str) -> Iterator[str]:
             if size > 600:
                 break
             stop += 1
+            if (
+                char in ".,，．"
+                and stop >= 2
+                and stop < len(text)
+                and text[stop - 2].isdecimal()
+                and text[stop].isdecimal()
+            ):
+                continue
             if char.isspace() or char in ".!?。！？,，":
                 boundary = stop
-        if stop < len(text) and boundary > start:
-            stop = boundary
+        if stop < len(text):
+            if boundary > start:
+                stop = boundary
+            else:
+                # No natural break (e.g. CJK text). Look ahead just far enough
+                # to catch a price crossing the hard cutoff, even after a currency sign.
+                for number in _NUMBER.finditer(text, start, stop + 2):
+                    if start < number.start() < stop < number.end():
+                        stop = number.start()
+                        break
         phrase = text[start:stop].strip()
         if phrase:
             yield phrase
@@ -118,7 +136,8 @@ class _Stream(tts.ChunkedStream):
         started = False
         try:
             for phrase in _phrases(self.input_text):
-                response = await engine._client.post(
+                async with engine._client.stream(
+                    "POST",
                     "audio/speech",
                     json={
                         "model": engine.model,
@@ -128,24 +147,29 @@ class _Stream(tts.ChunkedStream):
                         "response_format": "pcm",
                     },
                     timeout=self._conn_options.timeout,
-                )
-                if not response.is_success:
-                    raise APIStatusError(
-                        "TrueOpen speech request failed",
-                        status_code=response.status_code,
-                        request_id=response.headers.get("x-request-id"),
-                        retryable=not started,
-                    )
-                mime = response.headers.get("content-type", "").split(";")[0].strip().lower()
-                audio = response.content
-                if (
-                    mime not in ("audio/pcm", "audio/x-pcm", "application/octet-stream")
-                    or not audio
-                    or len(audio) % 2
-                ):
-                    raise APIConnectionError("Invalid TrueOpen PCM response", retryable=False)
-                output_emitter.push(audio)
-                started = True
+                ) as response:
+                    if not response.is_success:
+                        raise APIStatusError(
+                            "TrueOpen speech request failed",
+                            status_code=response.status_code,
+                            request_id=response.headers.get("x-request-id"),
+                            retryable=not started,
+                        )
+                    mime = response.headers.get("content-type", "").split(";")[0].strip().lower()
+                    if mime not in ("audio/pcm", "audio/x-pcm", "application/octet-stream"):
+                        raise APIConnectionError("Invalid TrueOpen PCM response", retryable=False)
+                    # A transport chunk may split a 16-bit PCM sample.
+                    pending = b""
+                    emitted = False
+                    async for chunk in response.aiter_bytes():
+                        data = pending + chunk
+                        end = len(data) - len(data) % 2
+                        pending = data[end:]
+                        if end:
+                            output_emitter.push(data[:end])
+                            started = emitted = True
+                    if pending or not emitted:
+                        raise APIConnectionError("Invalid TrueOpen PCM response", retryable=False)
         except httpx.TimeoutException as exc:
             raise APITimeoutError(retryable=not started) from exc
         except httpx.HTTPError as exc:
