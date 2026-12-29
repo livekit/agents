@@ -15,14 +15,15 @@ impl VoiceRuntime {
         message: ChatMessage,
     ) {
         let routing = self.conversation_snapshot().map(|state| {
+            // a stored snapshot may not hold this message yet, so its newest human is an older turn
+            let offered = self.driver.input_routing_candidates(
+                lk_agents_core::delegation::remote::routing::offered_to(&state, &message),
+            );
             let request = input::routing_request(&state, request_id.clone(), message).and_then(
                 |mut request| {
                     request.candidates = self.driver.input_routing_candidates(request.candidates);
                     (!request.candidates.is_empty()).then_some(request)
                 },
-            );
-            let offered = self.driver.input_routing_candidates(
-                lk_agents_core::delegation::remote::routing::offered(&state),
             );
             (request, offered)
         });
