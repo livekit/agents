@@ -158,7 +158,10 @@ class STT(stt.STT):
         client_headers = getattr(cfg.async_client, "headers", None) or getattr(
             cfg.client, "headers", None
         )
-        excluded = HOP_BY_HOP_HEADERS | ({"authorization"} if cfg.security is not None else set())
+        security = cfg.security() if callable(cfg.security) else cfg.security
+        excluded = HOP_BY_HOP_HEADERS | (
+            {"authorization"} if getattr(security, "api_key", None) else set()
+        )
         http_headers = (
             {k: v for k, v in client_headers.items() if k.lower() not in excluded}
             if client_headers
@@ -329,19 +332,18 @@ class STT(stt.STT):
             for stream in self._streams:
                 stream._reconnect_event.set()
 
-    async def update_turn_detection(self, turn_detection: TurnDetection | None) -> None:
-        """Update server-side ``turn_detection`` thresholds mid-session without reconnecting."""
-        if turn_detection is not None:
-            if self._opts.diarize:
-                raise ValueError("diarization and turn detection can't be used together")
-            if self._vad is not None:
-                raise ValueError("a vad and turn detection can't be used together")
+    async def update_turn_detection(self, turn_detection: TurnDetection) -> None:
+        """Update server-side ``turn_detection`` thresholds mid-session without reconnecting.
 
-        new_td = turn_detection.copy() if turn_detection is not None else None
+        To enable or disable turn detection, use :meth:`update_options` instead.
+        """
+        if self._opts.turn_detection is None:
+            raise ValueError(
+                "turn detection is not enabled; use update_options(turn_detection=...) to enable it"
+            )
+
+        new_td = turn_detection.copy()
         self._opts.turn_detection = new_td
-        self._capabilities.manual_flush = (
-            self.capabilities.streaming and new_td is None and self._vad is None
-        )
         self._update_seq += 1
         seq = self._update_seq
         async with self._update_lock:
@@ -448,6 +450,7 @@ class SpeechStream(stt.RecognizeStream):
             conn_options=conn_options,
             sample_rate=SAMPLE_RATE,
         )
+        self._stt: STT = stt
         self._pool = pool
         self._opts = stt._opts
         self._vad = stt._vad
@@ -458,6 +461,7 @@ class SpeechStream(stt.RecognizeStream):
         self._audio_pending = False
         self._audio_ended = False
         self._pending_flushes = 0
+        self._watchdog_flushing = False
         self._flushed_with_flush_now = False
         self._silence_start: float | None = None
         self._turn_end_timeout = stt._turn_end_timeout()
@@ -551,12 +555,12 @@ class SpeechStream(stt.RecognizeStream):
                     )
 
     async def _update_turn_detection(
-        self, turn_detection: TurnDetection | None, *, turn_end_timeout: float
+        self, turn_detection: TurnDetection, *, turn_end_timeout: float
     ) -> None:
         previous_timeout = self._turn_end_timeout
         self._turn_end_timeout = turn_end_timeout
         self._activity.set()
-        if self._connection is None or turn_detection is None:
+        if self._connection is None:
             return
         if self._retune_rollback is None:
             self._retune_rollback = previous_timeout
@@ -573,8 +577,11 @@ class SpeechStream(stt.RecognizeStream):
         self._request_id = connection.request_id
         self._current_text = ""
         self._preflight_text = ""
+        self._watchdog_flushing = False
         self._flushed_with_flush_now = False
         self._silence_start = None
+        if hasattr(self, "_stt"):
+            self._turn_end_timeout = self._stt._turn_end_timeout()
         self._retune_rollback = None
         self._activity.clear()
         watchdog = (
@@ -625,6 +632,7 @@ class SpeechStream(stt.RecognizeStream):
             if self._pending_flushes:
                 logger.warning("realtime STT did not answer flush in time; resetting turn")
                 self._pending_flushes = 0
+                self._watchdog_flushing = False
                 if self._current_text:
                     self._on_flush_done()
                 if self._speaking:
@@ -635,10 +643,16 @@ class SpeechStream(stt.RecognizeStream):
                 continue
             if not self._speaking:
                 continue
+            if not self._audio_pending or self._audio_ended:
+                self._speaking = False
+                self._event_ch.send_nowait(stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH))
+                continue
             logger.warning("realtime STT turn.end missing; forcing flush")
+            self._watchdog_flushing = True
             try:
                 await self._flush_audio(connection)
             except Exception:
+                self._watchdog_flushing = False
                 logger.warning("failed to flush stalled realtime STT turn", exc_info=True)
                 return
 
@@ -728,11 +742,32 @@ class SpeechStream(stt.RecognizeStream):
                     ],
                 )
             )
+        if getattr(self, "_watchdog_flushing", False):
+            self._watchdog_flushing = False
+            if self._speaking:
+                self._speaking = False
+                self._event_ch.send_nowait(stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH))
 
     def _on_done(self, event: dict[str, Any]) -> None:
-        if self._flushed_with_flush_now and not self._current_text.strip():
+        if self._flushed_with_flush_now:
+            remaining = self._current_text
             self._current_text = ""
             self._preflight_text = ""
+            if remaining.strip():
+                self._event_ch.send_nowait(
+                    stt.SpeechEvent(
+                        type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+                        request_id=self._request_id,
+                        alternatives=[
+                            stt.SpeechData(
+                                text=remaining,
+                                language=LanguageCode(language)
+                                if (language := event.get("language"))
+                                else self._detected_language,
+                            )
+                        ],
+                    )
+                )
             self._emit_usage(event)
             return
 
