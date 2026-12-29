@@ -433,6 +433,54 @@ async def test_a_picked_up_change_gives_its_task_the_outcome(
         assert saved["status"]["state"] == state  # type: ignore[index]
 
 
+@pytest.fixture
+def durable_streams(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LIVEKIT_AGENT_DURABLE_STREAMS", "1")
+
+
+@pytest.mark.usefixtures("durable_streams")
+async def test_a_subscriber_reads_the_outcome_a_picked_up_change_gives(a2a_door: Door) -> None:
+    """The replaced answer does not end its subscription, and a resent change adds nothing."""
+    service = BookingService()
+    agent = front_desk(service)
+    entered, answered, go = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        app = await ctx.store.load_context(Desk())
+        if ctx.messages[0].message_id == "m-change":
+            entered.set()
+            await go.wait()
+        result = await agent.run(ctx.message, context=ctx.store.bind(app))
+        answered.set()
+        return result
+
+    async with (
+        a2a_door(handler, inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(lambda: booking.progress(), "the held tool's progress was not streamed")
+        task, thread = booking.task["id"], booking.task["contextId"]
+        params = {"id": task, "contextId": thread, "offset": "-1"}
+        subscribe = {"jsonrpc": "2.0", "id": 4, "method": "SubscribeToTask", "params": params}
+        change = send("Make it two nights.", "m-change", context_id=thread, task_id=task)
+        async with streaming(door, change) as changed:
+            await until(entered.is_set, "the change was not picked up")
+            service.gate.set()
+            await until(answered.is_set, "the booking's turn did not end")
+            subscriber = Stream(door, subscribe)
+            subscriber.reader = asyncio.create_task(subscriber.read())
+            await until(lambda: subscriber.events, "the subscription did not begin")
+            go.set()
+            await asyncio.wait_for(asyncio.gather(changed.reader, subscriber.reader), timeout=5)
+        assert subscriber.final()["status"]["state"] == "TASK_STATE_COMPLETED"  # type: ignore[index]
+        assert subscriber.answer()[-1] == "Noted: two nights."
+        async with streaming(door, change) as resend:
+            await asyncio.wait_for(resend.reader, timeout=5)
+        replay = Stream(door, subscribe)
+        await asyncio.wait_for(replay.read(), timeout=5)
+        assert replay.events == subscriber.events
+
+
 @pytest.mark.parametrize("ending", ["canceled", "rejected"])
 async def test_a_turn_that_ends_canceled_or_rejected_leaves_the_outcome_to_a_picked_up_change(
     a2a_door: Door, ending: str

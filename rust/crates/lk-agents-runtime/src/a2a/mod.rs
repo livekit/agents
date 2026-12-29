@@ -8,7 +8,7 @@ use crate::persistence::snapshot::SessionRun as Run;
 use crate::telemetry;
 use handler::{Handler, Read};
 use lk_agents_abi::a2a::metadata::REASON_KEY;
-use lk_agents_abi::a2a::turn::{Turn as TurnContract, TurnEvent};
+use lk_agents_abi::a2a::turn::Turn as TurnContract;
 use lk_agents_abi::storage::context::ContextScope;
 use lk_agents_abi::storage::thread::{AbandonReason, RunOutcome, TaskReason, TaskWrite};
 use lk_agents_abi::{Clock, HOST_TEARDOWN_TIMEOUT, Spawner, Ts};
@@ -270,6 +270,7 @@ impl Turn {
             self.thread.id().to_owned(),
             None,
             Some(sender),
+            None,
         )));
         self
     }
@@ -301,7 +302,10 @@ impl Turn {
         task_id: Option<String>,
     ) -> Result<TurnResult, StorageError> {
         // The turn's entry: its thread is its own, over any its caller runs in.
-        let scope = crate::net::task::LogScope::new(Some(self.thread.id()), None);
+        // Its channel is its message's: a delegation's, the one the message names, else `a2a`.
+        let channel = lk_agents_core::a2a::policy::channel_of(&message);
+        let turn = telemetry::Cx::NONE.with_thread(Some(self.thread.id()));
+        let scope = crate::net::task::LogScope::of(&turn.with_channel(Some(&channel)));
         crate::net::task::in_log_scope(scope, self.run_turn(message, task_id)).await
     }
 
@@ -431,10 +435,7 @@ impl Turn {
             }
             Operation::Reply { task_id, text } => {
                 if let Some(publisher) = &self.publisher {
-                    // a resend's stream has not announced the task yet
-                    publisher.accepted(&task_id).await;
-                    let event = TurnEvent::Progress { task_id, text, reply_required: true };
-                    publisher.event(&event).await;
+                    publisher.reply(&task_id, text).await;
                 }
                 Completion::Done
             }
@@ -588,7 +589,7 @@ impl Turn {
         let task = partition_key.task(task_id).await?.ok_or_else(|| {
             StorageError::Unavailable(Unapplied::local("an accepted task was not durable"))
         })?;
-        publisher.accepted(&task.task_id).await;
+        publisher.accepted(&task).await;
         Ok(Completion::Done)
     }
 
@@ -648,6 +649,8 @@ impl Turn {
             .flatten();
         let run = call.run()?;
         let lease = run.lease().cloned();
+        // A batch's handler is on its last message's channel, a live handler on its own's.
+        let channel = handle.batch.last().map(|message| message.channel.clone());
         let ctx = TurnContext {
             thread_id: self.thread.id().to_owned(),
             context_scope_id: handle.context_scope_id,
@@ -668,6 +671,7 @@ impl Turn {
             lease.check()?;
         }
         let cx = telemetry::Cx::NONE.continuing(self.span).with_thread(Some(self.thread.id()));
+        let cx = cx.with_channel(channel.as_deref());
         let policy = handle.policy;
         let id = host_ctx.message.id().to_owned();
         call.handlers.insert(
@@ -769,24 +773,14 @@ impl Turn {
                     }
                 }
                 Some(Read::Output(output)) => {
-                    return self.handler_output((*output).map_err(host_error)?);
+                    let out = HandlerOutput::try_from((*output).map_err(host_error)?)?;
+                    return Ok(HandlerEvent::Output(Box::new(out)));
                 }
                 None => {
                     return Err(StorageError::Invalid("the handler already returned".into()));
                 }
             }
         }
-    }
-
-    fn handler_output(
-        &self,
-        output: lk_agents_abi::a2a::turn::HandlerOutput,
-    ) -> Result<HandlerEvent, StorageError> {
-        let out = HandlerOutput::try_from(output)?;
-        if let Some(err) = &out.error {
-            log::error!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(); "the a2a_session handler raised; the task fails: {err}");
-        }
-        Ok(HandlerEvent::Output(Box::new(out)))
     }
 
     /// Closes the handler, if one is open: a running one is cancelled and its cleanup awaited
@@ -846,6 +840,10 @@ impl TurnContract for Turn {
 #[cfg(test)]
 #[path = "a2a_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "end_run_tests.rs"]
+mod end_run_tests;
 
 #[cfg(test)]
 mod lease_tests {

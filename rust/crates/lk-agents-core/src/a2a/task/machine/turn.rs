@@ -48,6 +48,8 @@ pub(super) enum Settles {
 /// One turn's inputs and what it learned so far.
 #[derive(Debug, Clone)]
 pub(super) struct Turning {
+    /// The message of the task this turn continues, when that task did not have its turn yet.
+    waiting: Option<Message>,
     batch: Vec<Message>,
     /// One received task per message, in order.
     pub(super) task_ids: Vec<String>,
@@ -86,6 +88,7 @@ impl TaskMachine {
         let named = batch.last().and_then(|m| m.task_id.clone());
         let answer_task = task_ids.last().cloned().unwrap_or_default();
         self.turn = Some(Turning {
+            waiting: None,
             batch,
             task_ids,
             drain,
@@ -135,7 +138,15 @@ impl TaskMachine {
                 self.phase = Phase::Turn(Step::Settle);
                 Operation::Stage(Box::new(Stage { transitions, ..Stage::default() }))
             }
-            (Step::Pending { .. }, Completion::Task(pending)) => self.prepare(pending.as_ref()),
+            (Step::Pending { .. }, Completion::Task(pending)) => {
+                let waiting = pending.as_ref().filter(|row| row.status == TaskState::Submitted);
+                if let Some(message) = waiting.and_then(|row| row.data.history.first()) {
+                    let turn = self.turning();
+                    let message = Message::from_a2a(message, turn.at, None);
+                    turn.waiting = Some(message.map_err(Finish::Error)?);
+                }
+                self.prepare(pending.as_ref())
+            }
             (Step::Prepare, Completion::Done) => self.open_handler(),
             (Step::Handle, Completion::Done) => {
                 self.phase = Phase::Turn(Step::Next);
@@ -273,7 +284,8 @@ impl TaskMachine {
         };
         let live = self.policy == Policy::Live;
         let turn = self.turning();
-        let message = batch_to_chat_message(&turn.batch, turn.at, id);
+        let batch: Vec<_> = turn.waiting.iter().chain(&turn.batch).cloned().collect();
+        let message = batch_to_chat_message(&batch, turn.at, id);
         turn.user_message = Some(message.clone());
         let saved = live.then(|| (message.id.clone(), turn.clone()));
         let handle = Handle {
@@ -283,7 +295,7 @@ impl TaskMachine {
             read_only,
             recent_tasks: TASKS_IN_CONTEXT,
             message,
-            batch: turn.batch.clone(),
+            batch,
             task_id: turn.answer_task.clone(),
             policy: self.policy,
         };

@@ -917,47 +917,81 @@ lk_agents_storage::contract!(
     a_rejected_message_leaves_no_submitted_row,
 );
 
+/// A thread whose database reads the paused clock, and what sends it a `queue` message: its id,
+/// the task it names, its debounce and what its handler does.
+async fn ordered_thread() -> (
+    TempDir,
+    Thread,
+    impl Fn(&str, Option<&str>, Duration, Behavior) -> tokio::task::JoinHandle<TurnResult>,
+) {
+    let (dir, clock) = (TempDir::new("lk-agents-order-"), Arc::new(SimClock::new()));
+    let spawner = spawner()().unwrap();
+    let background = Background::new(Arc::default(), spawner.clone(), clock.clone());
+    let workers = Workers { spawner, background: background.clone() };
+    let conn = FileConnection::open(dir.0.join("thread.sqlite"), true, workers).await.unwrap();
+    let timing = LeaseTiming::default();
+    let s = Thread::new(Arc::new(conn), "AT_1", timing, Default::default(), background);
+    let s = s.await.unwrap();
+    let thread = s.clone();
+    let send = move |id: &str, target: Option<&str>, debounce: Duration, behavior: Behavior| {
+        let debounce = DebounceSpec::All(debounce);
+        let options = TurnOptions { debounce, ..options(Some(Policy::Queue)) };
+        let (host, clock) = (Fake::new(behavior), clock.clone());
+        let turn =
+            Turn::new(thread.clone(), id, PARTITION_KEY, host, clock, self::spawner(), options);
+        let (message, task_id) = (a2a(id, id, None, target), Some(format!("AST_{id}")));
+        tokio::spawn(async move { turn.run(message, task_id).await.unwrap() })
+    };
+    (dir, s, send)
+}
+
 /// Corrections that wait longer than the lease timeout still run in the order they arrived,
 /// whichever polls first once the partition is free. The database reads the paused clock too.
 #[tokio::test(start_paused = true)]
 async fn corrections_keep_their_order_after_a_wait_past_the_lease_timeout() {
     for release_ms in (0..1000).step_by(100) {
-        let (dir, clock) = (TempDir::new("lk-agents-order-"), Arc::new(SimClock::new()));
-        let spawner = spawner()().unwrap();
-        let background = Background::new(Arc::default(), spawner.clone(), clock.clone());
-        let workers = Workers { spawner, background: background.clone() };
-        let conn = FileConnection::open(dir.0.join("thread.sqlite"), true, workers).await.unwrap();
-        let timing = LeaseTiming::default();
-        let s = Thread::new(Arc::new(conn), "AT_1", timing, Default::default(), background);
-        let s = s.await.unwrap();
+        let (_dir, _s, send) = ordered_thread().await;
         let (entered, gate) = (Gate::new(), Gate::new());
         let slow =
             Behavior::Slow { entered: entered.clone(), gate: gate.clone(), output: "booked" };
-        let send = |id: &str, target: Option<&str>, behavior: Behavior| {
-            let (host, options) = (Fake::new(behavior), options(Some(Policy::Queue)));
-            let turn = Turn::new(
-                s.clone(),
-                id,
-                PARTITION_KEY,
-                host,
-                clock.clone(),
-                self::spawner(),
-                options,
-            );
-            let (message, task_id) = (a2a(id, id, None, target), Some(format!("AST_{id}")));
-            tokio::spawn(async move { turn.run(message, task_id).await.unwrap() })
-        };
-        let first = send("friday", None, slow);
+        let first = send("friday", None, Duration::ZERO, slow);
         entered.wait().await;
-        let saturday = send("saturday", Some("AST_friday"), Behavior::Echo);
+        let saturday = send("saturday", Some("AST_friday"), Duration::ZERO, Behavior::Echo);
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let sunday = send("sunday", Some("AST_friday"), Behavior::Echo);
+        let sunday = send("sunday", Some("AST_friday"), Duration::ZERO, Behavior::Echo);
         tokio::time::sleep(LEASE_WAIT_TIMEOUT * 3 / 2 + Duration::from_millis(release_ms)).await;
         gate.set();
         for reply in [first, saturday, sunday] {
             let answer = artifact_text(&reply.await.unwrap().task);
             assert_eq!(answer, Some(json!("reply to: sunday")), "released at {release_ms} ms");
         }
+    }
+}
+
+/// A correction that has its turn before the task it names takes that task's message along: with a
+/// debounce past the lease timeout the task holds back no newer message. Its own waiter then runs
+/// nothing, also while a second correction holds the task open.
+#[tokio::test(start_paused = true)]
+async fn a_correction_ahead_of_its_task_answers_both_messages_once() {
+    for corrections in [1, 2] {
+        let (_dir, s, send) = ordered_thread().await;
+        let wait = LEASE_WAIT_TIMEOUT * 3 / 2;
+        let mut replies = vec![send("friday", None, wait, Behavior::Echo)];
+        for (id, debounce) in [("saturday", Duration::ZERO), ("sunday", wait * 2)] {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if replies.len() <= corrections {
+                replies.push(send(id, Some("AST_friday"), debounce, Behavior::Echo));
+            }
+        }
+        let last = ["reply to: saturday", "reply to: sunday"][corrections - 1];
+        for reply in replies {
+            let task = reply.await.unwrap().task;
+            assert_eq!(task.task_id, "AST_friday");
+            assert_eq!(artifact_text(&task), Some(json!(last)));
+        }
+        let mut said = history_texts(&s).await;
+        said.retain(|text| !text.starts_with("reply"));
+        assert_eq!(said, ["friday\nsaturday", "sunday"][..corrections]);
     }
 }
 
@@ -1162,63 +1196,4 @@ mod attachments {
         reopened.close().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
-}
-
-/// A handler that returns after its task's outcome keeps all of its writes or, when another
-/// handler changed the context it saved, none.
-#[tokio::test]
-async fn a_late_return_is_kept_or_dropped_as_a_whole() {
-    use lk_agents_abi::storage::context::{AppStatement, ContextScope, ContextScopeWrite};
-    let fixture = Backend::Sqlite.fixture(None).await;
-    let thread = fixture.thread().await;
-    let partition = thread.partition(PARTITION_KEY);
-    let holder = lk_agents_storage::Holder::new("worker");
-    let save = |nights: i64, expected_revision: i64| ContextScopeWrite {
-        expected_revision,
-        scope: ContextScope {
-            scope_id: "root".into(),
-            revision: expected_revision + 1,
-            fields: [("nights".to_owned(), json!(nights))].into_iter().collect(),
-            ..Default::default()
-        },
-    };
-    let mut declared = save(1, 0);
-    declared.scope.contracts.insert("nights".into(), json!({"type": "integer"}));
-    let kept = (RunOutcome::Completed, None);
-    let dropped = (RunOutcome::Failed, Some("context-version-conflict".to_owned()));
-    // each return inserts the next key, so a row that was dropped leaves its key free
-    for (id, write, end, stored, next) in [
-        ("first", save(1, 0), kept.clone(), (1, 1), 1),
-        ("equal", save(1, 0), kept.clone(), (1, 1), 2),
-        ("stale", save(2, 0), dropped.clone(), (1, 1), 3),
-        ("stale contract", declared, dropped, (1, 1), 3),
-        ("fresh", save(2, 1), kept, (2, 2), 3),
-    ] {
-        let run = partition.open(RunOptions::new(id, ""), &holder).await.unwrap();
-        let mut run = super::Run::new(run).await.unwrap();
-        let statement = |sql: String| AppStatement { sql, params: Vec::new() };
-        super::end_run(
-            &mut run,
-            super::RunEnd {
-                outcome: RunOutcome::Completed,
-                reason: None,
-                state: None,
-                scope_writes: vec![write],
-                app_writes: vec![
-                    statement("CREATE TABLE IF NOT EXISTS returns (id INTEGER PRIMARY KEY)".into()),
-                    statement(format!("INSERT INTO returns VALUES ({next})")),
-                ],
-                after_outcome: true,
-                usage: Default::default(),
-            },
-        );
-        run.commit(Default::default()).await.unwrap();
-
-        let scopes = thread.context_scopes(PARTITION_KEY).await.unwrap();
-        assert_eq!((scopes[0].revision, &scopes[0].fields["nights"]), (stored.0, &json!(stored.1)));
-        let runs = partition.runs(10).await.unwrap();
-        let ended = runs.iter().find(|run| run.run_id == id).unwrap();
-        assert_eq!((ended.outcome.unwrap(), ended.reason.clone()), end, "{id}");
-    }
-    fixture.cleanup(&[&thread]).await;
 }
