@@ -1,0 +1,16 @@
+rust/crates/lk-agents-core/src/usage.rs
+  h_a827ab16c3c189 401,406-414
+rust/crates/lk-agents-core/src/usage_tests.rs
+  h_a827ab16c3c189 119-146
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "521ba46b4cd0f733451be07399fb0060efb2f592",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
