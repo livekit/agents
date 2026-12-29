@@ -203,6 +203,7 @@ _PROSE_TOKEN = re.compile(r"([^\W_]+)[.,!?;:']*")
 # terms whose punctuation is part of their identity and must not collapse to
 # the bare word (c++ vs c#)
 _SPECIAL_TERM = re.compile(r"[^\W_]+[+#]+")
+_WORD = re.compile(r"[^\W_]+(?![+#])")
 # kana and Han runs; CJK text is written without spaces between words
 _CJK_RUN = re.compile(
     "([\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff]+)"
@@ -226,15 +227,18 @@ def _bm25_tokens(text: str) -> list[str]:
     written without spaces."""
     lowered = text.lower()
     tokens: list[str] = []
-    for word in re.findall(r"[^\W_]+", lowered):
-        for index, part in enumerate(_CJK_RUN.split(word)):
-            if not part:
-                continue
-            if index % 2 and len(part) > 1:
+    for index, part in enumerate(_CJK_RUN.split(lowered)):
+        if not part:
+            continue
+        if index % 2:
+            if len(part) > 1:
                 tokens.extend(part[i : i + 2] for i in range(len(part) - 1))
             else:
                 tokens.append(part)
-    return tokens + _SPECIAL_TERM.findall(lowered)
+        else:
+            tokens.extend(_WORD.findall(part))
+            tokens.extend(_SPECIAL_TERM.findall(part))
+    return tokens
 
 
 class KeywordSearchStrategy:

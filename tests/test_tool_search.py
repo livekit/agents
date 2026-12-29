@@ -259,6 +259,41 @@ class TestBM25Specific:
         assert len(results) == 1
         assert results[0].name == expected
 
+    @pytest.mark.parametrize("description", ["Compile C# code", "编译C#代码"])
+    def test_programming_language_term_rejects_other_language(self, description: str):
+        items = [
+            SearchItem(
+                name="compile_csharp",
+                description=description,
+                source=calculator,
+            )
+        ]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(items)
+        assert strategy.search("C++", items, 5) == []
+
+    @pytest.mark.parametrize(
+        ("query", "expected"),
+        [("C++", "compile_cpp"), ("C#", "compile_csharp")],
+    )
+    def test_programming_language_terms_stay_distinct_in_cjk_text(self, query: str, expected: str):
+        items = [
+            SearchItem(
+                name="compile_csharp",
+                description="编译C#代码",
+                source=calculator,
+            ),
+            SearchItem(
+                name="compile_cpp",
+                description="编译C++代码",
+                source=stock_tool,
+            ),
+        ]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(items)
+        results = strategy.search(query, items, 1)
+        assert [r.name for r in results] == [expected]
+
     @pytest.mark.parametrize(
         ("query", "expected"),
         [
