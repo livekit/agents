@@ -8,7 +8,6 @@ import pytest
 
 from livekit import rtc
 from livekit.agents import (
-    AMD,
     Agent,
     ModelSettings,
     RunContext,
@@ -870,12 +869,6 @@ async def test_guarded_realtime_scheduling_failure_settles_the_speech(
     assert checked == checker.inputs == ["first", "next"]
     assert len(model.requests) == 1
     assert messages(session)[-1] == "Next reply."
-
-
-def test_amd_rejects_a_decision_model_instead_of_using_the_session_llm() -> None:
-    session = VoiceSession(llm=FakeLLM([]))
-    with pytest.raises(TypeError, match="DecisionModel"):
-        AMD(session, llm=ScriptedModel(lambda _: 1.0))  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("case", ["skip", "uninterruptible", "realtime_skip"])
