@@ -1,0 +1,32 @@
+rust/crates/lk-agents-inference/src/delegation/call.rs
+  h_a827ab16c3c189 121-122
+rust/crates/lk-agents-inference/src/delegation/input.rs
+  h_a827ab16c3c189 107-108
+rust/crates/lk-agents-net/src/job_token.rs
+  h_a827ab16c3c189 102
+rust/crates/lk-agents-runtime/src/a2a/door/mod.rs
+  h_a827ab16c3c189 670
+rust/crates/lk-agents-runtime/src/a2a/door/stream.rs
+  h_a827ab16c3c189 499,512,572
+rust/crates/lk-agents-runtime/src/voice/amd.rs
+  h_a827ab16c3c189 382
+rust/crates/lk-agents-runtime/src/voice/conversation.rs
+  h_a827ab16c3c189 192
+rust/crates/lk-agents-storage/src/thread/lease.rs
+  h_a827ab16c3c189 284
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/experts.rs
+  h_a827ab16c3c189 197
+rust/crates/lk-agents-worker/src/server/host.rs
+  h_a827ab16c3c189 380,722
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7caf9d4e151befe75a8ab0e54c92ecf39f247d7f",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
