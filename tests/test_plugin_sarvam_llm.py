@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 from typing import Any, cast
 from unittest.mock import MagicMock
 
+import httpx2 as httpx
 import openai
 import pytest
 
@@ -51,6 +53,37 @@ def _image_ctx() -> ChatContext:
 @function_tool
 def get_weather(city: str) -> str:
     return "sunny"
+
+
+async def _sent_body(llm: SarvamLLM, **chat_kwargs: Any) -> dict[str, Any]:
+    """The JSON body of the request a turn puts on the wire."""
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        chunk = (
+            '{"id": "1", "object": "chat.completion.chunk", "created": 0, "model": "m", "choices":'
+            ' [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason":'
+            ' "stop"}]}'
+        )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {chunk}\n\ndata: [DONE]\n\n".encode(),
+        )
+
+    original = llm._client
+    llm._client = original.with_options(
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    await original.close()
+    async with llm.chat(chat_ctx=_chat_ctx(), **chat_kwargs) as stream:
+        async for _ in stream:
+            pass
+    await llm._client.close()
+
+    (request,) = requests
+    return cast(dict[str, Any], json.loads(request.content))
 
 
 @pytest.mark.parametrize("model", ["sarvam-unknown", "sarvam-30b"])
@@ -196,6 +229,53 @@ def test_request_fields_are_forwarded_and_unsupported_ones_dropped() -> None:
         "wiki_grounding": True,
     }
     assert repr(NOT_GIVEN) not in repr(llm._opts.extra_body) + repr(llm._opts.extra_headers)
+
+
+@pytest.mark.parametrize("model", ["gemma4", _CONVERSATIONS])
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"top_k": 20, "repetition_penalty": 1.1}, {"top_k": 20, "repetition_penalty": 1.1}),
+        (
+            {"extra_body": {"top_k": 20, "repetition_penalty": 1.1}},
+            {"top_k": 20, "repetition_penalty": 1.1},
+        ),
+        ({"top_k": 5, "extra_body": {"top_k": 20}}, {"top_k": 5}),
+        ({}, {}),
+    ],
+)
+async def test_sampling_fields_are_sent(
+    model: str, kwargs: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    body = await _sent_body(SarvamLLM(api_key="sk_test", model=model, **kwargs))
+    assert {k: body[k] for k in ("top_k", "repetition_penalty") if k in body} == expected
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "chat_kwargs", "expected"),
+    [
+        ({"parallel_tool_calls": False}, {}, False),
+        ({"parallel_tool_calls": False}, {"parallel_tool_calls": True}, True),
+        ({}, {"parallel_tool_calls": False}, False),
+        ({}, {}, None),
+    ],
+)
+async def test_parallel_tool_calls_is_sent(
+    kwargs: dict[str, Any], chat_kwargs: dict[str, Any], expected: bool | None
+) -> None:
+    llm = SarvamLLM(api_key="sk_test", **kwargs)
+    body = await _sent_body(llm, tools=[get_weather], **chat_kwargs)
+    assert body.get("parallel_tool_calls") is expected
+
+
+@pytest.mark.parametrize("tools", [None, []])
+@pytest.mark.parametrize("chat_kwargs", [{}, {"parallel_tool_calls": False}])
+async def test_parallel_tool_calls_is_not_sent_without_tools(
+    chat_kwargs: dict[str, Any], tools: list[Any] | None
+) -> None:
+    llm = SarvamLLM(api_key="sk_test", parallel_tool_calls=False)
+    body = await _sent_body(llm, tools=tools, **chat_kwargs)
+    assert "parallel_tool_calls" not in body
 
 
 def test_optional_fields_omitted_when_unset() -> None:
