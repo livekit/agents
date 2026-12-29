@@ -72,25 +72,21 @@ async def test_default_model_uses_current_realtime_model() -> None:
         await model.aclose()
 
 
-async def test_default_input_transcription(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+@pytest.mark.parametrize(
+    "base_url", [None, "https://gateway.example.com/v1", "https://eu.api.openai.com/v1"]
+)
+async def test_default_input_transcription(
+    monkeypatch: pytest.MonkeyPatch, base_url: str | None
+) -> None:
+    if base_url is None:
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("OPENAI_BASE_URL", base_url)
     model = RealtimeModel(api_key="fake")
     try:
         audio_input = _session_update_payload(model)["audio"]["input"]
         assert audio_input["transcription"]["model"] == "gpt-transcribe"
         assert audio_input["turn_detection"]["type"] == "semantic_vad"
-    finally:
-        await model.aclose()
-
-
-async def test_compatible_endpoint_keeps_input_transcription_default(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("OPENAI_BASE_URL", "https://gateway.example.com/v1")
-    model = RealtimeModel(api_key="fake")
-    try:
-        audio_input = _session_update_payload(model)["audio"]["input"]
-        assert audio_input["transcription"]["model"] == "gpt-4o-mini-transcribe"
     finally:
         await model.aclose()
 
