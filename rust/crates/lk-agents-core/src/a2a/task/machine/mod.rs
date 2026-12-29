@@ -12,11 +12,10 @@ use std::time::Duration;
 use lk_agents_abi::a2a::metadata::MERGED_INTO_KEY;
 use lk_agents_abi::a2a::options::LEASE_WAIT_TIMEOUT;
 use lk_agents_abi::a2a_protocol as a2a;
-use lk_agents_abi::storage::StorageError;
-use lk_agents_abi::storage::TaskState;
 use lk_agents_abi::storage::thread::{
     Backoff, InboxRow, RunOutcome, TaskData, TaskReason, TaskRow, TaskWrite,
 };
+use lk_agents_abi::storage::{StorageError, TASK_TERMINAL, TaskState};
 use serde_json::Value;
 
 use crate::a2a::{
@@ -806,9 +805,7 @@ impl TaskMachine {
         match completion {
             Completion::Task(Some(row)) if row.partition_key == self.partition_key => {
                 if row.terminal() {
-                    return Err(Finish::Error(StorageError::Invalid(
-                        "a follow-up to a terminal task must start a new task".into(),
-                    )));
+                    return Err(Finish::Error(StorageError::Invalid(TASK_TERMINAL.into())));
                 }
                 Ok(Some(self.arrive()))
             }
