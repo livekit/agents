@@ -213,11 +213,17 @@ _PROSE_TOKEN = re.compile(rf"({_WORD})[.,!?;:']*")
 _SPECIAL_TERM = re.compile(rf"{_WORD}[+#]+")
 
 
+def _normalize(text: str) -> str:
+    """Lowercase and compose to NFC, so that text matches however it was encoded:
+    the Tamil vowel sign in பொ, for example, can be one code point or two."""
+    return unicodedata.normalize("NFC", text.lower())
+
+
 def _keywords(query: str) -> list[str]:
     """Keyword query tokens: plain words drop trailing sentence punctuation,
     other tokens keep their matching rules (regex syntax, term punctuation)."""
     tokens: list[str] = []
-    for token in query.lower().split():
+    for token in _normalize(query).split():
         m = _PROSE_TOKEN.fullmatch(token)
         tokens.append(m.group(1) if m else token)
     return list(set(tokens))
@@ -227,8 +233,8 @@ def _bm25_tokens(text: str) -> list[str]:
     """Lowercase word tokens (punctuation dropped, underscores split) plus
     punctuation-bearing terms (c++, c#) kept verbatim so distinct terms stay
     distinct."""
-    lowered = text.lower()
-    return re.findall(_WORD, lowered) + _SPECIAL_TERM.findall(lowered)
+    normalized = _normalize(text)
+    return re.findall(_WORD, normalized) + _SPECIAL_TERM.findall(normalized)
 
 
 class KeywordSearchStrategy:
@@ -240,9 +246,9 @@ class KeywordSearchStrategy:
     def build_index(self, items: list[SearchItem]) -> None:
         for item in items:
             item.index_data = {
-                "name": item.name.lower(),
-                "description": item.description.lower(),
-                "parameters": " ".join(f"{k} {v}" for k, v in item.parameters.items()).lower(),
+                "name": _normalize(item.name),
+                "description": _normalize(item.description),
+                "parameters": _normalize(" ".join(f"{k} {v}" for k, v in item.parameters.items())),
             }
 
     def search(self, query: str, items: list[SearchItem], max_results: int) -> list[SearchItem]:

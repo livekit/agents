@@ -130,8 +130,8 @@ class TestSearchStrategies:
         assert results[0].name in expected
         assert results[0].index_data is not None
 
-    # index and query text get the same normalization: underscores, punctuation and hyphens
-    # never stop a match
+    # index and query text get the same normalization: underscores, punctuation, hyphens
+    # and Unicode encoding never stop a match
     @pytest.mark.parametrize(
         ("description", "parameters", "query"),
         [
@@ -155,6 +155,9 @@ class TestSearchStrategies:
             ("Fetch account balance", {}, "the balance."),
             ("Fetch account balance", {}, "balance?"),
             ("Fetch ledger records", {"filter": "Only include settled refunds."}, "refunds"),
+            # Tamil "po" (go), with its vowel sign as one code point and as two
+            ("\u0baa\u0bcb", {}, "\u0baa\u0bc7\u0bbe"),
+            ("\u0baa\u0bc7\u0bbe", {}, "\u0baa\u0bcb"),
         ],
     )
     def test_text_normalization(
