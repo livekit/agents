@@ -15,8 +15,7 @@ conventions live in the attributes, the span kind and the metrics.
 
 | Work | Span | `gen_ai.operation.name` | Attributes | Metrics |
 | --- | --- | --- | --- | --- |
-| LLM request | `llm_request` (kind `CLIENT`) | `chat` | `gen_ai.provider.name`, `gen_ai.request.model` and request parameters, `gen_ai.response.model`, `gen_ai.response.id`, `gen_ai.response.finish_reasons`, `gen_ai.usage.*`, `gen_ai.response.time_to_first_chunk`; with message capture `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions`, `gen_ai.tool.definitions` | `gen_ai.client.token.usage` | histogram | `{token}` | `G`, `gen_ai.token.type` (`input`, `output`) | each nonzero LLM or realtime response total |
-| `gen_ai.client.inference.usage.input_tokens`, `gen_ai.client.inference.usage.output_tokens`, `gen_ai.client.operation.duration` |
+| LLM request | `llm_request` (kind `CLIENT`) | `chat` | `gen_ai.provider.name`, `gen_ai.request.model` and request parameters, `gen_ai.response.model`, `gen_ai.response.id`, `gen_ai.response.finish_reasons`, `gen_ai.usage.*`, `gen_ai.response.time_to_first_chunk`; with message capture `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions`, `gen_ai.tool.definitions` | `gen_ai.client.token.usage`, `gen_ai.client.inference.usage.input_tokens`, `gen_ai.client.inference.usage.output_tokens`, `gen_ai.client.operation.duration` |
 | Realtime model turn | `realtime_inference` (kind `CLIENT`) | `generate_content` | as an LLM request, with audio and text token splits | as an LLM request |
 | Tool call | `function_tool` | `execute_tool` | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.type`, `gen_ai.tool.description`; with message capture `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result` | `gen_ai.execute_tool.duration` |
 | Agent turn | `agent_turn` | `invoke_agent` | `gen_ai.agent.name`, `gen_ai.conversation.id` | `gen_ai.invoke_agent.duration` |
