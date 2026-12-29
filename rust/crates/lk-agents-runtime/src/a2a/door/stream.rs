@@ -496,7 +496,7 @@ async fn persist(
             cursors.into_iter().map(Some).collect()
         }
         Err(error) => {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, error:% = error; "A2A task stream write failed; its later events are not kept");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "A2A task stream write failed; its later events are not kept");
             close_at_gap(streams, task_id, context).await;
             *stream = TaskStream::Failed;
             kept_none
@@ -509,7 +509,7 @@ async fn persist(
 async fn close_at_gap(streams: &TaskStreams, task_id: &str, context: &str) {
     let mut closer = streams.writer(task_id, context, shortuuid("prd_"));
     if let Err(error) = closer.append(&[], true).await {
-        log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, error:% = error; "A2A task stream not closed after a gap");
+        log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "A2A task stream not closed after a gap");
     }
 }
 
@@ -569,7 +569,7 @@ async fn question(
                 continue;
             }
             Err(error) => {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, error:% = error; "A2A task stream not read before its continuation");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "A2A task stream not read before its continuation");
                 return Question::Missing;
             }
         };
