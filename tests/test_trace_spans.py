@@ -319,10 +319,7 @@ def _make_recognition(*, min_delay: float, with_detector: bool = False) -> Audio
     ar._eou_detection_span = None
     ar._closing = asyncio.Event()
 
-    endpointing = MagicMock()
-    endpointing.min_delay = min_delay
-    endpointing.max_delay = max(min_delay, 1.0)
-    ar._endpointing = endpointing
+    ar._endpointing = BaseEndpointing(min_delay=min_delay, max_delay=max(min_delay, 1.0))
 
     if with_detector:
         ar._turn_detector = MagicMock(spec=_StreamingTurnDetector)

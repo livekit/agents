@@ -14,6 +14,7 @@ from livekit.agents import LanguageCode, llm, stt, vad
 from livekit.agents.telemetry import trace_types
 from livekit.agents.utils import aio
 from livekit.agents.voice.audio_recognition import AudioRecognition
+from livekit.agents.voice.endpointing import BaseEndpointing, GradedEndpointing
 from livekit.agents.voice.turn import (
     TurnDetectionEvent,
     _StreamingTurnDetector,
@@ -78,6 +79,11 @@ def _make_full_recognition_for_eou() -> AudioRecognition:
     endpointing = MagicMock()
     endpointing.min_delay = 0.01
     endpointing.max_delay = 0.5  # long enough for the guard to fire mid-sleep
+    endpointing.delay_for = MagicMock(
+        side_effect=lambda probability, threshold: (
+            endpointing.max_delay if probability < threshold else endpointing.min_delay
+        )
+    )
     ar._endpointing = endpointing
 
     ar._ensure_user_turn_span = MagicMock(  # type: ignore[method-assign]
@@ -190,6 +196,37 @@ class TestResumedSpeechAbortsCommit:
             await task
         assert task.cancelled()
         ar._hooks.on_end_of_turn.assert_not_called()
+
+
+class TestGradedEndpointing:
+    @staticmethod
+    async def _wait_before_commit(endpointing: BaseEndpointing, probability: float) -> float:
+        ar = _make_full_recognition_for_eou()  # the detector's threshold is 0.5
+        ar._endpointing = endpointing
+        ar._last_speaking_time = started_at = time.time()
+        ar._turn_detector_prediction_fut, _ = _resolved_prediction(probability)
+
+        ar._run_eou_detection(_make_chat_ctx_stub(), trigger="vad")
+        assert ar._end_of_turn_task is not None
+        await ar._end_of_turn_task
+        ar._hooks.on_end_of_turn.assert_called_once()
+        return time.time() - started_at
+
+    async def test_near_miss_replies_sooner_than_fixed(self) -> None:
+        fixed = BaseEndpointing(min_delay=0.3, max_delay=2.5)
+        graded = GradedEndpointing(min_delay=0.3, max_delay=2.5)
+
+        assert await self._wait_before_commit(fixed, 0.45) == pytest.approx(2.5, abs=0.01)
+        assert await self._wait_before_commit(graded, 0.45) == pytest.approx(
+            graded.delay_for(0.45, 0.5), abs=0.01
+        )
+        assert graded.delay_for(0.45, 0.5) < 1.0
+
+    async def test_confident_predictions_match_fixed(self) -> None:
+        graded = GradedEndpointing(min_delay=0.3, max_delay=2.5)
+
+        assert await self._wait_before_commit(graded, 0.99) == pytest.approx(0.3, abs=0.01)
+        assert await self._wait_before_commit(graded, 0.001) == pytest.approx(2.5, abs=0.01)
 
 
 def _inference_done(*, raw_speech: float, raw_silence: float = 0.0) -> vad.VADEvent:

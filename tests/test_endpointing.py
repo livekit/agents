@@ -1,8 +1,15 @@
+import math
+
 import pytest
 
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils.exp_filter import ExpFilter
-from livekit.agents.voice.endpointing import DynamicEndpointing, create_endpointing
+from livekit.agents.voice.endpointing import (
+    BaseEndpointing,
+    DynamicEndpointing,
+    GradedEndpointing,
+    create_endpointing,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -683,7 +690,75 @@ class TestDynamicEndpointing:
         assert ep._agent_speech_ended_at is None
 
 
+class TestDelayFor:
+    def test_fixed_picks_min_or_max_delay_at_the_threshold(self) -> None:
+        ep = BaseEndpointing(min_delay=0.3, max_delay=2.5)
+
+        assert ep.delay_for(0.19, 0.2) == 2.5
+        assert ep.delay_for(0.2, 0.2) == 0.3
+
+    def test_dynamic_uses_the_learned_min_delay(self) -> None:
+        ep = DynamicEndpointing(min_delay=0.3, max_delay=1.0, alpha=0.5)
+        ep.on_end_of_speech(ended_at=100.0)
+        ep.on_start_of_speech(started_at=100.7)
+        ep.on_end_of_speech(ended_at=101.0)
+
+        assert ep.min_delay > 0.3
+        assert ep.delay_for(0.9, 0.2) == ep.min_delay
+        assert ep.delay_for(0.1, 0.2) == 1.0
+
+
+class TestGradedEndpointing:
+    def test_delay_falls_as_probability_rises(self) -> None:
+        ep = GradedEndpointing(min_delay=0.3, max_delay=2.5)
+        delays = [ep.delay_for(p / 100, 0.2) for p in range(101)]
+
+        assert delays == sorted(delays, reverse=True)
+        assert delays[0] == 2.5
+        assert delays[-1] == 0.3
+
+    def test_delay_does_not_jump_at_the_threshold(self) -> None:
+        ep = GradedEndpointing(min_delay=0.3, max_delay=2.5)
+
+        assert ep.delay_for(0.199, 0.2) == pytest.approx(ep.delay_for(0.201, 0.2), abs=0.01)
+
+    def test_delay_balances_waiting_and_cutoff_costs(self) -> None:
+        ep = GradedEndpointing(min_delay=0.0, max_delay=100.0, patience=1.5)
+
+        # at the threshold the odds cancel out: delay * exp(delay) == patience
+        delay = ep.delay_for(0.2, 0.2)
+        assert delay * math.exp(delay) == pytest.approx(1.5)
+
+    def test_higher_patience_waits_longer(self) -> None:
+        short = GradedEndpointing(min_delay=0.3, max_delay=2.5, patience=0.8)
+        long = GradedEndpointing(min_delay=0.3, max_delay=2.5, patience=3.0)
+
+        assert short.delay_for(0.2, 0.2) < long.delay_for(0.2, 0.2)
+
+    @pytest.mark.parametrize("probability", [0.0, 1.0])
+    @pytest.mark.parametrize("threshold", [0.0, 0.5, 1.0])
+    def test_delay_stays_in_range_at_the_extremes(
+        self, probability: float, threshold: float
+    ) -> None:
+        ep = GradedEndpointing(min_delay=0.3, max_delay=2.5)
+
+        assert 0.3 <= ep.delay_for(probability, threshold) <= 2.5
+
+    @pytest.mark.parametrize("patience", [0.0, -1.0])
+    def test_rejects_non_positive_patience(self, patience: float) -> None:
+        with pytest.raises(ValueError, match="patience must be greater than 0"):
+            GradedEndpointing(min_delay=0.3, max_delay=2.5, patience=patience)
+
+
 class TestCreateEndpointing:
+    def test_graded_mode_wires_patience(self) -> None:
+        ep = create_endpointing(
+            {"mode": "graded", "min_delay": 0.3, "max_delay": 2.5, "patience": 2.0}
+        )
+
+        assert isinstance(ep, GradedEndpointing)
+        assert ep._patience == 2.0
+
     def test_dynamic_mode_wires_alpha(self) -> None:
         """create_endpointing should pass alpha through to the EMA filter."""
         ep = create_endpointing(

@@ -46,6 +46,7 @@ from livekit.agents.voice.audio_recognition import (
     _EndOfTurnMetrics,
     _PreemptiveGenerationInfo,
 )
+from livekit.agents.voice.endpointing import BaseEndpointing
 from livekit.agents.voice.io import PlaybackFinishedEvent
 from livekit.agents.voice.run_result import RunResult
 from livekit.agents.voice.speech_handle import SpeechHandle
@@ -414,7 +415,7 @@ def _recognition(hooks: AgentActivity, last_speaking_time: float) -> AudioRecogn
     ar._backchannel_boundary = None
     ar._backchannel_boundary_timer = None
     ar._backchannel_boundary_callback = None
-    ar._endpointing = MagicMock(min_delay=0.05, max_delay=MAX_DELAY)
+    ar._endpointing = BaseEndpointing(min_delay=0.05, max_delay=MAX_DELAY)
     ar._ensure_user_turn_span = MagicMock(  # type: ignore[method-assign]
         return_value=MagicMock(is_recording=MagicMock(return_value=False))
     )

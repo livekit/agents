@@ -138,8 +138,11 @@ class EndpointingOptions(TypedDict, total=False):
     (at the ``AgentSession`` level).
     """
 
-    mode: Literal["fixed", "dynamic"]
-    """Endpointing mode. ``"fixed"`` for fixed delay, ``"dynamic"`` for dynamic delay. Defaults to ``"fixed"``."""
+    mode: Literal["fixed", "dynamic", "graded"]
+    """Endpointing mode. ``"fixed"`` for fixed delay, ``"dynamic"`` for dynamic delay, ``"graded"``
+    for a delay that gets shorter as the turn detector's end-of-turn probability rises.
+    ``"graded"`` needs a turn detector and is the same as ``"fixed"`` without one.
+    Defaults to ``"fixed"``."""
     min_delay: float
     """Minimum time (s) since last detected speech before declaring the
     user's turn complete. Defaults to ``0.5``."""
@@ -150,6 +153,10 @@ class EndpointingOptions(TypedDict, total=False):
     """Exponential moving average coefficient for dynamic endpointing.
     The higher the value, the more weight is given to the history.
     Defaults to ``0.9``. Only applies when mode is ``dynamic``."""
+    patience: float
+    """How strongly to avoid cutting the user off compared to replying sooner. The higher
+    the value, the longer the agent waits. Defaults to ``1.1``. Only applies when mode is
+    ``graded``."""
 
 
 _ENDPOINTING_DEFAULTS: EndpointingOptions = {
@@ -157,6 +164,7 @@ _ENDPOINTING_DEFAULTS: EndpointingOptions = {
     "min_delay": 0.5,
     "max_delay": 3.0,
     "alpha": 0.9,
+    "patience": 1.1,
 }
 
 _STREAMING_ENDPOINTING_DEFAULTS: EndpointingOptions = {
@@ -164,6 +172,7 @@ _STREAMING_ENDPOINTING_DEFAULTS: EndpointingOptions = {
     "min_delay": 0.3,
     "max_delay": 2.5,
     "alpha": 0.9,
+    "patience": 1.1,
 }
 
 

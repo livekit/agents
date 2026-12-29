@@ -1664,6 +1664,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             if (alpha := endpointing_opts.get("alpha")) is not None:
                 self._opts.endpointing["alpha"] = alpha
                 self._opts.endpointing_overrides["alpha"] = alpha
+            if (patience := endpointing_opts.get("patience")) is not None:
+                self._opts.endpointing["patience"] = patience
+                self._opts.endpointing_overrides["patience"] = patience
 
         if is_given(turn_detection):
             self._turn_detection = turn_detection
