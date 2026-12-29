@@ -1416,6 +1416,41 @@ def _remove_by_id(chat_ctx: ChatContext, item_id: str) -> None:
         chat_ctx.items.remove(msg)
 
 
+def _carry_spoken_reply(
+    old_ctx: ChatContext, new_ctx: ChatContext, spoken: Sequence[llm.ChatMessage]
+) -> None:
+    """Add the reply spoken alongside a handoff to the next agent's chat context.
+
+    Tools start right after play(), and the spoken reply joins the old agent's context only
+    once its playout ends. A tool that hands off with ``chat_ctx=self.chat_ctx.copy()``
+    therefore copies a context without the reply spoken in the same step, and the next
+    agent says it again. The reply is added only when ``new_ctx`` was copied from
+    ``old_ctx`` up to that reply: it holds the last user or assistant message before it.
+    """
+    for msg in spoken:
+        if new_ctx.get_by_id(msg.id) is not None:
+            continue  # the tool copied the context after playout
+
+        idx = old_ctx.index_by_id(msg.id)
+        if idx is None:
+            continue
+
+        # copy() can drop instructions, tool calls, handoffs and empty messages, but never
+        # a user or assistant message that has content
+        anchor = next(
+            (
+                item
+                for item in reversed(old_ctx.items[:idx])
+                if item.type == "message" and item.role in ("user", "assistant") and item.content
+            ),
+            None,
+        )
+        if anchor is None or new_ctx.get_by_id(anchor.id) is None:
+            continue
+
+        new_ctx.insert(msg)
+
+
 # follows a reply that left results unheard, so the next reply tells the user what they missed
 _UNHEARD_RESULTS_NOTE = (
     "Your last reply may not have told the user these results:\n{results}\n{heard}\n"

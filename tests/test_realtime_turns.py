@@ -429,6 +429,41 @@ async def test_records_the_call_of_a_tool_that_never_ran() -> None:
     ]
 
 
+async def test_handoff_keeps_the_reply_spoken_with_it() -> None:
+    """The next agent's copied context gets the reply spoken in the step that handed off."""
+
+    class Orders(Agent):
+        def __init__(self, chat_ctx: llm.ChatContext) -> None:
+            super().__init__(instructions="you take orders", chat_ctx=chat_ctx)
+
+    orders: list[Orders] = []
+
+    class Triage(Agent):
+        def __init__(self) -> None:
+            chat_ctx = llm.ChatContext.empty()
+            chat_ctx.add_message(role="user", content="I want to place an order")
+            super().__init__(instructions="you route the caller", chat_ctx=chat_ctx)
+            self.tool_executed = asyncio.Event()
+
+        @function_tool
+        async def transfer_to_orders(self) -> Agent:
+            """Transfers the caller to the orders agent."""
+            orders.append(Orders(self.chat_ctx.copy()))
+            self.tool_executed.set()
+            return orders[-1]
+
+    agent = Triage()
+    await run_realtime_tool_turn(agent, tool_executed=agent.tool_executed)
+
+    assert len(orders) == 1
+    messages = [
+        (item.role, item.text_content)
+        for item in orders[0].chat_ctx.items
+        if item.type == "message" and item.role in ("user", "assistant")
+    ]
+    assert messages == [("user", "I want to place an order"), ("assistant", "let me check")]
+
+
 @pytest.mark.parametrize("wrapped", [True, False])
 async def test_cancelled_tool_reply_marks_the_synced_output(wrapped: bool) -> None:
     class ToolAgent(Agent):
