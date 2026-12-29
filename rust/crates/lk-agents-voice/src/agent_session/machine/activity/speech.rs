@@ -386,7 +386,11 @@ impl VoiceDriver {
             self.emit_eou_metrics(info, speech);
             return speech;
         }
-        let questions = self.turn_questions(edits.chat_ctx.as_ref());
+        // AMD's stage instructions take the questions' place in the request, so a staged reply
+        // selects none: they stay queued for a later reply.
+        let staged = gate.as_ref().is_some_and(super::amd_gate::ReplyPayload::has_stage);
+        let questions =
+            if staged { Vec::new() } else { self.turn_questions(edits.chat_ctx.as_ref()) };
         // A preemptive generation for another turn, against a record since changed, or whose
         // request the hook edited, answers a question this turn is not asking. Nor does one when
         // AMD's decision adds instructions or DTMF to the request.

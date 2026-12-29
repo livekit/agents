@@ -83,13 +83,21 @@ fn record_running(driver: &mut VoiceDriver, id: &str) {
 /// A session with one recorded, still running delegation per id.
 fn delegating(ids: &[&str]) -> VoiceDriver {
     let mut driver = crate::agent_session::tests::driver();
+    delegate_running(&mut driver, ids);
+    driver
+}
+
+/// One recorded, still running delegation per id on `driver`.
+pub(in crate::agent_session::machine::activity) fn delegate_running(
+    driver: &mut VoiceDriver,
+    ids: &[&str],
+) {
     driver.activity.toolset = lookup_agent();
     for id in ids {
-        delegate(&mut driver, id);
-        record_running(&mut driver, id);
+        delegate(driver, id);
+        record_running(driver, id);
     }
     driver.settle_step();
-    driver
 }
 
 fn say(driver: &mut VoiceDriver, id: &str, text: &str) {
