@@ -1,0 +1,57 @@
+rust/crates/lk-agents-abi/Cargo.toml
+  s_db4f301692d7b1::t_d00a400ed7abfb 39-40
+rust/crates/lk-agents-abi/src/a2a/options.rs
+  s_db4f301692d7b1::t_d823f267d49edd 35-36
+rust/crates/lk-agents-abi/src/a2a/turn.rs
+  s_db4f301692d7b1::t_1cd4bee4caf2fe 36
+rust/crates/lk-agents-abi/src/llm/chat_context/mod.rs
+  s_db4f301692d7b1::t_5310d058923d62 26,84,95-96,99,142,175,186-187,196,207,309,401,439,492,513,528,537-538
+rust/crates/lk-agents-abi/src/llm/tool_executor.rs
+  s_db4f301692d7b1::t_f26db6895fd42c 42
+rust/crates/lk-agents-abi/src/session/mod.rs
+  s_db4f301692d7b1::t_25c2f6ffef3c65 67,342
+rust/crates/lk-agents-abi/src/session/snapshot.rs
+  s_db4f301692d7b1::t_8fe82cd7c8f85d 9-12,18,26-27,35,50,56,77
+rust/crates/lk-agents-abi/src/storage/context.rs
+  s_db4f301692d7b1::t_ec1c6ea4884128 7,16,24,35,44
+rust/crates/lk-agents-abi/src/storage/journal.rs
+  s_db4f301692d7b1::t_baa279c3ed7420 67-68,72,75,78,82,87-88,98
+rust/crates/lk-agents-abi/src/storage/rows.rs
+  s_db4f301692d7b1::t_4dc5910aad9ec8 6-7,33,37,41,48-49,51,54
+rust/crates/lk-agents-abi/src/storage/thread.rs
+  s_db4f301692d7b1::t_3770704e32f8f7 18,22,78,106,108,110,112,115,120,146,217-218
+rust/crates/lk-agents-abi/src/voice/events.rs
+  s_db4f301692d7b1::t_d3376854a2c481 401
+rust/crates/lk-agents-abi/src/voice/rtc/mod.rs
+  s_db4f301692d7b1::t_4e66920166177e 119-120,142-145,508-509
+rust/crates/lk-agents-abi/src/voice/session.rs
+  s_db4f301692d7b1::t_0d5d649031e220 546-547
+rust/crates/lk-agents-abi/src/voice/session_options.rs
+  s_db4f301692d7b1::t_78280f2545503e 23-24,46-47,60-61
+rust/crates/lk-agents-abi/src/worker/job.rs
+  s_db4f301692d7b1::t_d5555953e2f11e 15,79,97,100
+rust/crates/lk-agents-core/Cargo.toml
+  s_db4f301692d7b1::t_bf7da21a373bea 18,39
+rust/crates/lk-agents-storage/Cargo.toml
+  s_db4f301692d7b1::t_100e21d47ecfb6 20
+rust/crates/lk-agents-voice/Cargo.toml
+  s_db4f301692d7b1::t_94caa2967a20ed 15
+rust/crates/lk-agents-worker/Cargo.toml
+  s_db4f301692d7b1::t_df4814c8e3e937 15
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4a36c957ae0351739e06fc1723a2ddb028a4331d",
+  "prompts": {},
+  "sessions": {
+    "s_db4f301692d7b1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "dffb06d9-49f8-467d-8631-ab2d79685ce9",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
