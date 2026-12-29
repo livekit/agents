@@ -337,7 +337,7 @@ IDs are for tool calls only. Presentation prompts that carry them tell the model
 them; verbatim questions, exact output and spoken results never include them. A finished
 task's result replaces its running fact when it arrives, not when it is spoken: ended work
 cannot be targeted. On a call, the result or failure of a task that took later messages is the
-output of the newest call that sent one, so it never reads as the answer to an older request:
+output of the newest call that sent one, so it does not read as the answer to an older request:
 
 | The call | What the model reads once the task ended |
 | --- | --- |
@@ -349,7 +349,9 @@ Until the task ends, its first call keeps the running fact or the open question.
 written when the steps that made the first and the newest call are recorded, so a slow local tool
 in either step holds it back. If one of them never is, as when the session closes first, the other
 call takes the outcome. When a desk attaches a message that names no task to a running task,
-an outcome that arrives at the same moment can stay on the earlier call. The application's
+an outcome that arrives at the same moment can stay on the earlier call. When a message names a
+task that was merged into another, the outcome is the output of the other task's newest call,
+which can be older than that message. The application's
 `ToolCallEnded` still names the first call, whose body is what ended, and comes when the task ends,
 also while the history waits to write the outcome on the newest one.
 
