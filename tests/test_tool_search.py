@@ -294,6 +294,62 @@ class TestBM25Specific:
         results = strategy.search(query, items, 1)
         assert [r.name for r in results] == [expected]
 
+    def test_cjk_middle_dot_separates_terms(self):
+        """Japanese middle dots are punctuation, not part of a CJK run."""
+        items = [
+            SearchItem(
+                name="schedule_days",
+                description="月・火・水",
+                source=calculator,
+            )
+        ]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(items)
+        for query in ("月", "火", "水"):
+            assert strategy.search(query, items, 5) == items
+
+    def test_truncated_special_term_does_not_emit_bare_prefix(self):
+        """A single trailing plus must not make CO2+ index as CO."""
+        items = [
+            SearchItem(
+                name="check_emissions",
+                description="Measure CO2+ output for the engine",
+                source=calculator,
+            )
+        ]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(items)
+        assert strategy.search("CO", items, 5) == []
+        assert strategy.search("CO2", items, 5) == items
+
+    def test_plus_between_words_keeps_both_terms(self):
+        """email+SMS is two words separated by a plus, not the token email+."""
+        items = [
+            SearchItem(
+                name="notify",
+                description="Send email+SMS notifications",
+                source=calculator,
+            )
+        ]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(items)
+        assert strategy.search("email", items, 5) == items
+        assert strategy.search("SMS", items, 5) == items
+
+    def test_cpp17_keeps_versioned_term_without_cross_language_match(self):
+        items = [
+            SearchItem(
+                name="compile_cpp17",
+                description="Compile C++17 code",
+                source=calculator,
+            )
+        ]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(items)
+        assert strategy.search("C++17", items, 5) == items
+        assert strategy.search("C++", items, 5) == items
+        assert strategy.search("C#17", items, 5) == []
+
     @pytest.mark.parametrize(
         ("query", "expected"),
         [

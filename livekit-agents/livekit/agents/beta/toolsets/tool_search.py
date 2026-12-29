@@ -201,12 +201,13 @@ def _get_tool_params(tool: FunctionTool | RawFunctionTool) -> dict[str, str]:
 # and must be kept verbatim when tokenizing keyword queries
 _PROSE_TOKEN = re.compile(r"([^\W_]+)[.,!?;:']*")
 # terms whose punctuation is part of their identity and must not collapse to
-# the bare word (c++ vs c#)
-_SPECIAL_TERM = re.compile(r"[^\W_]+[+#]+")
-_WORD = re.compile(r"[^\W_]+(?![+#])")
-# kana and Han runs; CJK text is written without spaces between words
+# the bare word (c++ vs c#); ++ may carry a version suffix (c++17), while a
+# single + between words (email+SMS) stays a separator
+_TERM_OR_WORD = re.compile(r"(?P<special>[^\W_]+(?:\+\+[^\W_]*|#))|(?P<word>[^\W_]+)")
+# kana and Han runs; U+30FB middle dot is punctuation so it separates runs
 _CJK_RUN = re.compile(
-    "([\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff]+)"
+    "([\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ff"
+    "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff]+)"
 )
 
 
@@ -236,8 +237,15 @@ def _bm25_tokens(text: str) -> list[str]:
             else:
                 tokens.append(part)
         else:
-            tokens.extend(_WORD.findall(part))
-            tokens.extend(_SPECIAL_TERM.findall(part))
+            for match in _TERM_OR_WORD.finditer(part):
+                special = match.group("special")
+                if special is None:
+                    tokens.append(match.group("word"))
+                    continue
+                tokens.append(special)
+                base, marker, version = special.partition("++")
+                if marker and version:
+                    tokens.append(base + marker)
     return tokens
 
 
