@@ -16,8 +16,7 @@ pub(super) fn tool() -> ToolSpec {
         description: "Choose the input requests to present together and phrase their prompt."
             .into(),
         json_schema: json!({"type":"object", "properties":{
-            "requests":{"type":"array", "items":{"type":"integer", "minimum":0},
-                "uniqueItems":true, "minItems":1},
+            "requests":{"type":"array", "items":{"type":"integer", "minimum":0}, "minItems":1},
             "text":{"type":"string", "minLength":1}
         }, "required":["requests", "text"], "additionalProperties":false}),
         flags: Default::default(),

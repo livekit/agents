@@ -5,7 +5,7 @@ use std::pin::Pin;
 use bytes::Bytes;
 use futures_util::Stream;
 use lk_agents_abi::BoxFuture;
-use lk_agents_core::request::AttemptFailure;
+pub use lk_agents_core::request::AttemptFailure;
 
 use super::exchange::ResponsePolicy;
 use super::{GatewayHttp, Reporter, Sent};
