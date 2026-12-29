@@ -9,6 +9,7 @@ import time
 import wave
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlparse
 
 import httpcore2
@@ -323,6 +324,100 @@ async def _synthesize(tts: TTS) -> bytes:
         async for ev in stream:
             audio += ev.frame.data.tobytes()
     return audio
+
+
+@pytest.mark.parametrize("rate", [24000, 16000])
+async def test_tts_default_streams_realtime_pcm(monkeypatch: pytest.MonkeyPatch, rate: int) -> None:
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    tts = TTS(
+        api_key="test", voice="marin", speed=1.1, instructions="Speak softly.", sample_rate=rate
+    )
+    connection = AsyncMock()
+    connection.recv.side_effect = [
+        SimpleNamespace(type="session.created"),
+        *(
+            SimpleNamespace(
+                type="response.output_audio.delta",
+                response_id="resp",
+                delta=base64.b64encode(chunk),
+            )
+            for chunk in (PCM[:2400], PCM[2400:])
+        ),
+        SimpleNamespace(
+            type="response.done",
+            response=SimpleNamespace(
+                status="completed", usage=SimpleNamespace(input_tokens=5, output_tokens=10)
+            ),
+        ),
+    ]
+    with patch.object(tts._client.realtime, "connect") as connect:
+        connect.return_value.__aenter__.return_value = connection
+        try:
+            audio = await _synthesize(tts)
+            assert tts.model == "gpt-realtime-2.1-mini"
+            connect.assert_called_once_with(model=tts.model)
+            output = connection.session.update.call_args.kwargs["session"]["audio"]["output"]
+            assert output == {
+                "format": {"type": "audio/pcm", "rate": 24000},
+                "voice": "marin",
+                "speed": 1.1,
+            }
+            response = connection.response.create.call_args.kwargs["response"]
+            assert response["input"][0]["content"] == [{"type": "input_text", "text": "hello"}]
+            assert "Speak softly." in response["instructions"]
+            if rate == 24000:
+                assert audio[: len(PCM)] == PCM
+            else:
+                assert any(audio[6300:6400])
+            # The emitter can append a silent frame to mark the end of the segment.
+            assert not any(audio[rate // 5 * 2 :])
+            connect.return_value.__aexit__.assert_awaited_once()
+        finally:
+            await tts.aclose()
+
+
+@pytest.mark.parametrize("status", ["failed", "incomplete", "completed"])
+async def test_tts_rejects_realtime_response_without_audio(status: str) -> None:
+    tts = TTS(api_key="test", base_url="https://api.openai.com/v1", model="gpt-realtime-2.1-mini")
+    with patch.object(tts._client.realtime, "connect") as connect:
+        conn = connect.return_value.__aenter__.return_value
+        conn.recv.return_value = SimpleNamespace(
+            type="response.done",
+            response=SimpleNamespace(status=status, id="resp", status_details=None),
+        )
+        try:
+            with pytest.raises(APIStatusError, match=f"status={status}"):
+                await _synthesize(tts)
+            connect.return_value.__aexit__.assert_awaited_once()
+        finally:
+            await tts.aclose()
+
+
+@pytest.mark.parametrize(
+    ("host", "model", "expected"),
+    [
+        ("compatible.example.com", None, "gpt-4o-mini-tts"),
+        ("compatible.example.com", "gpt-realtime-2.1-mini", "gpt-realtime-2.1-mini"),
+        ("api.openai.com", "tts-1", "tts-1"),
+    ],
+)
+async def test_tts_keeps_speech_api_for_compatible_servers_and_pinned_models(
+    host: str,
+    model: str | None,
+    expected: str,
+) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path == "/v1/audio/speech"
+        assert json.loads(request.content)["model"] == expected
+        return httpx2.Response(200, content=PCM, headers={"content-type": "audio/pcm"})
+
+    async with openai.AsyncClient(
+        api_key="test",
+        base_url=f"https://{host}/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        tts = TTS(client=client) if model is None else TTS(client=client, model=model)
+        assert (await _synthesize(tts))[: len(PCM)] == PCM
 
 
 @pytest.mark.parametrize("sample_rate", [-1, 0, 9, 10.5, float("nan"), float("inf")])
