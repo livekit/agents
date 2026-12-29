@@ -294,6 +294,20 @@ class TestBM25Specific:
         results = strategy.search(query, items, 1)
         assert [r.name for r in results] == [expected]
 
+    def test_letters_after_cpp_plus_stay_searchable(self):
+        """C++Builder is a product name, not a versioned C++ term."""
+        items = [
+            SearchItem(
+                name="build_cpp_builder",
+                description="Build with C++Builder",
+                source=calculator,
+            )
+        ]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(items)
+        assert strategy.search("Builder", items, 5) == items
+        assert strategy.search("C++Builder", items, 5) == items
+
     def test_cjk_middle_dot_separates_terms(self):
         """Japanese middle dots are punctuation, not part of a CJK run."""
         items = [

@@ -203,7 +203,7 @@ _PROSE_TOKEN = re.compile(r"([^\W_]+)[.,!?;:']*")
 # terms whose punctuation is part of their identity and must not collapse to
 # the bare word (c++ vs c#); ++ may carry a version suffix (c++17), while a
 # single + between words (email+SMS) stays a separator
-_TERM_OR_WORD = re.compile(r"(?P<special>[^\W_]+(?:\+\+[^\W_]*|#))|(?P<word>[^\W_]+)")
+_TERM_OR_WORD = re.compile(r"(?P<special>[^\W_]+(?:\+\+[0-9]*|#))|(?P<word>[^\W_]+)")
 # kana and Han runs; U+30FB middle dot is punctuation so it separates runs
 _CJK_RUN = re.compile(
     "([\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ff"
