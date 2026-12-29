@@ -87,7 +87,9 @@ class _CapturingStream(LLMStream):
 
 
 @pytest.mark.asyncio
-async def test_message_judge_uses_required_tool_choice() -> None:
+async def test_message_judge_uses_required_tool_choice(
+    span_exporter: InMemorySpanExporter,
+) -> None:
     fake_llm = _CapturingLLM(
         FunctionToolCall(
             type="function",
@@ -101,6 +103,7 @@ async def test_message_judge_uses_required_tool_choice() -> None:
     await ChatMessageAssert(event, parent=None, index=0).judge(fake_llm, intent="greets the user")  # type: ignore[arg-type]
 
     assert fake_llm.tool_choice == "required"
+    assert any(span.name == "llm_request" for span in span_exporter.get_finished_spans())
 
 
 @pytest.mark.asyncio

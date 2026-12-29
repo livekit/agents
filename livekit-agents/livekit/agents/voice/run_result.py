@@ -1063,22 +1063,23 @@ class ChatMessageAssert:
         from ..evals.judge import _judge_chat_kwargs
 
         # TODO(theomonnom): LLMStream should provide utilities to make function calling easier.
-        async for chunk in llm_v.chat(
+        async with llm_v.chat(
             chat_ctx=chat_ctx,
             tools=[check_intent],
             tool_choice="required",
             extra_kwargs=extra_kwargs,
             **_judge_chat_kwargs(llm_v),
-        ):
-            if chunk.usage is not None:
-                usage = chunk.usage
+        ) as stream:
+            async for chunk in stream:
+                if chunk.usage is not None:
+                    usage = chunk.usage
 
-            if not chunk.delta:
-                continue
+                if not chunk.delta:
+                    continue
 
-            if chunk.delta.tool_calls:
-                tool = chunk.delta.tool_calls[0]
-                arguments = tool.arguments
+                if chunk.delta.tool_calls:
+                    tool = chunk.delta.tool_calls[0]
+                    arguments = tool.arguments
 
         if not arguments:
             self._raise("LLM did not return any arguments for evaluation.")
