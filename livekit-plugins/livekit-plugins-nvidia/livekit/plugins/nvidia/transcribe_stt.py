@@ -201,6 +201,7 @@ class TranscribeSTT(stt.STT):
                 json=body,
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=conn_options.timeout),
+                raise_for_status=False,
             ) as resp:
                 if resp.status >= 400:
                     raise APIStatusError(
@@ -215,11 +216,16 @@ class TranscribeSTT(stt.STT):
             raise APITimeoutError("Nemotron Transcribe request timed out") from None
         except aiohttp.ClientError as e:
             raise APIConnectionError(f"Nemotron Transcribe request failed: {e}") from e
+        except ValueError as e:
+            raise APIConnectionError("Nemotron Transcribe returned invalid JSON") from e
 
         try:
-            text = (data["choices"][0]["message"]["content"] or "").strip()
+            content = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as e:
             raise APIConnectionError("Nemotron Transcribe returned an unexpected response") from e
+        if content is not None and not isinstance(content, str):
+            raise APIConnectionError("Nemotron Transcribe returned a transcript that is not text")
+        text = (content or "").strip()
 
         if not text:
             logger.debug("Nemotron Transcribe returned an empty transcript")
