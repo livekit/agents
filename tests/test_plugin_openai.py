@@ -327,8 +327,16 @@ async def _synthesize(tts: TTS) -> bytes:
 
 
 @pytest.mark.parametrize("rate", [24000, 16000])
-async def test_tts_default_streams_realtime_pcm(monkeypatch: pytest.MonkeyPatch, rate: int) -> None:
-    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+@pytest.mark.parametrize(
+    "base_url", [None, "https://compatible.example.com/v1", "https://eu.api.openai.com/v1"]
+)
+async def test_tts_default_streams_realtime_pcm(
+    monkeypatch: pytest.MonkeyPatch, rate: int, base_url: str | None
+) -> None:
+    if base_url is None:
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("OPENAI_BASE_URL", base_url)
     tts = TTS(
         api_key="test", voice="marin", speed=1.1, instructions="Speak softly.", sample_rate=rate
     )
@@ -393,22 +401,16 @@ async def test_tts_rejects_realtime_response_without_audio(status: str) -> None:
             await tts.aclose()
 
 
-@pytest.mark.parametrize(
-    ("host", "model", "expected"),
-    [
-        ("compatible.example.com", None, "gpt-4o-mini-tts"),
-        ("compatible.example.com", "gpt-realtime-2.1-mini", "gpt-realtime-2.1-mini"),
-        ("api.openai.com", "tts-1", "tts-1"),
-    ],
-)
-async def test_tts_keeps_speech_api_for_compatible_servers_and_pinned_models(
-    host: str,
-    model: str | None,
-    expected: str,
-) -> None:
+async def test_tts_azure_keeps_speech_api_default() -> None:
+    async with TTS.with_azure(api_key="test", **AZURE) as tts:
+        assert tts.model == "gpt-4o-mini-tts"
+
+
+@pytest.mark.parametrize("host", ["compatible.example.com", "api.openai.com"])
+async def test_tts_keeps_speech_api_for_explicit_model(host: str) -> None:
     def handler(request: httpx2.Request) -> httpx2.Response:
         assert request.url.path == "/v1/audio/speech"
-        assert json.loads(request.content)["model"] == expected
+        assert json.loads(request.content)["model"] == "tts-1"
         return httpx2.Response(200, content=PCM, headers={"content-type": "audio/pcm"})
 
     async with openai.AsyncClient(
@@ -416,7 +418,7 @@ async def test_tts_keeps_speech_api_for_compatible_servers_and_pinned_models(
         base_url=f"https://{host}/v1",
         http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
     ) as client:
-        tts = TTS(client=client) if model is None else TTS(client=client, model=model)
+        tts = TTS(client=client, model="tts-1")
         assert (await _synthesize(tts))[: len(PCM)] == PCM
 
 

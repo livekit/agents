@@ -104,10 +104,11 @@ class TTS(tts.TTS):
         ``api_key`` must be set to your OpenAI API key, either using the argument or by setting the
         ``OPENAI_API_KEY`` environmental variable.
 
-        OpenAI defaults to ``gpt-realtime-2.1-mini`` over WebSocket. The model may
+        OpenAI and custom endpoints default to ``gpt-realtime-2.1-mini`` over WebSocket. The model may
         rephrase the input. It uses Realtime voices and speeds (0.25 to 1.5) and
         returns 24 kHz PCM, resampled to ``sample_rate``. ``response_format`` applies
-        only to the HTTP Speech API, including Azure and compatible endpoints.
+        only to the HTTP Speech API. For HTTP-only servers, pass a supported
+        Speech API model explicitly. Azure keeps its HTTP Speech API default.
 
         For the Speech API, ``sample_rate`` is the output sample rate, in Hz. Encoded audio, including the default MP3
         format, is decoded and resampled to this rate. For raw PCM, it must match the provider's
@@ -143,14 +144,11 @@ class TTS(tts.TTS):
             ),
         )
 
-        url = self._client.base_url
-        self._native = (
-            not isinstance(self._client, openai.AsyncAzureOpenAI)
-            and url.scheme == "https"
-            and url.host == "api.openai.com"
-        )
+        self._is_azure = isinstance(self._client, openai.AsyncAzureOpenAI)
+        if not is_given(model):
+            model = _SPEECH_MODEL if self._is_azure else DEFAULT_MODEL
         self._opts = _TTSOptions(
-            model=model if is_given(model) else DEFAULT_MODEL if self._native else _SPEECH_MODEL,
+            model=model,
             voice=voice,
             speed=speed,
             instructions=instructions if is_given(instructions) else None,
@@ -259,7 +257,7 @@ class TTS(tts.TTS):
         return ChunkedStream(tts=self, input_text=text, conn_options=conn_options)
 
     def prewarm(self) -> None:
-        if self._native and self.model == DEFAULT_MODEL:
+        if not self._is_azure and self.model == DEFAULT_MODEL:
             return
 
         async def _prewarm() -> None:
@@ -296,7 +294,7 @@ class ChunkedStream(tts.ChunkedStream):
         self._opts = replace(tts._opts)
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
-        if self._tts._native and self._opts.model == DEFAULT_MODEL:
+        if not self._tts._is_azure and self._opts.model == DEFAULT_MODEL:
             await self._run_realtime(output_emitter)
             return
 
