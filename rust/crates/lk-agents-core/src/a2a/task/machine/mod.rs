@@ -25,7 +25,7 @@ use crate::a2a::{
 };
 use fail::Failing;
 use live::{LiveSchedule, LiveStep};
-use lk_agents_abi::storage::context::{AppStatement, ContextScopeWrite};
+use lk_agents_abi::storage::context::{AppStatement, ContextScope, ContextScopeWrite};
 use lk_agents_abi::storage::thread::ItemRow;
 use lk_agents_abi::storage::thread::{LeaseAfterCommit, TaskPickup, WhenHeld};
 use turn::{Settles, Step, Turning};
@@ -191,8 +191,6 @@ pub struct RunEnd {
     pub state: Option<Value>,
     pub scope_writes: Vec<ContextScopeWrite>,
     pub app_writes: Vec<AppStatement>,
-    /// The task's outcome was stored first: a stale save drops the handler's writes, not the owner.
-    pub after_outcome: bool,
     pub usage: lk_agents_abi::usage::Usage,
 }
 
@@ -251,11 +249,13 @@ pub enum Completion {
         duplicate: Option<String>,
         leased: bool,
     },
-    /// `history_end`: the latest `created_at` the run loaded, Unix seconds.
+    /// `history_end`: the latest `created_at` the run loaded, Unix seconds. `scopes`: the
+    /// contexts it loaded.
     Opened {
         closed: bool,
         picked_up: bool,
         history_end: f64,
+        scopes: Vec<ContextScope>,
     },
     Inbox(Vec<lk_agents_abi::storage::thread::RoutedInbox>),
     Picked(Option<TaskState>),
@@ -470,6 +470,8 @@ pub struct TaskMachine {
     task_ids: Vec<String>,
     /// The latest `created_at` the open run loaded.
     history_end: f64,
+    /// The contexts the open run loaded.
+    scopes: Vec<ContextScope>,
     turn: Option<Turning>,
     failing: Option<Failing>,
 }
@@ -522,6 +524,7 @@ impl TaskMachine {
             batch: Vec::new(),
             task_ids: Vec::new(),
             history_end: 0.0,
+            scopes: Vec::new(),
             turn: None,
             failing: None,
         }
@@ -765,8 +768,9 @@ impl TaskMachine {
         completion: Completion,
         now: Duration,
     ) -> Result<Option<Operation>, Finish> {
-        if let Completion::Opened { history_end, .. } = completion {
-            self.history_end = history_end;
+        if let Completion::Opened { history_end, scopes, .. } = &completion {
+            self.history_end = *history_end;
+            self.scopes.clone_from(scopes);
         }
         match self.phase {
             Phase::Live(step) => self.live_step(step, completion, now),
