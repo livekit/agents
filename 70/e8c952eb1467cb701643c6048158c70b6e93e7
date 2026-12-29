@@ -1,0 +1,25 @@
+docs/proposals/amd-test-coverage.md
+  s_b3c096ddf8b915::t_f0a178bf042e37 45
+python/livekit-agents/livekit/agents/voice/amd.py
+  s_b3c096ddf8b915::t_a2a48fec562e0c 235,271-272
+rust/crates/lk-agents-runtime/src/voice/amd/executor.rs
+  s_b3c096ddf8b915::t_fb3710c52b94cb 328,330-334
+tests/host/test_amd.py
+  s_b3c096ddf8b915::t_873581ec2d1478 740-766
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "70e8c952eb1467cb701643c6048158c70b6e93e7",
+  "prompts": {},
+  "sessions": {
+    "s_b3c096ddf8b915": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_b3c096ddf8b915",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
