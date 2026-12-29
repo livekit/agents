@@ -1,0 +1,770 @@
+rust/crates/lk-agents-voice/src/generation/events.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 38-41
+rust/crates/lk-agents-worker/src/ipc/telemetry.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 105-106,119,135,201-205
+rust/crates/lk-agents-voice/src/speech_handle.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 92-94
+rust/crates/lk-agents-py/src/generated/voice.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1170-1428,4209-4235,4381,4387,4390-4395,4864,4967-4978,7736-7869,13230-13231,13243,13252,13263
+tests/plugins/test_aws_sonic.py
+  s_317cb676bd8a72::t_513fe198b06b4c 24,234-237
+rust/crates/lk-agents-net/src/export/session_report/session_report_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 323
+rust/crates/lk-agents-abi/src/errors/provider.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 75
+python/livekit-agents/livekit/agents/_generated/public_llm.py
+  s_317cb676bd8a72::t_513fe198b06b4c 6-18,32-42
+tests/host/test_job_regressions.py
+  s_317cb676bd8a72::t_513fe198b06b4c 62-64,80,85-86,579,584
+python/livekit-agents/livekit/agents/beta/__init__.py
+  s_317cb676bd8a72::t_513fe198b06b4c 33,37-40
+rust/crates/lk-agents-runtime/src/agent_run/execution.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 162-168
+python/livekit-agents/livekit/agents/_generated/guardrail.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-47
+rust/crates/lk-agents-voice/src/agent_session/machine/driver.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 95-96,99-104,535,538-540,726,907
+rust/crates/lk-agents-net/src/http/port.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 8
+tests/e2e/delegation/test_call.py
+  s_317cb676bd8a72::t_513fe198b06b4c 170,192,218,232,265,354-356,374,496,498,508-510,564-578
+  s_317cb676bd8a72::t_87a4347e83a713 579-580
+tests/host/test_live_inbox.py
+  s_317cb676bd8a72::t_513fe198b06b4c 346-406
+tests/host/test_voice_corrections.py
+  s_317cb676bd8a72::t_513fe198b06b4c 108-109,118-119,121-122,135-144,156,160-161,163,165-169,214,216
+python/livekit-agents/livekit/agents/_generated/facades_voice_agent_session.py
+  s_317cb676bd8a72::t_513fe198b06b4c 215
+tests/host/a2a_peer.py
+  s_317cb676bd8a72::t_513fe198b06b4c 10,50-53,123-124,143-149
+python/livekit-plugins/livekit-plugins-zoom-ai/pyproject.toml
+  s_317cb676bd8a72::t_513fe198b06b4c 1-41
+rust/crates/lk-agents-net/src/task.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 135-136,143-159,165-169,681-690
+  s_317cb676bd8a72::t_89f9218b562db6 691
+rust/crates/lk-agents-inference/src/delegation/input.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 86-90,103-109
+rust/crates/lk-agents-voice/src/generation/machine/pipeline.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 91,114,118
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/input_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 76,233-251
+  s_317cb676bd8a72::t_a5a0beeaf8dfbb 252
+docs/internals/components.md
+  s_317cb676bd8a72::t_513fe198b06b4c 576-597
+rust/crates/lk-agents-voice/src/agent_session/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 451-452,514-515,517-518,520-522,628-630,633-639,683-703,713,717
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/tools_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 282,329,501-537
+  s_317cb676bd8a72::t_20e431aeb8a85a 538
+docs/internals/storage.md
+  s_317cb676bd8a72::t_513fe198b06b4c 580,588-591,602-604,641,652-658,727-729
+docs/protocol/a2a.md
+  s_317cb676bd8a72::t_513fe198b06b4c 123,148-179,383,386
+rust/crates/lk-agents-net/src/export/otlp/encode.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 23-24,28-29,51,55-60
+rust/crates/lk-agents-runtime/src/agent_run/resources.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 62-65,67-68,157-163,265-273
+rust/crates/lk-agents-voice/src/generation/effects.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 129
+rust/crates/lk-agents-runtime/src/voice/effects.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 88-93,133-135,303-322,342,345-349,893-894,907,909-917
+rust/crates/lk-agents-runtime/src/a2a/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 255,287-290,605-606,627,729-730
+rust/crates/lk-agents-core/src/delegation/remote/routing/prompt.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 105-111
+python/livekit-agents/livekit/agents/inference/llm.py
+  s_317cb676bd8a72::t_513fe198b06b4c 3,19,23-24,149-153
+rust/crates/lk-agents-telemetry/src/observability.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 306-310,335
+rust/crates/lk-agents-voice/src/agent_session/machine/coordination.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 55-57,104,245,248,257,315
+python/livekit-plugins/livekit-plugins-zoom-ai/livekit/plugins/zoom_ai/__init__.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-32
+rust/crates/lk-agents-runtime/src/voice/generation/llm.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 8-9,34-51,121-132,145,263-264,270-309,337-348,352-358
+rust/crates/lk-agents-runtime/src/lib.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 18
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/experts_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-495
+rust/crates/lk-agents-runtime/src/voice/session/session_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1022-1023
+rust/crates/lk-agents-abi/src/metrics/base.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 327-348,355,370
+python/livekit-plugins/livekit-plugins-typesafe/pyproject.toml
+  s_317cb676bd8a72::t_513fe198b06b4c 1-41
+pyproject.toml
+  s_317cb676bd8a72::t_513fe198b06b4c 80,85,89
+rust/crates/lk-agents-py/src/generated/core_names.json
+  s_317cb676bd8a72::t_513fe198b06b4c 25-27,31,229-235
+rust/crates/lk-agents-runtime/src/voice/guardrail.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-679
+rust/crates/lk-agents-runtime/src/voice/generation/tools.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 11-12,19,33,470
+rust/crates/lk-agents-core/src/session/input_routing_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 48-54
+rust/crates/lk-agents-inference/src/decision_gateway.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-411
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/scheduling.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 57-58,160-167,312-318,826,851,870-871
+tests/plugins/test_plugin_perplexity_decisions.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-248
+docs/models.md
+  s_317cb676bd8a72::t_513fe198b06b4c 107-190
+python/livekit-plugins/livekit-plugins-zoom-ai/livekit/plugins/zoom_ai/version.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-15
+tests/plugins/test_plugin_vlmrun_decisions.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-209
+tests/host/test_stt_speech.py
+  s_317cb676bd8a72::t_513fe198b06b4c 75-99
+python/livekit-agents/livekit/agents/_generated/semconv.py
+  s_317cb676bd8a72::t_513fe198b06b4c 83,88-90,238
+rust/crates/lk-agents-fuzz/src/text/remote_stream_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 239-327
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/hooks.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 6,11-12,21-22,26-37,42,49,51-55,113,139,175,178-179,181-233,235,238-242,245-247,251-350,404,437-439,506,511-523,525-545,547,549
+rust/crates/lk-agents-inference/src/fallback/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 3
+rust/crates/lk-agents-voice/src/agent_session/effects.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 42-46,66-67,88-94,255-256
+tests/e2e/delegation/director.py
+  s_317cb676bd8a72::t_513fe198b06b4c 271
+python/livekit-agents/livekit/agents/llm/decision_fallback_adapter.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-178
+rust/crates/lk-agents-voice/src/guardrail.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-249
+python/livekit-agents/livekit/agents/voice/_session_callbacks.py
+  s_317cb676bd8a72::t_513fe198b06b4c 121,146-147,149-156,170-171,179-205,211,285-286
+docs/session-state.md
+  s_317cb676bd8a72::t_513fe198b06b4c 208-209
+python/livekit-agents/livekit/agents/_generated/_core_inference.pyi
+  s_317cb676bd8a72::t_513fe198b06b4c 13,47-56,162-180
+  s_317cb676bd8a72::t_666ba4e7c45888 181
+python/livekit-plugins/livekit-plugins-zoom-ai/livekit/plugins/zoom_ai/decision_model.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-298
+rust/crates/lk-agents-core/src/session/input.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 6-8,22-36,41,43-44,120-159,177,184-202,204,211-212,226,228-229,231-232,235-236,239-243,246-247,320-326,338-342,344,494
+rust/crates/lk-agents-py/src/generated/llm.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 195-538,3303-3542
+  s_317cb676bd8a72::t_1c593892b15084 3543
+python/livekit-plugins/livekit-plugins-vlmrun/README.md
+  s_317cb676bd8a72::t_513fe198b06b4c 1-16
+docs/internals/runtime.md
+  s_317cb676bd8a72::t_513fe198b06b4c 668-670
+python/livekit-plugins/livekit-plugins-typesafe/livekit/plugins/typesafe/log.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-3
+python/livekit-plugins/livekit-plugins-vlmrun/NOTICE
+  s_317cb676bd8a72::t_513fe198b06b4c 1-13
+rust/crates/lk-agents-abi/src/session/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 62-63,73,86-95,99
+rust/crates/lk-agents-py/src/generated/inference.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 81-129,516-638,892-955
+rust/crates/lk-agents-runtime/src/voice/generation/playout.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 498-501,503-539
+rust/crates/lk-agents-runtime/src/voice/input.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 4-10,16-87,96,98-107,149
+rust/crates/lk-agents-runtime/src/voice/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 11
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/local_input_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 434,620
+rust/crates/lk-agents-runtime/src/voice/session/builder.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 230,429,451
+rust/crates/lk-agents-core/src/a2a/task/machine/drain.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 81,83-85
+tests/host/test_decisions.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-827
+rust/crates/lk-agents-storage/src/backends/sqlite/streams.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-351
+rust/crates/lk-agents-abi/src/llm/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 2
+python/livekit-plugins/livekit-plugins-microsoft-ai/livekit/plugins/microsoft_ai/_http.py
+  s_317cb676bd8a72::t_513fe198b06b4c 103,107,109,111,115
+python/livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/decision_model.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-231
+python/livekit-agents/livekit/agents/llm/gpt_live.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-1250
+rust/crates/lk-agents-abi/src/agent/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 437-440
+rust/crates/lk-agents-py/src/generated/records.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 2595-2610,6073,6076-6077,6080,6082,6084,6086-6087,6089,6091-6116,6118-6119,6121-6132,6137-6184,6187,6190-6219,6221-6255,6257-6313,6315-6372,6374-6375,6377,6379,6381,6385-6386,6392-6393,6397,6401-6402,6408-6409,6413,6417-6418,6424-6425,6428,6431,6433,6436-6437,6439-6440,6442-6443,6445-7180,9419-9614,9616-9623,13689-13804,13810-13811,13862-13877,14004-14006,22573,30047-30124,30127-30183,31143-31160
+rust/crates/lk-agents-core/src/tool_calls/machine/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 182,185-188,192-203,211
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/io.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 8,16-18,81,89-97,148-149,155-156,174-175,211,216-221,302-321,481-484
+python/livekit-agents/livekit/agents/_generated/metrics.py
+  s_317cb676bd8a72::t_513fe198b06b4c 187-197,201,223
+rust/crates/lk-agents-core/src/a2a/fold_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-116
+python/livekit-plugins/livekit-plugins-elevenlabs/livekit/plugins/elevenlabs/stt.py
+  s_317cb676bd8a72::t_513fe198b06b4c 592,658,723,726,728-730,732-733
+rust/crates/lk-agents-core/src/llm/schema/openai.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 161-185
+rust/crates/lk-agents-abi/src/llm/tool_executor.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 191
+rust/crates/lk-agents-py/src/py_streams_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 120
+rust/crates/lk-agents-runtime/src/voice/conversation.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 53,301-303,306,440,445-454
+python/livekit-plugins/livekit-plugins-openai/pyproject.toml
+  s_317cb676bd8a72::t_513fe198b06b4c 28
+rust/crates/lk-agents-abi/src/voice/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 6
+rust/crates/lk-agents-runtime/src/text_session/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 472-473,533-534,538
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/speech_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-246
+rust/crates/lk-agents-runtime/src/toolsets/lifetime.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 163-164,166-167,265,267-268
+rust/crates/lk-agents-voice/src/tool_executor.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 25-26,284-286,288-289,371-381,386
+tests/host/test_callback_contexts.py
+  s_317cb676bd8a72::t_513fe198b06b4c 45,954-958,1005-1006,1009-1014,1018-1019,1034,1073-1074,1212,1318,1362,1369,1396-1397,1425,1615-1875
+tests/host/test_delegation.py
+  s_317cb676bd8a72::t_513fe198b06b4c 250,254,275-279,281-283,293,333,369-371,375-376,385,393-394,403-411,423,510
+tests/host/test_delegation_tasks.py
+  s_317cb676bd8a72::t_513fe198b06b4c 11,13,15,18,20,22,25-26,39,42-43,174-180,182,209-212,404,473-475,914-1044,1048,1051,1055-1057,1107-1113,1125-1126,1163,1239-1241,1263-1264,1267-1269,1272-1273,1291,1308-1319,1349,1355-1503,1533,1566,1572-1598,1617-1671,1681,1684-1685,1709-1712,1715-1758,1760-2196,2227,2229,2275-2276,2337,2340-2341,2370-2371,2416,2418,2667,2669,2724-2728,2730-2733,2736,2827-2831,2886,2891-2950
+docs/clients.md
+  s_317cb676bd8a72::t_513fe198b06b4c 263-265,278
+rust/crates/lk-agents-runtime/src/a2a/door/serve.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 17-20,161,163-184
+tests/plugins/test_plugin_zoom_ai_decisions.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-299
+tests/plugins/test_plugin_openai_decisions.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-310
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/spans_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 123,262
+rust/crates/lk-agents-runtime/src/text_session/input.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 39
+rust/crates/lk-agents-voice/src/agent_session/host_events.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 26-27
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/user_turn.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 312-313
+rust/crates/lk-agents-inference/src/fallback/decisions.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-292
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/idle.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 4,31-37,45-52,108-109,114
+rust/crates/lk-agents-core/src/agent_run/machine/presentation.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 19
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 52-53,130,635-640,649-651,811,941-944
+  s_317cb676bd8a72::t_42ce1e176a8754 945
+python/livekit-plugins/livekit-plugins-google/livekit/plugins/google/decision_model.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-198
+rust/crates/lk-agents-fuzz/src/drive/queue.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 182-183
+rust/crates/lk-agents-voice/src/experts_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 4,12-17,58,71-74,93-96,99-107,131-147,149,152,161-165,167-196,222,226-227,279,296-297,333,335,344,369,372-373,375-376,378-379,386,401,430-431,433,435,444,465-466,479,500-501,548-549,576-577,581,583,587-589,598-599,662-682,684-686,688-693,711,747,752,775,874,876-912,915,933,935,966,977,980,1013,1015,1031,1053,1058-1106
+python/livekit-agents/livekit/agents/_generated/agent_run.py
+  s_317cb676bd8a72::t_513fe198b06b4c 254-257
+rust/crates/lk-agents-voice/src/agent.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 21,127
+tests/plugins/test_google_live.py
+  s_317cb676bd8a72::t_513fe198b06b4c 693-703
+rust/crates/lk-agents-py/src/py_logging.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 35,241-243
+rust/crates/lk-agents-net/src/export/otlp/config.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 57-58
+rust/crates/lk-agents-runtime/src/session/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 153
+rust/crates/lk-agents-abi/src/inference/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 2,73-84
+  s_317cb676bd8a72::t_a164fb7ac50e93 85
+rust/crates/lk-agents-fuzz/tests/regressions/turns/interruption.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 271-332
+examples/frontdesk/frontend_agent.py
+  s_317cb676bd8a72::t_513fe198b06b4c 53
+rust/crates/lk-agents-runtime/src/voice/generation/pipeline_reply.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 20,86,92,95-118,240,246,290,309-317,320-331,345-355,357,362,379,382
+rust/crates/lk-agents-abi/src/inference/decisions.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-51
+rust/crates/lk-agents-py/src/py_calls.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 547,552-553,558-560,562,627,629-633,680,684,695,700,705-712,754
+python/livekit-agents/livekit/agents/_core.pyi
+  s_317cb676bd8a72::t_513fe198b06b4c 67,72-74,96,99,126-129,282
+python/livekit-plugins/livekit-plugins-vlmrun/livekit/plugins/vlmrun/__init__.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-33
+python/livekit-plugins/livekit-plugins-perplexity/livekit/plugins/perplexity/decision_model.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-158
+rust/crates/lk-agents-core/src/delegation/remote/journal/projection.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 200-207,234,236-250
+rust/crates/lk-agents-runtime/src/agent_run/agent_run_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 349
+rust/crates/lk-agents-storage/src/backends/agentdb/streams_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-172
+rust/crates/lk-agents-voice/src/generation/machine/audio_playback.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 292-295,308-311,328,330
+tests/plugins/test_microsoft_ai_decisions.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-265
+python/livekit-agents/livekit/agents/_bindings.py
+  s_317cb676bd8a72::t_513fe198b06b4c 9,513-523,531-532
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/reply_run.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 35,67-72,295,799-808,815
+tests/plugins/test_provider_names.py
+  s_317cb676bd8a72::t_513fe198b06b4c 78,128
+rust/crates/lk-agents-abi/src/invoke.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 2,85-88,92,100
+python/livekit-agents/livekit/agents/_generated/_core_llm.pyi
+  s_317cb676bd8a72::t_513fe198b06b4c 14,26-27,90-123
+  s_317cb676bd8a72::t_22afe96ff25abd 124
+python/livekit-agents/livekit/agents/_generated/user_turn.py
+  s_317cb676bd8a72::t_513fe198b06b4c 14-15,17,29-40
+rust/crates/lk-agents-inference/src/decisions.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-310
+rust/crates/lk-agents-net/src/outbox.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 55-60,75-79
+python/livekit-plugins/livekit-plugins-vlmrun/pyproject.toml
+  s_317cb676bd8a72::t_513fe198b06b4c 1-41
+rust/crates/lk-agents-abi/src/voice/guardrail.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-127
+rust/crates/lk-agents-core/src/session/machine/machine_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 174
+rust/crates/lk-agents-abi/src/a2a/client.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 164-166
+python/livekit-plugins/livekit-plugins-typesafe/livekit/plugins/typesafe/__init__.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-33
+rust/crates/lk-agents-abi/src/errors/api.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 166-167,176,181,201-202,242
+python/livekit-agents/livekit/agents/_generated/voice_session.py
+  s_317cb676bd8a72::t_513fe198b06b4c 24,170
+python/livekit-agents/livekit/agents/llm/decisions.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-196
+rust/otel/schema.json
+  s_317cb676bd8a72::t_513fe198b06b4c 437-503,6558-6562
+  s_317cb676bd8a72::t_33f88b0a4094d1 436
+python/livekit-agents/livekit/agents/_generated/_core_voice.pyi
+  s_317cb676bd8a72::t_513fe198b06b4c 13,16,37,40,43,46,71,289-318,810-811,864-869,1020-1021
+  s_317cb676bd8a72::t_554c71898b3087 1022
+python/livekit-agents/livekit/agents/_generated/public_metrics.py
+  s_317cb676bd8a72::t_513fe198b06b4c 9,32
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/false_interruption.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 267,778-779,820-833,845
+tests/host/test_guardrail_session.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-977
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/realtime/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 24,27-28,251-258,261-265,296-299,307-308,313,320,324-332
+rust/crates/lk-agents-core/src/llm/decisions.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-389
+python/livekit-plugins/livekit-plugins-hume/livekit/plugins/hume/decision_model.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-284
+tests/e2e/test_text.py
+  s_317cb676bd8a72::t_513fe198b06b4c 15-16,19,34-44,337-469,471
+python/livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/models.py
+  s_317cb676bd8a72::t_513fe198b06b4c 316-318
+python/livekit-agents/livekit/agents/voice/amd.py
+  s_317cb676bd8a72::t_513fe198b06b4c 13,96-97
+rust/crates/lk-agents-core/Cargo.toml
+  s_317cb676bd8a72::t_513fe198b06b4c 35
+python/livekit-plugins/livekit-plugins-hume/livekit/plugins/hume/__init__.py
+  s_317cb676bd8a72::t_513fe198b06b4c 24,37
+rust/crates/lk-agents-runtime/src/voice/session/host_drain_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 120-121,132,236
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/hooks_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 210-228,230-281
+python/livekit-plugins/livekit-plugins-perplexity/livekit/plugins/perplexity/__init__.py
+  s_317cb676bd8a72::t_513fe198b06b4c 25,28,32,36
+tests/host/test_provider_lifecycle_regressions.py
+  s_317cb676bd8a72::t_513fe198b06b4c 23,100-120
+  s_317cb676bd8a72::t_de0a84156c1e25 121-122
+tests/plugins/test_plugin_google_decisions.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-299
+python/livekit-plugins/livekit-plugins-zoom-ai/README.md
+  s_317cb676bd8a72::t_513fe198b06b4c 1-16
+python/livekit-agents/livekit/agents/telemetry.py
+  s_317cb676bd8a72::t_513fe198b06b4c 80,82-83,89-92,97,99,114-115,117-118
+rust/crates/lk-agents-py/src/generated/implementations.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 34-35,40-42,147
+docs/internals/telemetry-reference.md
+  s_317cb676bd8a72::t_513fe198b06b4c 174
+python/livekit-agents/livekit/agents/job.py
+  s_317cb676bd8a72::t_513fe198b06b4c 45,167,169-173,213-214
+python/livekit-agents/livekit/agents/inference/realtime.py
+  s_317cb676bd8a72::t_513fe198b06b4c 3-4,6,8,10-17,29-30,32,37-46,111-255
+rust/crates/lk-agents-fuzz/src/text/fakes.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 151
+python/livekit-agents/pyproject.toml
+  s_317cb676bd8a72::t_513fe198b06b4c 118,123,127
+rust/crates/lk-agents-runtime/src/a2a/door/snapshot_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-379
+rust/crates/lk-agents-runtime/src/voice/voice_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 67-72,462
+rust/crates/lk-agents-storage/src/backends/sqlite/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 22,152-153,187-199,362-363,370-383,406-408
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/io_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-31
+rust/crates/lk-agents-abi/src/telemetry/spans/common.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 33-37,74-78,188-189
+rust/crates/lk-agents-voice/src/generation/machine/llm.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 33,56
+tests/host/test_guardrail.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-1208
+rust/crates/lk-agents-abi/src/worker/job.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 134-148,221-248
+rust/crates/lk-agents-fuzz/src/drive/apply/call.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 214
+python/livekit-plugins/livekit-plugins-google/pyproject.toml
+  s_317cb676bd8a72::t_513fe198b06b4c 30-31,33
+python/livekit-plugins/livekit-plugins-vlmrun/livekit/plugins/vlmrun/models.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-8
+rust/crates/lk-agents-abi/src/voice/session_effects.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 79-80,132-133,220-262
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/recognition.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1,17,33-38,41-44,55-59,75-77,299,309,313-316,340,345-346,365-371,441-460,465-478,480-488,507,509,588-590,606-607,617-621,730-732,744,760,779,781-782,785,792-802,806-808,811-812,839-846,850,852-859,888,920-931
+rust/crates/lk-agents-worker/src/ipc/job_run.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 306
+rust/crates/lk-agents-core/src/session/machine/live_session_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 57-60,422-457
+  s_317cb676bd8a72::t_566387614a1a6c 458-459
+rust/crates/lk-agents-runtime/src/a2a/handler.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 3,368-371,375-381,383
+examples/airline-support/frontend_agent.py
+  s_317cb676bd8a72::t_513fe198b06b4c 55-59,62
+rust/crates/lk-agents-storage/src/lib.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 17
+rust/crates/lk-agents-voice/src/generation/machine/playout.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 13-14,38-39,45,71,118-130,376
+rust/crates/lk-agents-core/src/a2a/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 166
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/input.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 6,204-211,215,260,299,301-309,326-339,341-377,386-388,391-397,401-414
+rust/crates/lk-agents-abi/src/telemetry/spans/inference.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 673-703
+rust/crates/lk-agents-runtime/src/voice/generation/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 27,59
+rust/crates/lk-agents-core/src/session/input_routing.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 15-20,46
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/speech.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 14,35-36,70-71,227,243-257,306,324,327-352,358,362,365-368,372,379,394,397-402,405,416,444-445,453,494,508-518,555-558,566,597,727-737,867-875,880,920,1001-1010,1012,1035-1041,1053-1064,1066-1069,1139-1143,1271-1274
+rust/crates/lk-agents-voice/src/generation/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 293,297-316,582,666-707,710,737,750-785,894
+tests/smoke/test_installed_plugins.py
+  s_317cb676bd8a72::t_513fe198b06b4c 30-31,65-68
+rust/crates/lk-agents-core/src/session/machine/input_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 332,336-351,353-367,491-505,638-670,826-859
+  s_317cb676bd8a72::t_561c9692a7af23 860
+examples/web-chat/web/app.js
+  s_317cb676bd8a72::t_513fe198b06b4c 60-61,69,72-73,75-86,88-90,92-102,104-107,109-143,145-157,159-171,173-174,176-195,197-207,242
+python/livekit-plugins/livekit-plugins-microsoft-ai/livekit/plugins/microsoft_ai/decision_model.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-134
+tests/host/test_inference_decisions.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-497
+rust/crates/lk-agents-runtime/src/voice/session/class.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 199,682-691,789,791-793
+python/livekit-plugins/livekit-plugins-vlmrun/livekit/plugins/vlmrun/decision_model.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-159
+tests/plugins/test_plugin_hume_decisions.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-290
+python/livekit-plugins/livekit-plugins-google/livekit/plugins/google/models.py
+  s_317cb676bd8a72::t_513fe198b06b4c 219-220
+rust/crates/lk-agents-abi/src/a2a/turn.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 276-277
+rust/crates/lk-agents-runtime/src/text_session/live.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 62-63,71,121,151-154,271,277
+rust/crates/lk-agents-core/src/a2a/handler.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 32-39
+docs/delegation.md
+  s_317cb676bd8a72::t_513fe198b06b4c 206-211,229-232,290-304,345,352-353,403,642-647,649-652,655-658,689-691,693-695,710-714,881-882,890-891
+rust/crates/lk-agents-abi/src/stt/stt.py
+  s_317cb676bd8a72::t_513fe198b06b4c 479-484
+rust/crates/lk-agents-abi/src/voice/session_owner.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 136-138,425
+rust/crates/lk-agents-core/src/llm/provider_format/strict.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 171-178
+rust/crates/lk-agents-runtime/src/a2a/door/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 16,25,39-49,83-84,123,198,231,290,307,319-323,359-688,773-775,778-784,792-798,804-811,839-843,848-864
+  s_317cb676bd8a72::t_6ce56d1d417b93 865
+rust/crates/lk-agents-core/src/agent_run/machine/machine_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 33
+python/livekit-agents/livekit/agents/llm/gpt_live_types.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-397
+python/livekit-plugins/livekit-plugins-zoom-ai/NOTICE
+  s_317cb676bd8a72::t_513fe198b06b4c 1-13
+rust/crates/lk-agents-net/src/token.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 162-193
+python/livekit-plugins/livekit-plugins-vlmrun/livekit/plugins/vlmrun/log.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-3
+rust/crates/lk-agents-inference/src/delegation/call.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 90-94,107,110-127
+  s_317cb676bd8a72::t_c4c50e415c7bb0 128
+python/livekit-plugins/livekit-plugins-vlmrun/livekit/plugins/vlmrun/version.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-15
+rust/crates/lk-agents-runtime/src/voice/session/host_drain.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 184,195-196,204,260,268-269
+  s_317cb676bd8a72::t_979f470e6644f6 270
+python/livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/realtime/gpt_live_model.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-11,14,17-18
+rust/crates/lk-agents-abi/src/telemetry/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 149-150,164-171,233-251
+  s_317cb676bd8a72::t_659f14a409c99e 252
+python/livekit-agents/livekit/agents/inference/__init__.py
+  s_317cb676bd8a72::t_513fe198b06b4c 24,28,205,223,226,231-235
+rust/crates/lk-agents-voice/src/agent_session/commands.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 273-274,405
+rust/crates/lk-agents-runtime/src/a2a/live.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 166-168,172
+python/livekit-plugins/livekit-plugins-typesafe/NOTICE
+  s_317cb676bd8a72::t_513fe198b06b4c 1-13
+rust/crates/lk-agents-runtime/src/text_session/runner.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 301,311-314,317,401,417-418,424,426,439,535,573
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/experts.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-2,5,9-10,12,28-34,49-58,113,125,130,133,150-154,161-230,232-236,257-269,277,289-292,308-312,314-316,319-323,329-401,403-404,415-422,424,427-440,442-446,448,458-459,461-463,466-473,510,513-524
+rust/crates/lk-agents-voice/src/lib.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 21
+tests/fakes.py
+  s_317cb676bd8a72::t_513fe198b06b4c 582-584,664-665,674,688,740-742
+tests/plugins/test_elevenlabs_stt.py
+  s_317cb676bd8a72::t_513fe198b06b4c 365,368,371,380,383,386
+python/livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/__init__.py
+  s_317cb676bd8a72::t_513fe198b06b4c 36,40,51,61,89-90
+rust/crates/lk-agents-core/src/delegation/remote/routing/routing_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 284-286,335-352
+  s_317cb676bd8a72::t_f435af7b8a4901 353-354
+python/livekit-plugins/livekit-plugins-typesafe/livekit/plugins/typesafe/decision_model.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-112
+tests/plugins/test_typesafe_decisions.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-362
+rust/crates/lk-agents-fuzz/tests/regressions/remote/delegation.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 2-9,12-15,97-209
+  s_317cb676bd8a72::t_09cd9ff5d2fb6f 210
+rust/crates/lk-agents-voice/src/agent_session/spans.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 22,44-53,55-57
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/tools.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 4,13,28,596,610-613,717-723,734-738,740,776-780,788,790-819
+rust/crates/lk-agents-runtime/src/voice/resources.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 34,68-81,321
+rust/crates/lk-agents-runtime/src/a2a/door/door_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 46-51,106-115,737-1182
+  s_317cb676bd8a72::t_19cad8fd218b3c 1183
+rust/crates/lk-agents-abi/src/voice/session.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 374-375,836-839,911
+python/livekit-plugins/livekit-plugins-vlmrun/LICENSE
+  s_317cb676bd8a72::t_513fe198b06b4c 1-201
+python/livekit-plugins/livekit-plugins-zoom-ai/livekit/plugins/zoom_ai/log.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-17
+rust/crates/lk-agents-voice/src/run_result.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 250-256
+rust/crates/lk-agents-runtime/src/delegation/remote/exchange.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 108-109,156-178,181
+python/livekit-plugins/livekit-plugins-typesafe/livekit/plugins/typesafe/models.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-4
+rust/crates/lk-agents-py/src/generated/errors.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 181-191,227-237
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/tool_results.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 6,107-118,134-137,191-193,221-224,256,287
+rust/crates/lk-agents-inference/src/credentials.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 115-150
+rust/crates/lk-agents-fuzz/tests/regressions/session/toolsets.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 139-140,143-148
+rust/crates/lk-agents-core/src/a2a/wire.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 317-351,355-358
+rust/crates/lk-agents-core/src/agent_run/machine/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 268-269,413,459-470,621-626,630-631,854,856
+python/livekit-agents/livekit/agents/llm/systemone.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-57
+rust/crates/lk-agents-voice/src/experts.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 6,22-24,30-31,38,56-61,96-97,123-125,161-166,170-173,185-196,226-229,247,255-290,292-296,395,401,412-422,430,442,480-501,510,513,524,536-538,540-544,551-553,558-563,565,575,584,606-616,628,650,652,655-656,664-665,677-678,683-685,714,719-720,722-723,733-753,755-756,814-816,823-825,884-901,905-912,931-935,942-943,958-959,963,966-974,976-990,993,1008-1018,1021-1035,1037-1046,1051-1074,1076-1077
+rust/crates/lk-agents-fuzz/tests/regressions/session/state.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 344
+docs/internals/telemetry.md
+  s_317cb676bd8a72::t_513fe198b06b4c 248,251,254-255,261-276,284-285,363
+rust/crates/lk-agents-core/src/a2a/client/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 787
+rust/crates/lk-agents-core/src/tool_calls/machine/machine_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 32
+rust/crates/lk-agents-storage/src/backends/agentdb/streams.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-366
+python/livekit-plugins/livekit-plugins-elevenlabs/livekit/plugins/elevenlabs/tts.py
+  s_317cb676bd8a72::t_513fe198b06b4c 87-88
+rust/crates/lk-agents-inference/src/realtime/openai/queue.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 23,109,140,143
+python/livekit-agents/livekit/agents/llm/__init__.py
+  s_317cb676bd8a72::t_513fe198b06b4c 7,21-25,80-83
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/realtime/guardrail.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-120
+rust/crates/lk-agents-runtime/src/a2a/door/stream_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 32,57-58,65-68,81-322
+examples/hotel-receptionist/frontend_agent.py
+  s_317cb676bd8a72::t_513fe198b06b4c 55
+rust/crates/lk-agents-storage/src/streams.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-99
+tests/plugins/test_openai_live.py
+  s_317cb676bd8a72::t_513fe198b06b4c 29,33-39,104,120,129,146-147,716-898
+python/livekit-plugins/livekit-plugins-vlmrun/livekit/plugins/vlmrun/_common.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-62
+rust/crates/lk-agents-abi/src/llm/decisions.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-243
+rust/crates/lk-agents-runtime/src/voice/nodes.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 372,378,380
+python/livekit-agents/livekit/agents/voice/__init__.py
+  s_317cb676bd8a72::t_513fe198b06b4c 608-614
+  s_317cb676bd8a72::t_2499caf34e7828 607
+rust/crates/lk-agents-py/src/py_calls_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 223,245-260,279-280,290-305,468
+rust/crates/lk-agents-py/src/py_streams.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 414,418,429,433
+rust/crates/lk-agents-core/src/agent_run/machine/step_outcome_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 552-558
+  s_317cb676bd8a72::t_1efab2209a3608 551
+rust/crates/lk-agents-core/src/llm/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 3
+tests/e2e/delegation/test_backends.py
+  s_317cb676bd8a72::t_513fe198b06b4c 94,120
+rust/crates/lk-agents-runtime/src/voice/speech_handle.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 143,200,274-284,394-396
+rust/crates/lk-agents-voice/src/agent_session/storage/storage_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 63
+python/livekit-plugins/livekit-plugins-typesafe/LICENSE
+  s_317cb676bd8a72::t_513fe198b06b4c 1-201
+rust/crates/lk-agents-core/src/session/remote.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 32-52
+rust/crates/lk-agents-storage/src/backends/agentdb/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 3,219-220,230,248-249,279-287
+rust/crates/lk-agents-storage/src/backends/sqlite/streams_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-181
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/reply_run_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 27,41,290,419
+python/livekit-agents/livekit/agents/log.py
+  s_317cb676bd8a72::t_513fe198b06b4c 78-97,106
+rust/crates/lk-agents-abi/src/telemetry/spans/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 22
+rust/crates/lk-agents-runtime/src/agent_run/runner.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 62,72-75,79,138,164
+rust/crates/lk-agents-storage/src/testing.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 56-88
+docs/telemetry.md
+  s_317cb676bd8a72::t_513fe198b06b4c 319-334
+rust/crates/lk-agents-runtime/src/voice/session/owner.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 165-166,168,285,386,609-612,665-666
+  s_317cb676bd8a72::t_57d085b2c69049 667-668
+rust/crates/lk-agents-core/src/session/machine/tool_output.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 63-66
+rust/crates/lk-agents-runtime/src/voice/local_input_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 152-153
+docs/voice-session.md
+  s_317cb676bd8a72::t_513fe198b06b4c 522-524,563-592,780-785,833-835,881,906-911,936,975-976,1088-1089
+rust/crates/lk-agents-fuzz/src/fakes/tools.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 155
+tests/host/test_stt_stream_lifetime.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-108
+rust/crates/lk-agents-runtime/src/a2a/door/stream.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 4-5,9,11-17,22-44,50-105,109-111,117,119-207,210-220,224,226-230,236-241,245-247,252,255-261,263-278,280-282,285,289,294-616
+rust/crates/lk-agents-voice/src/audio_recognition/machine/end_of_turn.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 267,957
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/realtime/realtime_state.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 153-154
+python/livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/realtime/__init__.py
+  s_317cb676bd8a72::t_513fe198b06b4c 7-9,12,63-65,67,109-111,113
+rust/crates/lk-agents-net/src/export/otlp/otlp_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 153,261,271-272,295,385,391,500,534-555
+rust/crates/lk-agents-voice/src/agent_session/agent_session_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 589,606
+rust/crates/lk-agents-inference/src/lib.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 15-16
+rust/crates/lk-agents-worker/src/ipc/child.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 165-168
+rust/crates/lk-agents-runtime/src/a2a/door/subscription_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 1-242
+rust/otel/registry/spans.yaml
+  s_317cb676bd8a72::t_513fe198b06b4c 182-214
+rust/crates/lk-agents-inference/src/testkit.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 566-669
+tests/e2e/delegation/README.md
+  s_317cb676bd8a72::t_513fe198b06b4c 44-46
+python/livekit-agents/livekit/agents/_generated/stt.py
+  s_317cb676bd8a72::t_513fe198b06b4c 670-675
+rust/crates/lk-agents-runtime/src/host/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 14-15,26,45
+python/livekit-agents/livekit/agents/_generated/decision_request.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-23
+python/livekit-agents/livekit/agents/beta/guardrail.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-515
+rust/crates/lk-agents-core/src/session/machine/input.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 3,91-104
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/handoff.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 49,285-290,310,313-315,318,321,332-333,345,360,382-383
+rust/crates/lk-agents-core/src/delegation/remote/journal/journal_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 570-634
+python/livekit-plugins/livekit-plugins-microsoft-ai/livekit/plugins/microsoft_ai/__init__.py
+  s_317cb676bd8a72::t_513fe198b06b4c 17,23,28
+python/livekit-plugins/livekit-plugins-typesafe/README.md
+  s_317cb676bd8a72::t_513fe198b06b4c 1-16
+tests/e2e/delegation/policy.py
+  s_317cb676bd8a72::t_513fe198b06b4c 21,24,26,28,33,79,82-86,91-104,125-131,135,139-140,145-150,154-167,443-444
+rust/crates/lk-agents-storage/src/storage.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 24,33,37-47,74,91-96,158-166,171,178-181,217-223
+  s_317cb676bd8a72::t_c23f5a4678a8bd 224
+python/livekit-agents/livekit/agents/inference/decision_model.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-105
+rust/crates/lk-agents-core/src/a2a/task/machine/live_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 235-309
+python/livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/realtime/gpt_live_types.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-57
+tests/host/test_realtime_delegation.py
+  s_317cb676bd8a72::t_513fe198b06b4c 28,30,38,45,48,51-53,56-66,153-216,231-237,248,418
+python/livekit-agents/livekit/agents/_generated/decisions.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-103
+rust/otel/registry/attributes.yaml
+  s_317cb676bd8a72::t_513fe198b06b4c 167,209-211
+rust/crates/lk-agents-core/src/a2a/task/machine/live.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 251,253-256
+rust/crates/lk-agents-runtime/src/telemetry.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 43
+rust/crates/lk-agents-voice/src/audio_recognition/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 21,385-387
+rust/crates/lk-agents-fuzz/tests/regressions/speech/playback.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 494,525,535-536,893-1123
+  s_317cb676bd8a72::t_ae50b070275aae 1124
+tests/plugins/test_elevenlabs_tts.py
+  s_317cb676bd8a72::t_513fe198b06b4c 314
+rust/crates/lk-agents-py/src/generated/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 81-82,87-89,210,338-339,352-353,362-367,509
+python/livekit-plugins/livekit-plugins-perplexity/livekit/plugins/perplexity/models.py
+  s_317cb676bd8a72::t_513fe198b06b4c 6-14
+python/livekit-plugins/livekit-plugins-zoom-ai/LICENSE
+  s_317cb676bd8a72::t_513fe198b06b4c 1-201
+python/livekit-agents/livekit/agents/voice/agent_session.py
+  s_317cb676bd8a72::t_513fe198b06b4c 15,33,93,130-132,134,149,259-263,402,487-488
+python/livekit-plugins/livekit-plugins-typesafe/livekit/plugins/typesafe/version.py
+  s_317cb676bd8a72::t_513fe198b06b4c 1-15
+examples/web-chat/README.md
+  s_317cb676bd8a72::t_513fe198b06b4c 20-33
+python/livekit-agents/livekit/agents/ipc/child.py
+  s_317cb676bd8a72::t_513fe198b06b4c 128-129
+python/livekit-plugins/livekit-plugins-google/livekit/plugins/google/__init__.py
+  s_317cb676bd8a72::t_513fe198b06b4c 25,35
+rust/crates/lk-agents-telemetry/src/span.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 98,123,137-142,436
+rust/crates/lk-agents-fuzz/tests/regressions/session/input_routing.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 354,363-469,474,572-597,602,606,768,784-785,790-791,806-810
+python/livekit-agents/livekit/agents/voice/_session_bindings.py
+  s_317cb676bd8a72::t_513fe198b06b4c 15,38-39,103,118-119,170-173,209-216,221,264,274-275,281,452,456-457,515-516
+rust/crates/lk-agents-voice/src/events.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 69
+rust/crates/lk-agents-runtime/src/delegation/remote/journal.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 2,8,21-24,45-46,61-89,166-176,222,253-254,274-275,279-286
+  s_317cb676bd8a72::t_eb0a0085f97998 287
+rust/crates/lk-agents-core/src/usage.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 432-435
+rust/crates/lk-agents-voice/src/telemetry/mod.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 64-65
+tests/e2e/delegation/__init__.py
+  s_317cb676bd8a72::t_513fe198b06b4c 47,66
+rust/crates/lk-agents-voice/src/run_result_tests.rs
+  s_317cb676bd8a72::t_513fe198b06b4c 293
+uv.lock
+  s_317cb676bd8a72::t_dedfef3a8e3709 2,90,94,96,368-370,533-535,975-976,1339,1345,1353,1355,2329-2331,2341-2343,2347-2349,2428,2432,2434,2444,2869,3181,3452-3461,3492-3501,3516-3525,4170,4187,4314,4323-4324,4337,4346-4347,5628,5704,5758,5775,5805-5807,5816,5819,5827,5848,5857-5858,5861,5869-5870
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "50e1b8e2b7ffcfcb8bee765997251daa344e61a5",
+  "prompts": {},
+  "sessions": {
+    "s_317cb676bd8a72": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a7a1-dcdf-7dd2-a365-f97958b756c9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
