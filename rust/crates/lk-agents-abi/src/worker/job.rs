@@ -158,8 +158,7 @@ pub fn session_channel(name: Option<&str>) -> livekit_protocol::ThreadSessionCha
 
 /// The thread a job resolved and the channel its conversation runs on, as its telemetry names
 /// them. The dispatch may name another thread, or none.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResolvedThread {
     pub thread_id: String,
     pub channel: Option<String>,
