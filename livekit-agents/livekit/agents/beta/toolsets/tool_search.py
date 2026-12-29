@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import re
+import unicodedata
 from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -196,13 +197,20 @@ def _get_tool_params(tool: FunctionTool | RawFunctionTool) -> dict[str, str]:
     }
 
 
+# ``\w`` excludes combining marks, so on its own it breaks Indic words at every vowel
+# sign. The range runs from Devanagari to Sinhala, scripts that put spaces between
+# words. Thai and others that don't would become one token per phrase, so they stay out
+_INDIC_MARKS = "".join(
+    chr(c) for c in range(0x0900, 0x0E00) if unicodedata.category(chr(c)).startswith("M")
+)
+_WORD = rf"(?:[^\W_]|[{_INDIC_MARKS}])+"
 # a plain word, optionally followed by sentence punctuation; anything else may
 # carry regex syntax (^get_weather$) or term-identifying punctuation (c++, c#)
 # and must be kept verbatim when tokenizing keyword queries
-_PROSE_TOKEN = re.compile(r"([^\W_]+)[.,!?;:']*")
+_PROSE_TOKEN = re.compile(rf"({_WORD})[.,!?;:']*")
 # terms whose punctuation is part of their identity and must not collapse to
 # the bare word (c++ vs c#)
-_SPECIAL_TERM = re.compile(r"[^\W_]+[+#]+")
+_SPECIAL_TERM = re.compile(rf"{_WORD}[+#]+")
 
 
 def _keywords(query: str) -> list[str]:
@@ -220,7 +228,7 @@ def _bm25_tokens(text: str) -> list[str]:
     punctuation-bearing terms (c++, c#) kept verbatim so distinct terms stay
     distinct."""
     lowered = text.lower()
-    return re.findall(r"[^\W_]+", lowered) + _SPECIAL_TERM.findall(lowered)
+    return re.findall(_WORD, lowered) + _SPECIAL_TERM.findall(lowered)
 
 
 class KeywordSearchStrategy:
