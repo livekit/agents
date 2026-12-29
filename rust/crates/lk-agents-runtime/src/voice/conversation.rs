@@ -189,7 +189,7 @@ impl VoiceRuntime {
             checkpoint.commit().await
         };
         if let Err(error) = saved.await {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, error = error.to_string().as_str();
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error;
                 "the presentations heard as the session closed were not saved");
         }
     }

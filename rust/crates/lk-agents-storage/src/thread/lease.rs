@@ -281,7 +281,7 @@ impl Ownership {
             first
         });
         if first {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(); "{reason}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(), (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = reason.as_str(); "the lease was lost");
         }
     }
 }

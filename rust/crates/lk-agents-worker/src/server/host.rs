@@ -396,7 +396,7 @@ impl ServerCallbacks {
                 match pool.launch(info.clone()).await {
                     Ok(()) => launched(info),
                     Err(error) => {
-                        log::warn!(target: lk_agents_abi::LOG_TARGET, job_id = id.as_str(), error:% = error; "cannot reload job")
+                        log::warn!(target: lk_agents_abi::LOG_TARGET, job_id = id.as_str(), (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "cannot reload job")
                     }
                 }
             }
@@ -738,7 +738,7 @@ async fn renew_join_token(
             Some(info)
         }
         Err(error) => {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, job_id = info.job.id.as_str(), error:% = error; "job ended on reload. reload is only supported when LiveKit API key and secret are defined");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, job_id = info.job.id.as_str(), (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "job ended on reload. reload is only supported when LiveKit API key and secret are defined");
             None
         }
     }
