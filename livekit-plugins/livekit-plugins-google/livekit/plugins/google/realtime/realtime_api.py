@@ -907,8 +907,10 @@ class RealtimeSession(llm.RealtimeSession):
         self._sent_since_handle: set[str] = set()
         self._replies_since_handle: list[_ReplyRequest] = []
         # above MINIMAL thinking, gemini-live-1 ignores custom functions added mid-session
-        # unless the session started with custom functions
-        self._live1_session_has_functions = False
+        # unless the session started with custom functions (None if resumed from an external handle)
+        self._live1_session_has_functions: bool | None = (
+            None if self._session_resumption_handle is not None else False
+        )
         self._tools_warned_for: set[str] = set()
 
         # events taken off a closed socket's queue that the next socket sends first
@@ -1280,31 +1282,6 @@ class RealtimeSession(llm.RealtimeSession):
         tool_ctx = llm.ToolContext(tools)
 
         async with self._session_lock:
-            if self._live1:
-                if not self._has_connected and not self._active_session:
-                    self._live1_session_has_functions = bool(tool_ctx.function_tools)
-                elif (
-                    self._above_minimal_thinking()
-                    and not self._live1_session_has_functions
-                    and tool_ctx.function_tools
-                ):
-                    ignored = [
-                        tool.id for tool in tool_ctx.flatten() if isinstance(tool, llm.FunctionTool)
-                    ]
-                    self._warn_tools_once(
-                        ignored,
-                        f"model '{self._opts.model}' with thinking_level above MINIMAL ignores "
-                        "custom functions added after a session starts without any; ignoring "
-                        "these functions until a new session starts",
-                    )
-                    tool_ctx = llm.ToolContext(
-                        [
-                            tool
-                            for tool in tool_ctx.flatten()
-                            if not isinstance(tool, llm.FunctionTool)
-                        ]
-                    )
-
             if self._tools == tool_ctx:
                 return
 
@@ -1320,6 +1297,31 @@ class RealtimeSession(llm.RealtimeSession):
                 # and a context_update can't drop one either, so start a fresh session instead
                 self._mark_restart_needed()
                 return
+
+            if self._live1:
+                if (
+                    not self._has_connected
+                    and not self._active_session
+                    and self._session_resumption_handle is None
+                ):
+                    self._live1_session_has_functions = bool(tool_ctx.function_tools)
+                elif (
+                    self._above_minimal_thinking()
+                    and self._live1_session_has_functions is not True
+                    and (self._has_connected or self._active_session)
+                    and tool_ctx.function_tools
+                ):
+                    # above MINIMAL, Gemini ignores custom functions sent via context_update
+                    # unless the session started with custom functions (or when a resumed
+                    # handle's initial declarations are unknown)
+                    self._warn_tools_once(
+                        [tool.id for tool in tool_ctx.function_tools.values()],
+                        f"model '{self._opts.model}' with thinking_level above MINIMAL cannot "
+                        "add custom functions mid-session unless the session started with custom "
+                        "functions; starting a fresh session",
+                    )
+                    self._mark_restart_needed()
+                    return
 
             if not self._active_session:
                 if self._live1 and self._session_resumption_handle is not None:

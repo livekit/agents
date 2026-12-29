@@ -4160,17 +4160,31 @@ async def test_gemini_live_1_swaps_and_clears_tools_mid_session(
         assert updates[3].tools.tools[0].function_declarations[0].name == "end_call"
 
 
+@llm.function_tool(
+    raw_schema={
+        "name": "raw_lookup",
+        "description": "Look up via raw schema.",
+        "parameters": {"type": "object", "properties": {"id": {"type": "string"}}},
+    }
+)
+async def _raw_lookup(raw_arguments: dict[str, Any]) -> str:
+    return ""
+
+
 @pytest.mark.parametrize(
     "thinking_level",
     [types.ThinkingLevel.LOW, types.ThinkingLevel.MEDIUM, types.ThinkingLevel.HIGH],
 )
-async def test_gemini_live_1_above_minimal_ignores_functions_added_without_initial_ones(
+@pytest.mark.parametrize("custom_tool", [end_call, _raw_lookup], ids=["function_tool", "raw_tool"])
+async def test_gemini_live_1_above_minimal_restarts_for_functions_added_without_initial_ones(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     thinking_level: types.ThinkingLevel,
+    custom_tool: llm.Tool,
 ) -> None:
-    """Above MINIMAL, custom functions added after a session starts without any are ignored,
-    warned once, omitted from context_update, and excluded from session.tools."""
+    """Above MINIMAL, adding FunctionTool or RawFunctionTool after starting without custom
+    functions keeps them in session.tools, warns once per tool, and starts a fresh session;
+    provider-only tools and instructions still update mid-session via context_update."""
     from livekit.plugins.google.tools import GoogleSearch
 
     search = GoogleSearch()
@@ -4179,37 +4193,35 @@ async def test_gemini_live_1_above_minimal_ignores_functions_added_without_initi
         model="gemini-live-1",
         thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
     ) as session:
+        # Provider-only tool and instruction updates use context_update without restarting
+        await session.update_tools([search])
+        await session.update_instructions("Keep replies short.")
+        assert not session._session_should_close.is_set()
+        assert list(session.tools.provider_tools) == [search]
+
+        sent = await _drain_sent(session)
+        assert len(sent) == 2
+        assert all(isinstance(m, types.LiveClientContextUpdate) for m in sent)
+
         with caplog.at_level(logging.WARNING):
-            await session.update_tools([end_call])
-            await session.update_tools([end_call])
-            await session.update_tools([search, _restart_tool])
+            await session.update_tools([search, custom_tool])
+            await session.update_tools([search, custom_tool, _restart_tool])
 
         warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warnings) == 2
         assert all("thinking_level above MINIMAL" in m for m in warnings)
-        assert session.tools.function_tools == {}
+        assert session._fresh_session_needed is True
+        assert session._session_should_close.is_set()
+        assert set(session.tools.function_tools) == {custom_tool.id, "_restart_tool"}
         assert list(session.tools.provider_tools) == [search]
-
-        sent = await _drain_sent(session)
-        assert len(sent) == 1
-        update = sent[0]
-        assert isinstance(update, types.LiveClientContextUpdate)
-        assert update.tools is not None and update.tools.tools is not None
-        assert all(t.function_declarations is None for t in update.tools.tools)
-
-        # instructions still update mid-session even when custom functions weren't declared
-        await session.update_instructions("Keep replies short.")
-        sent_instr = await _drain_sent(session)
-        assert len(sent_instr) == 1
-        assert isinstance(sent_instr[0], types.LiveClientContextUpdate)
-        assert sent_instr[0].system_instruction is not None
+        assert await _drain_sent(session) == []
 
 
 async def test_gemini_live_1_above_minimal_tracks_preconnect_cleared_functions(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """If functions are added and cleared before connecting, the session connects without any
-    and ignores later custom function additions at HIGH thinking."""
+    and restarts cleanly when custom functions are added later at HIGH thinking."""
     async with _make_session(monkeypatch, **_live_1_high()) as session:
         await session.update_tools([end_call])
         await session.update_tools([])
@@ -4220,19 +4232,23 @@ async def test_gemini_live_1_above_minimal_tracks_preconnect_cleared_functions(
             with caplog.at_level(logging.WARNING):
                 await session.update_tools([_restart_tool])
             assert any("thinking_level above MINIMAL" in r.message for r in caplog.records)
-            assert session.tools.function_tools == {}
+            assert session._fresh_session_needed is True
+            assert list(session.tools.function_tools) == ["_restart_tool"]
             assert await _drain_sent(session) == []
         finally:
             session._active_session = None
 
 
+@pytest.mark.parametrize("initial_tool", [end_call, _raw_lookup], ids=["function_tool", "raw_tool"])
 async def test_gemini_live_1_above_minimal_allows_mid_session_tools_when_started_with_functions(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    initial_tool: llm.Tool,
 ) -> None:
-    """If the session starts with a custom function before connecting, clearing and adding
-    functions later works mid-session even at HIGH thinking."""
+    """If the session starts with a custom function (including raw-schema tools) before
+    connecting, clearing and adding functions later works mid-session even at HIGH thinking."""
     async with _make_session(monkeypatch, **_live_1_high()) as session:
-        await session.update_tools([end_call])
+        await session.update_tools([initial_tool])
         session._msg_ch = utils.aio.Chan[ClientEvents]()
         session._active_session = object()  # type: ignore[assignment]
         session._has_connected = True
@@ -4241,11 +4257,108 @@ async def test_gemini_live_1_above_minimal_allows_mid_session_tools_when_started
                 await session.update_tools([])
                 await session.update_tools([_restart_tool])
             assert not any("thinking_level above MINIMAL" in r.message for r in caplog.records)
+            assert session._fresh_session_needed is False
             assert list(session.tools.function_tools) == ["_restart_tool"]
             sent = await _drain_sent(session)
             assert len(sent) == 2
         finally:
             session._active_session = None
+
+
+async def test_gemini_live_1_above_minimal_resumed_handle_starts_fresh_for_mid_session_functions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a saved resumption handle above MINIMAL, pre-connect setup keeps the handle without
+    assuming whether the saved session had functions; adding custom functions after connecting
+    starts a fresh session declaring them."""
+    async with _make_session(
+        monkeypatch,
+        **_live_1_high(session_resumption=types.SessionResumptionConfig(handle="saved")),
+    ) as session:
+        await session.update_tools([end_call])
+        assert session._live1_session_has_functions is None
+        assert session._fresh_session_needed is False
+        assert session._session_resumption_handle == "saved"
+
+        session._msg_ch = utils.aio.Chan[ClientEvents]()
+        session._active_session = object()  # type: ignore[assignment]
+        session._has_connected = True
+        try:
+            await session.update_tools([_restart_tool])
+            assert session._fresh_session_needed is True
+            assert list(session.tools.function_tools) == ["_restart_tool"]
+            assert await _drain_sent(session) == []
+        finally:
+            session._active_session = None
+
+
+async def test_gemini_live_1_above_minimal_handoff_starts_fresh_session_with_functions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Above MINIMAL, reusing a tool-free session for an agent with custom functions starts a
+    fresh session declaring them, after which further tool swaps go over context_update."""
+    from google.genai.live import AsyncLive
+
+    class _LoopSession(_FakeLiveSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.incoming: asyncio.Queue[types.LiveServerMessage | None] = asyncio.Queue()
+
+        async def receive(self) -> AsyncIterator[types.LiveServerMessage]:
+            while (msg := await self.incoming.get()) is not None:
+                yield msg
+
+        async def close(self) -> None:
+            await super().close()
+            self.incoming.put_nowait(None)
+
+    sockets = [_LoopSession(), _LoopSession()]
+    opened: list[_LoopSession] = []
+    configs: list[types.LiveConnectConfig] = []
+
+    @asynccontextmanager
+    async def _connect(
+        self: AsyncLive, *, config: types.LiveConnectConfig, **kwargs: object
+    ) -> AsyncIterator[_LoopSession]:
+        configs.append(config)
+        fake = sockets[len(opened)]
+        opened.append(fake)
+        yield fake
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    monkeypatch.setattr(AsyncLive, "connect", _connect)
+    model = RealtimeModel(**_live_1_high())
+    session = model.session()
+    try:
+        await _wait_for_socket(opened, 1)
+        assert configs[0].tools == []
+        await opened[0].incoming.put(
+            types.LiveServerMessage(
+                session_resumption_update=types.LiveServerSessionResumptionUpdate(
+                    new_handle="tool-free-handle", resumable=True
+                )
+            )
+        )
+        while session._session_resumption_handle != "tool-free-handle":
+            await asyncio.sleep(0.01)
+
+        await session.update_tools([end_call])
+
+        await _wait_for_socket(opened, 2)
+        assert configs[1].session_resumption is None or configs[1].session_resumption.handle is None
+        assert configs[1].tools is not None and len(configs[1].tools) == 1
+        assert configs[1].tools[0].function_declarations is not None
+        assert configs[1].tools[0].function_declarations[0].name == "end_call"
+
+        await session.update_tools([_restart_tool])
+        while len(opened[1].sent) < 1:
+            await asyncio.sleep(0.01)
+        kind, payload = opened[1].sent[0]
+        assert kind == "context_update"
+        _, sent_tools = payload  # type: ignore[misc]
+        assert sent_tools[0].function_declarations[0].name == "_restart_tool"
+    finally:
+        await session.aclose()
 
 
 async def test_gemini_live_1_context_update_order_and_resume_resend(
