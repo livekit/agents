@@ -104,6 +104,90 @@ yields a `tts.SpeechChunk` per chunk, `text` in the provider's syntax and `said`
 says, and a `Flush` at each segment's end. A provider that buffers text itself passes
 `text_unit="words"` in its `TTSCapabilities`; one with a request size limit passes `max_text_len=`.
 
+## Decision models
+
+Use `llm.DecisionModel.evaluate` to ask several questions about one snapshot.
+Each decision has a name. The response puts each name in either `results` or
+`errors`. A request failure or an ambiguous batch raises an `APIError`.
+
+```python
+from livekit.agents import inference, llm
+
+model = inference.DecisionModel("openai/gpt-6-luna-decisions")
+response = await model.evaluate(
+    input=chat_ctx,
+    decisions={
+        "handoff": llm.Probability("The caller wants a human."),
+        "intent": llm.Choice("What does the caller need?", options={
+            "booking": "Make a reservation",
+            "other": "Anything else",
+        }),
+        "urgency": llm.Score("How urgent is the request?", levels=["Low", "Medium", "High"]),
+    },
+)
+if "intent" in response.results:
+    print(response.results["intent"].value)
+```
+
+A probability is a number from zero to one. A choice gives an option name.
+A score gives the expected zero-based level index, which can be fractional.
+Use `Choice` to branch on a named result. If you use a probability or score
+to trigger an action, calibrate the threshold on representative inputs for
+each model.
+
+Pass text directly or give a `ChatContext` to send the user and assistant
+transcript. Check `model.capabilities` for supported decision kinds and input
+modalities. Audio models take `audio=` as a frame or a sequence of frames.
+A model that only accepts audio requires it on every call.
+
+The Google, Hume, Microsoft AI, OpenAI, Perplexity, TypeSafe, VLM Run and Zoom AI
+plugins each expose `DecisionModel`. HTTP adapters accept a caller-owned
+`http.HttpSession`. Outside a job, use `async with http.open():` for the shared
+session. Close models you own with `await model.aclose()`.
+
+The response and metrics use the same lowercase provider ID. A custom
+gateway can report `unknown` to keep its host name out of telemetry.
+
+`inference.DecisionModel(fallback=...)` sends the configured alternatives to
+the gateway. For client-side fallback, use `llm.DecisionModelFallbackAdapter`
+with an ordered list of text models. It accepts the decision kinds they all
+support. A failed request moves to the next model after the member's retries.
+A partial answer completes the batch. The adapter checks unavailable models
+in the background and emits `decision_availability_changed` when their status
+changes. Closing the adapter cancels active batches and recovery checks.
+The caller retains ownership of the member models.
+
+Plugin authors can use `llm.systemone.encode_question` to build System One
+questions. Parse the response with `llm.systemone.Response.model_validate` and
+call `decode(provider=..., request_id=...)` to get a `DecisionResponse`. For a
+provider with its own response envelope, use `llm.systemone.decode_answers`
+on the answer map.
+
+The response identifies the provider and model that answered. Each completed
+provider request emits `metrics_collected` with `metrics.DecisionMetrics`.
+
+### GPT-Live Decisions
+
+Use `inference.DuplexModel("openai/gpt-live-1", extra_kwargs=...)` or the OpenAI
+plugin's `realtime.GPTLiveModel`. Both use the duplex WebSocket transport,
+which manages its own connections and takes no `http_session` argument. For
+Inference, put the options below in `extra_kwargs`. For OpenAI, pass them as
+constructor arguments.
+
+- Set `triggers` to run questions on transcript events. Each trigger specifies
+  `type="decisions"`, an `event_type` and a `decisions` object with the model
+  and questions in the provider's wire format.
+- Set `delegation="decisions"` and `decisions_options` to let the provider
+  evaluate your questions. In this mode, `create_decision()` can also request
+  an evaluation. The command ID it returns is independent of upstream event IDs.
+
+Inference rejects `region_restrictions` with either option.
+
+Subscribe to `decision_event` on `agent.duplex_session` in `@agent.on_enter`.
+A transcript trigger can fire several times during one turn. Each
+`DecisionEventEnvelope` exposes the upstream `event` and its optional `event_id`.
+For `decision.completed`, read `envelope.event["decision"]["answers"]`.
+
 ## Connection options
 
 `APIConnectOptions` is immutable and exported from `livekit.agents`.

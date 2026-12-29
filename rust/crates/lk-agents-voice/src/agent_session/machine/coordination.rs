@@ -52,6 +52,9 @@ fn effect_observation(effect: &VoiceEffect) -> Option<Step> {
         VoiceEffect::Journal(_)
         | VoiceEffect::Answer(..)
         | VoiceEffect::Host(_)
+        | VoiceEffect::GuardrailTranscript { .. }
+        | VoiceEffect::EndGuardrailTurn(_)
+        | VoiceEffect::DiscardGuardrailTurn(_)
         | VoiceEffect::ChatContext(_)
         | VoiceEffect::ConversationHistory { .. }
         | VoiceEffect::RetainLocalInput { .. }
@@ -308,6 +311,7 @@ impl VoiceDriver {
                 is_final: t.is_final,
             }));
             if t.is_final {
+                self.guardrail_transcript(t);
                 self.activity.last_final_segment = Some(id.clone());
             }
             t.segment = id;
