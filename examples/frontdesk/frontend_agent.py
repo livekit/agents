@@ -13,6 +13,8 @@ from livekit.agents import (
 from livekit.agents.a2a import A2ASessionContext, RemoteAgent
 from livekit.plugins import openai
 
+LLM = "google/gemma-4-31b-it"
+
 PERSONA = (
     "You are the front desk of Pearl Dental, a small dental practice. You speak English. Warm "
     "and brief, never a script. Anything about a visit, a cleaning, a check-up, a toothache, "
@@ -30,7 +32,7 @@ back_office = RemoteAgent(backend_agent.text)
 
 chat = Agent(
     instructions=PERSONA + " By text: one or two plain sentences, no lists.",
-    llm="google/gemma-4-31b-it",
+    llm=LLM,
     tools=[back_office.as_tool()],
 )
 
@@ -48,7 +50,15 @@ front_desk = AgentHandler()  # Groups the voice and text entry points.
 @front_desk.rtc_session()  # Voice uses DEFAULT_PARTITION_KEY; text has its own partition.
 async def phone(ctx: JobContext) -> None:
     binding = ctx.store.bind()
-    session = VoiceSession(llm=openai.realtime.RealtimeModel(), context=binding)
+    routing = inference.LLM(LLM)
+    ctx.add_shutdown_callback(routing.aclose)
+    session = VoiceSession(
+        # Text-only replies let the same TTS voice both conversation and exact approval read-backs.
+        llm=openai.realtime.RealtimeModel(modalities=["text"]),
+        tts=inference.TTS(model="fishaudio/s2.1-pro", voice="51b44863613e405a896f7f4294c6e6d0"),
+        delegation=DelegationOptions(routing_model=routing),
+        context=binding,
+    )
     await session.start(agent=voice, room=ctx.room)
     if not session.history.messages():
         await session.generate_reply(instructions="Greet the patient and offer to book a visit.")
@@ -59,7 +69,7 @@ async def phone(ctx: JobContext) -> None:
 )
 async def text(ctx: A2ASessionContext) -> RunResult[str]:
     binding = ctx.store.bind()
-    async with inference.LLM("google/gemma-4-31b-it") as routing:
+    async with inference.LLM(LLM) as routing:
         return await TextSession(
             agent=chat, delegation=DelegationOptions(routing_model=routing)
         ).run(ctx.message, context=binding)

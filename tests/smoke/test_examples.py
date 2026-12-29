@@ -7,15 +7,28 @@ import json
 import sys
 from collections import deque
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
+from typing import Any
 
 import pytest
 from a2a.types import a2a_pb2 as pb
 from pydantic import BaseModel
 
-from livekit.agents import Agent, llm
-from tests.fakes import FakeLLM, Reply, last_input, tool_call
+from livekit.agents import Agent, AgentServer, VoiceSession, inference, llm
+from livekit.agents.storage import ContextStore, SQLiteStorage
+from tests.e2e.resources import serving
+from tests.fakes import (
+    FakeAudioOutput,
+    FakeLLM,
+    FakeRealtime,
+    FakeTTS,
+    Reply,
+    last_input,
+    tool_call,
+    until,
+)
 
 from .conftest import EXAMPLES, ChatWith
 
@@ -341,3 +354,154 @@ async def test_a_missing_booking_reference_is_asked_and_the_claim_continues(
     )
     assert "booking reference" in question and "booking reference" in asked_again
     assert [(p.booking_ref, p.eur) for p in airline.skyline.payments] == [("SKY5C1", 400)]
+
+
+@pytest.mark.parametrize("name", ["frontdesk", "hotel-receptionist"])
+@pytest.mark.parametrize("audio", [False, True])
+async def test_realtime_phone_reads_back_and_commits_only_after_yes(
+    name: str,
+    audio: bool,
+    load_example: LoadExample,
+    source_module: Callable[[str, Path], ModuleType],
+    monkeypatch: pytest.MonkeyPatch,
+    no_livekit_credentials: None,
+    tmp_path: Path,
+) -> None:
+    """Both realtime phone frontends configure text-only realtime replies with one TTS voice,
+    speak the exact approval read-back before writing, and route 'Yes' back to commit."""
+    model = FakeLLM()
+    backend = load_example(name, model)
+    monkeypatch.setitem(sys.modules, "backend_agent", backend)
+    frontend = source_module(f"{name}_frontend", EXAMPLES / name / "frontend_agent.py")
+
+    if name == "frontdesk":
+        slot = backend.cal.slots[0]
+        email = "patient@example.com"
+        book = {"slot_id": slot.id, "email": email}
+        script(
+            model,
+            [
+                tool_call("schedule_appointment", **book),
+                tool_call("schedule_appointment", **book),
+                "Booked.",
+            ],
+        )
+        request = f"Book the first opening, my email is {email}."
+        read_back = (
+            f"Please confirm: an appointment on {backend.spoken(slot.start)}, "
+            f"confirmation to {email}. Yes or no?"
+        )
+        done_text = "Booked."
+
+        def before_yes() -> bool:
+            return backend.cal.appointments == []
+
+        def after_yes() -> bool:
+            return [(a.slot.id, a.email) for a in backend.cal.appointments] == [(slot.id, email)]
+    else:
+        booking = backend.hotel.find(last_name="Smith", code="HTL-AB12")
+        assert booking is not None
+        refund = backend.hotel.refund(booking)
+        penalty = (
+            f"inside the {backend.CANCELLATION_WINDOW_HOURS}-hour window one night is forfeited and "
+            if refund < booking.total
+            else ""
+        )
+        script(
+            model,
+            [
+                tool_call("verify_booking", last_name="Smith", code="HTL-AB12"),
+                tool_call("cancel_room_booking"),
+                tool_call("cancel_room_booking"),
+                "Cancelled.",
+            ],
+        )
+        request = "Cancel booking HTL-AB12 under Smith."
+        read_back = (
+            f"Please confirm: cancel {booking.code}, {booking.check_in} to {booking.check_out}; "
+            f"{penalty}${refund} goes back to the card ending {booking.card_last4}. Yes or no?"
+        )
+        done_text = "Cancelled."
+
+        def before_yes() -> bool:
+            return booking.status == "confirmed"
+
+        def after_yes() -> bool:
+            return booking.status == "cancelled"
+
+    tts = FakeTTS(streaming=False)
+    monkeypatch.setattr(inference, "TTS", lambda **kwargs: tts)
+
+    forwarded: set[str] = set()
+
+    def reply(history: llm.ChatContext, instructions: str | None) -> str | llm.FunctionToolCall:
+        text = next(
+            (
+                i.text_content
+                for i in reversed(history.items)
+                if i.type == "message" and i.role == "user"
+            ),
+            None,
+        )
+        if instructions and done_text in instructions:
+            return done_text
+        if not instructions and text and text not in forwarded:
+            forwarded.add(text)
+            return tool_call("backend", request=text)
+        return "Hello." if text is None else "One moment."
+
+    seen_modalities: list[list[str] | None] = []
+
+    def realtime_model(*, modalities: list[str] | None = None, **_kwargs: Any) -> FakeRealtime:
+        seen_modalities.append(modalities)
+        return FakeRealtime(reply, audio_output=modalities is None or "audio" in modalities)
+
+    monkeypatch.setattr(frontend.openai.realtime, "RealtimeModel", realtime_model)
+    calls: list[VoiceSession[Any]] = []
+
+    def session(**kwargs: Any) -> VoiceSession[Any]:
+        built: VoiceSession[Any] = VoiceSession(vad=None, **kwargs)
+        if audio:
+            built.output.audio = FakeAudioOutput()
+        calls.append(built)
+        return built
+
+    monkeypatch.setattr(frontend, "VoiceSession", session)
+    server = AgentServer(agent_name=name, storage=SQLiteStorage(directory=tmp_path))
+    server.add(backend.back_office)
+    async with serving(server), AsyncExitStack() as stack:
+        ctx = SimpleNamespace(
+            store=ContextStore(), room=None, add_shutdown_callback=stack.push_async_callback
+        )
+        await frontend.phone(ctx)
+        [active] = calls
+        stack.push_async_callback(active.aclose)
+        assert seen_modalities == [["text"]]
+        active.generate_reply(user_input=request)
+        await until(
+            lambda: any(
+                i.type == "message" and i.text_content == read_back for i in active.history.items
+            ),
+            "the approval read-back was not spoken",
+        )
+        assert before_yes()
+        await active.wait_for_idle()
+        if audio:
+            assert read_back in " ".join(tts.texts)
+        active.generate_reply(user_input="Yes")
+        await until(
+            lambda: any(
+                i.type == "message" and i.text_content == done_text for i in active.history.items
+            ),
+            "the approval never reached the back office",
+        )
+        await active.wait_for_idle()
+        assert after_yes()
+        spoken = [
+            i.text_content
+            for i in active.history.items
+            if i.type == "message" and i.role == "assistant" and i.text_content
+        ]
+        assert read_back in spoken and done_text in spoken
+        if audio:
+            assert " ".join(tts.texts) == " ".join(spoken)
