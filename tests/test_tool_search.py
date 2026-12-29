@@ -130,8 +130,8 @@ class TestSearchStrategies:
         assert results[0].name in expected
         assert results[0].index_data is not None
 
-    # index and query text get the same normalization: underscores, punctuation, hyphens
-    # and Unicode encoding never stop a match
+    # index and query text get the same normalization: underscores, punctuation and hyphens
+    # never stop a match
     @pytest.mark.parametrize(
         ("description", "parameters", "query"),
         [
@@ -155,9 +155,6 @@ class TestSearchStrategies:
             ("Fetch account balance", {}, "the balance."),
             ("Fetch account balance", {}, "balance?"),
             ("Fetch ledger records", {"filter": "Only include settled refunds."}, "refunds"),
-            # Tamil "po" (go), with its vowel sign as one code point and as two
-            ("\u0baa\u0bcb", {}, "\u0baa\u0bc7\u0bbe"),
-            ("\u0baa\u0bc7\u0bbe", {}, "\u0baa\u0bcb"),
         ],
     )
     def test_text_normalization(
@@ -219,6 +216,14 @@ class TestKeywordSpecific:
         results = strategy.search("^get_weather$", items, 1)
         assert len(results) == 1
         assert results[0].name == "get_weather"
+
+    def test_regex_quantifier_applies_to_whole_letter(self):
+        """Unicode normalization splits Hindi qa (U+0958) into two code points, which
+        would leave the ``?`` on the second one only."""
+        items = [SearchItem(name="write", description="\u0932\u092e", source=stock_tool)]
+        strategy = KeywordSearchStrategy()
+        strategy.build_index(items)
+        assert strategy.search("^\u0958?\u0932\u092e$", items, 1) == items
 
     def test_indic_query_drops_trailing_punctuation(self):
         """A word with vowel signs is still a plain word, so its sentence
@@ -292,6 +297,20 @@ class TestBM25Specific:
         strategy.build_index(items)
         results = strategy.search(query, items, 5)
         assert [item.name for item in results] == [expected]
+
+    @pytest.mark.parametrize(
+        ("description", "query"),
+        [
+            ("\u0baa\u0bcb", "\u0baa\u0bc7\u0bbe"),
+            ("\u0baa\u0bc7\u0bbe", "\u0baa\u0bcb"),
+        ],
+    )
+    def test_equivalent_encodings_match(self, description: str, query: str):
+        """Tamil "po" (go) can spell its vowel sign as one code point or two."""
+        items = [SearchItem(name="navigate", description=description, source=calculator)]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(items)
+        assert strategy.search(query, items, 1) == items
 
     def test_cleanup_clears_state(self):
         strategy = BM25SearchStrategy()
