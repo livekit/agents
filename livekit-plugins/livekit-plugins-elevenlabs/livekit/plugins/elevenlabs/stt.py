@@ -310,8 +310,9 @@ class STT(stt.STT):
                 cannot be resumed. Default is False.
             extra_query_params (NotGivenOr[dict[str, Any]]): Further query parameters for the
                 realtime WebSocket, for ones this plugin does not expose yet. A list value is
-                sent once per item and a bool as true or false. A key the plugin also sends is
-                replaced by this value. The server ignores unknown keys without an error.
+                sent once per item and a bool as true or false. A key the plugin already sends
+                is ignored with a warning, so set it through its own option. The server ignores
+                unknown keys without an error.
         """
 
         if (
@@ -1114,9 +1115,18 @@ class SpeechStream(stt.SpeechStream):
             params.extend(f"keyterms={quote(keyterm)}" for keyterm in self._opts.keyterms)
 
         if is_given(self._opts.extra_query_params):
-            replaced = {quote(key) for key in self._opts.extra_query_params}
-            params = [p for p in params if p.split("=", 1)[0] not in replaced]
-            params.extend(_extra_query_items(self._opts.extra_query_params))
+            sent = {p.split("=", 1)[0] for p in params}
+            extra: dict[str, Any] = {}
+            for key, value in self._opts.extra_query_params.items():
+                if quote(key) in sent:
+                    logger.warning(
+                        "extra_query_params[%r] is ignored because the plugin already sends it; "
+                        "set it through the STT option instead",
+                        key,
+                    )
+                else:
+                    extra[key] = value
+            params.extend(_extra_query_items(extra))
 
         query_string = "&".join(params)
 

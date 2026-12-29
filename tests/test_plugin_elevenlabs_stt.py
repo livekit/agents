@@ -796,11 +796,24 @@ async def test_connect_ws_sends_extra_query_params() -> None:
     assert query["transcript_edit"] == "a b"
 
 
-async def test_extra_query_params_replace_a_key_the_plugin_sends() -> None:
-    stream = _new_stream()
-    stream._opts.extra_query_params = {"enable_logging": False}
+async def test_extra_query_params_cannot_override_a_key_the_plugin_sends(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stream = _new_stream(commit_strategy="vad", include_timestamps=True)
+    stream._opts.extra_query_params = {
+        "include_timestamps": False,
+        "commit_strategy": "manual",
+        "keepalive_interval_ms": 1000,
+    }
 
-    assert URL(await _connect_ws_url(stream)).query.getall("enable_logging") == ["false"]
+    with caplog.at_level(logging.WARNING):
+        query = URL(await _connect_ws_url(stream)).query
+
+    assert query.getall("include_timestamps") == ["true"]
+    assert query.getall("commit_strategy") == ["vad"]
+    assert query["keepalive_interval_ms"] == "1000"
+    assert "extra_query_params['include_timestamps'] is ignored" in caplog.text
+    assert "extra_query_params['commit_strategy'] is ignored" in caplog.text
 
 
 @pytest.mark.parametrize(
