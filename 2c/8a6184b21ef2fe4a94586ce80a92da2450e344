@@ -1,0 +1,19 @@
+docs/proposals/amd.md
+  s_89c4b673190f82::t_54776f43c24a3c 404-408
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2c8a6184b21ef2fe4a94586ce80a92da2450e344",
+  "prompts": {},
+  "sessions": {
+    "s_89c4b673190f82": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_89c4b673190f82",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
