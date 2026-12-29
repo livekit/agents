@@ -729,10 +729,10 @@ fn a_remote_question_can_be_answered_on_every_task_it_was_asked_on_and_on_no_oth
     );
 }
 
-/// A saved remote question without a record belongs to the tasks whose calls were asked it,
-/// wherever it was presented, and to the task that presented it when no call can be told.
+/// A saved remote question belongs to the tasks whose calls were asked it, with a record or
+/// without, and to the task that presented it when no call can be told.
 #[test]
-fn a_restored_question_without_a_record_belongs_to_the_tasks_whose_calls_were_asked_it() {
+fn a_restored_question_belongs_to_the_tasks_whose_calls_were_asked_it() {
     let said = |task: &str| {
         let mut message = message(task, Role::User, "Find flights");
         agent_run::execution::record(&mut message.extra, task, None);
@@ -752,13 +752,15 @@ fn a_restored_question_without_a_record_belongs_to_the_tasks_whose_calls_were_as
     let shared =
         vec![said(first), call("start", None), said(second), call("again", None), said(third)];
     let cases = [
-        (one, None, true, [true, false, false]),
-        (recorded, None, true, [true, false, false]),
-        (shared.clone(), Some("question"), true, [true, true, false]),
-        (shared.clone(), Some("seat"), true, [false, true, false]),
-        (shared, Some("seat"), false, [false, false, true]),
+        (one, None, true, false, [true, false, false]),
+        (recorded, None, true, false, [true, false, false]),
+        (shared.clone(), Some("question"), true, false, [true, true, false]),
+        (shared.clone(), Some("question"), true, true, [true, true, false]),
+        (shared.clone(), Some("seat"), true, false, [false, true, false]),
+        (shared.clone(), Some("seat"), true, true, [false, true, false]),
+        (shared, Some("seat"), false, false, [false, false, true]),
     ];
-    for (mut history, again, identified, offered) in cases {
+    for (mut history, again, identified, record_again, offered) in cases {
         let mut driver =
             Driver::new(config(false, ChatHistory::Fresh, false), None, "Find flights");
         let mut reference = question(&mut driver.session);
@@ -779,6 +781,14 @@ fn a_restored_question_without_a_record_belongs_to_the_tasks_whose_calls_were_as
                 call_id: id.clone(),
             });
         }
+        for item in &mut history {
+            if let ChatItem::FunctionCall(call) = item
+                && record_again
+                && call.id == "again"
+            {
+                agent_run::execution::record(&mut call.extra, second, Some(&reference));
+            }
+        }
         let heard = state.chat_history.iter().find(|said| said.id == "heard").unwrap();
         history.push(heard.clone().into());
         state.frames.get_mut(&root).unwrap().history = history;
@@ -786,7 +796,8 @@ fn a_restored_question_without_a_record_belongs_to_the_tasks_whose_calls_were_as
         let restored = Session::new(driver.config.clone(), super::input(Some(saved))).unwrap();
         let on =
             |task| restored.offered(task, true).iter().any(|asked| asked.reference == reference);
-        assert_eq!(tasks.map(on), offered, "asked again: {again:?}, identified: {identified}");
+        let case = (again, identified, record_again);
+        assert_eq!(tasks.map(on), offered, "asked again, identified, recorded: {case:?}");
     }
 }
 

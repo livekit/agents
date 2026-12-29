@@ -400,12 +400,12 @@ pub fn execution_of(state: &SessionSnapshot, item_id: &str) -> Option<String> {
 }
 
 /// Whether a question was asked on `execution`. The session records that when it retains the
-/// question, and every task that was asked the same remote question can answer it. One without
-/// a record belongs to the calls whose saved reply asked it, else to the turn that presented it;
-/// an unknown source counts as asked.
+/// question, and every task that was asked the same remote question can answer it: a call
+/// without a record counts when its saved reply asked it. A question no call can be told for
+/// belongs to the turn that presented it; an unknown source counts as asked.
 pub fn asked_on(state: &SessionSnapshot, candidate: &InputCandidate, execution: &str) -> bool {
     let items = || state.frames.values().flat_map(|frame| &frame.history);
-    let recorded: Vec<String> = match &candidate.reference {
+    let mut found: Vec<String> = match &candidate.reference {
         InputRequestRef::Agent { agent_id, request_id } => state
             .frames
             .get(&lk_agents_abi::text_session::FrameId { value: agent_id.clone() })
@@ -420,10 +420,9 @@ pub fn asked_on(state: &SessionSnapshot, candidate: &InputCandidate, execution: 
             })
             .collect(),
     };
-    if !recorded.is_empty() {
-        return recorded.iter().any(|on| on == execution);
-    }
+    let recorded = !found.is_empty();
     let calls: Vec<&str> = match &candidate.reference {
+        InputRequestRef::Agent { .. } if recorded => Vec::new(),
         InputRequestRef::Agent { agent_id, request_id } => state
             .frames
             .get(&lk_agents_abi::text_session::FrameId { value: agent_id.clone() })
@@ -450,24 +449,23 @@ pub fn asked_on(state: &SessionSnapshot, candidate: &InputCandidate, execution: 
                 .collect()
         }
     };
-    let mut found: Vec<String> = calls
-        .into_iter()
-        .filter_map(|id| {
-            let own = items().find_map(|item| match item {
-                ChatItem::FunctionCall(call) if call.id == id => execution::recorded(&call.extra),
-                _ => None,
-            });
-            own.or_else(|| execution_of(state, id))
-        })
-        .collect();
-    if found.is_empty() {
-        found.extend(execution_of(state, &candidate.presentation.id));
+    found.extend(calls.into_iter().filter_map(|id| {
+        let own = items().find_map(|item| match item {
+            ChatItem::FunctionCall(call) if call.id == id => execution::recorded(&call.extra),
+            _ => None,
+        });
+        own.or_else(|| execution_of(state, id))
+    }));
+    if !recorded {
+        if found.is_empty() {
+            found.extend(execution_of(state, &candidate.presentation.id));
+        }
+        log::warn!(
+            target: lk_agents_abi::LOG_TARGET,
+            "no task is recorded for the question {:?}; taking it from the message order: {found:?}",
+            candidate.reference
+        );
     }
-    log::warn!(
-        target: lk_agents_abi::LOG_TARGET,
-        "no task is recorded for the question {:?}; taking it from the message order: {found:?}",
-        candidate.reference
-    );
     found.is_empty() || found.iter().any(|on| on == execution)
 }
 
