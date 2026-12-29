@@ -1116,16 +1116,15 @@ class SpeechStream(stt.SpeechStream):
 
         if is_given(self._opts.extra_query_params):
             sent = {p.split("=", 1)[0] for p in params}
-            extra: dict[str, Any] = {}
-            for key, value in self._opts.extra_query_params.items():
-                if quote(key) in sent:
-                    logger.warning(
-                        "extra_query_params[%r] is ignored because the plugin already sends it; "
-                        "set it through the STT option instead",
-                        key,
-                    )
-                else:
-                    extra[key] = value
+            extra = {k: v for k, v in self._opts.extra_query_params.items() if quote(k) not in sent}
+            if ignored := [k for k in self._opts.extra_query_params if k not in extra]:
+                logger.warning(
+                    "extra_query_params keys the plugin already sends were ignored",
+                    extra={
+                        "ignored_keys": ignored,
+                        "hint": "set these through the elevenlabs.STT options instead",
+                    },
+                )
             params.extend(_extra_query_items(extra))
 
         query_string = "&".join(params)

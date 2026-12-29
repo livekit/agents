@@ -812,8 +812,9 @@ async def test_extra_query_params_cannot_override_a_key_the_plugin_sends(
     assert query.getall("include_timestamps") == ["true"]
     assert query.getall("commit_strategy") == ["vad"]
     assert query["keepalive_interval_ms"] == "1000"
-    assert "extra_query_params['include_timestamps'] is ignored" in caplog.text
-    assert "extra_query_params['commit_strategy'] is ignored" in caplog.text
+    [record] = [r for r in caplog.records if r.getMessage().startswith("extra_query_params")]
+    assert record.getMessage() == "extra_query_params keys the plugin already sends were ignored"
+    assert record.ignored_keys == ["include_timestamps", "commit_strategy"]
 
 
 @pytest.mark.parametrize(
