@@ -270,6 +270,8 @@ impl From<TurnCommand> for Command {
 #[derive(Debug, lk_agents_abi::Vocabulary)]
 #[vocabulary(kind = TurnCommandKind)]
 pub enum TurnCommand {
+    /// Whether the host must check realtime input before we submit it.
+    SetGuardrail(bool),
     /// Commit the turn now (`commit_user_turn`'s tail); a typed turn is
     /// `generate_reply(user_input=)`.
     Commit {
@@ -400,7 +402,7 @@ pub enum SpeechCommand {
 }
 
 /// `generate_reply(...)`: one reply, on a pipeline or a realtime session.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct GenerateReplyRequest {
     /// `None` replies to the context as it stands.
     pub user_input: Option<String>,

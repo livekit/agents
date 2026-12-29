@@ -82,11 +82,86 @@ fn what_the_turn_hook_adds_follows_the_users_words() {
     driver.activity.hook_bound = Some(Duration::from_secs(60));
     driver.handle(None, at(5));
     driver.on_end_of_turn(at(5).at, turn(4, "What is my favorite fruit?"));
-    let hook = driver.activity.pending_turn.as_ref().and_then(|turn| turn.hook).expect("a hook");
+    let hook = driver.activity.pending_turn.as_ref().map(|turn| turn.hook).expect("a hook");
     driver.handle(None, at(9));
     let note = ChatMessage::text("note", Role::Assistant, "Favorite fruit: mango.", at(8).wall);
     let edits = vec![TurnEdit::ReplaceItems(vec![note.into()])];
     driver.on_hook_done(at(9).at, hook, HookOutcome::Turn(edits));
     let effects = driver.settle_step();
     assert_eq!(requested(effects), ["What is my favorite fruit?", "Favorite fruit: mango."]);
+}
+
+#[test]
+fn handoff_rechecks_a_tool_steer_without_repeating_the_turn_hook() {
+    use crate::agent_session::machine::activity::handoff::HandoffEvent;
+    use crate::agent_session::{HookCall, VoiceHostEvent};
+    use lk_agents_abi::{ToolChoice, voice::session_effects::GuardrailAction};
+
+    for verdict_before_swap in [true, false] {
+        let mut driver = crate::agent_session::tests::driver();
+        driver.activity.hook_bound = Some(Duration::from_secs(60));
+        driver.activity.checks_user_turn = true;
+        driver.handle(None, at(2));
+        driver.on_end_of_turn(at(2).at, turn(1, "Find my booking."));
+        let hook = driver.activity.pending_turn.as_ref().unwrap().hook;
+        let update = Box::new(crate::agent_session::tests::agent_update("intake", None));
+        driver.handoff_step(HandoffEvent::Asked { update, run: None });
+        let exit = driver.activity.exiting_hook().unwrap();
+        let note = ChatMessage::text("note", Role::Assistant, "Context from the hook.", at(1).wall);
+        let verdict = HookOutcome::Turn(vec![
+            TurnEdit::UpdateUserMessage("Edited booking request.".into()),
+            TurnEdit::ReplaceItems(vec![note.into()]),
+            TurnEdit::Guardrail(Box::new(GuardrailAction {
+                tool_choice: Some(ToolChoice::Named("lookup".into())),
+                ..Default::default()
+            })),
+        ]);
+        let mut verdict = Some(verdict);
+        if verdict_before_swap {
+            driver.on_hook_done(at(2).at, hook, verdict.take().unwrap());
+        }
+        driver.on_hook_done(at(2).at, exit, HookOutcome::Returned);
+        let mut effects = driver.settle_step();
+        assert_eq!(driver.activity.agent_name(), "intake");
+
+        if let Some(verdict) = verdict {
+            driver.on_hook_done(at(3).at, hook, verdict);
+            effects.extend(driver.settle_step());
+        }
+        let recheck = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                VoiceEffect::Host(VoiceHostEvent::Hook(HookCall::OnUserTurnCompleted {
+                    id,
+                    agent,
+                    turn: None,
+                    new_transcript,
+                    chat_ctx,
+                    ..
+                })) => {
+                    assert_eq!(agent, "intake");
+                    assert_eq!(new_transcript, "Edited booking request.");
+                    assert_eq!(texts(chat_ctx.iter()), ["Context from the hook."]);
+                    Some(id)
+                }
+                _ => None,
+            })
+            .expect("recheck on the incoming agent");
+        driver.on_hook_done(
+            at(3).at,
+            recheck,
+            HookOutcome::Turn(vec![TurnEdit::Guardrail(Box::new(GuardrailAction {
+                block: true,
+                ..Default::default()
+            }))]),
+        );
+        assert!(
+            !driver
+                .settle_step()
+                .iter()
+                .any(|effect| matches!(effect, VoiceEffect::StartSpeech { .. }))
+        );
+        let user = driver.session.chat_ctx.user_turn_message(TurnId(1)).unwrap();
+        assert_eq!(user.raw_text_content().as_deref(), Some("Edited booking request."));
+    }
 }

@@ -22,6 +22,7 @@ See https://docs.livekit.io/agents/integrations/stt/google/ for more information
 
 from . import realtime, tools
 from .aiplatform_llm import AIPlatformLLM
+from .decision_model import DecisionModel
 from .gemini_stt import GeminiSTT
 from .gemini_tts import GeminiTTS
 from .llm import LLM
@@ -31,6 +32,7 @@ from .tts import TTS
 from .version import __version__
 
 __all__ = [
+    "DecisionModel",
     "STT",
     "TTS",
     "GeminiSTT",

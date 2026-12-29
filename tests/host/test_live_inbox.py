@@ -433,6 +433,145 @@ async def test_a_picked_up_change_gives_its_task_the_outcome(
         assert saved["status"]["state"] == state  # type: ignore[index]
 
 
+@pytest.mark.parametrize(
+    ("hold", "answer"),
+    [
+        ("picked-up", None),
+        ("submitted", None),
+        ("beside-the-tool", None),
+        ("beside-the-tool", "Nothing to change."),
+    ],
+)
+async def test_a_waiting_handler_gets_the_tasks_saved_outcome(
+    a2a_door: Door, hold: str, answer: str | None
+) -> None:
+    """The newest change ends the task without `agent.run`, after the tool's turn or beside it."""
+    service = BookingService()
+    agent = front_desk(service)
+    replied, returns, entered, go = (asyncio.Event() for _ in range(4))
+    if hold != "submitted":
+        returns.set()
+    got: dict[str, str] = {}
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        message = ctx.messages[0].message_id
+        if message == "m-newest":
+            entered.set()
+            await go.wait()
+            if answer is None:
+                raise RuntimeError("the change failed")
+            return answer
+        try:
+            result = await agent.run(ctx.message, context=ctx.store.bind())
+        except Exception as error:
+            got[message] = str(error)
+            raise
+        got[message] = f"{result.status}: {result.output}"
+        if message == "m-booking":
+            replied.set()
+            await returns.wait()
+        return result
+
+    outcome = "RuntimeError: the change failed" if answer is None else f"completed: {answer}"
+    async with (
+        a2a_door(handler, inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(service.acknowledged.is_set, "the booking's first turn did not reply")
+        named = {"context_id": booking.task["contextId"], "task_id": booking.task["id"]}
+        async with streaming(door, send("When is check-in?", "m-early", **named)) as early:  # type: ignore[arg-type]
+            await until(early.progress, "the early change got no reply")
+            if hold == "submitted":
+                service.gate.set()
+                await until(replied.is_set, "the tool's turn did not end")
+            async with streaming(door, send("Never mind.", "m-newest", **named)) as newest:  # type: ignore[arg-type]
+                await until(lambda: newest.events, "the newest change was not accepted")
+                returns.set()
+                await until(entered.is_set, "the newest change was not picked up")
+                if hold == "picked-up":
+                    service.gate.set()
+                    await until(replied.is_set, "the tool's turn did not end")
+                go.set()
+                await until(lambda: "m-early" in got, "the waiting handler got no outcome")
+                assert got["m-early"] == outcome
+                service.gate.set()
+                readers = (booking.reader, early.reader, newest.reader)
+                await asyncio.wait_for(asyncio.gather(*readers), timeout=5)
+        if hold == "beside-the-tool":
+            await until(lambda: "m-booking" in got, "the tool's own handler got no outcome")
+            assert got["m-booking"] == outcome
+
+
+async def test_a_wait_that_its_handler_gave_up_ends_with_the_task(a2a_door: Door) -> None:
+    """No handler of the task is left to wait, and the first request's stream still ends."""
+    service = BookingService()
+    agent = front_desk(service)
+    replied, entered, gave_up, go = (asyncio.Event() for _ in range(4))
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        message = ctx.messages[0].message_id
+        if message == "m-newest":
+            entered.set()
+            await go.wait()
+            raise RuntimeError("the change failed")
+        run = asyncio.ensure_future(agent.run(ctx.message, context=ctx.store.bind()))
+        if message == "m-early":
+            await entered.wait()
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+            gave_up.set()
+            return "I will tell you later."
+        result = await run
+        replied.set()
+        return result
+
+    async with (
+        a2a_door(handler, inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(service.acknowledged.is_set, "the booking's first turn did not reply")
+        named = {"context_id": booking.task["contextId"], "task_id": booking.task["id"]}
+        async with streaming(door, send("When is check-in?", "m-early", **named)) as early:  # type: ignore[arg-type]
+            await until(early.progress, "the early change got no reply")
+            async with streaming(door, send("Never mind.", "m-newest", **named)) as newest:  # type: ignore[arg-type]
+                await until(gave_up.is_set, "the early change did not give up")
+                service.gate.set()
+                await until(replied.is_set, "the tool's turn did not end")
+                go.set()
+                readers = (booking.reader, early.reader, newest.reader)
+                await asyncio.wait_for(asyncio.gather(*readers), timeout=5)
+
+
+async def test_a_question_beside_a_running_tool_releases_no_waiting_handler(a2a_door: Door) -> None:
+    """A handler asks without `agent.run`: the waiting one gets what the tool's turn gives."""
+    service = BookingService()
+    agent = front_desk(service)
+    got: dict[str, str] = {}
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        message = ctx.messages[0].message_id
+        if message == "m-newest":
+            return InputRequired("Which dates?")
+        result = await agent.run(ctx.message, context=ctx.store.bind())
+        got[message] = result.status
+        return result
+
+    async with (
+        a2a_door(handler, inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(service.acknowledged.is_set, "the booking's first turn did not reply")
+        named = {"context_id": booking.task["contextId"], "task_id": booking.task["id"]}
+        async with streaming(door, send("When is check-in?", "m-early", **named)) as early:  # type: ignore[arg-type]
+            await until(early.progress, "the early change got no reply")
+            async with streaming(door, send("Never mind.", "m-newest", **named)) as newest:  # type: ignore[arg-type]
+                await asyncio.wait_for(newest.reader, timeout=5)
+                assert newest.final()["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"  # type: ignore[index]
+                service.gate.set()
+                await until(lambda: len(got) == 2, "a waiting handler got no outcome")
+    assert got == {"m-booking": "completed", "m-early": "completed"}
+
+
 @pytest.fixture
 def durable_streams(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LIVEKIT_AGENT_DURABLE_STREAMS", "1")

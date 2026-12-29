@@ -280,6 +280,69 @@ fn a_result_is_held_once() {
     }
 }
 
+#[test]
+fn a_corrected_turn_checks_and_replies_with_current_delegated_outputs() {
+    use crate::agent::TurnEdit;
+    use crate::agent_session::{HookCall, HookOutcome, VoiceHostEvent};
+    use crate::audio_recognition::{EndOfTurnInfo, TurnDetectionMode, TurnId};
+
+    let mut driver = delegating(&["a", "b"]);
+    driver.activity.hook_bound = Some(std::time::Duration::from_secs(1));
+    driver.activity.checks_user_turn = true;
+    driver.claim_user_turn(Ts::ZERO);
+    let turn = EndOfTurnInfo {
+        turn_id: TurnId(1),
+        owner: TurnDetectionMode::Vad,
+        stt_enabled: true,
+        skip_reply: false,
+        new_transcript: "Thursday".into(),
+        transcript_confidence: 1.0,
+        metrics: Default::default(),
+        backchannel_over_agent: false,
+        late: false,
+        snapshot: Default::default(),
+        promoted: None,
+        stamped_at: None,
+    };
+    let items = driver.session.chat_ctx.agent_chat_ctx().items;
+    driver.issue_turn_hook(Ts::ZERO, turn, crate::telemetry::UserTurnSpan::none());
+    let pending = driver.activity.pending_turn.as_mut().unwrap();
+    let first_hook = pending.hook;
+    pending.info.new_transcript = "Friday".into();
+    pending.corrected = true;
+
+    finish(&mut driver, "a", value("Table at seven.", false));
+    driver.on_hook_done(
+        Ts::ZERO,
+        first_hook,
+        HookOutcome::Turn(vec![TurnEdit::ReplaceItems(items)]),
+    );
+    let (recheck, snapshot) = driver
+        .take_outbox()
+        .into_iter()
+        .find_map(|effect| match effect {
+            VoiceEffect::Host(VoiceHostEvent::Hook(HookCall::OnUserTurnCompleted {
+                id,
+                turn: None,
+                chat_ctx,
+                ..
+            })) => Some((id, format!("{chat_ctx:?}"))),
+            _ => None,
+        })
+        .expect("the corrected turn is checked again");
+    assert!(snapshot.contains("Table at seven."), "{snapshot}");
+
+    finish(&mut driver, "b", value("Taxi at six.", false));
+    driver.on_hook_done(Ts::ZERO, recheck, HookOutcome::Turn(Vec::new()));
+    let requests = replies(&mut driver);
+    assert!(
+        requests.iter().any(|r| {
+            r.contains("Friday") && r.contains("Table at seven.") && r.contains("Taxi at six.")
+        }),
+        "{requests:?}"
+    );
+}
+
 /// A pipeline request holds a backend's result on its call only.
 #[test]
 fn a_pipeline_request_holds_a_result_once() {
