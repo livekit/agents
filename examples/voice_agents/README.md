@@ -33,6 +33,7 @@ session = AgentSession(
 - [`mcp/`](./mcp/) - Model Context Protocol (MCP) integration examples
   - [`mcp-agent.py`](./mcp/mcp-agent.py) - Connecting an agent to an MCP server
   - [`server.py`](./mcp/server.py) - MCP server example
+- [`trueopen_customer_support/`](./trueopen_customer_support/) - Multi-turn English customer support voice agent using OpenAI-compatible TrueOpen LLM (`enable_thinking=False`) and chunked serialized Qwen3-TTS (`<= 200` chars / `<= 600` UTF-8 bytes) with Silero VAD barge-in
 
 ### RAG & Knowledge Management
 
