@@ -11,14 +11,13 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from fractions import Fraction
-from typing import Annotated, Any
+from typing import Any
 
 import av
 import numpy as np
 import pytest
 from google.auth.credentials import AnonymousCredentials
 from google.genai import types
-from pydantic import BaseModel, Field
 
 from livekit import rtc
 from livekit.agents import APIConnectOptions, llm, utils
@@ -38,7 +37,6 @@ from livekit.plugins.google.realtime._avatar_stream import (
 from livekit.plugins.google.realtime.api_proto import ClientEvents
 from livekit.plugins.google.realtime.avatar import _AvatarPlayoutOutput
 from livekit.plugins.google.realtime.realtime_api import (
-    MAX_TOOL_CALL_REJECTIONS,
     RealtimeModel,
     RealtimeSession,
     _ChatCtxContent,
@@ -1072,7 +1070,6 @@ async def test_input_transcription_uses_generation_timestamp(
 async def test_connect_api_version_follows_the_model(
     monkeypatch: pytest.MonkeyPatch, model: str, options: dict[str, Any], expected: str | None
 ) -> None:
-    from livekit.plugins.google.realtime import realtime_api
 
     seen: list[types.HttpOptions] = []
     real_client = realtime_api.GenAIClient
@@ -1904,7 +1901,8 @@ async def test_gemini_live_1_takes_no_history(monkeypatch: pytest.MonkeyPatch) -
     async with _make_session(monkeypatch, model="gemini-live-1") as session:
         capabilities = session._realtime_model.capabilities
         assert capabilities.mutable_chat_context is False
-        assert capabilities.mutable_instructions is False
+        assert capabilities.mutable_instructions is True
+        assert capabilities.mutable_tools is True
         assert session._build_connect_config().history_config is None
 
 
@@ -2261,8 +2259,7 @@ async def test_gemini_live_1_resume_restores_a_call_made_while_its_speech_plays(
 async def test_gemini_live_1_instructions_while_reconnecting_keep_the_handle(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Instructions can't change mid-session; a reconnect with a handle must not go fresh for
-    them and lose the conversation, as it doesn't while connected."""
+    """A reconnect with a handle keeps the handle on instruction updates and marks context_update for resume."""
     async with _make_session(monkeypatch, model="gemini-live-1") as session:
         session._session_resumption_handle = "resume-1"
         session._has_connected = True
@@ -2270,7 +2267,9 @@ async def test_gemini_live_1_instructions_while_reconnecting_keep_the_handle(
             await session.update_instructions("be brief")
 
         assert not session._fresh_session_needed
-        assert any("can't change instructions" in r.message for r in caplog.records)
+        assert session._session_resumption_handle == "resume-1"
+        assert session._context_updated is True
+        assert not any("can't change instructions" in r.message for r in caplog.records)
 
 
 async def test_gemini_live_1_input_after_go_away_reaches_the_next_socket(
@@ -3741,7 +3740,6 @@ def test_names_sharing_the_prefix_keep_the_default_behavior(
 
 
 async def test_gemini_live_1_respects_the_api_version_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    from livekit.plugins.google.realtime import realtime_api
 
     seen: list[types.HttpOptions] = []
     real_client = realtime_api.GenAIClient
@@ -3866,13 +3864,44 @@ async def test_gemini_live_1_reply_goes_out_as_realtime_text(
         ]
 
 
-async def test_gemini_live_1_warns_about_tools_without_thinking(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    "thinking_config",
+    [NOT_GIVEN, types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL)],
+)
+async def test_gemini_live_1_allows_tools_at_minimal_and_unset_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    thinking_config: NotGivenOr[types.ThinkingConfig],
 ) -> None:
-    async with _make_session(monkeypatch, model="gemini-live-1") as session:
+    async with _make_connected_session(
+        monkeypatch,
+        model="gemini-live-1",
+        thinking_config=thinking_config,
+        tool_behavior=types.Behavior.BLOCKING,
+    ) as session:
         with caplog.at_level(logging.WARNING):
+            await session.update_instructions("Answer in Spanish.")
             await session.update_tools([_restart_tool])
-        assert any("thinking_level LOW" in r.message for r in caplog.records)
+            await session.update_tools([])
+
+        assert not any("thinking_level LOW" in r.message for r in caplog.records)
+        sent = await _drain_sent(session)
+        assert [type(m) for m in sent] == [
+            types.LiveClientContextUpdate,
+            types.LiveClientContextUpdate,
+            types.LiveClientContextUpdate,
+        ]
+        instr_update, add_update, clear_update = sent
+        assert isinstance(instr_update, types.LiveClientContextUpdate)
+        assert instr_update.system_instruction is not None
+        assert instr_update.system_instruction.parts is not None
+        assert instr_update.system_instruction.parts[0].text == "Answer in Spanish."
+        assert isinstance(add_update, types.LiveClientContextUpdate)
+        assert add_update.tools is not None
+        assert len(add_update.tools.tools or []) == 1
+        assert isinstance(clear_update, types.LiveClientContextUpdate)
+        assert clear_update.tools is not None
+        assert clear_update.tools.tools == []
 
 
 def test_gemini_live_1_drops_unsupported_dialog_options(
@@ -3943,17 +3972,25 @@ async def test_gemini_live_1_stale_answer_after_a_local_stop_answers_no_new_repl
 async def test_gemini_live_1_defers_config_changes_once_connected(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, connected: bool
 ) -> None:
-    """A change that needs a new session waits for one once there's a conversation to lose."""
+    """Options that need a reconnect wait once there's a conversation to lose, while
+    instructions and tools update mid-session via context_update."""
     async with _make_session(monkeypatch, model="gemini-live-1") as session:
         session._has_connected = connected
-        with caplog.at_level(logging.WARNING):
-            await session.update_tools([_restart_tool])
-            session.update_options(voice="Kore")
-        assert session._opts.voice == "Kore"
-        assert "_restart_tool" in session.tools.function_tools
-        assert session._session_should_close.is_set() is not connected
-        warned = [r for r in caplog.records if "applies from the next new session" in r.message]
-        assert len(warned) == (2 if connected else 0)
+        if connected:
+            session._msg_ch = utils.aio.Chan[ClientEvents]()
+            session._active_session = object()  # type: ignore[assignment]
+        try:
+            with caplog.at_level(logging.WARNING):
+                await session.update_instructions("Speak concisely.")
+                await session.update_tools([_restart_tool])
+                session.update_options(voice="Kore")
+            assert session._opts.voice == "Kore"
+            assert "_restart_tool" in session.tools.function_tools
+            assert session._session_should_close.is_set() is not connected
+            warned = [r for r in caplog.records if "applies from the next new session" in r.message]
+            assert len(warned) == (1 if connected else 0)
+        finally:
+            session._active_session = None
 
 
 async def test_gemini_live_1_seeded_history_waits_for_the_first_connect(
@@ -4074,146 +4111,238 @@ async def test_gemini_live_1_handoff_session_does_not_take_the_startup_handle(
             await session.aclose()
 
 
-class _OrderQuery(BaseModel):
-    order_id: str
+async def test_gemini_live_1_endpoint_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Context updates on gemini-live-1 apply only to the Gemini Developer API exact model."""
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    dev_live1 = RealtimeModel(model="gemini-live-1", vertexai=False)
+    vertex_live1 = RealtimeModel(
+        model="gemini-live-1", vertexai=True, project="test-project", location="us-central1"
+    )
+    prefix_match = RealtimeModel(model="gemini-live-10", vertexai=False)
+
+    assert dev_live1.capabilities.mutable_instructions is True
+    assert dev_live1.capabilities.mutable_tools is True
+    assert vertex_live1.capabilities.mutable_tools is False
+    assert prefix_match.capabilities.mutable_tools is False
 
 
-class _LookupQuery(BaseModel):
-    order_id: str
-
-
-class _RefundQuery(BaseModel):
-    refund_id: str
-
-
-def _lookup_with(query_type: type[BaseModel]) -> llm.FunctionTool:
-    async def lookup(query: Any) -> str:
-        """Look up an order."""
-        return "shipped"
-
-    lookup.__annotations__["query"] = query_type
-    return llm.function_tool(lookup)
-
-
-def test_gemini_live_1_tool_signature_ignores_nested_model_names() -> None:
-    def signature(query_type: type[BaseModel]) -> str:
-        return realtime_api._declaration(
-            _lookup_with(query_type), use_parameters_json_schema=True
-        ).signature
-
-    assert signature(_OrderQuery) == signature(_LookupQuery)
-    assert signature(_OrderQuery) != signature(_RefundQuery)
-
-
-class _Billing(BaseModel):
-    card: str
-
-
-class _Shipping(BaseModel):
-    street: str
-
-
-def test_gemini_live_1_tool_signature_ignores_field_order() -> None:
-    async def billing_first(
-        billing: _Billing | None = None, shipping: _Shipping | None = None
-    ) -> str:
-        """Look up an order."""
-        return "shipped"
-
-    async def shipping_first(
-        shipping: _Shipping | None = None, billing: _Billing | None = None
-    ) -> str:
-        """Look up an order."""
-        return "shipped"
-
-    for fn in (billing_first, shipping_first):
-        fn.__annotations__.update(billing=_Billing | None, shipping=_Shipping | None)
-        fn.__name__ = "lookup"
-
-    def signature(fn: Any) -> str:
-        return realtime_api._declaration(
-            llm.function_tool(fn), use_parameters_json_schema=True
-        ).signature
-
-    assert signature(billing_first) == signature(shipping_first)
-
-
-@pytest.mark.parametrize("json_schema", [True, False])
-def test_gemini_live_1_argument_named_definitions_keeps_its_constraints(
-    json_schema: bool,
-) -> None:
-    def tool(constraint: str) -> llm.RawFunctionTool:
-        async def glossary(raw_arguments: dict[str, object]) -> str:
-            return ""
-
-        return llm.function_tool(
-            glossary,
-            raw_schema={
-                "name": "glossary",
-                "description": "Look up terms.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"definitions": {"type": "string", constraint: 8}},
-                    "required": ["definitions"],
-                },
-            },
-        )
-
-    def signature(constraint: str) -> str:
-        return realtime_api._declaration(
-            tool(constraint), use_parameters_json_schema=json_schema
-        ).signature
-
-    assert signature("minLength") != signature("maxLength")
-
-
-@llm.function_tool
-async def lookup_order(filters: dict[str, Any]) -> str:
-    """Look up an order."""
-    return "shipped"
-
-
-@pytest.mark.parametrize("json_schema", [True, False])
-async def test_gemini_live_1_tool_fingerprint_follows_the_schema_setting(
-    monkeypatch: pytest.MonkeyPatch, json_schema: bool
-) -> None:
-    async with _make_session(
-        monkeypatch, **_live_1_high(use_parameters_json_schema=json_schema)
-    ) as session:
-        await session.update_tools([lookup_order])
-
-        declared = session._allowed_tools["lookup_order"].full
-        assert ("parameters_json_schema" in declared) is json_schema
-
-
-async def test_gemini_live_1_narrowed_tools_refuse_calls_until_restored(
+async def test_gemini_live_1_swaps_and_clears_tools_mid_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A reply that narrows the tools (on_enter) and restores them after: the socket keeps
-    every tool, a call to a narrowed-out tool is refused meanwhile, and nothing restarts."""
-    opened = _scripted_connect(monkeypatch, [])
-    session = RealtimeModel(**_live_1_high()).session()
+    @llm.function_tool(name="lookup")
+    async def lookup_v1(order_id: str) -> str:
+        """Look up an order."""
+        return ""
+
+    @llm.function_tool(name="lookup")
+    async def lookup_v2(order_id: str, region: str) -> str:
+        """Look up an order in a region."""
+        return ""
+
+    async with _make_connected_session(monkeypatch, **_live_1_high()) as session:
+        session._live1_session_has_functions = True
+        await session.update_tools([lookup_v1])
+        await session.update_tools([lookup_v2])
+        await session.update_tools([])
+        await session.update_tools([end_call])
+
+        sent = await _drain_sent(session)
+        assert len(sent) == 4
+        assert all(isinstance(m, types.LiveClientContextUpdate) for m in sent)
+        assert not session._session_should_close.is_set()
+        assert list(session.tools.function_tools) == ["end_call"]
+
+        updates: list[types.LiveClientContextUpdate] = sent  # type: ignore[assignment]
+        assert updates[2].tools is not None and updates[2].tools.tools == []
+        assert updates[3].tools is not None
+        assert updates[3].tools.tools is not None
+        assert updates[3].tools.tools[0].function_declarations is not None
+        assert updates[3].tools.tools[0].function_declarations[0].name == "end_call"
+
+
+@pytest.mark.parametrize(
+    "thinking_level",
+    [types.ThinkingLevel.LOW, types.ThinkingLevel.MEDIUM, types.ThinkingLevel.HIGH],
+)
+async def test_gemini_live_1_above_minimal_ignores_functions_added_without_initial_ones(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    thinking_level: types.ThinkingLevel,
+) -> None:
+    """Above MINIMAL, custom functions added after a session starts without any are ignored,
+    warned once, omitted from context_update, and excluded from session.tools."""
+    from livekit.plugins.google.tools import GoogleSearch
+
+    search = GoogleSearch()
+    async with _make_connected_session(
+        monkeypatch,
+        model="gemini-live-1",
+        thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+    ) as session:
+        with caplog.at_level(logging.WARNING):
+            await session.update_tools([end_call])
+            await session.update_tools([end_call])
+            await session.update_tools([search, _restart_tool])
+
+        warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 2
+        assert all("thinking_level above MINIMAL" in m for m in warnings)
+        assert session.tools.function_tools == {}
+        assert list(session.tools.provider_tools) == [search]
+
+        sent = await _drain_sent(session)
+        assert len(sent) == 1
+        update = sent[0]
+        assert isinstance(update, types.LiveClientContextUpdate)
+        assert update.tools is not None and update.tools.tools is not None
+        assert all(t.function_declarations is None for t in update.tools.tools)
+
+        # instructions still update mid-session even when custom functions weren't declared
+        await session.update_instructions("Keep replies short.")
+        sent_instr = await _drain_sent(session)
+        assert len(sent_instr) == 1
+        assert isinstance(sent_instr[0], types.LiveClientContextUpdate)
+        assert sent_instr[0].system_instruction is not None
+
+
+async def test_gemini_live_1_above_minimal_tracks_preconnect_cleared_functions(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """If functions are added and cleared before connecting, the session connects without any
+    and ignores later custom function additions at HIGH thinking."""
+    async with _make_session(monkeypatch, **_live_1_high()) as session:
+        await session.update_tools([end_call])
+        await session.update_tools([])
+        session._msg_ch = utils.aio.Chan[ClientEvents]()
+        session._active_session = object()  # type: ignore[assignment]
+        session._has_connected = True
+        try:
+            with caplog.at_level(logging.WARNING):
+                await session.update_tools([_restart_tool])
+            assert any("thinking_level above MINIMAL" in r.message for r in caplog.records)
+            assert session.tools.function_tools == {}
+            assert await _drain_sent(session) == []
+        finally:
+            session._active_session = None
+
+
+async def test_gemini_live_1_above_minimal_allows_mid_session_tools_when_started_with_functions(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """If the session starts with a custom function before connecting, clearing and adding
+    functions later works mid-session even at HIGH thinking."""
+    async with _make_session(monkeypatch, **_live_1_high()) as session:
+        await session.update_tools([end_call])
+        session._msg_ch = utils.aio.Chan[ClientEvents]()
+        session._active_session = object()  # type: ignore[assignment]
+        session._has_connected = True
+        try:
+            with caplog.at_level(logging.WARNING):
+                await session.update_tools([])
+                await session.update_tools([_restart_tool])
+            assert not any("thinking_level above MINIMAL" in r.message for r in caplog.records)
+            assert list(session.tools.function_tools) == ["_restart_tool"]
+            sent = await _drain_sent(session)
+            assert len(sent) == 2
+        finally:
+            session._active_session = None
+
+
+async def test_gemini_live_1_context_update_order_and_resume_resend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mid-session instructions and tool updates go out in order without history seeding,
+    keep resumption handles, and re-send the latest context on resume."""
+    from google.genai.live import AsyncLive
+
+    class _ContextUpdateSession(_FakeLiveSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.block_send = asyncio.Event()
+            self.block_send.set()
+            self.incoming: asyncio.Queue[types.LiveServerMessage | None] = asyncio.Queue()
+
+        async def send_context_update(
+            self, *, system_instruction: object = None, tools: object = None
+        ) -> None:
+            await self.block_send.wait()
+            await super().send_context_update(system_instruction=system_instruction, tools=tools)
+
+        async def receive(self) -> AsyncIterator[types.LiveServerMessage]:
+            while (msg := await self.incoming.get()) is not None:
+                yield msg
+
+        async def close(self) -> None:
+            await super().close()
+            self.incoming.put_nowait(None)
+
+    sockets = [_ContextUpdateSession(), _ContextUpdateSession()]
+    opened: list[_ContextUpdateSession] = []
+    configs: list[types.LiveConnectConfig] = []
+
+    @asynccontextmanager
+    async def _connect(
+        self: AsyncLive, *, config: types.LiveConnectConfig, **kwargs: object
+    ) -> AsyncIterator[_ContextUpdateSession]:
+        configs.append(config)
+        fake = sockets[len(opened)]
+        opened.append(fake)
+        yield fake
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "fake-key")
+    monkeypatch.setattr(AsyncLive, "connect", _connect)
+    model = RealtimeModel(
+        model="gemini-live-1",
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
+        tool_behavior=types.Behavior.BLOCKING,
+        conn_options=APIConnectOptions(retry_interval=0.01),
+    )
+    session = model.session()
     try:
-        await session.update_tools([end_call, _restart_tool])
-        await session.update_chat_ctx(llm.ChatContext.empty())
+        ctx = llm.ChatContext.empty()
+        ctx.add_message(role="user", content="dropped initial history")
+        await session.update_chat_ctx(ctx)
         await _wait_for_socket(opened, 1)
-        assert set(session._server_tools) == {"end_call", "_restart_tool"}
+        assert configs[0].history_config is None
+        assert configs[0].tools == []
 
+        opened[0].block_send.clear()
+        await session.update_instructions("Answer in Spanish.")
+        await session.update_tools([end_call])
+        opened[0].block_send.set()
+        await session.update_tools([])
         await session.update_tools([_restart_tool])
-        session._start_new_generation()
-        narrowed = types.LiveServerToolCall(
-            function_calls=[types.FunctionCall(id="fc_end", name="end_call", args={})]
-        )
-        assert not session._refuse_unavailable_calls(narrowed)
-        await asyncio.sleep(0.05)
-        assert _tool_responses(opened[0].sent) == ["fc_end"]
+        while len(opened[0].sent) < 4:
+            await asyncio.sleep(0.01)
 
-        await session.update_tools([end_call, _restart_tool])
-        restored = types.LiveServerToolCall(
-            function_calls=[types.FunctionCall(id="fc_end_2", name="end_call", args={})]
+        assert [kind for kind, _ in opened[0].sent] == [
+            "context_update",
+            "context_update",
+            "context_update",
+            "context_update",
+        ]
+        await opened[0].incoming.put(
+            types.LiveServerMessage(
+                session_resumption_update=types.LiveServerSessionResumptionUpdate(
+                    new_handle="live1-handle", resumable=True
+                )
+            )
         )
-        assert session._refuse_unavailable_calls(restored)
-        assert len(opened) == 1 and not session._session_should_close.is_set()
+        while session._session_resumption_handle != "live1-handle":
+            await asyncio.sleep(0.01)
+
+        session._mark_restart_needed(on_error=True)
+        await _wait_for_socket(opened, 2)
+        assert configs[1].session_resumption is not None
+        assert configs[1].session_resumption.handle == "live1-handle"
+        while len(opened[1].sent) < 1:
+            await asyncio.sleep(0.01)
+        kind, payload = opened[1].sent[0]
+        assert kind == "context_update"
+        resent: tuple[Any, Any] = payload  # type: ignore[assignment]
+        assert resent[0].parts[0].text == "Answer in Spanish."
+        assert len(resent[1]) == 1
+        assert resent[1][0].function_declarations[0].name == "_restart_tool"
     finally:
         await session.aclose()
 
@@ -6095,134 +6224,6 @@ async def test_gemini_live_1_fresh_reconnect_asks_again_for_a_pending_reply(
         await session.aclose()
 
 
-@pytest.mark.parametrize("connected", [False, True])
-async def test_gemini_live_1_changed_tool_definition(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, connected: bool
-) -> None:
-    """A tool redefined under the same name: before the first connect it replaces the
-    declared one; after it, calls are refused (their arguments follow the old schema) until a
-    new session declares it."""
-
-    @llm.function_tool(name="lookup")
-    async def lookup_v1(order_id: str) -> str:
-        """Look up an order."""
-        return ""
-
-    @llm.function_tool(name="lookup")
-    async def lookup_v2(order_id: str, region: str) -> str:
-        """Look up an order in a region."""
-        return ""
-
-    async with _make_connected_session(monkeypatch, **_live_1_high()) as session:
-        session._has_connected = False
-        await session.update_tools([lookup_v1])
-        session._has_connected = connected
-        session._session_should_close.clear()
-        with caplog.at_level(logging.WARNING):
-            await session.update_tools([lookup_v2])
-        call = types.LiveServerToolCall(
-            function_calls=[types.FunctionCall(id="fc_1", name="lookup", args={})]
-        )
-        if connected:
-            assert any("applies from the next new session" in r.message for r in caplog.records)
-            assert not session._refuse_unavailable_calls(call)
-            assert not session._session_should_close.is_set()
-            session._declare_allowed_tools(keep_function_tools=False)  # as a new session does
-            call.function_calls = [types.FunctionCall(id="fc_2", name="lookup", args={})]
-        else:
-            assert session._session_should_close.is_set()
-        assert session._refuse_unavailable_calls(call)
-
-
-async def test_gemini_live_1_refusals_share_the_rejection_limit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async with _make_connected_session(monkeypatch, **_live_1_high()) as session:
-        session._has_connected = False
-        await session.update_tools([end_call])
-        session._has_connected = True
-        await session.update_tools([])
-        session._start_new_generation()
-        for n in range(MAX_TOOL_CALL_REJECTIONS + 2):
-            session._refuse_unavailable_calls(
-                types.LiveServerToolCall(
-                    function_calls=[types.FunctionCall(id=f"fc_{n}", name="end_call", args={})]
-                )
-            )
-        sent = [
-            m for m in await _drain_sent(session) if isinstance(m, types.LiveClientToolResponse)
-        ]
-        assert len(sent) == MAX_TOOL_CALL_REJECTIONS
-        assert "isn't available right now" in str(sent[0].function_responses[0].response)  # type: ignore[index]
-
-
-async def test_gemini_live_1_warns_that_provider_tools_stay_active(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    from livekit.plugins.google.tools import GoogleSearch
-
-    async with _make_session(monkeypatch, **_live_1_high()) as session:
-        await session.update_tools([GoogleSearch(), end_call])
-        session._has_connected = True
-        with caplog.at_level(logging.WARNING):
-            await session.update_tools([end_call])
-        assert any("can't drop provider tools" in r.message for r in caplog.records)
-
-
-async def test_gemini_live_1_provider_tools_follow_the_latest_set(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Function tools seen before the first connect stay declared for a narrowing to be
-    restored; provider tools follow the latest set, and a new session declares only the
-    tools allowed now."""
-    from livekit.plugins.google.tools import GoogleSearch
-
-    search = GoogleSearch()
-    async with _make_session(monkeypatch, **_live_1_high()) as session:
-        await session.update_tools([search, end_call])
-        await session.update_tools([_restart_tool])
-        assert set(session._server_tools) == {"end_call", "_restart_tool"}
-
-        await session.update_tools([search, end_call])
-        session._has_connected = True
-        with caplog.at_level(logging.WARNING):
-            await session.update_tools([end_call])
-        assert any("can't drop provider tools" in r.message for r in caplog.records)
-        assert search.id in session._server_tools
-
-        session._declare_allowed_tools(keep_function_tools=not session._has_connected)
-        assert set(session._server_tools) == {"end_call"}
-
-
-async def test_gemini_live_1_description_change_refuses_nothing(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    @llm.function_tool(name="lookup")
-    async def lookup_v1(order_id: str) -> str:
-        """Look up an order."""
-        return ""
-
-    @llm.function_tool(name="lookup")
-    async def lookup_v2(order_id: str) -> str:
-        """Find an order by its id."""
-        return ""
-
-    async with _make_connected_session(monkeypatch, **_live_1_high()) as session:
-        session._has_connected = False
-        await session.update_tools([lookup_v1])
-        session._has_connected = True
-        session._session_should_close.clear()
-        with caplog.at_level(logging.DEBUG, logger="livekit.plugins.google"):
-            await session.update_tools([lookup_v2])
-        call = types.LiveServerToolCall(
-            function_calls=[types.FunctionCall(id="fc_1", name="lookup", args={})]
-        )
-        assert session._refuse_unavailable_calls(call)
-        assert not session._session_should_close.is_set()
-        assert not any("applies from the next new session" in r.message for r in caplog.records)
-        assert any("keeps the old ones" in r.message for r in caplog.records)
-
-
 async def test_gemini_live_1_reply_on_a_closed_session_fails_at_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6233,72 +6234,6 @@ async def test_gemini_live_1_reply_on_a_closed_session_fails_at_once(
         with pytest.raises(llm.RealtimeError):
             fut.result()
         assert session._pending_generation_fut is None
-
-
-async def test_gemini_live_1_argument_description_change_refuses_nothing(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    @llm.function_tool(name="lookup")
-    async def lookup_v1(order_id: Annotated[str, Field(description="the order")]) -> str:
-        """Look up an order."""
-        return ""
-
-    @llm.function_tool(name="lookup")
-    async def lookup_v2(
-        order_id: Annotated[str, Field(description="the id printed on the receipt")],
-    ) -> str:
-        """Look up an order."""
-        return ""
-
-    async with _make_connected_session(monkeypatch, **_live_1_high()) as session:
-        session._has_connected = False
-        await session.update_tools([lookup_v1])
-        session._has_connected = True
-        declared = session._server_tools["lookup"]
-        with caplog.at_level(logging.DEBUG, logger="livekit.plugins.google"):
-            await session.update_tools([lookup_v2])
-        assert session._allowed_tools["lookup"].full != declared.full
-        call = types.LiveServerToolCall(
-            function_calls=[types.FunctionCall(id="fc_1", name="lookup", args={})]
-        )
-        assert session._refuse_unavailable_calls(call)
-        assert any("keeps the old ones" in r.message for r in caplog.records)
-
-
-async def test_gemini_live_1_tool_warnings_are_once_per_tool(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    from livekit.plugins.google.tools import GoogleSearch
-
-    async with _make_session(monkeypatch, **_live_1_high()) as session:
-        await session.update_tools([GoogleSearch(), end_call])
-        session._has_connected = True
-        with caplog.at_level(logging.WARNING):
-            for _ in range(3):
-                await session.update_tools([end_call])
-                await session.update_tools([end_call, _restart_tool])
-        warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
-        assert sum("can't drop provider tools" in m for m in warnings) == 1
-        assert sum("can't change tools" in m for m in warnings) == 1
-
-
-async def test_gemini_live_1_unchanged_tool_objects_reuse_their_declaration(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from livekit.plugins.google.realtime import realtime_api
-
-    async with _make_session(monkeypatch, **_live_1_high()) as session:
-        await session.update_tools([end_call])
-        built: list[llm.Tool] = []
-        real = realtime_api._declaration
-        monkeypatch.setattr(
-            realtime_api,
-            "_declaration",
-            lambda tool, **kw: (built.append(tool), real(tool, **kw))[1],
-        )
-        await session.update_tools([end_call, _restart_tool])
-        await session.update_tools([end_call])
-        assert [tool.id for tool in built] == ["_restart_tool"]
 
 
 async def test_gemini_live_1_reply_during_the_fresh_send_does_not_repeat_the_input(

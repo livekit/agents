@@ -10,7 +10,7 @@ import time
 import weakref
 from collections.abc import AsyncIterable, AsyncIterator, Iterator
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Generic, Literal, TypeVar
 
 from pydantic import Field
 
@@ -192,6 +192,8 @@ MODELS_WITH_CONTEXT_UPDATE: tuple[str, ...] = ("gemini-4-live",)
 def _supports_context_update(model: str, use_vertexai: bool) -> bool:
     if any(tag in model for tag in MODELS_WITH_CONTEXT_UPDATE):
         return True
+    if not use_vertexai and _is_gemini_live_1(model):
+        return True
     return bool(use_vertexai and "3.8" in model)
 
 
@@ -270,113 +272,6 @@ def _warn_scheduling_rejected_by_thinking(model: str) -> None:
         f"tool_response_scheduling will be ignored: '{model}' rejects scheduling on tool "
         "responses when thinking_level is above MINIMAL."
     )
-
-
-@dataclass
-class _Declaration:
-    """What declaring a tool tells the server, whatever the tool behavior."""
-
-    tool: llm.Tool
-    full: str
-    signature: str
-    """The name and parameters, what a call's arguments follow; the description left out"""
-
-
-def _declaration(tool: llm.Tool, *, use_parameters_json_schema: bool) -> _Declaration:
-    config, _ = create_tools_config(
-        llm.ToolContext([tool]), use_parameters_json_schema=use_parameters_json_schema
-    )
-    dumped = [t.model_dump(mode="json", exclude_none=True) for t in config]
-    return _Declaration(
-        tool=tool,
-        full=json.dumps(dumped, sort_keys=True),
-        signature=json.dumps(_canonical_refs(_without_descriptions(dumped)), sort_keys=True),
-    )
-
-
-_DEFINITION_KEYS = ("$defs", "definitions")
-
-
-def _canonical_refs(value: Any, *, names: bool = False) -> Any:
-    """Name local schema definitions by the order they are used in, so tools whose nested
-    models differ only in name compare equal. ``names`` marks a map whose keys are names
-    (``properties``), not keywords."""
-    if isinstance(value, list):
-        return [_canonical_refs(item) for item in value]
-    if not isinstance(value, dict):
-        return value
-    key = (
-        None
-        if names
-        else next((k for k in _DEFINITION_KEYS if isinstance(value.get(k), dict)), None)
-    )
-    if key is None:
-        return {
-            k: _canonical_refs(item, names=not names and k in _SCHEMA_NAME_MAPS)
-            for k, item in value.items()
-        }
-    definitions: dict[str, Any] = value[key]
-    prefix = f"#/{key}/"
-    order: list[str] = []
-
-    def _collect(node: Any, *, names: bool = False) -> None:
-        if isinstance(node, list):
-            for item in node:
-                _collect(item)
-        elif isinstance(node, dict):
-            ref = None if names else node.get("$ref")
-            if isinstance(ref, str) and ref.startswith(prefix):
-                name = ref[len(prefix) :]
-                if name in definitions and name not in order:
-                    order.append(name)
-                    _collect(definitions[name])
-            for k, item in sorted(node.items()):
-                if names or k not in _DEFINITION_KEYS:
-                    _collect(item, names=not names and k in _SCHEMA_NAME_MAPS)
-
-    _collect(value)
-    order += sorted(name for name in definitions if name not in order)
-    labels = {name: f"def{i}" for i, name in enumerate(order)}
-
-    def _rename(node: Any, *, names: bool = False) -> Any:
-        if isinstance(node, list):
-            return [_rename(item) for item in node]
-        if not isinstance(node, dict):
-            return node
-        renamed: dict[str, Any] = {}
-        for k, item in node.items():
-            if (
-                not names
-                and k == "$ref"
-                and isinstance(item, str)
-                and item[len(prefix) :] in labels
-            ):
-                renamed[k] = prefix + labels[item[len(prefix) :]]
-            else:
-                renamed[k] = _rename(item, names=not names and k in _SCHEMA_NAME_MAPS)
-        return renamed
-
-    result = {
-        k: _rename(item, names=k in _SCHEMA_NAME_MAPS) for k, item in value.items() if k != key
-    }
-    result[key] = {labels[name]: _rename(schema) for name, schema in definitions.items()}
-    return result
-
-
-# schema keys whose value maps names to schemas, so its keys are names, not keywords
-_SCHEMA_NAME_MAPS = frozenset({"properties", "$defs", "definitions", "defs"})
-
-
-def _without_descriptions(value: Any, *, names: bool = False) -> Any:
-    if isinstance(value, dict):
-        return {
-            key: _without_descriptions(item, names=not names and key in _SCHEMA_NAME_MAPS)
-            for key, item in value.items()
-            if names or key not in ("description", "title")
-        }
-    if isinstance(value, list):
-        return [_without_descriptions(item) for item in value]
-    return value
 
 
 def _warn_applies_to_new_session(model: str, what: str) -> None:
@@ -666,8 +561,12 @@ class RealtimeModel(llm.RealtimeModel):
                 or types.Modality.VIDEO in modalities,
                 manual_function_calls=False,
                 mutable_chat_context=_supports_history(model),
-                # on the Gemini API, new instructions go out as a model-role turn
-                mutable_instructions=use_vertexai or _supports_history(model),
+                # on the Gemini API, new instructions go out as a model-role turn (or context_update)
+                mutable_instructions=(
+                    use_vertexai
+                    or _supports_history(model)
+                    or _supports_context_update(model, use_vertexai)
+                ),
                 mutable_tools=_supports_context_update(model, use_vertexai),
                 per_response_tool_choice=False,
             )
@@ -1002,16 +901,15 @@ class RealtimeSession(llm.RealtimeSession):
         self._history_seeded = False
         self._history_drop_warned = False
         self._model_turns_drop_warned = False
-        self._tools_warned = False
         self._has_connected = False
         # chat ctx items and reply requests sent since the last resumption handle, which a
         # resume sends again
         self._sent_since_handle: set[str] = set()
         self._replies_since_handle: list[_ReplyRequest] = []
-        # the tools declared to the server, and the ones allowed now (`_tools`), by id
-        self._server_tools: dict[str, _Declaration] = {}
-        self._allowed_tools: dict[str, _Declaration] = {}
-        self._tools_warned_for: set[tuple[str, str]] = set()
+        # above MINIMAL thinking, gemini-live-1 ignores custom functions added mid-session
+        # unless the session started with custom functions
+        self._live1_session_has_functions = False
+        self._tools_warned_for: set[str] = set()
 
         # events taken off a closed socket's queue that the next socket sends first
         self._carried: list[ClientEvents] = []
@@ -1157,6 +1055,8 @@ class RealtimeSession(llm.RealtimeSession):
 
                 if not self._active_session:
                     # No active session yet — restart will pick up new instructions via _build_connect_config
+                    if self._live1 and self._session_resumption_handle is not None:
+                        self._context_updated = True
                     self._mark_restart_needed(keep_resumption=self._live1)
                     return
 
@@ -1378,29 +1278,53 @@ class RealtimeSession(llm.RealtimeSession):
 
     async def update_tools(self, tools: list[llm.Tool]) -> None:
         tool_ctx = llm.ToolContext(tools)
-        if self._tools == tool_ctx:
-            return
-
-        if self._live1:
-            self._allow_live_1_tools(tool_ctx)
-            return
-
-        had_retrieval = _has_retrieval_tool(self._tools_config())
-        self._tools = tool_ctx
-        if not self._realtime_model.capabilities.mutable_tools:
-            self._mark_restart_needed()
-            return
-
-        tools_config = self._tools_config()
-        if had_retrieval or _has_retrieval_tool(tools_config):
-            # the server rejects retrieval tools (e.g. VertexRAGRetrieval) in a context_update,
-            # and a context_update can't drop one either, so start a fresh session instead
-            self._mark_restart_needed()
-            return
 
         async with self._session_lock:
-            if not self._active_session:
+            if self._live1:
+                if not self._has_connected and not self._active_session:
+                    self._live1_session_has_functions = bool(tool_ctx.function_tools)
+                elif (
+                    self._above_minimal_thinking()
+                    and not self._live1_session_has_functions
+                    and tool_ctx.function_tools
+                ):
+                    ignored = [
+                        tool.id for tool in tool_ctx.flatten() if isinstance(tool, llm.FunctionTool)
+                    ]
+                    self._warn_tools_once(
+                        ignored,
+                        f"model '{self._opts.model}' with thinking_level above MINIMAL ignores "
+                        "custom functions added after a session starts without any; ignoring "
+                        "these functions until a new session starts",
+                    )
+                    tool_ctx = llm.ToolContext(
+                        [
+                            tool
+                            for tool in tool_ctx.flatten()
+                            if not isinstance(tool, llm.FunctionTool)
+                        ]
+                    )
+
+            if self._tools == tool_ctx:
+                return
+
+            had_retrieval = _has_retrieval_tool(self._tools_config())
+            self._tools = tool_ctx
+            if not self._realtime_model.capabilities.mutable_tools:
                 self._mark_restart_needed()
+                return
+
+            tools_config = self._tools_config()
+            if had_retrieval or _has_retrieval_tool(tools_config):
+                # the server rejects retrieval tools (e.g. VertexRAGRetrieval) in a context_update,
+                # and a context_update can't drop one either, so start a fresh session instead
+                self._mark_restart_needed()
+                return
+
+            if not self._active_session:
+                if self._live1 and self._session_resumption_handle is not None:
+                    self._context_updated = True
+                self._mark_restart_needed(keep_resumption=self._live1)
                 return
 
             logger.debug("updating tools mid-session via context_update")
@@ -1411,82 +1335,10 @@ class RealtimeSession(llm.RealtimeSession):
                 )
             )
 
-    def _allow_live_1_tools(self, tool_ctx: llm.ToolContext) -> None:
-        """Gemini Live 1 can't change tools mid-session, and a new session would lose the
-        conversation. Function tools seen before the first connect are all declared, and
-        `_tools` is the set allowed now: calls to the others are refused. A tool the server
-        doesn't have as currently defined is declared on the next new session."""
-        if tool_ctx.flatten() and not self._above_minimal_thinking() and not self._tools_warned:
-            self._tools_warned = True
-            logger.warning(
-                f"Model '{self._opts.model}' calls tools only with thinking_level LOW, MEDIUM "
-                "or HIGH; at MINIMAL (or unset) it answers without them."
-            )
-        self._tools = tool_ctx
-        self._allowed_tools = {
-            tool.id: self._known_declaration(tool)
-            or _declaration(tool, use_parameters_json_schema=self._opts.use_parameters_json_schema)
-            for tool in tool_ctx.flatten()
-        }
-        if not self._has_connected:
-            before = {tool_id: d.full for tool_id, d in self._server_tools.items()}
-            self._declare_allowed_tools(keep_function_tools=True)
-            if {tool_id: d.full for tool_id, d in self._server_tools.items()} != before:
-                self._mark_restart_needed(keep_resumption=True)
-            return
-
-        undeclared = [
-            tool_id
-            for tool_id, current in self._allowed_tools.items()
-            if (declared := self._server_tools.get(tool_id)) is None
-            or declared.signature != current.signature
-        ]
-        if undeclared:
-            self._warn_tools_once(
-                "changed",
-                undeclared,
-                f"model '{self._opts.model}' can't change tools mid-session; the change applies "
-                "from the next new session (a resumed one keeps the old ones)",
-            )
-        elif any(
-            self._server_tools[tool_id].full != current.full
-            for tool_id, current in self._allowed_tools.items()
-        ):
-            logger.debug(
-                "tool descriptions changed; the session keeps the old ones until a new session"
-            )
-        if dropped := [
-            tool_id
-            for tool_id, declared in self._server_tools.items()
-            if isinstance(declared.tool, llm.ProviderTool) and tool_id not in self._allowed_tools
-        ]:
-            self._warn_tools_once(
-                "provider",
-                dropped,
-                f"model '{self._opts.model}' can't drop provider tools mid-session; they stay "
-                "active until the next new session",
-            )
-
-    def _known_declaration(self, tool: llm.Tool) -> _Declaration | None:
-        for declarations in (self._allowed_tools, self._server_tools):
-            if (known := declarations.get(tool.id)) is not None and known.tool is tool:
-                return known
-        return None
-
-    def _warn_tools_once(self, reason: str, tool_ids: list[str], message: str) -> None:
-        new = [tool_id for tool_id in tool_ids if (reason, tool_id) not in self._tools_warned_for]
-        self._tools_warned_for |= {(reason, tool_id) for tool_id in tool_ids}
+    def _warn_tools_once(self, tool_ids: list[str], message: str) -> None:
+        new = [tool_id for tool_id in tool_ids if tool_id not in self._tools_warned_for]
+        self._tools_warned_for |= set(tool_ids)
         (logger.warning if new else logger.debug)(message, extra={"tools": tool_ids})
-
-    def _declare_allowed_tools(self, *, keep_function_tools: bool) -> None:
-        """Declare the tools allowed now; function tools declared before stay declared too
-        when `keep_function_tools`, so a narrowing can be restored."""
-        kept = {
-            tool_id: declared
-            for tool_id, declared in self._server_tools.items()
-            if keep_function_tools and not isinstance(declared.tool, llm.ProviderTool)
-        }
-        self._server_tools = {**kept, **self._allowed_tools}
 
     @property
     def chat_ctx(self) -> llm.ChatContext:
@@ -1768,9 +1620,7 @@ class RealtimeSession(llm.RealtimeSession):
                 self._resumption_chat_ctx = None
             session = None
             if self._live1 and self._session_resumption_handle is None:
-                # the first session also keeps the function tools seen before it; a later
-                # new session declares only the tools allowed now
-                self._declare_allowed_tools(keep_function_tools=not self._has_connected)
+                self._live1_session_has_functions = bool(self._tools.function_tools)
             try:
                 config = self._build_connect_config()
                 logger.debug("connecting to Gemini Realtime API")
@@ -2292,10 +2142,6 @@ class RealtimeSession(llm.RealtimeSession):
                         continue
 
                     if self._live1:
-                        if response.tool_call and not self._refuse_unavailable_calls(
-                            response.tool_call
-                        ):
-                            continue
                         self._place_gemini_live_1_speech(response)
 
                     if not self._current_generation or self._current_generation._done:
@@ -2364,9 +2210,9 @@ class RealtimeSession(llm.RealtimeSession):
                 # the next connection sends nothing more of this turn
                 self._current_generation._tail_open = False
 
-    def _tools_config(self, tools: llm.ToolContext | None = None) -> list[types.Tool]:
+    def _tools_config(self) -> list[types.Tool]:
         tools_config, _ = create_tools_config(
-            tools if tools is not None else self._tools,
+            self._tools,
             tool_behavior=self._opts.tool_behavior,
             use_parameters_json_schema=self._opts.use_parameters_json_schema,
         )
@@ -2375,11 +2221,7 @@ class RealtimeSession(llm.RealtimeSession):
     def _build_connect_config(self) -> types.LiveConnectConfig:
         temp = self._opts.temperature if is_given(self._opts.temperature) else None
 
-        tools_config = (
-            self._tools_config(llm.ToolContext([d.tool for d in self._server_tools.values()]))
-            if self._live1
-            else self._tools_config()
-        )
+        tools_config = self._tools_config()
         conf = types.LiveConnectConfig(
             response_modalities=self._opts.response_modalities,
             history_config=(
@@ -3030,27 +2872,6 @@ class RealtimeSession(llm.RealtimeSession):
             for fnc_call, output in rejected
         ]
         self._send_client_event(types.LiveClientToolResponse(function_responses=responses))
-
-    def _refuse_unavailable_calls(self, tool_call: types.LiveServerToolCall) -> bool:
-        """Refuses calls to declared tools that aren't allowed now, or whose declared
-        parameters aren't the current ones (the call's arguments follow the old schema), and
-        keeps the rest; returns whether any are left."""
-        calls = tool_call.function_calls or []
-        refused: list[tuple[types.FunctionCall, str]] = []
-        for call in calls:
-            if (declared := self._server_tools.get(call.name or "")) is None:
-                continue
-            if (current := self._allowed_tools.get(call.name or "")) is None:
-                refused.append((call, f"The tool '{call.name}' isn't available right now."))
-            elif current.signature != declared.signature:
-                refused.append(
-                    (call, f"The tool '{call.name}' can't be used until the session restarts.")
-                )
-        if refused:
-            self._send_error_responses(refused, reason="the tool isn't available")
-            refused_calls = [call for call, _ in refused]
-            tool_call.function_calls = [call for call in calls if call not in refused_calls]
-        return bool(tool_call.function_calls)
 
     def _handle_tool_calls(self, tool_call: types.LiveServerToolCall) -> None:
         if not self._current_generation:
