@@ -155,8 +155,9 @@ class EndpointingOptions(TypedDict, total=False):
     Defaults to ``0.9``. Only applies when mode is ``dynamic``."""
     patience: float
     """How strongly to avoid cutting the user off compared to replying sooner. The higher
-    the value, the longer the agent waits. Defaults to ``1.1``. Only applies when mode is
-    ``graded``."""
+    the value, the longer the agent waits. Agents that collect phone or account numbers may
+    want a higher value, around ``2`` to ``3``, because people often pause while reading them
+    out. Defaults to ``1.1``. Only applies when mode is ``graded``."""
 
 
 _ENDPOINTING_DEFAULTS: EndpointingOptions = {
