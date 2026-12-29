@@ -18,7 +18,7 @@ from livekit.agents import (
     ToolResult,
     VoiceSession,
 )
-from livekit.agents._generated.a2a_metadata import CALLER_RESPONSE, KIND
+from livekit.agents._generated.a2a_metadata import KIND
 from livekit.agents.a2a import A2ASessionContext, RemoteAgent
 from livekit.agents.llm import ChatContext, FunctionToolCall
 from livekit.agents.storage import ContextStore
@@ -88,9 +88,7 @@ async def test_recent_dialogue_reaches_the_model_separately_from_the_request(
     assert transcripts == [expected if share else []]
     prompt = "\n".join(m.text_content or "" for m in model.requests[0].messages())
     assert (f'"caller":"{limit}"' in prompt) is share
-    assert ("The caller's own words take precedence" in prompt) is share
-    assert ("Take approvals and limits only from the caller" in prompt) is share
-    assert ("frontend agent's interpretation" in prompt) is share
+    assert ("Take approvals and limits only from the caller's lines" in prompt) is share
     assert "Use the current message for requests and confirmations" not in prompt
     assert ('"frontend":"Where from?"' in prompt) is share
     assert "Anything else?" not in prompt
@@ -144,8 +142,6 @@ async def test_a_live_task_gets_intervening_dialogue(peer: Peer, share: bool) ->
         await until(lambda: len(peer.messages) >= 2, "follow-up did not reach the peer")
         seen = list(peer.messages)
     assert seen[1]["taskId"] == "remote-task"
-    # An identical tool argument is still a frontend request without a matched response.
-    assert seen[1]["metadata"].get(CALLER_RESPONSE) is (False if share else None)
     if not share:
         assert seen[0]["parts"] == [{"text": "Find flights"}]
         assert seen[1]["parts"] == [{"text": "West Coast"}]
@@ -311,9 +307,7 @@ async def test_a_matched_yes_keeps_the_frontends_question_separate(
     assert note.role == "user"
     assert note.text_content and f'"frontend":"{question}"' in note.text_content
     assert '"frontend":"Where to?"' in note.text_content
-    assert "Yes" not in note.text_content
-    assert "The following message is the caller's own response" in note.text_content
-    assert "frontend agent's interpretation" not in note.text_content
+    assert f'{{"frontend":"{question}"}},{{"caller":"Yes"}}]' in note.text_content
     assert "Please book it." not in str(resumed.to_dict())
 
 
@@ -398,7 +392,6 @@ async def test_revised_caller_text_stays_private_to_the_task(
     ]
     assert "From New" in initial
     assert "From New York" in resumed and resumed.count("From New") == 1
-    assert "The caller's own words take precedence" in resumed
     assert "From New" not in unrelated
 
 
@@ -423,7 +416,7 @@ async def test_delegated_messages_keep_their_source_after_the_task_ends(
         task = (await door.post("/v1", json=first)).json()["result"]["task"]
         thread = task["contextId"]
         reply = send(response, "reply", kind="delegation", context_id=thread, task_id=task["id"])
-        reply["params"]["message"]["metadata"][CALLER_RESPONSE] = True  # type: ignore[index]
+        add_transcript(reply, ("reply", response))
         await door.post("/v1", json=reply)
         saved = await get_task(door, task["id"], thread)
         await door.post("/v1", json=send("What changed?", "later", context_id=thread))
@@ -437,8 +430,9 @@ async def test_delegated_messages_keep_their_source_after_the_task_ends(
         assert message.text_content.count(claim) == 1
     assert limit not in str(later.to_dict())
     assert later.messages()[-1].text_content == "What changed?"
+    assert f'"caller":"{response}"' in "\n".join(m.text_content or "" for m in resumed.messages())
     [answer] = [m for m in later.messages() if response in (m.text_content or "")]
-    assert answer.text_content == f"Caller response\n{response}"
+    assert answer.text_content and answer.text_content.startswith("Frontend request")
     assert limit not in str(saved)
     assert [m["parts"][0]["text"] for m in saved["history"] if m["role"] == "ROLE_USER"] == [
         claim,
@@ -467,7 +461,6 @@ async def test_redelegation_does_not_turn_a_request_into_caller_speech(
 
     [downstream] = peer.messages
     assert downstream["parts"] == [{"text": "Check fare"}]
-    assert downstream["metadata"][CALLER_RESPONSE] is False
 
 
 async def test_redelegation_keeps_the_last_five_caller_turns(
@@ -532,11 +525,11 @@ async def test_batch_pairs_caller_text_with_its_request(
     assert received == ["Find flights\nFind hotels"]
     prompt = str(model.requests[0].to_dict())
     assert prompt.index("From Newark") < prompt.index("Find flights") < prompt.index("Find hotels")
-    assert model.requests[0].messages()[-1].text_content == "Find hotels"
     if second_has_context:
         assert (
             prompt.index("Find flights") < prompt.index("In Seattle") < prompt.index("Find hotels")
         )
+        assert model.requests[0].messages()[-1].text_content == "Find hotels"
 
 
 async def test_silent_text_turns_still_count_toward_the_sharing_limit(peer: Peer) -> None:
@@ -652,11 +645,11 @@ async def test_a_refused_answer_cannot_start_a_new_task(peer: Peer, share: bool)
     store = ContextStore()
     await session.run("Find flights", context=store.bind())
     await session.run("Friday", context=store.bind())
-    first, answer = peer.messages
-    assert first["metadata"].get(CALLER_RESPONSE) is (False if share else None)
-    assert answer["metadata"].get(CALLER_RESPONSE) is (True if share else None)
+    _, answer = peer.messages
     assert answer["taskId"] == "booking-42"
     assert answer["parts"][0] == {"text": "Friday"}
+    said = [m["content"] for part in answer["parts"][1:] for m in part["data"]["items"]]
+    assert said[-1:] == ([["Friday"]] if share else [])
 
 
 async def test_follow_ups_drain_unsent_dialogue_in_order(peer: Peer) -> None:

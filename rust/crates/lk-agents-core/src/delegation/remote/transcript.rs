@@ -1,5 +1,7 @@
 //! Delegation shares recent dialogue. The business message and response claim stay intact.
-use crate::a2a::caller_history::{CallerHistory, MAX_CHARS, MAX_MESSAGES, is_frontend_request};
+use crate::a2a::caller_history::{
+    CallerHistory, MAX_CHARS, MAX_MESSAGES, answer_context_id, is_frontend_request,
+};
 use lk_agents_abi::delegation::remote::{
     A2AJournalPayload, A2ARequest, InputRequest, RemoteAgentState,
 };
@@ -34,15 +36,15 @@ fn delivered(remote: &RemoteAgentState, task: &str) -> BTreeMap<String, (String,
                 if request.task.as_ref().is_none_or(|t| t.task_id != task) {
                     continue;
                 }
-                if let Some(reference) = &request.input_request
-                    && let Some(id) =
-                        input_request(remote, reference).and_then(|i| i.human_response_id.as_ref())
-                    && let Some(text) = send.message.text()
-                {
-                    versions.entry(id.clone()).or_insert_with(|| (text.into(), false));
-                }
                 if let Ok(Some(history)) = CallerHistory::from_message(&send.message) {
-                    for line in history.to_chat_items().iter().filter_map(ChatItem::as_message) {
+                    // Lines sent ahead of older ones go again, in order.
+                    let ahead = answer_context_id(&send.message);
+                    for line in history
+                        .to_chat_items()
+                        .iter()
+                        .filter_map(ChatItem::as_message)
+                        .take_while(|line| Some(line.id.as_str()) != ahead)
+                    {
                         if matches!(line.role, Role::User | Role::Assistant)
                             && let Some(text) = line.raw_text_content()
                         {
@@ -71,15 +73,13 @@ pub fn context(
     };
     let mut history = state.chat_history.as_slice();
     let mut presentation = None;
-    // A delayed send cannot carry anything said after the reserved answer. The answer
-    // itself is already the message's primary text.
+    // The answer is the last line, so the peer reads there that the caller said it. A
+    // delayed send cannot carry anything said after it.
     if let Some(answer) = answer {
         let Some(input) = remote.and_then(|r| input_request(r, answer)) else { return result };
         let Some(id) = input.human_response_id.as_deref() else { return result };
         let Some(index) = history.iter().position(|m| m.id == id) else { return result };
-        result.caller_response =
-            history[index].role == Role::User && !is_frontend_request(&history[index]);
-        history = &history[..index];
+        history = &history[..=index];
         presentation = input.presented_message_id.as_deref();
     }
     let previous = remote.zip(task).map(|(r, t)| delivered(r, t)).unwrap_or_default();
@@ -95,10 +95,11 @@ pub fn context(
             }
         }
     }
-    // A single frontend reply can present questions for more than one task.
+    // One frontend reply can present questions for more than one task, and one answer can
+    // settle them.
     if let Some(saved) = remote.zip(task).and_then(|(r, t)| r.tasks.get(t)) {
         for input in saved.input_requests.values() {
-            if let Some(id) = &input.presented_message_id {
+            for id in input.presented_message_id.iter().chain(&input.human_response_id) {
                 elsewhere.remove(id.as_str());
             }
         }
@@ -110,42 +111,71 @@ pub fn context(
         Some(start) => follow_up(&history[start..], &previous, &elsewhere),
         None => recent(history.iter().rev(), &elsewhere),
     };
-    if let Some(id) = presentation
-        && !elsewhere.contains(id)
-        && !result.transcript.iter().any(|line| line.id() == id)
-        && let Some(index) = history.iter().position(|m| m.id == id && m.role == Role::Assistant)
-    {
-        include_presentation(&mut result, history, index, start.is_some());
+    if answer.is_some() {
+        let said = history.len() - 1;
+        if history[said].role == Role::User && !is_frontend_request(&history[said]) {
+            include(&mut result.transcript, history, said, start.is_some());
+        }
+        if let Some(id) = presentation
+            && let Some(asked) =
+                history.iter().position(|m| m.id == id && m.role == Role::Assistant)
+        {
+            include(&mut result.transcript, history, asked, start.is_some());
+        }
+        // A full window leaves older lines for later. Mark what was sent ahead of them.
+        let sent = |m: &&ChatMessage| result.transcript.iter().any(|line| line.id() == m.id);
+        result.answer_context_id = start.and_then(|start| {
+            let mut rest = history[start..].iter();
+            rest.find(|m| unsent(m, &previous, &elsewhere).is_some() && !sent(m))?;
+            rest.find(sent).map(|m| m.id.clone())
+        });
     }
     result
 }
 
-/// Keep the exact words the caller answered even when older dialogue fills the send.
-/// Make room at the low-priority end, without advancing the task past deferred lines.
-fn include_presentation(
-    result: &mut RemoteSendContext,
-    history: &[ChatMessage],
-    index: usize,
-    oldest_first: bool,
-) {
-    let question = &history[index];
-    let Some(text) = question.raw_text_content().filter(|s| !s.trim().is_empty()) else { return };
-    let len = text.chars().count();
-    if len > MAX_CHARS {
+/// Keep the answer, the last line of `history`, and the exact words it answers even when older
+/// dialogue fills the send. Make room at the low-priority end, without advancing the task past
+/// deferred lines.
+fn include(lines: &mut Vec<ChatItem>, history: &[ChatMessage], index: usize, oldest_first: bool) {
+    let line = &history[index];
+    if lines.iter().any(|sent| sent.id() == line.id) {
         return;
     }
-    let lines = &mut result.transcript;
+    let Some(text) = line.raw_text_content().filter(|s| !s.trim().is_empty()) else { return };
     let chars = |line: &ChatItem| {
         line.as_message().and_then(ChatMessage::raw_text_content).map_or(0, |s| s.chars().count())
     };
+    let answer = lines.last().filter(|last| history.last().is_some_and(|m| m.id == last.id()));
+    let (kept, len) = (usize::from(answer.is_some()), text.chars().count());
+    if len + answer.map_or(0, chars) > MAX_CHARS {
+        return;
+    }
     let mut total = len + lines.iter().map(chars).sum::<usize>();
     while lines.len() >= MAX_MESSAGES || total > MAX_CHARS {
-        let drop = if oldest_first { lines.len() - 1 } else { 0 };
+        let drop = if oldest_first { lines.len() - 1 - kept } else { 0 };
         total -= chars(&lines.remove(drop));
     }
-    let at = lines.partition_point(|line| history[..index].iter().any(|m| m.id == line.id()));
-    lines.insert(at, ChatItem::Message(question.clone()));
-    result.answer_context_id = Some(question.id.clone());
+    let at = lines.partition_point(|sent| history[..index].iter().any(|m| m.id == sent.id()));
+    lines.insert(at, ChatItem::Message(line.clone()));
+}
+
+/// The length of a line that this task still needs. An oversized line can never fit, so it
+/// does not block the rest of the task.
+fn unsent(
+    message: &ChatMessage,
+    previous: &BTreeMap<String, (String, bool)>,
+    elsewhere: &BTreeSet<&str>,
+) -> Option<usize> {
+    if !matches!(message.role, Role::User | Role::Assistant)
+        || elsewhere.contains(message.id.as_str())
+        || is_frontend_request(message)
+    {
+        return None;
+    }
+    let text = message.raw_text_content().filter(|text| !text.trim().is_empty())?;
+    let version = (text, message.role == Role::Assistant && message.interrupted);
+    let len = version.0.chars().count();
+    (len <= MAX_CHARS && previous.get(&message.id) != Some(&version)).then_some(len)
 }
 
 /// Deliver unsent lines oldest first. Only lines in an acknowledged payload
@@ -158,26 +188,7 @@ fn follow_up(
     let mut result = Vec::new();
     let mut remaining = MAX_CHARS;
     for message in history {
-        if !matches!(message.role, Role::User | Role::Assistant)
-            || elsewhere.contains(message.id.as_str())
-            || is_frontend_request(message)
-        {
-            continue;
-        }
-        let Some(text) = message.raw_text_content() else { continue };
-        let interrupted = message.role == Role::Assistant && message.interrupted;
-        if text.trim().is_empty()
-            || previous.get(&message.id).is_some_and(|(words, was_interrupted)| {
-                words == &text && *was_interrupted == interrupted
-            })
-        {
-            continue;
-        }
-        let len = text.chars().count();
-        if len > MAX_CHARS {
-            // A single oversized line can never fit. Do not block the rest of the task.
-            continue;
-        }
+        let Some(len) = unsent(message, previous, elsewhere) else { continue };
         let Some(left) = remaining.checked_sub(len) else { break };
         remaining = left;
         result.push(ChatItem::Message(message.clone()));
@@ -307,19 +318,29 @@ mod tests {
             line("question", &"é".repeat(MAX_CHARS - 1)),
             line("oversized", &"é".repeat(MAX_CHARS + 1)),
         ];
-        let mut context = RemoteSendContext {
-            transcript: history[..3].iter().cloned().map(ChatItem::Message).collect(),
-            ..Default::default()
+        let mut lines: Vec<_> = history[..3].iter().cloned().map(ChatItem::Message).collect();
+        include(&mut lines, &history, 4, true);
+        assert_eq!(lines.len(), 3);
+        include(&mut lines, &history, 3, true);
+        assert_eq!(lines.iter().map(ChatItem::id).collect::<Vec<_>>(), ["first", "question"]);
+    }
+
+    #[test]
+    fn a_question_never_displaces_the_answer() {
+        let line = |id: &str, size: usize| {
+            ChatMessage::text(id, Role::User, "a".repeat(size), std::time::UNIX_EPOCH)
         };
-        include_presentation(&mut context, &history, 4, true);
-        assert_eq!(context.transcript.len(), 3);
-        assert_eq!(context.answer_context_id, None);
-        include_presentation(&mut context, &history, 3, true);
-        assert_eq!(
-            context.transcript.iter().map(ChatItem::id).collect::<Vec<_>>(),
-            ["first", "question"]
-        );
-        assert_eq!(context.answer_context_id.as_deref(), Some("question"));
+        for (size, sent) in
+            [(MAX_CHARS - 1, vec!["question", "answer"]), (MAX_CHARS, vec!["old", "answer"])]
+        {
+            let history = [line("old", 1), line("question", size), line("answer", 1)];
+            for oldest_first in [true, false] {
+                let mut lines: Vec<_> =
+                    [&history[0], &history[2]].map(|m| ChatItem::Message(m.clone())).into();
+                include(&mut lines, &history, 1, oldest_first);
+                assert_eq!(lines.iter().map(ChatItem::id).collect::<Vec<_>>(), sent);
+            }
+        }
     }
 
     #[test]

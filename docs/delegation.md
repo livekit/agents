@@ -333,10 +333,11 @@ Other A2A peers receive the usual business payload.
   acknowledged version is tracked by message ID, text and frontend interruption
   status. Revised lines go again. If a send fails or the window fills, the remaining
   lines stay eligible for the next follow-up while they remain in session history.
-- A matched answer stays the exact message text. The transcript stops before that
-  answer. The frontend question it answers takes priority if it fits as a whole.
-  If the question arrives ahead of older dialogue, the backend shows it with this
-  answer only. The deferred lines remain eligible for the next follow-up.
+- A matched answer stays the exact message text. It is also the last line of the
+  transcript, where the backend reads that the caller said it. The answer and the
+  frontend question it answers take priority if they fit as a whole. If a full window
+  puts them ahead of older dialogue, the backend shows them with this answer only,
+  and the next follow-up sends them again after the deferred lines.
   The framework excludes questions presented only for other tasks and answers
   reserved for them.
 - Each send includes at most 16 messages and 4,096 characters across both
@@ -351,10 +352,9 @@ The [conversation data part](protocol/a2a.md#conversation-data-part) is availabl
 before each request. It labels transcript lines as `caller` or `frontend`, marks a
 frontend line that the caller cut off, and tells the model to give the caller's words
 priority over the frontend's interpretation.
-Only the caller's own words about the action can supply approval or set limits.
-A matched response is identified as the caller's own message even when there are
-no new transcript lines. The backend still decides whether the caller approved
-the action and asks for clarification if needed.
+Only the caller's own lines about the action can supply approval or set limits.
+The backend still decides whether the caller approved the action and asks for
+clarification if needed.
 
 Incoming lines take priority over older context. If a peer
 exceeds the limit, a discarded correction removes only the old version of that
@@ -363,11 +363,10 @@ An open task keeps the most recent lines privately under the same limits. Closin
 the task clears that copy. Stored chat messages and public task history omit the
 transcript.
 
-The thread keeps the source of each delegated message part. In later turns the
-model can still distinguish an agent's request from the caller's response.
+In later turns the model sees each delegated message as a request from the frontend,
+which cannot supply approval, even if it repeats the caller's words.
 The text that handlers and tools receive stays unchanged. If the backend delegates
-again, it excludes upstream agent requests from the dialogue it shares. A batch
-that contains an agent request cannot serve as a caller quote.
+again, it excludes delegated messages from the dialogue it shares.
 
 ### Single-question fast path
 

@@ -6,7 +6,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from livekit.agents._generated.a2a_metadata import CALLER_RESPONSE, KIND
+from livekit.agents._generated.a2a_metadata import KIND
 from livekit.agents.a2a import PROGRESS
 from tests.fakes import until
 
@@ -49,7 +49,6 @@ def only_remote(snapshot: dict[str, Any], name: str, *, with_transcript: bool) -
         if event["kind"] == "request_recorded" and "message" in event["payload"]
     ]
     assert len(sends) == 1, "progress and exact output must not resend business input"
-    assert sends[0]["metadata"][CALLER_RESPONSE] is False
     request, *context = sends[0]["parts"]
     assert request == {"text": REQUEST}
     if with_transcript:
