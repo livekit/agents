@@ -737,6 +737,33 @@ async def test_cancelled_entry_leaves_the_session_free() -> None:
         await (await asyncio.wait_for(enter_again(), 2)).aclose()
 
 
+async def test_an_entry_the_closing_session_refuses_ends_a_waiting_aclose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The session can close its tasks between the core's attach and the event pump: the entry
+    raises, and an ``aclose()`` waiting for that entry returns."""
+    session, _ = voice_session([])
+    async with session:
+        await session.start(Agent(instructions=AGENT_INSTRUCTIONS))
+
+        def closed(aw: Any, **_: Any) -> Any:
+            aw.close()
+            raise RuntimeError("TaskSet is closed")
+
+        amd = AMD(session, llm=Classifier(), stt=None)
+        with monkeypatch.context() as patch:
+            patch.setattr(session._tasks, "spawn", closed)
+            entering = asyncio.ensure_future(amd.__aenter__())
+            while amd.lifecycle is AMDLifecycle.INITIALIZED:
+                await asyncio.sleep(0)
+            closing = asyncio.ensure_future(amd.aclose())
+            with refused(RuntimeError, "TaskSet is closed"):
+                await asyncio.wait_for(entering, 2)
+        await asyncio.wait_for(closing, 2)
+        assert amd.lifecycle is AMDLifecycle.FINISHED
+        assert session.amd is None
+
+
 async def test_session_close_completes_amd_and_releases_resources() -> None:
     async with calling([]) as call:
         await call.session.aclose()

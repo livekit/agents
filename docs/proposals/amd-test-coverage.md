@@ -42,6 +42,7 @@ that completes the run cannot change its reason, as on `main`),
 `test_the_completing_predictions_listener_can_speak_and_hand_off`,
 `test_a_cancelled_event_pump_ends_the_waiters`, `test_aclose_waits_for_an_entry_in_progress`,
 `test_decision_model_without_text_input_is_rejected`,
+`test_an_entry_the_closing_session_refuses_ends_a_waiting_aclose`,
 `test_failing_model_label_after_creation_leaves_nothing_attached` and
 `test_dtmf_tool_propagates_a_publish_cancelled_by_the_room`.
 

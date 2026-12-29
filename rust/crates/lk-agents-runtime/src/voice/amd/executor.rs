@@ -296,9 +296,6 @@ impl Executor {
                         });
                         self.outcome = Some(outcome.clone());
                     }
-                    // Whoever hears the event reads the lifecycle it left. A completing
-                    // transition sent its `Detach` first, so the session takes speech again.
-                    self.publish_phase();
                     // The remote session host hears a prediction and the completion before the
                     // run's host does.
                     if let Some(remote) = &self.peer.remote {
@@ -328,7 +325,13 @@ impl Executor {
             self.stt = SttLeg::Held;
             let _ = self.peer.api.send(AudioInputRouterCommand::HoldAmd(true));
         }
+        let detach = matches!(answer, AmdAnswer::Detach { .. });
         let _ = self.peer.api.send(VoiceEvent::Amd(answer));
+        if detach {
+            // Whoever hears a later event of this step reads `Finished`, and what they ask then
+            // reaches the session behind the `Detach`.
+            self.publish_phase();
+        }
     }
 
     /// The lifecycle the host reads.

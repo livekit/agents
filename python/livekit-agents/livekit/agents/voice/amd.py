@@ -232,7 +232,7 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
             self._entered.set_result(None)
         return self
 
-    async def _attach(self, native: Any, agent_llm: Any) -> None:
+    async def _attach(self, native: _core.VoiceSession, agent_llm: Any) -> None:
         session = self._session
         try:
             if self._llm_model is not None:
@@ -268,6 +268,8 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
         except BaseException:
             # the run is accepted: close it, so the session is not left gated
             self._detach()
+            # no pump will complete it: an `aclose()` waiting on this entry has nothing to wait for
+            self._run = self._completion = None
             await run.aclose()
             self._lifecycle = AMDLifecycle.FINISHED
             await self._close_owned()
