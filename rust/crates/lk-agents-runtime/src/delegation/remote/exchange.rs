@@ -3,6 +3,14 @@
 use super::*;
 use lk_agents_core::a2a::client::ClientError;
 
+/// Whether the peer refused a message because its task has ended. A busy partition's refusal has the
+/// same code and names its running task.
+fn refused_ended_task(error: &ClientError) -> bool {
+    matches!(error, ClientError::Rpc { code, data, .. }
+        if *code == a2a::error_code::UNSUPPORTED_OPERATION
+            && data.as_ref().is_none_or(|data| data.get("runningTaskId").is_none()))
+}
+
 impl Delegation {
     fn check_configuration(&self, existing: &dyn RemoteTaskDriver) -> Result<(), AgentClientError> {
         if !existing.same_configuration(self.driver.as_ref()) {
@@ -150,9 +158,7 @@ impl Delegation {
                 unreachable!("task controls are handled before messages")
             }
         };
-        // only a refusal that A2A defines proves that the peer did not take the message
-        let refused = matches!(&sent, Err(ClientError::Rpc { code, .. })
-            if lk_agents_core::delegation::remote::definitely_refused(*code));
+        let refused = matches!(&sent, Err(error) if refused_ended_task(error));
         let sent = match sent {
             Ok(reply) => self.claim_reply(reply, command.call_id.as_deref()).await,
             Err(error) => Err(error.into()),
@@ -301,9 +307,7 @@ impl Delegation {
         let state = self.interaction.0.lock().policy.snapshot();
         let (task_id, context_id) = (state.pending_task_id?, state.context_id?);
         let owner = self.request.owner.clone()?;
-        let refused = matches!(error, ClientError::Rpc { code, .. }
-            if lk_agents_core::delegation::remote::definitely_refused(*code));
-        if !refused {
+        if !refused_ended_task(error) {
             return None;
         }
         let event = self.reconcile_task().await.ok()?;

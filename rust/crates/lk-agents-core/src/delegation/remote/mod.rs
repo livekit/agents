@@ -14,21 +14,6 @@ use crate::a2a::caller_history::CallerHistory;
 use crate::a2a::client::TaskUpdate;
 use crate::a2a::rpc::TaskRef;
 
-/// Whether an error code proves that the peer did not act on the request. Transport errors,
-/// internal errors, invalid peer responses and unknown codes leave its effect uncertain.
-pub fn definitely_refused(code: i32) -> bool {
-    use a2a::error_code;
-    matches!(
-        code,
-        error_code::TASK_NOT_CANCELABLE
-            | error_code::TASK_NOT_FOUND
-            | error_code::UNSUPPORTED_OPERATION
-            | error_code::METHOD_NOT_FOUND
-            | error_code::INVALID_REQUEST
-            | error_code::INVALID_PARAMS
-    )
-}
-
 // Credentials are verified in runtime before this owner receives `VerifiedAuthority`.
 
 /// A local verifier's authority for this exact destination and caller thread. Never restored

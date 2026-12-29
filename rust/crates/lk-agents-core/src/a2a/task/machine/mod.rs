@@ -13,11 +13,10 @@ use lk_agents_abi::a2a::metadata::MERGED_INTO_KEY;
 use lk_agents_abi::a2a::options::LEASE_WAIT_TIMEOUT;
 use lk_agents_abi::a2a_protocol as a2a;
 use lk_agents_abi::agent::run::{RunError, RunOutcome as AgentOutcome};
-use lk_agents_abi::storage::StorageError;
-use lk_agents_abi::storage::TaskState;
 use lk_agents_abi::storage::thread::{
     Backoff, InboxRow, RunOutcome, TaskData, TaskReason, TaskRow, TaskWrite,
 };
+use lk_agents_abi::storage::{StorageError, TASK_TERMINAL, TaskState};
 use serde_json::Value;
 
 use crate::a2a::{
@@ -118,7 +117,7 @@ pub enum Operation {
     Pickup(String),
     /// The open run's `working` rows, as of its acquire.
     ReadWorking,
-    /// Ends each named `working` task `failed` with its status message, which names `reason`.
+    /// Ends each named unanswered task `failed` with its status message, which names `reason`.
     FailOrphans {
         reason: TaskReason,
         failed: Vec<(String, a2a::Message)>,
@@ -783,7 +782,7 @@ impl TaskMachine {
             Phase::FailRun | Phase::RunFailed | Phase::Abandon(_) => {
                 self.on_run_failure(completion)
             }
-            Phase::Uncertain | Phase::Answer { .. } => self.on_answered(completion),
+            Phase::Uncertain | Phase::Answer { .. } => self.on_answered(completion, now),
             Phase::Observe => self.on_observed(completion, now),
             Phase::Inbox => self.on_inbox(completion, now),
             Phase::Release => self.on_released(completion),
@@ -833,9 +832,7 @@ impl TaskMachine {
         match completion {
             Completion::Task(Some(row)) if row.partition_key == self.partition_key => {
                 if row.terminal() {
-                    return Err(Finish::Error(StorageError::Invalid(
-                        "a follow-up to a terminal task must start a new task".into(),
-                    )));
+                    return Err(Finish::Error(StorageError::Invalid(TASK_TERMINAL.into())));
                 }
                 Ok(Some(self.arrive()))
             }
@@ -1073,7 +1070,11 @@ impl TaskMachine {
         Ok(Some(operation))
     }
 
-    fn on_answered(&mut self, completion: Completion) -> Result<Option<Operation>, Finish> {
+    fn on_answered(
+        &mut self,
+        completion: Completion,
+        now: Duration,
+    ) -> Result<Option<Operation>, Finish> {
         match (self.phase, completion) {
             (Phase::Uncertain, Completion::Done) => Ok(Some(self.answer_task(None))),
             (Phase::Answer { reason }, Completion::Done) => Ok(Some(self.answer_task(reason))),
@@ -1082,6 +1083,13 @@ impl TaskMachine {
                 // under the lease, before the turn): a failure would name a task no row holds,
                 // so the client hears the error
                 Err(Finish::Error(self.error.take().expect("the run's error")))
+            }
+            (
+                Phase::Answer { reason: Some(TaskReason::LeaseTimeout) },
+                Completion::Task(Some(row)),
+            ) if !answered(&row) => {
+                // a waiting message continues this task, so its own message keeps its turn
+                Ok(self.open_after_pause(now))
             }
             (Phase::Answer { reason }, Completion::Task(task)) => {
                 let answer = Answer::row(self.answering(), task, reason);

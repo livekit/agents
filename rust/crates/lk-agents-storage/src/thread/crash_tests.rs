@@ -258,7 +258,10 @@ async fn recover(dir: &Path, thread_id: &str, killed: Instant) -> Recovered {
             "messageId": "msg_worker_lost", "role": "ROLE_AGENT", "parts": [{"text": "worker lost"}]
         }))
         .expect("a message");
-        assert!(partition_key.fail_orphan("AST_dead", &failed).await.expect("the orphan fails"));
+        let lost = lk_agents_abi::storage::thread::TaskReason::WorkerLost;
+        assert!(
+            partition_key.fail_orphan("AST_dead", lost, &failed).await.expect("the orphan fails")
+        );
         assert_eq!(task(&thread, "AST_dead").await, TaskState::Failed);
     }
     run.tasks()

@@ -693,8 +693,9 @@ task. The call reads:
 | The backend refused its message because the task had ended there, even if the frontend had not seen that | The same as for any new work; the task is saved as ended |
 | It passed on the answer to a question of a task that has ended | `the task has ended; start new work without task_id` |
 
-A message becomes new work only when the backend definitely did not take it. After a lost reply
-or an internal error it is not sent again.
+A message becomes new work only when it never left the ended task's queue, or when the backend
+refused it with `UnsupportedOperationError` and no `runningTaskId`, the answer to a message for an
+ended task. After a lost reply or any other error it is not sent again.
 
 **Example:** "Find a table Friday for six" becomes "Make it Saturday". Six remains the party
 size, and a Friday result cannot be presented as Saturday's booking. The same task receives

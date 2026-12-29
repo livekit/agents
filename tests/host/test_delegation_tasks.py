@@ -1228,7 +1228,7 @@ async def test_a_repeat_whose_work_ended_while_the_model_judged_sends_nothing(pe
 async def test_a_follow_up_refused_because_its_task_just_ended_is_new_work(peer: Peer) -> None:
     """The refused words go out once more, as new work, and both calls read their own result."""
     peer.hold = True
-    peer.refuses = lambda message: "taskId" in message
+    peer.refuses = lambda message: TASK_ENDED if "taskId" in message else None
     async with travel_desk(peer, "continue", "remote-task") as session:
         first = {"contextId": "remote-context"}
         [ended] = travel_task(first, "remote-task", "Booked for Friday", completed=True)
@@ -1286,7 +1286,7 @@ async def test_a_repeat_after_a_call_back_reads_how_its_unseen_work_ended(peer: 
     store = ContextStore()
     async with travel_desk(peer, "skip", "remote-task", store=store):
         pass
-    peer.refuses = lambda message: "taskId" in message
+    peer.refuses = lambda message: TASK_ENDED if "taskId" in message else None
     first = {"contextId": "remote-context"}
     [ended] = travel_task(first, "remote-task", "Booked for Friday", completed=True)
     peer.task_snapshot = ended["task"]
@@ -1306,7 +1306,7 @@ async def two_follow_ups_desk(
     """A desk whose "Two more" sends two messages to one task, which has ended by then: after a
     call back nobody watches it. The backend refuses them and books new work under its words."""
     peer.hold = True
-    peer.refuses = lambda message: message.get("taskId") == "remote-task"
+    peer.refuses = lambda message: TASK_ENDED if message.get("taskId") == "remote-task" else None
 
     def frontend(history: ChatContext) -> Any:
         calls = [item for item in history.items if item.type == "function_call"]
@@ -1408,11 +1408,21 @@ async def test_a_follow_up_that_arrives_while_another_reads_the_end_is_its_own_w
         await both_are_new_work(session)
 
 
-async def test_a_follow_up_that_hit_an_internal_error_is_not_sent_again(peer: Peer) -> None:
-    """The backend may have taken the words before it failed, though the task has ended."""
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"code": -32004, "message": "busy", "data": {"runningTaskId": "other"}},
+        {"code": -32602, "message": "invalid message"},
+        {"code": -32603, "message": "internal error"},
+    ],
+    ids=["busy", "invalid", "internal"],
+)
+async def test_a_follow_up_that_failed_for_another_reason_is_not_sent_again(
+    peer: Peer, error: dict[str, Any]
+) -> None:
+    """The call reads the backend's error, though the task has ended."""
     peer.hold = True
-    peer.refuses = lambda message: "taskId" in message
-    peer.refusal_code = -32603
+    peer.refuses = lambda message: error if "taskId" in message else None
     async with travel_desk(peer, "continue", "remote-task") as session:
         first = {"contextId": "remote-context"}
         [ended] = travel_task(first, "remote-task", "Booked for Friday", completed=True)
@@ -1424,6 +1434,7 @@ async def test_a_follow_up_that_hit_an_internal_error_is_not_sent_again(peer: Pe
         )
         await until(lambda: len(call_outputs(session)) == 2, "the failed call never ended")
         assert call_outputs(session)[1].is_error
+        assert "the task has ended" not in call_outputs(session)[1].output
         assert peer.methods == ["SendStreamingMessage", "SendStreamingMessage", "GetTask"]
 
 
@@ -1919,6 +1930,7 @@ async def test_one_utterance_answering_both_tasks_reaches_each_once(peer: Peer) 
 RESULTS = "New results arrived from background tool calls"
 FORWARDED = "Follow-up forwarded to the existing task."
 ENDED = 'The request ("{}") has ended; its outcome, if any, is a later item.'
+TASK_ENDED = {"code": -32004, "message": "the task is terminal"}
 
 
 def instruction(history: ChatContext) -> tuple[str, Any]:

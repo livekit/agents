@@ -181,6 +181,21 @@ pub fn route(
     Ok(CancellationRoute::Retained { recovery })
 }
 
+/// Refusals defined by the SDK prove that this control was not performed. Transport errors,
+/// internal errors, invalid peer responses and unknown codes leave the write uncertain.
+pub fn definitely_refused(code: i32) -> bool {
+    use a2a::error_code;
+    matches!(
+        code,
+        error_code::TASK_NOT_CANCELABLE
+            | error_code::TASK_NOT_FOUND
+            | error_code::UNSUPPORTED_OPERATION
+            | error_code::METHOD_NOT_FOUND
+            | error_code::INVALID_REQUEST
+            | error_code::INVALID_PARAMS
+    )
+}
+
 /// Freeze the latest definitely refused operation at explicit intent admission. A future
 /// intent can retry it, while callers overlapping the original attempt share its result.
 pub fn retry_after(remote: &RemoteAgentState, target: &RemoteTaskRef) -> Option<String> {
@@ -195,7 +210,7 @@ pub fn retry_after_evidence(evidence: Option<&RemoteCancellationEvidence>) -> Op
         return None;
     }
     match &evidence.failure {
-        Some(RemoteFailure::Rpc { error }) if super::definitely_refused(error.code) => {
+        Some(RemoteFailure::Rpc { error }) if definitely_refused(error.code) => {
             Some(evidence.request_id.clone())
         }
         _ => None,
