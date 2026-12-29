@@ -513,6 +513,47 @@ async def test_a_task_whose_child_agent_another_task_ends_is_merged_into_it(
         assert (state, merged) == ("TASK_STATE_COMPLETED", hours["id"])
 
 
+@pytest.mark.parametrize("ending", ["run fails", "handler fails", "canceled"])
+@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
+async def test_a_turn_that_ends_a_child_agent_and_then_fails_still_ends_the_waiting_task(
+    a2a_door: Door, inbox: str, ending: str
+) -> None:
+    """The child agent does not come back, so nothing is left to take the waiting task's answer."""
+    asked = tool_call("final_result", day="any")
+    child = Agent(
+        name="day", instructions="Ask.", output_type=Day, llm=FakeLLM(["Which day?", asked])
+    )
+    gate = Hang()
+    last: dict[str, Reply] = {"run fails": ValueError("no model"), "canceled": [gate, "Nine."]}
+    llm = FakeLLM([tool_call("day"), last.get(ending, "We open at nine.")])
+    desk = Agent(name="desk", instructions="Help.", llm=llm, tools=[child.as_tool()])
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        result = await desk.run(ctx.message, context=ctx.store.bind())
+        if ending == "handler fails" and ctx.messages[0].message_id == "m-hours":
+            raise ValueError("no answer")
+        return result
+
+    async with a2a_door(handler, inbox=inbox) as door:
+        body = send("Plan a trip", "m-trip", kind="delegation")
+        trip = (await door.post("/v1", json=body)).json()["result"]["task"]
+        thread = trip["contextId"]
+        body = send("What are your hours?", "m-hours", context_id=thread, kind="delegation")
+        async with streaming(door, body) as hours:
+            if ending == "canceled":
+                await asyncio.wait_for(gate.started.wait(), timeout=5)
+                params = {"id": hours.task["id"], "contextId": thread}
+                cancel = {"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": params}
+                await door.post("/v1", json=cancel)
+                if inbox != "live":
+                    gate.release()  # these see a cancel only between two steps
+            await asyncio.wait_for(hours.reader, timeout=5)
+        yes = send("Friday", "m-yes", context_id=thread, task_id=trip["id"], kind="delegation")
+        assert "terminal task" in (await door.post("/v1", json=yes)).json()["error"]["message"]
+        saved = await get_task(door, trip["id"], thread)
+    assert saved["metadata"][MERGED_INTO] == hours.task["id"]  # type: ignore[index]
+
+
 async def test_a_task_answered_before_its_child_agent_ends_keeps_its_next_question(
     a2a_door: Door,
 ) -> None:

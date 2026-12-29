@@ -61,6 +61,7 @@ fn report(source: &str) -> LiveTurnReport {
             state,
         })),
         working: false,
+        ended_waits: Default::default(),
     }
 }
 

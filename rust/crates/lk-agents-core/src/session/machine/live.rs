@@ -325,6 +325,7 @@ impl Session {
             origin,
             result: Box::new(result),
             working,
+            ended_waits: self.state.ended_waits.clone(),
         });
     }
 }

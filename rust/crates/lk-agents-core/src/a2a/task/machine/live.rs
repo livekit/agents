@@ -526,12 +526,12 @@ impl TaskMachine {
 }
 
 fn managed_output(report: &LiveTurnReport) -> HandlerOutput {
-    let mut output = HandlerOutput::default();
+    let mut output =
+        HandlerOutput { ended_waits: report.ended_waits.clone(), ..HandlerOutput::default() };
     match report.result.as_ref() {
         Ok(turn) => {
             output.new_items = turn.result.new_messages.iter().map(encode_chat_item).collect();
             output.usage = turn.result.usage.clone();
-            output.ended_waits = turn.state.ended_waits.clone();
             output.interrupted = turn.result.interrupted;
             output.pending_call = turn.result.pending_call.clone();
             match &turn.result.outcome {
