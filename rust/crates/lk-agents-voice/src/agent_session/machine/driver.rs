@@ -96,10 +96,11 @@ pub enum VoiceEvent {
     RemoteInputRetired {
         request: lk_agents_abi::session::InputRequestRef,
     },
-    /// The session could not deliver an answer it was forwarding.
+    /// The session could not deliver an answer it was forwarding: the words it tried, and why.
     RemoteResponseFailed {
         request: lk_agents_abi::session::InputRequestRef,
         message: Box<lk_agents_abi::ChatMessage>,
+        error: String,
     },
     /// The partition storage gave back for a speech, and the request items it was read with.
     StorageReloaded {
@@ -534,8 +535,8 @@ impl VoiceDriver {
             Some(VoiceEvent::RemoteInputRetired { request }) => {
                 self.expert_response_queued(&request);
             }
-            Some(VoiceEvent::RemoteResponseFailed { request, message }) => {
-                self.remote_response_failed(&request, &message);
+            Some(VoiceEvent::RemoteResponseFailed { request, message, error }) => {
+                self.remote_response_failed(now, request, *message, &error);
             }
             Some(VoiceEvent::StorageReloaded { read, history }) => {
                 self.storage_reloaded(read, history)

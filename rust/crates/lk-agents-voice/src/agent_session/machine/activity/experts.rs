@@ -1,3 +1,4 @@
+use super::input::same_human_version;
 use crate::agent::SessionChatCtx;
 use crate::agent_session::effects::VoiceEffect;
 use crate::agent_session::machine::activity::scheduling::{
@@ -176,13 +177,26 @@ impl VoiceDriver {
 
     /// The model was told the session is forwarding this answer. A failed send is recorded as
     /// the failed tool call it stands for. A task that already ended reports its own outcome.
+    ///
+    /// While the question still waits, nothing was sent. If a correction has replaced the words
+    /// since then, send the new ones: the model hears nothing.
     pub(crate) fn remote_response_failed(
         &mut self,
-        request: &lk_agents_abi::session::InputRequestRef,
-        message: &ChatMessage,
+        now: Ts,
+        request: lk_agents_abi::session::InputRequestRef,
+        message: ChatMessage,
+        error: &str,
     ) {
+        if self.session.experts.waits_for(&request)
+            && !same_human_version(&self.current_words(message.clone()), &message)
+        {
+            self.session.experts.reserve(request, message);
+            self.try_present_experts(now);
+            return;
+        }
+        log::warn!(target: lk_agents_abi::LOG_TARGET, "remote response failed: {error}");
         let Some((_, task, _)) = request.remote() else { return };
-        let Some(output_id) = self.session.experts.asker(request) else { return };
+        let Some(output_id) = self.session.experts.asker(&request) else { return };
         let Some(running) =
             self.activity.tools.running.iter_mut().find(|running| running.output_id == output_id)
         else {
@@ -207,6 +221,14 @@ impl VoiceDriver {
         }));
         self.commit_pair(&running, id, pair);
         self.try_deliver_tool_reply();
+    }
+
+    /// The message as the history has it now: a final transcript can correct its words.
+    fn current_words(&self, message: ChatMessage) -> ChatMessage {
+        match self.session.chat_ctx.entry(&message.id).map(|entry| &entry.item) {
+            Some(ChatItem::Message(current)) => current.clone(),
+            _ => message,
+        }
     }
 
     fn wait_for_expert_follow_up(&mut self) {
@@ -241,6 +263,7 @@ impl VoiceDriver {
                 self.wait_for_expert_follow_up();
             }
             for (request, message) in responses {
+                let message = self.current_words(message);
                 self.record_effect(VoiceEffect::ForwardRemoteResponse { request, message });
             }
         }

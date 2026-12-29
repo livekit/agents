@@ -1,7 +1,6 @@
 //! Execute the configured detector and submit its verdict to the serialized conversation owner.
 
 use super::VoiceRuntime;
-use crate::session::CommandPort;
 use lk_agents_abi::a2a::client::AgentClientError;
 use lk_agents_abi::a2a::remote::DelegationInput;
 use lk_agents_abi::delegation::routing::CallAdmission;
@@ -16,52 +15,34 @@ use lk_agents_voice::agent_session::machine::activity::scheduling::SpeechId;
 impl VoiceRuntime {
     /// Use the original live driver and the same response claim as an explicit tool call.
     /// The driver checkpoints Prepare before I/O. A speech interruption cannot cancel the send.
-    pub(super) fn forward_remote_response(
-        &self,
-        request: InputRequestRef,
-        mut message: ChatMessage,
-    ) {
-        let (port, sink) = (self.conversation_port.clone(), self.session_sink.clone());
-        let mut submitted = self
+    /// The voice machine hears of a failure and decides what follows it.
+    pub(super) fn forward_remote_response(&self, request: InputRequestRef, message: ChatMessage) {
+        let submitted = self
             .conversation_snapshot()
-            .and_then(|state| Self::submit_response(&port, &state, &request, &mut message));
+            .and_then(|state| self.submit_response(&state, &request, &message));
         let reports = self.reports.clone();
         self.spawn("forward remote response", async move {
-            let error = loop {
-                let error = match submitted {
-                    Ok(None) => return,
-                    Ok(Some(sending)) => match sending.await {
-                        // The task's own call reports how it ended.
-                        Ok(()) | Err(AgentClientError::Ended(_)) => return,
-                        Err(error) => error.to_string(),
-                    },
-                    Err(error) => break error.to_string(),
-                };
-                // Still held: nothing was sent. A correction that replaced the words since then
-                // refused the send, so send the new ones.
-                let state = sink.as_ref().and_then(|sink| sink.restore().ok().flatten());
-                let Some(state) = state.filter(|state| {
-                    input::response(state, &request).is_ok_and(|held| {
-                        held.id == message.id && !input::same_human_version(&held, &message)
-                    })
-                }) else {
-                    break error;
-                };
-                submitted = Self::submit_response(&port, &state, &request, &mut message);
+            let error = match submitted {
+                Ok(None) => return,
+                Ok(Some(sending)) => match sending.await {
+                    // The task's own call reports how it ended.
+                    Ok(()) | Err(AgentClientError::Ended(_)) => return,
+                    Err(error) => error.to_string(),
+                },
+                Err(error) => error.to_string(),
             };
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "remote response failed: {error}");
             let message = Box::new(message);
-            let _ = reports.send(VoiceEvent::RemoteResponseFailed { request, message });
+            let _ = reports.send(VoiceEvent::RemoteResponseFailed { request, message, error });
         });
     }
 
-    /// The claimed send of `message`, with the words the record has for it now. `None` when it needs
-    /// none: an answer was already sent, or another message replaced this one.
+    /// The claimed send of `message`. `None` when it needs none: an answer was already sent, or
+    /// another message replaced this one.
     fn submit_response(
-        port: &CommandPort,
+        &self,
         state: &SessionSnapshot,
         request: &InputRequestRef,
-        message: &mut ChatMessage,
+        message: &ChatMessage,
     ) -> Result<Option<BoxFuture<'static, Result<(), AgentClientError>>>, StorageError> {
         let (remote_id, task, occurrence) =
             request.remote().expect("only remote responses are forwarded");
@@ -77,18 +58,16 @@ impl VoiceRuntime {
         if asked.get(occurrence).is_some_and(|input| input.response_message_id.is_some()) {
             return Ok(None);
         }
-        let held = input::response(state, request)?;
-        if held.id != message.id {
+        if input::response(state, request)?.id != message.id {
             return Ok(None);
         }
-        *message = held;
-        let driver = port
-            .drivers
+        let drivers = &self.conversation_port.drivers;
+        let driver = drivers
             .get(state, remote_id, endpoint, task)?
             .ok_or_else(|| StorageError::Invalid("the live remote task ended".into()))?;
         let admission =
             CallAdmission::Respond { request: request.clone(), message: Box::new(message.clone()) };
-        let admitted = port.drivers.admit(
+        let admitted = drivers.admit(
             state,
             remote_id,
             endpoint,
