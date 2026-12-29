@@ -732,6 +732,106 @@ def test_update_options_rejects_multilang_mode_on_unsupported_models() -> None:
     assert instance._opts.multilang_mode is False
 
 
+def test_new_connect_options_default_to_unset() -> None:
+    opts = elevenlabs_stt.STT(api_key="test-key", model="scribe_v3_live")._opts
+
+    assert opts.end_of_turn_silence_ms is NOT_GIVEN
+    assert opts.filter_background_audio is False
+    assert opts.extra_query_params is NOT_GIVEN
+
+
+async def test_connect_ws_omits_new_connect_options_by_default() -> None:
+    url = await _connect_ws_url(_new_stream(commit_strategy="turn_prediction"))
+
+    for key in ("end_of_turn_silence_ms", "filter_background_audio"):
+        assert key not in url
+
+
+async def test_connect_ws_includes_filter_background_audio() -> None:
+    stream = _new_stream()
+    stream._opts.filter_background_audio = True
+
+    assert URL(await _connect_ws_url(stream)).query["filter_background_audio"] == "true"
+
+
+async def test_connect_ws_includes_end_of_turn_silence_ms_under_turn_prediction() -> None:
+    stream = _new_stream(commit_strategy="turn_prediction")
+    stream._opts.end_of_turn_silence_ms = 600
+
+    assert URL(await _connect_ws_url(stream)).query["end_of_turn_silence_ms"] == "600"
+
+
+@pytest.mark.parametrize("commit_strategy", [NOT_GIVEN, "manual", "vad"])
+def test_end_of_turn_silence_ms_requires_turn_prediction(commit_strategy: Any) -> None:
+    with pytest.raises(ValueError, match="end_of_turn_silence_ms requires"):
+        elevenlabs_stt.STT(
+            api_key="test-key",
+            model="scribe_v3_live",
+            commit_strategy=commit_strategy,
+            end_of_turn_silence_ms=600,
+        )
+
+
+def test_update_options_rejects_end_of_turn_silence_ms_without_turn_prediction() -> None:
+    instance = elevenlabs_stt.STT(api_key="test-key", model="scribe_v3_live", commit_strategy="vad")
+
+    with pytest.raises(ValueError, match="end_of_turn_silence_ms requires"):
+        instance.update_options(end_of_turn_silence_ms=600)
+    assert instance._opts.end_of_turn_silence_ms is NOT_GIVEN
+
+
+async def test_connect_ws_sends_extra_query_params() -> None:
+    stream = _new_stream()
+    stream._opts.extra_query_params = {
+        "keepalive_interval_ms": 1000,
+        "entity_detection": ["email_address", "phone_number"],
+        "diarize": False,
+        "transcript_edit": "a b",
+    }
+
+    query = URL(await _connect_ws_url(stream)).query
+    assert query["keepalive_interval_ms"] == "1000"
+    assert query.getall("entity_detection") == ["email_address", "phone_number"]
+    assert query["diarize"] == "false"
+    assert query["transcript_edit"] == "a b"
+
+
+async def test_extra_query_params_replace_a_key_the_plugin_sends() -> None:
+    stream = _new_stream()
+    stream._opts.extra_query_params = {"enable_logging": False}
+
+    assert URL(await _connect_ws_url(stream)).query.getall("enable_logging") == ["false"]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"end_of_turn_silence_ms": 600},
+        {"filter_background_audio": True},
+        {"extra_query_params": {"keepalive_interval_ms": 1000}},
+    ],
+)
+async def test_stream_update_options_applies_new_connect_options_to_every_stream(
+    options: dict[str, Any],
+) -> None:
+    instance = elevenlabs_stt.STT(
+        api_key="test-key", model="scribe_v3_live", commit_strategy="turn_prediction"
+    )
+    streams = [_new_stream(), _new_stream()]
+    for stream in streams:
+        stream._opts = instance._opts
+        stream._stt = instance
+        stream._reconnect_event = asyncio.Event()
+        instance._streams.add(stream)
+
+    streams[0].update_options(**options)
+
+    ((name, value),) = options.items()
+    assert getattr(instance._opts, name) == value
+    for stream in streams:
+        assert stream._reconnect_event.is_set()
+
+
 async def test_connect_ws_requests_language_detection_when_no_language_is_pinned() -> None:
     url = await _connect_ws_url(_new_stream(language=None))
 

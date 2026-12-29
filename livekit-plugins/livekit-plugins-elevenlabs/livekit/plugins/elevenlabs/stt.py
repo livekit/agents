@@ -113,12 +113,14 @@ def _validate_turn_thresholds(
     *,
     end_of_turn_threshold: NotGivenOr[float],
     eager_end_of_turn_threshold: NotGivenOr[float],
+    end_of_turn_silence_ms: NotGivenOr[int] = NOT_GIVEN,
 ) -> None:
     # the numeric ranges are left to the server, which rejects the session with invalid_request
     turn_prediction = commit_strategy == "turn_prediction"
     for name, value in (
         ("end_of_turn_threshold", end_of_turn_threshold),
         ("eager_end_of_turn_threshold", eager_end_of_turn_threshold),
+        ("end_of_turn_silence_ms", end_of_turn_silence_ms),
     ):
         if is_given(value) and not turn_prediction:
             raise ValueError(f'{name} requires commit_strategy="turn_prediction"')
@@ -129,6 +131,17 @@ def _validate_turn_thresholds(
             f"eager_end_of_turn_threshold ({eager_end_of_turn_threshold}) must be less than "
             f"or equal to end_of_turn_threshold ({end_of_turn})"
         )
+
+
+def _extra_query_items(extra_query_params: dict[str, Any]) -> list[str]:
+    def encode(value: Any) -> str:
+        return str(value).lower() if isinstance(value, bool) else quote(str(value))
+
+    items: list[str] = []
+    for key, value in extra_query_params.items():
+        values = value if isinstance(value, (list, tuple)) else [value]
+        items.extend(f"{quote(key)}={encode(v)}" for v in values)
+    return items
 
 
 def _warn_missing_turn_prediction_vad(
@@ -164,6 +177,9 @@ class STTOptions:
     multilang_mode: bool = False
     end_of_turn_threshold: NotGivenOr[float] = NOT_GIVEN
     eager_end_of_turn_threshold: NotGivenOr[float] = NOT_GIVEN
+    end_of_turn_silence_ms: NotGivenOr[int] = NOT_GIVEN
+    filter_background_audio: bool = False
+    extra_query_params: NotGivenOr[dict[str, Any]] = NOT_GIVEN
 
     @property
     def resolved_commit_strategy(self) -> CommitStrategy:
@@ -210,6 +226,9 @@ class STT(stt.STT):
         enable_logging: bool = True,
         previous_text: NotGivenOr[str] = NOT_GIVEN,
         multilang_mode: NotGivenOr[bool] = NOT_GIVEN,
+        end_of_turn_silence_ms: NotGivenOr[int] = NOT_GIVEN,
+        filter_background_audio: NotGivenOr[bool] = NOT_GIVEN,
+        extra_query_params: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
     ) -> None:
         """
         Create a new instance of ElevenLabs STT.
@@ -283,6 +302,16 @@ class STT(stt.STT):
             multilang_mode (NotGivenOr[bool]): When True, each language is transcribed in its own
                 script and the transcript follows language switches, including in the middle of a
                 sentence. Only supported for scribe_v3_live. Default is False.
+            end_of_turn_silence_ms (NotGivenOr[int]): Silence in milliseconds after which the
+                server may end the turn, 100 to 2500 and below `vad_silence_threshold_secs`.
+                Requires commit_strategy="turn_prediction". Not sent when omitted.
+            filter_background_audio (NotGivenOr[bool]): When True, the server filters background
+                speech and noise before transcribing. Realtime only. Sessions started with it
+                cannot be resumed. Default is False.
+            extra_query_params (NotGivenOr[dict[str, Any]]): Further query parameters for the
+                realtime WebSocket, for ones this plugin does not expose yet. A list value is
+                sent once per item and a bool as true or false. A key the plugin also sends is
+                replaced by this value. The server ignores unknown keys without an error.
         """
 
         if (
@@ -338,6 +367,7 @@ class STT(stt.STT):
             commit_strategy,
             end_of_turn_threshold=end_of_turn_threshold,
             eager_end_of_turn_threshold=eager_end_of_turn_threshold,
+            end_of_turn_silence_ms=end_of_turn_silence_ms,
         )
         _validate_multilang_mode(model, multilang_mode)
         _warn_missing_turn_prediction_vad(model, commit_strategy, vad)
@@ -396,6 +426,9 @@ class STT(stt.STT):
             enable_logging=enable_logging,
             previous_text=resolved_previous_text,
             multilang_mode=multilang_mode is True,
+            end_of_turn_silence_ms=end_of_turn_silence_ms,
+            filter_background_audio=filter_background_audio is True,
+            extra_query_params=extra_query_params,
         )
         super().__init__(
             capabilities=STTCapabilities(
@@ -550,6 +583,9 @@ class STT(stt.STT):
         multilang_mode: NotGivenOr[bool] = NOT_GIVEN,
         end_of_turn_threshold: NotGivenOr[float] = NOT_GIVEN,
         eager_end_of_turn_threshold: NotGivenOr[float] = NOT_GIVEN,
+        end_of_turn_silence_ms: NotGivenOr[int] = NOT_GIVEN,
+        filter_background_audio: NotGivenOr[bool] = NOT_GIVEN,
+        extra_query_params: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
     ) -> None:
         """Update STT options. Omitted options keep their current values.
 
@@ -562,7 +598,11 @@ class STT(stt.STT):
         """
         _validate_commit_strategy(self._opts.model_id, commit_strategy)
         _validate_multilang_mode(self._opts.model_id, multilang_mode)
-        if is_given(end_of_turn_threshold) or is_given(eager_end_of_turn_threshold):
+        if (
+            is_given(end_of_turn_threshold)
+            or is_given(eager_end_of_turn_threshold)
+            or is_given(end_of_turn_silence_ms)
+        ):
             new_end_of_turn = (
                 end_of_turn_threshold
                 if is_given(end_of_turn_threshold)
@@ -576,6 +616,9 @@ class STT(stt.STT):
                 eager_end_of_turn_threshold=eager_end_of_turn_threshold
                 if is_given(eager_end_of_turn_threshold)
                 else self._opts.eager_end_of_turn_threshold,
+                end_of_turn_silence_ms=end_of_turn_silence_ms
+                if is_given(end_of_turn_silence_ms)
+                else self._opts.end_of_turn_silence_ms,
             )
         if is_given(commit_strategy) and commit_strategy != self._opts.resolved_commit_strategy:
             _warn_missing_turn_prediction_vad(self._opts.model_id, commit_strategy, self._vad)
@@ -617,6 +660,12 @@ class STT(stt.STT):
             self._opts.end_of_turn_threshold = end_of_turn_threshold
         if is_given(eager_end_of_turn_threshold):
             self._opts.eager_end_of_turn_threshold = eager_end_of_turn_threshold
+        if is_given(end_of_turn_silence_ms):
+            self._opts.end_of_turn_silence_ms = end_of_turn_silence_ms
+        if is_given(filter_background_audio):
+            self._opts.filter_background_audio = filter_background_audio
+        if is_given(extra_query_params):
+            self._opts.extra_query_params = extra_query_params
 
         for stream in self._streams:
             stream.update_options(
@@ -630,6 +679,9 @@ class STT(stt.STT):
                 or is_given(multilang_mode)
                 or is_given(end_of_turn_threshold)
                 or is_given(eager_end_of_turn_threshold)
+                or is_given(end_of_turn_silence_ms)
+                or is_given(filter_background_audio)
+                or is_given(extra_query_params)
             ):
                 stream._reconnect_event.set()
 
@@ -689,6 +741,9 @@ class SpeechStream(stt.SpeechStream):
         multilang_mode: NotGivenOr[bool] = NOT_GIVEN,
         end_of_turn_threshold: NotGivenOr[float] = NOT_GIVEN,
         eager_end_of_turn_threshold: NotGivenOr[float] = NOT_GIVEN,
+        end_of_turn_silence_ms: NotGivenOr[int] = NOT_GIVEN,
+        filter_background_audio: NotGivenOr[bool] = NOT_GIVEN,
+        extra_query_params: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
     ) -> None:
         """Update stream options. Omitted options keep their current values.
 
@@ -697,14 +752,18 @@ class SpeechStream(stt.SpeechStream):
         VAD options also configure the fallback for turn_prediction.
         Changes reconnect the stream and can discard unfinished transcripts.
         Change these options between turns.
-        Commit strategy, multilang_mode and turn threshold changes apply to the owning STT and
-        all its streams.
+        Commit strategy, multilang_mode, turn threshold, end_of_turn_silence_ms,
+        filter_background_audio and extra_query_params changes apply to the owning STT and all
+        its streams.
         """
         if (
             is_given(commit_strategy)
             or is_given(multilang_mode)
             or is_given(end_of_turn_threshold)
             or is_given(eager_end_of_turn_threshold)
+            or is_given(end_of_turn_silence_ms)
+            or is_given(filter_background_audio)
+            or is_given(extra_query_params)
         ):
             assert isinstance(self._stt, STT)
             self._stt.update_options(
@@ -716,6 +775,9 @@ class SpeechStream(stt.SpeechStream):
                 multilang_mode=multilang_mode,
                 end_of_turn_threshold=end_of_turn_threshold,
                 eager_end_of_turn_threshold=eager_end_of_turn_threshold,
+                end_of_turn_silence_ms=end_of_turn_silence_ms,
+                filter_background_audio=filter_background_audio,
+                extra_query_params=extra_query_params,
             )
             return
         if is_given(server_vad):
@@ -1010,6 +1072,8 @@ class SpeechStream(stt.SpeechStream):
                 params.append(
                     f"eager_end_of_turn_threshold={self._opts.eager_end_of_turn_threshold}"
                 )
+            if is_given(self._opts.end_of_turn_silence_ms):
+                params.append(f"end_of_turn_silence_ms={self._opts.end_of_turn_silence_ms}")
 
         if (server_vad := self._server_vad) is not None:
             if (
@@ -1043,8 +1107,16 @@ class SpeechStream(stt.SpeechStream):
         if self._opts.multilang_mode:
             params.append("multilang_mode=true")
 
+        if self._opts.filter_background_audio:
+            params.append("filter_background_audio=true")
+
         if is_given(self._opts.keyterms):
             params.extend(f"keyterms={quote(keyterm)}" for keyterm in self._opts.keyterms)
+
+        if is_given(self._opts.extra_query_params):
+            replaced = {quote(key) for key in self._opts.extra_query_params}
+            params = [p for p in params if p.split("=", 1)[0] not in replaced]
+            params.extend(_extra_query_items(self._opts.extra_query_params))
 
         query_string = "&".join(params)
 
