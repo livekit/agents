@@ -113,7 +113,8 @@ pub enum SpeechObservation {
 /// Participant speech, dated to its boundary rather than to when the session saw it.
 #[derive(Debug, Clone, PartialEq, lk_agents_abi::Vocabulary)]
 pub enum UserSpeechObservation {
-    /// The VAD (or STT) onset, back-dated as the session's user state is.
+    /// The VAD (or STT) onset, back-dated as the session's user state is; the activation for
+    /// speech already under way then.
     Started { at: Ts },
     /// The end of speech, back-dated by the silence already elapsed.
     Ended { at: Ts },

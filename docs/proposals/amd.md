@@ -278,7 +278,8 @@ instant for both sides. AMD starts its overall deadline and speech clock when it
 opening, the session creates it with the hold bypass only if the participant is not
 speaking; otherwise it drops it (spec §10.6). Start of speech before the opening's
 first playout cancels it. Both are local facts, so a late `Activated` cannot let a
-stale opening play. The opening is the only speech that
+stale opening play. Speech already under way is reported to AMD as started at
+activation, as in Python, so the idle timer waits for it. The opening is the only speech that
 bypasses the hold, and it is created through an internal origin, since `say()` and
 `generate_reply()` are refused while the gate is attached.
 
