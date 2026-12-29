@@ -1,0 +1,29 @@
+docs/proposals/amd-test-coverage.md
+  s_5d2d1d4817cc72::t_dc086f369aa885 3-5,26-27,32-33,38,41-44,209,228
+docs/proposals/amd.md
+  s_5d2d1d4817cc72::t_d5d89a2e240cfd 6-7,732-734,759-767,769-771
+python/livekit-agents/livekit/agents/voice/agent_session.py
+  s_5d2d1d4817cc72::t_dcd55d4908a5b0 31,242-245,442,464,481
+python/livekit-agents/livekit/agents/voice/amd.py
+  s_5d2d1d4817cc72::t_5219e6e31d4035 40,78,122-123,179-180,207-211,228-236,265-267,298,324-327,331-332,353,362-370,374-379,388,405
+rust/crates/lk-agents-runtime/src/voice/amd/executor.rs
+  s_5d2d1d4817cc72::t_dba562f75aa8bb 299-301,334-335,343-347
+tests/host/test_amd.py
+  s_5d2d1d4817cc72::t_6ee2b3f9d277ac 18,22,844-850,852-853,855-860,863-882,884-921,1011-1013,1020-1024,1035,1113-1124
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b728f7a6e28f2ffef4a714da5b278ef7af2539c5",
+  "prompts": {},
+  "sessions": {
+    "s_5d2d1d4817cc72": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_5d2d1d4817cc72",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
