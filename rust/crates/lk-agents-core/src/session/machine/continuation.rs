@@ -502,20 +502,28 @@ pub(super) fn retain_input(
         {
             // the same call asking again replaces its question that no message showed; the calls of
             // one step come before all of its outputs, so each keeps its own
-            let repeated = |call_id: &str| {
-                earlier.iter().any(|item| {
-                    matches!(item, ChatItem::FunctionCall(call) if call.id == call_id
-                        && call.name == again.name
-                        && approval::identity(call) == approval::identity(again)
-                        && earlier.iter().any(|item| item.id() == call.output_id()))
+            let repeated: Vec<&str> = earlier
+                .iter()
+                .filter_map(|item| match item {
+                    ChatItem::FunctionCall(call) => Some(call),
+                    _ => None,
                 })
-            };
+                .filter(|call| {
+                    call.name == again.name
+                        && approval::identity(call) == approval::identity(again)
+                        && earlier.iter().any(|item| item.id() == call.output_id())
+                })
+                .map(|call| call.id.as_str())
+                .collect();
             if let Some(unshown) = frame.input_requests.values_mut().find(|input| {
                 input.state == InputRequestState::Open
                     && input.presented_message_id.is_none()
-                    && input.origin.as_ref().is_some_and(|origin| repeated(&origin.call_id))
+                    && input
+                        .origin
+                        .as_ref()
+                        .is_some_and(|origin| repeated.contains(&origin.call_id.as_str()))
             }) {
-                unshown.state = InputRequestState::Closed;
+                unshown.state = InputRequestState::Superseded;
             }
         }
         frame.input_requests.entry(id.clone()).or_insert_with(|| {

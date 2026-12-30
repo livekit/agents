@@ -213,7 +213,8 @@ remote task, child agent or own tool asked: when no original is open any more, t
 completes,
 also when the turn that closed the last one then fails or is canceled. `livekit/mergedInto` names
 the task that answered it or ended the child agent; an answer given outside the endpoint, as in a
-call, or a question that closed without an answer, names none. Without a routing model nothing records that a message was
+call, or a question that closed without an answer, names none. A question that no message showed closes when the same call
+asks again. Without a routing model nothing records that a message was
 an answer, so the task completes without `livekit/mergedInto`. Under every policy, a desk's saved conversation offers a
 delegated message only the pending questions of the task it names. On `batch`,
 messages share a turn only when they name the same task, or when none names a task; a delegated

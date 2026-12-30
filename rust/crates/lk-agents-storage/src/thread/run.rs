@@ -315,7 +315,7 @@ impl Run {
     pub fn id(&self) -> &str {
         &self.run_id
     }
-    /// The task the run serves; empty outside an A2A endpoint.
+    /// The task an A2A endpoint's run serves; empty for a call or a standalone session.
     pub fn task_id(&self) -> &str {
         &self.task_id
     }
