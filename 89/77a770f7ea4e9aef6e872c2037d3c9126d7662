@@ -1,0 +1,35 @@
+tests/test_plugin_openai.py
+  s_52d32042546a32::t_6b15edd4b78c59 25,48-52,104-112,114-115,124-125,136-143,210,213-214,226,249-253
+  s_52d32042546a32::t_a71a048f8578db 254-255
+tests/test_plugin_sarvam_stt.py
+  s_52d32042546a32::t_c7963938f586bd 7,12,25,29-31,285-288,1775-1827
+  s_52d32042546a32::t_39e94d79de1dae 1828-1829
+livekit-plugins/livekit-plugins-sarvam/tests/test_speech_timing.py
+  s_52d32042546a32::t_c7963938f586bd 33,102-134,306-307
+tests/test_plugin_gradium_stt.py
+  s_52d32042546a32::t_c7963938f586bd 284-307
+livekit-plugins/livekit-plugins-sarvam/livekit/plugins/sarvam/stt.py
+  s_52d32042546a32::t_c7963938f586bd 1000,1098,1155-1156,1161,2038-2039
+livekit-plugins/livekit-plugins-gradium/livekit/plugins/gradium/stt.py
+  s_52d32042546a32::t_c7963938f586bd 60-85,354-364,646,743-752
+livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/llm.py
+  s_52d32042546a32::t_c7963938f586bd 106
+livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/responses/llm.py
+  s_52d32042546a32::t_c7963938f586bd 80
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8977a770f7ea4e9aef6e872c2037d3c9126d7662",
+  "prompts": {},
+  "sessions": {
+    "s_52d32042546a32": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c775-be29-7730-9c3b-786b769e03dd",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
