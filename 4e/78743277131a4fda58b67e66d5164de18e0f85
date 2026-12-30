@@ -1,0 +1,19 @@
+rust/crates/lk-agents-abi/src/storage/rows.rs
+  s_461a4871729dba::t_b60195783f35a9 47,52,54,70
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4e78743277131a4fda58b67e66d5164de18e0f85",
+  "prompts": {},
+  "sessions": {
+    "s_461a4871729dba": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3ed6e2e0-85c0-47f7-89a9-06d7a4492c8b",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
