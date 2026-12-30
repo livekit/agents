@@ -174,6 +174,7 @@ impl VoiceDriver {
         now: Ts,
         mut info: crate::audio_recognition::EndOfTurnInfo,
         span: telemetry::UserTurnSpan,
+        settled: Option<crate::amd::ReplyDecision>,
     ) {
         // what the hook adds follows the user's words
         info.stamped_at = Some(self.step.wall());
@@ -187,6 +188,7 @@ impl VoiceDriver {
             recheck_guardrail: false,
             edits: Vec::new(),
             previous_outputs: BTreeMap::new(),
+            settled,
         };
         self.park_turn(now, pending, false);
     }
@@ -196,6 +198,7 @@ impl VoiceDriver {
         now: Ts,
         info: crate::audio_recognition::EndOfTurnInfo,
         mut edits: Vec<TurnEdit>,
+        settled: Option<crate::amd::ReplyDecision>,
     ) {
         edits.retain(|edit| !matches!(edit, TurnEdit::Guardrail(_)));
         let pending = PendingTurn {
@@ -207,6 +210,7 @@ impl VoiceDriver {
             recheck_guardrail: false,
             edits,
             previous_outputs: BTreeMap::new(),
+            settled,
         };
         self.park_turn(now, pending, true);
     }
@@ -543,8 +547,9 @@ impl VoiceDriver {
                         }
                     }
                     let recheck = pending.recheck_guardrail;
+                    let settled = pending.settled.take();
                     let info = if local { pending.info } else { pending.finished(now) };
-                    self.finish_turn(now, info, edits, recheck);
+                    self.finish_turn(now, info, edits, recheck, settled);
                     if !local {
                         self.deliver_held_turn(now);
                     }
@@ -683,6 +688,8 @@ pub(crate) enum TurnLimit {
 pub enum TurnLimitSkip {
     /// Scheduling is paused, a handoff blocks new turns, or the session closes.
     Paused,
+    /// An AMD run is attached: it owns replies.
+    AmdAttached,
     /// The callback is still running.
     Busy,
     /// The agent started speaking: the end of turn replied.
@@ -699,7 +706,10 @@ impl VoiceDriver {
     ) {
         // An open user turn ends as a release would, whatever the callback is doing.
         let user_turn = self.user_turn_limit_reached(self.step.now);
-        let skip = if self.turn_limit_blocked() {
+        // AMD owns replies while it runs, and a voicemail greeting runs long.
+        let skip = if self.activity.amd_attached() {
+            Some(TurnLimitSkip::AmdAttached)
+        } else if self.turn_limit_blocked() {
             Some(TurnLimitSkip::Paused)
         } else if matches!(self.activity.turn_limit, TurnLimit::Running(_)) {
             return self.record_trace(TurnStep::TurnLimitSkipped(TurnLimitSkip::Busy));

@@ -678,8 +678,8 @@ impl VoiceDriver {
         self.replace_expert_output(execution.output.clone());
 
         let Some(running) = self.activity.tools.ended.remove(output_id) else { return };
-        // a verbatim result is said from the queue instead
-        if verbatim || !execution.output.reply_required {
+        // a verbatim result is said from the queue instead; one that ends under AMD owes no reply
+        if verbatim || !execution.output.reply_required || self.activity.amd_attached() {
             return;
         }
         let update_id = format!("{}_final", running.call.id);
@@ -740,4 +740,4 @@ fn expert_tool(tool: &lk_agents_abi::agent::FunctionToolInfo) -> Option<ExpertTo
 
 #[cfg(test)]
 #[path = "experts_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -23,6 +23,7 @@ use crate::{
     record::{Detail, Kind, Sink, Tag},
 };
 
+mod answerer;
 mod microphone;
 mod providers;
 mod speaker;
@@ -493,6 +494,8 @@ struct Talk {
     /// At most one scripted keypad workflow per call; the uniform search still probes misuse.
     keypad_done: bool,
     tool_events: BTreeMap<u32, VecDeque<(u64, Input)>>,
+    /// AMD on the call, scripted: its own stream, so a run without it draws as it always did.
+    amd: answerer::Answerer,
 }
 
 /// Plumbing: how an input reaches the driver, and the small draws.
@@ -506,6 +509,8 @@ impl Talk {
     ) -> Self {
         // A provider delay strays from the measured ones as often as the run makes a uniform move.
         setup.stray = dials.randomness / (1.0 + dials.randomness);
+        // Realtime sessions stay ungated in the gate's first step (the AMD proposal).
+        let realtime = setup.realtime.is_some();
         Self {
             run: Run::start(&setup, seed, policy).await,
             outcome: Outcome {
@@ -536,6 +541,7 @@ impl Talk {
             tool_rng: Rng::with_seed(seed ^ 0x546f_6f6c_426f_6479),
             keypad_done: false,
             tool_events: BTreeMap::new(),
+            amd: answerer::Answerer::draw(seed, realtime),
         }
     }
 
@@ -711,6 +717,7 @@ impl Talk {
         self.finish_played().await?;
         self.hear().await?;
         self.report_progress().await?;
+        self.answer_amd().await?;
         let hearing = self.hearing();
         let rate = if hearing { self.host.speaking } else { self.host.during };
         if self.rng.u8(0..100) < rate {

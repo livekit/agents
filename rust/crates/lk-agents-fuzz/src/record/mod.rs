@@ -20,7 +20,9 @@ use lk_agents_voice::{
 use crate::input::Input;
 
 mod probes;
+mod realtime;
 pub use probes::{Fault, Probe, Site, Wait};
+pub use realtime::Breach;
 mod recognition;
 mod remote;
 pub use recognition::{Recognised, Recognition, SttReport};
@@ -30,6 +32,7 @@ mod storage;
 pub use storage::{
     BoundaryOperation, BoundaryOutcome, DurableWrite, StorageFault, StorageOperation, StorageStep,
 };
+pub mod amd;
 mod tool_activity;
 mod views;
 pub use tool_activity::ToolActivity;
@@ -160,6 +163,8 @@ pub enum Kind {
     Realtime,
     /// A turn the realtime server is in the middle of: open until the case says it finished.
     Generation,
+    /// A turn the AMD gate committed: open until its run detaches, so a late answer names it.
+    AmdTurn,
 }
 
 /// The production identity behind a resource, once the run knows it.
@@ -200,6 +205,13 @@ pub enum Detail {
         tools: Vec<String>,
         /// Count observed in an input classifier's actual prompt, without retaining dialogue.
         input_candidates: Option<usize>,
+        /// Each message, in request order: which turn a reply answers, with what instructions.
+        messages: Vec<amd::RequestMessage>,
+    },
+    /// A turn the AMD gate committed: the run that observed it and the session's turn id.
+    AmdTurn {
+        run: u64,
+        turn: u64,
     },
     Tool {
         invocation_id: String,
@@ -475,25 +487,6 @@ impl Tag {
     }
 }
 
-/// A client frame the realtime server refused, or a request it answered from the wrong state
-/// (`fakes::realtime::server`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Breach {
-    /// Refused with an `error` event. `knowing`: when the client sent it, it had already been told
-    /// what makes it invalid (the response it cancels was done, the one it asks over had been
-    /// created, the item it names never was); otherwise it raced an event still on the wire.
-    Refused { event: String, code: &'static str, why: &'static str, knowing: bool },
-    /// A response asked for while the conversation ended in a function call without its output,
-    /// whose output the client sent afterwards: the reply read the conversation without it.
-    AskedBeforeOutput { response: String, request: Option<String>, call_id: String },
-    /// A client `response.cancel` stopped the server's answer to the person's turn (its VAD ended
-    /// the turn and replied), before any of its audio and with no onset told over it: the server
-    /// saw no reason for it.
-    /// `generation` is the reply as the run knows it (`Kind::Generation`), once the client was
-    /// told of it; `None` is a cancel landing on a reply the client never heard of.
-    CancelledUnprompted { response: String, generation: Option<u32> },
-}
-
 /// What the avatar worker's runner was handed and did, as its receiver, its generator and its
 /// synchronizer saw it (`fakes::avatar`). A segment is a run of received audio, numbered by the
 /// receiver from zero; a frame's `from` is when the earliest audio in it was received.
@@ -721,6 +714,8 @@ pub struct Recording {
     /// What each audio source published in the room played, by source, as last looked at.
     room_speakers: Vec<crate::fakes::room::Speaker>,
     journal: Vec<(Observed, Step)>,
+    /// What the attached AMD runs observed, in the order the session emitted it.
+    amd: Vec<amd::Seen>,
     handles: BTreeMap<u64, Handle>,
     driver_finished: bool,
     driver_panic: Option<String>,
@@ -1034,11 +1029,6 @@ impl Recording {
 
     pub fn record_provider_failed(&mut self, at: Observed, kind: Kind, recoverable: bool) {
         self.provider_failed.push((at, kind, recoverable));
-    }
-
-    /// The n-th realtime socket's server refused a frame, or answered from the wrong state.
-    pub fn record_breach(&mut self, at: Observed, socket: u32, breach: Breach) {
-        self.breaches.push((at, socket, breach));
     }
 
     /// The person heard `ms` of a realtime generation's audio.

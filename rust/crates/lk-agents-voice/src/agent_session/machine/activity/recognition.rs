@@ -4,7 +4,7 @@ use crate::agent_session::machine::activity::false_interruption::{
     AudioInterruptTrigger, InterruptOutcome, InterruptRefusal,
 };
 use crate::agent_session::machine::activity::scheduling::{
-    PreemptiveDiscard, PreemptiveRefusal, SpeechKind, Status,
+    PreemptiveDiscard, PreemptiveRefusal, SpeechId, SpeechKind, Status,
 };
 use crate::agent_session::machine::activity::speech::SpeechSpec;
 use crate::agent_session::options::ConfigLayer;
@@ -24,6 +24,8 @@ use crate::trace::{
 pub(crate) struct DecidedTurn {
     pub(crate) info: EndOfTurnInfo,
     pub(crate) span: telemetry::UserTurnSpan,
+    /// The decision an AMD `Detach` settled for the turn, applied when it is answered.
+    pub(crate) settled: Option<crate::amd::ReplyDecision>,
 }
 
 /// A decided turn parked on the end-of-turn hook until the host answers or the bound passes.
@@ -40,6 +42,8 @@ pub(crate) struct PendingTurn {
     pub(crate) issued_at: Ts,
     /// Outputs that changed while the host edited its snapshot, before the first change.
     pub(crate) previous_outputs: std::collections::BTreeMap<String, String>,
+    /// The decision an AMD `Detach` settled for the turn while its hook ran.
+    pub(crate) settled: Option<crate::amd::ReplyDecision>,
     /// Set when the turn is parked on a host call.
     pub(crate) hook: crate::agent_session::HookId,
 }
@@ -114,7 +118,11 @@ impl super::AgentActivity {
             manual_turn_detection: self.audio_recognition.turn_detection_mode()
                 == crate::audio_recognition::TurnDetectionMode::Manual,
             current_speech: guard,
-            min_interruption_words: interruption.min_words() as usize,
+            // AMD classifies every turn, so short turns commit while it runs.
+            min_interruption_words: match self.gate {
+                Some(_) => 0,
+                None => interruption.min_words() as usize,
+            },
             new_transcript: &info.new_transcript,
             realtime_llm: self.realtime().is_some(),
             rt_turn_detection,
@@ -303,7 +311,7 @@ impl VoiceDriver {
     /// as a new turn. A turn still deciding carries it; a committed one's message is rewritten,
     /// and its reply, while none of it was heard, is made again from the corrected record. A
     /// reply partly heard stays: the next turn reads the corrected record.
-    fn correct_user_words(&mut self, now: Ts, promoted: PromotedWords, text: &str) {
+    pub(super) fn correct_user_words(&mut self, now: Ts, promoted: PromotedWords, text: &str) {
         let turn = promoted.turn;
         let a = &mut self.activity;
         let mut item_id = None;
@@ -311,6 +319,14 @@ impl VoiceDriver {
             pending.corrected = promoted.replace(&mut pending.info.new_transcript, text);
         } else if let Some(waiting) = a.waiting_turns.iter_mut().find(|t| t.info.turn_id == turn) {
             promoted.replace(&mut waiting.info.new_transcript, text);
+        } else if let Some(parked) =
+            a.gate.as_mut().and_then(|gate| gate.parked_mut()).filter(|t| t.info.turn_id == turn)
+        {
+            if promoted.replace(&mut parked.info.new_transcript, text) && a.checks_user_turn {
+                // The verdict covered the interim: the reply's own check judges the final.
+                parked.edits.guardrail = None;
+                parked.edits.input_check = Some(InputCheck::default());
+            }
         } else if let Some(mut message) = self.session.chat_ctx.user_turn_message(turn).cloned() {
             let corrected = message.content.iter_mut().any(|part| match part {
                 lk_agents_abi::ChatContent::Text(said) => promoted.replace(said, text),
@@ -339,37 +355,46 @@ impl VoiceDriver {
     }
 
     /// The newest reply, while none of it was heard, is cancelled and made again from the record.
+    /// A reply an AMD decision made is remade with the same request; while its run is attached,
+    /// only the latest turn's reply is, while its hold is silence or open.
     fn reply_again_unheard(&mut self, now: Ts, promoted: PromotedWords) {
         let turn = promoted.turn;
+        let Some(gated) = self.gate_remake(turn) else { return };
         let scheduling = &self.activity.speech_scheduler;
         let reply = scheduling.speeches().rev().find_map(|(id, handle)| {
             // A preemptive generation not yet adopted guesses a newer turn.
             let reply =
                 matches!(scheduling.kind(id)?, SpeechKind::TurnReply | SpeechKind::Preemptive)
-                    && scheduling.status(id)? != Status::Preemptive;
+                    && scheduling.status(id)? != Status::Preemptive
+                    && gated.as_ref().is_none_or(|(gated, _)| *gated == id);
             (reply && !handle.interrupted() && !handle.done()).then_some(id)
         });
         let Some(reply) = reply.filter(|id| !self.activity.spoke.contains(id)) else { return };
         let Some(user) = self.session.chat_ctx.user_turn_message(turn).cloned() else { return };
         self.force_interrupt_speech(now, reply, InterruptCause::Superseded);
         let interruptible = self.session.config.effective.turn.interruption.enabled();
-        self.start_speech(
-            now,
-            SpeechSpec {
-                // Replanning must recognize the corrected words before invoking the frontend;
-                // the previous verdict authorized only the earlier version of this same item.
-                new_message: Some(user),
-                chat_ctx: promoted.chat_ctx,
-                instructions_override: promoted.instructions,
-                input_check: Some(InputCheck {
-                    previous: (!promoted.direct_call_ids.is_empty()).then_some(reply),
-                    direct_call_ids: promoted.direct_call_ids,
-                    ..Default::default()
-                }),
-                turn: Some(turn),
-                ..SpeechSpec::new(SpeechKind::TurnReply, ReplySource::Llm, interruptible)
-            },
-        );
+        let spec = SpeechSpec {
+            // Replanning must recognize the corrected words before invoking the frontend;
+            // the previous verdict authorized only the earlier version of this same item.
+            new_message: Some(user),
+            chat_ctx: promoted.chat_ctx,
+            instructions_override: promoted.instructions,
+            input_check: Some(InputCheck {
+                previous: (!promoted.direct_call_ids.is_empty()).then_some(reply),
+                direct_call_ids: promoted.direct_call_ids,
+                ..Default::default()
+            }),
+            turn: Some(turn),
+            ..SpeechSpec::new(SpeechKind::TurnReply, ReplySource::Llm, interruptible)
+        };
+        let Some((_, payload)) = gated else {
+            self.start_speech(now, spec);
+            return;
+        };
+        let speech = self.start_speech(now, payload.onto(spec));
+        if self.activity.speech_scheduler.contains(speech) {
+            self.gate_remade(turn, speech);
+        }
     }
 
     /// `StartOfSpeech` pauses playout at once; only `InferenceDone` may stop the agent, gated on
@@ -649,9 +674,11 @@ impl VoiceDriver {
             self.user_turn_dropped(info.turn_id);
             return;
         }
+        // Held under the AMD gate from this transition, before any hook runs.
+        self.gate_commit(now, &info);
         // User code is never cancelled: a newer turn waits for the older one's hook.
         let span = span.unwrap_or_else(telemetry::UserTurnSpan::none);
-        self.activity.waiting_turns.push_back(DecidedTurn { info, span });
+        self.activity.waiting_turns.push_back(DecidedTurn { info, span, settled: None });
         self.next_turn(now);
     }
 
@@ -667,6 +694,7 @@ impl VoiceDriver {
         let a = &self.activity;
         if a.waiting_turns.iter().any(|t| t.info.turn_id == info.turn_id)
             || a.pending_turn.as_ref().is_some_and(|t| t.info.turn_id == info.turn_id)
+            || a.gate.as_ref().and_then(|gate| gate.parked_turn()) == Some(info.turn_id)
         {
             return None;
         }
@@ -702,7 +730,7 @@ impl VoiceDriver {
     }
 
     fn begin_turn(&mut self, now: Ts, turn: DecidedTurn) {
-        let DecidedTurn { info, mut span } = turn;
+        let DecidedTurn { info, mut span, settled } = turn;
         // A turn that asks for a reply while the current speech cannot be interrupted is dropped,
         // before the hook and with no user item.
         if !info.skip_reply
@@ -721,14 +749,15 @@ impl VoiceDriver {
             span.end(&mut self.telemetry, telemetry::UserTurnOutcome::Dropped);
             self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
             self.user_turn_dropped(info.turn_id);
+            self.gate_turn_ended(info.turn_id, crate::amd::TurnEnd::Dropped);
             return;
         }
         // A turn that asks for no reply commits its item without `on_user_turn_completed`.
         if self.activity.hook_bound.is_some() && !info.skip_reply {
-            self.issue_turn_hook(now, info, span);
+            self.issue_turn_hook(now, info, span, settled);
         } else {
             span.end(&mut self.telemetry, telemetry::UserTurnOutcome::Committed);
-            self.finish_turn(now, info, Vec::new(), false);
+            self.finish_turn(now, info, Vec::new(), false, settled);
         }
     }
 
@@ -736,6 +765,7 @@ impl VoiceDriver {
     /// with the hook's edits (none under `StopResponse`), and it is not answered.
     fn supersede_turn(&mut self, info: EndOfTurnInfo, edits: Vec<crate::agent::TurnEdit>) {
         self.activity.last_turn = Some(info.turn_id);
+        self.gate_turn_ended(info.turn_id, crate::amd::TurnEnd::Superseded);
         let mut text = None;
         for edit in edits {
             match edit {
@@ -757,17 +787,18 @@ impl VoiceDriver {
     }
 
     /// `StopResponse` ends it with no item and no reply; `skip_reply` commits the item and asks for
-    /// nothing.
+    /// nothing. `settled` is the decision an AMD `Detach` settled for the turn.
     pub(crate) fn finish_turn(
         &mut self,
         now: Ts,
         info: EndOfTurnInfo,
         edits: Vec<crate::agent::TurnEdit>,
         recheck_guardrail: bool,
+        settled: Option<crate::amd::ReplyDecision>,
     ) {
         use crate::agent::TurnEdit;
 
-        // Kept for the arriving agent.
+        // Kept for the arriving agent. No AMD run is attached inside a handoff's window.
         if self.activity.in_window() {
             self.hold_user_turn(now, info, Some(edits), recheck_guardrail);
             return;
@@ -784,7 +815,7 @@ impl VoiceDriver {
                     if action.tool_choice.is_some() || !action.tool_calls.is_empty())
             })
         {
-            self.recheck_turn_guardrail(now, info, edits);
+            self.recheck_turn_guardrail(now, info, edits, settled);
             return;
         }
         let mut applied = TurnEdits::default();
@@ -800,11 +831,13 @@ impl VoiceDriver {
                     self.activity.last_turn = Some(info.turn_id);
                     self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
                     self.user_turn_dropped(info.turn_id);
+                    self.gate_turn_ended(info.turn_id, crate::amd::TurnEnd::Stopped);
                     return;
                 }
             }
         }
         if info.skip_reply {
+            self.gate_turn_ended(info.turn_id, crate::amd::TurnEnd::SkipReply);
             self.activity.last_turn = Some(info.turn_id);
             self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
             let user = self.user_turn_item(&info, applied.user_text.as_deref());
@@ -815,14 +848,6 @@ impl VoiceDriver {
             );
             return;
         }
-        // Before the reply exists: supersede an unheard late reply, then interrupt the current
-        // speech if it allows it. A realtime session interrupts in `generate_reply`.
-        if self.activity.realtime().is_none() {
-            if info.late {
-                self.supersede_unheard_reply(now);
-            }
-            self.interrupt_for_user_turn(now);
-        }
         if let Some(promoted) = self.activity.promoted.as_mut().filter(|p| p.turn == info.turn_id) {
             promoted.chat_ctx = applied.chat_ctx.clone();
             promoted.instructions = applied.instructions.clone();
@@ -831,7 +856,69 @@ impl VoiceDriver {
                     action.tool_calls.iter().map(|c| c.call_id.clone()).collect();
             }
         }
-        self.reply_to_turn(now, &info, applied);
+        // A gated turn replies on its decision, or parks for it.
+        let Some((info, applied)) = self.gate_reply(now, info, applied, settled) else { return };
+        // Before the reply exists: supersede an unheard late reply, then interrupt the current
+        // speech if it allows it. A realtime session interrupts in `generate_reply`.
+        if self.activity.realtime().is_none() {
+            if info.late {
+                self.supersede_unheard_reply(now);
+            }
+            self.interrupt_for_user_turn(now);
+        }
+        self.reply_to_turn(now, &info, applied, None);
+    }
+
+    /// Emitted once the reply speech exists so it carries its id; never for a turn with no reply.
+    /// `metadata` names the detector (model, or mode with `model_name="unknown"`).
+    pub(crate) fn emit_eou_metrics(&mut self, info: &EndOfTurnInfo, speech: Option<SpeechId>) {
+        let detection = self.session.config.effective.turn.detection();
+        let metadata = match (self.activity.audio_recognition.eot_provider(), detection) {
+            (Some(eot), _) => Some(eot.metadata()),
+            (None, Some(mode)) => Some(mode_metadata(mode.as_str())),
+            (None, None) => None,
+        };
+        let secs = |d: Option<std::time::Duration>| d.map(|d| d.as_secs_f64());
+        let record = lk_agents_abi::metrics::base::EouMetrics {
+            timestamp: self.step.wall_secs(),
+            end_of_utterance_delay: secs(info.metrics.end_of_turn_delay),
+            transcription_delay: secs(info.metrics.transcription_delay),
+            on_user_turn_completed_delay: secs(info.metrics.on_user_turn_completed_delay),
+            speech_id: speech.map(|s| s.to_string()),
+            metadata,
+        };
+        self.publish_event(crate::events::SessionEvent::MetricsCollected {
+            metrics: Box::new(lk_agents_abi::metrics::base::AgentMetrics::Eou(record)),
+            speech,
+            counted: false,
+        });
+    }
+
+    /// Stamped when the turn is committed, ahead of `on_user_turn_completed`; its onset stays in
+    /// the metrics.
+    pub(crate) fn user_turn_item(
+        &mut self,
+        info: &EndOfTurnInfo,
+        text: Option<&str>,
+    ) -> ChatMessage {
+        let text = text.unwrap_or(&info.new_transcript);
+        let id = self.user_input_item_id(info.turn_id);
+        let created_at = info.stamped_at.unwrap_or_else(|| self.step.wall());
+        let mut user = ChatMessage::text(id, Role::User, text, created_at);
+        user.transcript_confidence = Some(info.transcript_confidence);
+        // The reply's `e2e_latency` is measured from here.
+        let m = &info.metrics;
+        let secs = |d: Option<std::time::Duration>| d.map(|d| d.as_secs_f64());
+        user.metrics = lk_agents_abi::MetricsReport {
+            started_speaking_at: m.started_speaking_at.map(|at| self.step.wall_secs_at(at)),
+            stopped_speaking_at: m.stopped_speaking_at.map(|at| self.step.wall_secs_at(at)),
+            transcription_delay: secs(m.transcription_delay),
+            end_of_turn_delay: secs(m.end_of_turn_delay),
+            on_user_turn_completed_delay: secs(m.on_user_turn_completed_delay),
+            stt_metadata: self.stt_identity().map(|id| id.metrics_metadata()),
+            ..Default::default()
+        };
+        user
     }
 
     /// A new user turn can interrupt an unheard correction even before it takes the floor.
@@ -844,8 +931,11 @@ impl VoiceDriver {
         for id in waiting {
             let _ = self.interrupt_speech(now, id, InterruptCause::UserTurn);
         }
-        let Some((current, _)) = self.activity.current_speech().filter(|(_, h)| h.interruptible())
-        else {
+        // A head the AMD gate holds counts as current.
+        let s = &self.activity.speech_scheduler;
+        let held = s.held_speech().and_then(|id| Some((id, s.speech(id)?)));
+        let current = self.activity.current_speech().or(held);
+        let Some((current, _)) = current.filter(|(_, h)| h.interruptible()) else {
             return;
         };
         match self.interrupt_speech(now, current, InterruptCause::UserTurn) {
@@ -995,7 +1085,9 @@ impl VoiceDriver {
         let policy = self.session.config.effective.turn.preemptive;
         let live_at_final = std::mem::take(&mut self.activity.live_speech_at_final);
         let s = &self.activity.speech_scheduler;
-        let speaking = s.current_speech_uninterrupted() || live_at_final;
+        // A head the AMD gate holds counts as current.
+        let held = s.held_speech().and_then(|id| s.speech(id)).is_some_and(|h| !h.interrupted());
+        let speaking = s.current_speech_uninterrupted() || live_at_final || held;
         let refusal = if !policy.enabled() {
             Some(PreemptiveRefusal::Disabled)
         } else if self.activity.realtime().is_some() {
@@ -1072,5 +1164,12 @@ impl super::AgentActivity {
         });
         let eff = self.audio_recognition.on_prediction(now, req, result);
         (observations, eff)
+    }
+}
+
+fn mode_metadata(mode: &str) -> lk_agents_abi::metrics::base::Metadata {
+    lk_agents_abi::metrics::base::Metadata {
+        model_name: Some("unknown".to_owned()),
+        model_provider: Some(mode.to_owned()),
     }
 }

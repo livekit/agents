@@ -315,7 +315,7 @@ impl VoiceDriver {
         {
             match edits {
                 None => self.on_end_of_turn(now, info),
-                Some(edits) => self.finish_turn(now, info, edits, recheck_guardrail),
+                Some(edits) => self.finish_turn(now, info, edits, recheck_guardrail, None),
             }
         }
         self.next_turn(now);
