@@ -761,8 +761,11 @@ class _ForwardOutput:
     """The segment's TTS failed; whatever audio it made still played out."""
 
     @property
-    def agent_text_sent(self) -> bool:
-        return self.audio_out is not None and self.audio_out.agent_text_sent
+    def unsent_agent_text(self) -> str:
+        """The text that reached the user and did not go to the STT while it played."""
+        if self.audio_out is not None and self.audio_out.agent_text_sent:
+            return ""
+        return self.forwarded_text
 
     @property
     def forwarded_text(self) -> str:

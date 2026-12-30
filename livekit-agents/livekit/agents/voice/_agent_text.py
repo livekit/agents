@@ -17,12 +17,14 @@ _MIN_INTERVAL = 0.05
 _MAX_WORD_DURATION = 2.0
 
 
-def _is_word_timing(text: TimedString) -> bool:
-    """False for the start of a sentence, which `tts.StreamAdapter` marks for a TTS without
-    word timings: it does not say when the words inside are heard."""
+def _word_start(text: TimedString) -> float | None:
+    """When the user hears a word, or None if the timing is not a word's. A start with no end is
+    how `tts.StreamAdapter` marks a sentence, which does not say when its words are heard."""
     if not is_given(text.start_time) or not is_given(text.end_time):
-        return False
-    return text.end_time - text.start_time <= _MAX_WORD_DURATION
+        return None
+    if text.end_time - text.start_time > _MAX_WORD_DURATION:
+        return None
+    return text.start_time
 
 
 class _PlaybackClock:
@@ -53,7 +55,7 @@ class _PlaybackClock:
 
     def start(self) -> None:
         self.started = True
-        self._count_from(self.position())
+        self._count_from(0.0)
 
     def pause(self) -> None:
         position = self.position()
@@ -83,7 +85,8 @@ class AgentTextPacer:
 
     Each word goes to ``send`` once playback is within ``lead`` seconds of its start, and the
     segment ends when its playback does. An interruption drops the words not sent yet, which
-    the user did not hear. A segment without word timings sends nothing.
+    the user did not hear. Text without a word timing waits for the next word that has one, or
+    for the end of the segment. A segment without any word timings sends nothing.
     """
 
     def __init__(
@@ -100,7 +103,10 @@ class AgentTextPacer:
         self._stripper = TranscriptMarkupStripper()
         self._pending: deque[tuple[float, str]] = deque()
         self._last_start = 0.0
+        # text without a word timing, waiting for the next word that has one
+        self._untimed = ""
         self._timed = False
+        self._capturing = False
         self._closed = False
         self._timer: asyncio.TimerHandle | None = None
         self.sent = False
@@ -113,15 +119,19 @@ class AgentTextPacer:
         audio_output.on("playback_finished", self._on_finished)
 
     def push_words(self, words: Iterable[str]) -> None:
-        """Take the words that arrived with the next audio."""
+        """Take the words that arrived with the next audio, before the output gets it."""
+        self._capturing = True
         for word in words:
             if not isinstance(word, TimedString):
                 continue
-            if is_given(word.start_time):
-                self._last_start = max(self._last_start, word.start_time)
-            self._timed = self._timed or _is_word_timing(word)
-            if text := self._stripper.push(word):
-                self._pending.append((self._last_start, text))
+            self._untimed += self._stripper.push(word)
+            if (start := _word_start(word)) is None:
+                continue
+            self._timed = True
+            self._last_start = max(self._last_start, start)
+            if self._untimed:
+                self._pending.append((self._last_start, self._untimed))
+                self._untimed = ""
         self._send_due()
 
     def on_captured(self, duration: float) -> None:
@@ -142,6 +152,8 @@ class AgentTextPacer:
         self._audio_output.off("playback_finished", self._on_finished)
 
     def _on_started(self, ev: io.PlaybackStartedEvent) -> None:
+        if not self._capturing:
+            return  # late, from the segment before: an avatar reports over the network
         self._clock.start()
         self._send_due()
 
@@ -160,7 +172,7 @@ class AgentTextPacer:
     def _on_finished(self, ev: io.PlaybackFinishedEvent) -> None:
         rest = ""
         if self._timed and self._clock.started and not ev.interrupted:
-            rest = self._take_until(float("inf")) + self._stripper.flush()
+            rest = self._take_until(float("inf")) + self._untimed + self._stripper.flush()
         if rest or self.sent:
             self.sent = True
             self._send(rest, True)

@@ -2136,7 +2136,7 @@ async def test_a_reply_already_paced_is_not_sent_again() -> None:
     stt = _gateway_stt(gateway, "assemblyai/universal-3-6-pro", fallback=[fallback])
     stream = stt.stream(conn_options=_no_retry())
     ev = _assistant_item("Which one?")
-    ev._agent_text_sent = True
+    ev._unsent_agent_text = ""
     try:
         await _live(stream)
         stt._push_conversation_item(ev)
@@ -2150,19 +2150,58 @@ async def test_a_reply_already_paced_is_not_sent_again() -> None:
     assert update["settings"]["extra"] == {"agent_context": "Which one?"}
 
 
+async def test_agent_context_skips_a_stream_still_running_a_model_that_cannot_read_it() -> None:
+    """A live stream keeps its model when the STT switches, and the gateway reconnects some
+    models on any extra."""
+    gateway = _Gateway()
+    stt = _gateway_stt(gateway, "deepgram/nova-3")
+    stream = stt.stream(conn_options=_no_retry())
+    try:
+        await _live(stream)
+        stt.update_options(model="assemblyai/universal-3-6-pro")
+        stt._push_conversation_item(_assistant_item("Which one?"))
+        await asyncio.sleep(0.05)
+    finally:
+        await stream.aclose()
+
+    extras = [u["settings"].get("extra", {}) for u in gateway.messages("session.update")]
+    assert not any("agent_context" in extra for extra in extras)
+    # streams created from now on run the new model and start with the reply
+    assert stt._opts.extra_kwargs["agent_context"] == "Which one?"
+
+
+async def test_only_the_unpaced_part_of_a_reply_is_sent_after_it() -> None:
+    gateway = _Gateway()
+    stt = _gateway_stt(gateway, "soniox/stt-rt-v6", extra_kwargs=_AGENT_TEXT_ON)
+    stream = stt.stream(conn_options=_no_retry())
+    ev = _assistant_item("Maple Cafe. Or River Roast?")
+    ev._unsent_agent_text = "Or River Roast?"
+    try:
+        await _live(stream)
+        stt._push_conversation_item(ev)
+        await asyncio.sleep(0.05)
+    finally:
+        await stream.aclose()
+
+    (event,) = gateway.messages("provider.event")
+    assert event["event"]["text"] == "Or River Roast?"
+
+
 def test_only_agent_text_models_ask_for_paced_words() -> None:
     assert _make_stt("soniox/stt-rt-v6", extra_kwargs=_AGENT_TEXT_ON)._agent_text_lead == 0.7
     assert _make_stt("soniox/stt-rt-v6")._agent_text_lead is None
     assert _make_stt("deepgram/nova-3")._agent_text_lead is None
 
 
-def test_a_reply_without_word_timings_is_explained_once(caplog: pytest.LogCaptureFixture) -> None:
+def test_a_reply_that_was_not_paced_is_explained_once(caplog: pytest.LogCaptureFixture) -> None:
     stt = _make_stt("soniox/stt-rt-v6", extra_kwargs=_AGENT_TEXT_ON)
     with caplog.at_level(logging.INFO, logger="livekit.agents"):
         stt._push_conversation_item(_assistant_item("Which one?"))
         stt._push_conversation_item(_assistant_item("Anything else?"))
-    (record,) = [r for r in caplog.records if "word timings" in r.getMessage()]
+    (record,) = [r for r in caplog.records if "agent reply" in r.getMessage()]
+    # the reply can go unpaced for either reason, and the STT cannot tell which
     assert "word timestamps" in record.hint
+    assert "adapter" in record.hint
 
 
 async def test_agent_text_after_input_ends_is_dropped() -> None:

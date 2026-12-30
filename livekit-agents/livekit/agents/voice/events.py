@@ -449,8 +449,9 @@ class ConversationItemAddedEvent(BaseModel):
     type: Literal["conversation_item_added"] = "conversation_item_added"
     item: ChatMessage | AgentHandoff | _TypeDiscriminator
     created_at: float = Field(default_factory=time.time)
-    # the STT already got the item's words while they played (see AgentTextPacer)
-    _agent_text_sent: bool = PrivateAttr(default=False)
+    # the part of an agent reply the STT did not get while it played (see AgentTextPacer), or
+    # None for an item that was not spoken
+    _unsent_agent_text: str | None = PrivateAttr(default=None)
 
 
 class FunctionToolsExecutedEvent(BaseModel):

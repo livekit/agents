@@ -4199,7 +4199,10 @@ class AgentActivity(RecognitionHooks):
             )
             speech_handle._item_added([spoken_msg])
             self._session._conversation_item_added(
-                spoken_msg, agent_text_sent=audio_out is not None and audio_out.agent_text_sent
+                spoken_msg,
+                unsent_agent_text=""
+                if audio_out is not None and audio_out.agent_text_sent
+                else forwarded_text,
             )
 
         if self._session.agent_state == "speaking":
@@ -4890,7 +4893,7 @@ class AgentActivity(RecognitionHooks):
             )
             self._agent._chat_ctx.insert(msg)
             self._session._conversation_item_added(
-                msg, agent_text_sent=any(out.agent_text_sent for out in segment_outputs)
+                msg, unsent_agent_text="".join(out.unsent_agent_text for out in segment_outputs)
             )
             speech_handle._item_added([msg])
             current_span.set_attribute(trace_types.ATTR_RESPONSE_TEXT, forwarded_text)
@@ -5879,7 +5882,7 @@ class AgentActivity(RecognitionHooks):
             self._agent._chat_ctx._upsert_item(chat_msg)
             speech_handle._item_added([chat_msg])
             self._session._conversation_item_added(
-                chat_msg, agent_text_sent=entry.out.agent_text_sent
+                chat_msg, unsent_agent_text=entry.out.unsent_agent_text
             )
 
         if trace_text_parts:
@@ -6205,11 +6208,13 @@ class AgentActivity(RecognitionHooks):
             or not self._session._opts.stt_context_options["forward_chat_context"]
         ):
             return None
+        return AgentTextPacer(audio_output=audio_output, send=self._push_agent_text, lead=lead)
 
-        def send(text: str, end_of_segment: bool) -> None:
+    def _push_agent_text(self, text: str, end_of_segment: bool) -> None:
+        # looked up per call: the STT can be swapped while the agent speaks
+        agent_stt = self.stt
+        if isinstance(agent_stt, stt.STT) and agent_stt._agent_text_lead is not None:
             agent_stt._push_agent_text(text, end_of_segment=end_of_segment)
-
-        return AgentTextPacer(audio_output=audio_output, send=send, lead=lead)
 
     def _reconcile_playout_pause(self, speech_handle: SpeechHandle) -> None:
         """Preserve, apply, or release a speech pause before forwarding audio."""

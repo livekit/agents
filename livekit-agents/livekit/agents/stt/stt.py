@@ -341,7 +341,8 @@ class STT(
         """Take the agent's next words, just before the user hears them.
 
         Called only when ``_agent_text_lead`` is set and the TTS reports word timings. The
-        reply still reaches ``_push_conversation_item``, marked ``_agent_text_sent``.
+        reply still reaches ``_push_conversation_item``, whose event says in
+        ``_unsent_agent_text`` which part of it was not sent here.
         """
 
     def stream(

@@ -52,6 +52,7 @@ from ..telemetry import (
     tracer,
     utils as trace_utils,
 )
+from ..tts._provider_format import strip_expr_markup
 from ..types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -2584,7 +2585,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         self.emit("user_input_transcribed", ev)
 
     def _conversation_item_added(
-        self, message: llm.ChatMessage, *, agent_text_sent: bool = False
+        self, message: llm.ChatMessage, *, unsent_agent_text: str | None = None
     ) -> None:
         self._chat_ctx.insert(message)
         if message.role == "user" and self._activity is not None:
@@ -2595,7 +2596,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 extra={"role": message.role, "lk.pii.text": text},
             )
         ev = ConversationItemAddedEvent(item=message)
-        ev._agent_text_sent = agent_text_sent
+        if unsent_agent_text is not None:
+            ev._unsent_agent_text = strip_expr_markup(unsent_agent_text)
         self.emit("conversation_item_added", ev)
 
     def _tool_items_added(self, items: Sequence[llm.FunctionCall | llm.FunctionCallOutput]) -> None:

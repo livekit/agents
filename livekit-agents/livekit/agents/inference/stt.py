@@ -1005,7 +1005,8 @@ class STT(stt.STT):
                 ``soniox/stt-rt-v6``, ``{"enable_agent_text_input": True}`` also sends Soniox
                 the agent's words, so it can recognize the user's answer with the question in
                 mind. With a TTS that reports word timestamps, each word is sent just before it
-                plays, which also keeps the agent's echo out of the transcript. Otherwise each
+                plays, which also keeps the agent's echo out of the transcript. Some TTS models
+                need them turned on, such as Cartesia with ``add_timestamps``. Otherwise each
                 reply is sent whole after it plays, which does not.
             fallback (FallbackModelType, optional): Fallback models - either a list of model names,
                 a list of FallbackModel instances.
@@ -1125,7 +1126,7 @@ class STT(stt.STT):
         # a default sample rate follows the model; an explicit one is the caller's choice
         self._explicit_sample_rate = is_given(sample_rate)
         self._session_keyterms: list[str] = []  # framework-managed; merged into extra_kwargs
-        self._untimed_agent_text_logged = False
+        self._unpaced_agent_text_logged = False
         self._streams = weakref.WeakSet[SpeechStream]()
 
     @classmethod
@@ -1291,9 +1292,10 @@ class STT(stt.STT):
         ):
             if _supports_agent_context_carryover(self._opts.model):
                 self._push_agent_context(text)
-            if self._opts.sends_agent_text and not ev._agent_text_sent:
-                self._log_untimed_agent_text()
-                self._push_agent_text(text, end_of_segment=True)
+            unsent = text if ev._unsent_agent_text is None else ev._unsent_agent_text
+            if self._opts.sends_agent_text and unsent:
+                self._log_unpaced_agent_text()
+                self._push_agent_text(unsent, end_of_segment=True)
 
     @property
     def _agent_text_lead(self) -> float | None:
@@ -1303,14 +1305,17 @@ class STT(stt.STT):
         for stream in self._streams:
             stream._push_agent_text(text, end_of_segment=end_of_segment)
 
-    def _log_untimed_agent_text(self) -> None:
-        if self._untimed_agent_text_logged:
+    def _log_unpaced_agent_text(self) -> None:
+        if self._unpaced_agent_text_logged:
             return
-        self._untimed_agent_text_logged = True
+        self._unpaced_agent_text_logged = True
         logger.info(
-            "an agent reply had no word timings; sending such replies to the STT after they "
-            "play, which does not keep the agent's echo out of the transcript",
-            extra={"hint": "use a TTS that reports word timestamps, and turn them on"},
+            "an agent reply went to the STT after it played, not word by word, so the agent's "
+            "echo can stay in the transcript",
+            extra={
+                "hint": "use a TTS with word timestamps turned on, and give this STT to the "
+                "session directly rather than inside an adapter"
+            },
         )
 
     def _push_agent_context(self, text: str) -> None:
@@ -1323,7 +1328,11 @@ class STT(stt.STT):
                 },
             )
             text = text[-_ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS:]
-        self.update_options(extra={"agent_context": text})
+        self._opts.extra_kwargs["agent_context"] = text
+        for stream in self._streams:
+            # a live stream keeps its model when this STT switches
+            if _supports_agent_context_carryover(stream._opts.model):
+                stream.update_options(extra={"agent_context": text})
 
     def _sanitize_options(
         self, *, language: NotGivenOr[STTLanguages | str] = NOT_GIVEN
