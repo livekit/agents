@@ -458,58 +458,6 @@ impl VoiceDriver {
         self.activity.speech_scheduler.contains(speech).then_some(speech)
     }
 
-    /// Emitted once the reply speech exists so it carries its id; never for a turn with no reply.
-    /// `metadata` names the detector (model, or mode with `model_name="unknown"`).
-    pub(crate) fn emit_eou_metrics(&mut self, info: &EndOfTurnInfo, speech: Option<SpeechId>) {
-        let detection = self.session.config.effective.turn.detection();
-        let metadata = match (self.activity.audio_recognition.eot_provider(), detection) {
-            (Some(eot), _) => Some(eot.metadata()),
-            (None, Some(mode)) => Some(mode_metadata(mode.as_str())),
-            (None, None) => None,
-        };
-        let secs = |d: Option<std::time::Duration>| d.map(|d| d.as_secs_f64());
-        let record = lk_agents_abi::metrics::base::EouMetrics {
-            timestamp: self.step.wall_secs(),
-            end_of_utterance_delay: secs(info.metrics.end_of_turn_delay),
-            transcription_delay: secs(info.metrics.transcription_delay),
-            on_user_turn_completed_delay: secs(info.metrics.on_user_turn_completed_delay),
-            speech_id: speech.map(|s| s.to_string()),
-            metadata,
-        };
-        self.publish_event(SessionEvent::MetricsCollected {
-            metrics: Box::new(lk_agents_abi::metrics::base::AgentMetrics::Eou(record)),
-            speech,
-            counted: false,
-        });
-    }
-
-    /// Stamped when the turn is committed, ahead of `on_user_turn_completed`; its onset stays in
-    /// the metrics.
-    pub(crate) fn user_turn_item(
-        &mut self,
-        info: &EndOfTurnInfo,
-        text: Option<&str>,
-    ) -> ChatMessage {
-        let text = text.unwrap_or(&info.new_transcript);
-        let id = self.user_input_item_id(info.turn_id);
-        let created_at = info.stamped_at.unwrap_or_else(|| self.step.wall());
-        let mut user = ChatMessage::text(id, Role::User, text, created_at);
-        user.transcript_confidence = Some(info.transcript_confidence);
-        // The reply's `e2e_latency` is measured from here.
-        let m = &info.metrics;
-        let secs = |d: Option<std::time::Duration>| d.map(|d| d.as_secs_f64());
-        user.metrics = lk_agents_abi::MetricsReport {
-            started_speaking_at: m.started_speaking_at.map(|at| self.step.wall_secs_at(at)),
-            stopped_speaking_at: m.stopped_speaking_at.map(|at| self.step.wall_secs_at(at)),
-            transcription_delay: secs(m.transcription_delay),
-            end_of_turn_delay: secs(m.end_of_turn_delay),
-            on_user_turn_completed_delay: secs(m.on_user_turn_completed_delay),
-            stt_metadata: self.stt_identity().map(|id| id.metrics_metadata()),
-            ..Default::default()
-        };
-        user
-    }
-
     /// The single admission point for every speech.
     pub(crate) fn start_speech(&mut self, now: Ts, mut spec: SpeechSpec) -> SpeechId {
         let wall = self.step.wall();
@@ -1275,13 +1223,6 @@ impl VoiceDriver {
             self.set_deadline(Timer::AecWarmup, at);
         }
         old
-    }
-}
-
-fn mode_metadata(mode: &str) -> lk_agents_abi::metrics::base::Metadata {
-    lk_agents_abi::metrics::base::Metadata {
-        model_name: Some("unknown".to_owned()),
-        model_provider: Some(mode.to_owned()),
     }
 }
 
