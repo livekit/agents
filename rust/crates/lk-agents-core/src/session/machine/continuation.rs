@@ -214,9 +214,7 @@ impl Session {
             _ => None,
         };
         let asking = |call: Option<&lk_agents_abi::a2a::turn::PendingCall>| {
-            execution
-                .map(str::to_owned)
-                .or_else(|| input::execution_of(&self.state, &call?.id))
+            execution.map(str::to_owned).or_else(|| input::execution_of(&self.state, &call?.id))
         };
         let pending = asking(result.pending_call.as_ref());
         let requirements: Vec<_> = result
