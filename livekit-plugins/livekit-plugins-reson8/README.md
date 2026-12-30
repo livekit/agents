@@ -33,7 +33,7 @@ from livekit.plugins import openai, reson8
 session = AgentSession(
     stt=reson8.STT(model="rumble-2"),  # streaming + turn detection, language auto-detected
     llm=openai.LLM(),
-    tts=openai.TTS(),
+    tts=openai.TTS(model="gpt-realtime-2.1-mini"),
     # "stt" hands turn detection to Reson8 and lets the agent start
     # generating on the preflight transcript instead of the confirmation.
     turn_handling={

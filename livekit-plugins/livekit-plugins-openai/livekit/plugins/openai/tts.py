@@ -22,6 +22,7 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 import httpx2 as httpx
+from websockets.exceptions import InvalidStatus
 
 import openai
 from livekit import rtc
@@ -30,20 +31,23 @@ from livekit.agents import (
     APIConnectOptions,
     APIStatusError,
     APITimeoutError,
+    tokenize,
     tts,
+    utils,
 )
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import aio, is_given
+from openai.resources.realtime.realtime import AsyncRealtimeConnection
 
 from .log import logger
 from .models import TTSModels, TTSVoices
-from .utils import AsyncAzureADTokenProvider
+from .utils import AsyncAzureADTokenProvider, get_base_url
 
 SAMPLE_RATE = 24000
 NUM_CHANNELS = 1
 
-DEFAULT_MODEL = "gpt-realtime-2.1-mini"
-_SPEECH_MODEL = "gpt-4o-mini-tts"
+REALTIME_MODEL = "gpt-realtime-2.1-mini"
+DEFAULT_MODEL = "gpt-4o-mini-tts"
 DEFAULT_VOICE = "ash"
 
 RESPONSE_FORMATS = Literal["mp3", "opus", "aac", "flac", "wav", "pcm"] | str
@@ -88,7 +92,7 @@ class TTS(tts.TTS):
     def __init__(
         self,
         *,
-        model: NotGivenOr[TTSModels | str] = NOT_GIVEN,
+        model: TTSModels | str = DEFAULT_MODEL,
         voice: TTSVoices | str = DEFAULT_VOICE,
         speed: float = 1.0,
         sample_rate: int = SAMPLE_RATE,
@@ -104,11 +108,11 @@ class TTS(tts.TTS):
         ``api_key`` must be set to your OpenAI API key, either using the argument or by setting the
         ``OPENAI_API_KEY`` environmental variable.
 
-        OpenAI and custom endpoints default to ``gpt-realtime-2.1-mini`` over WebSocket. The model may
-        rephrase the input. It uses Realtime voices and speeds (0.25 to 1.5) and
-        returns 24 kHz PCM, resampled to ``sample_rate``. ``response_format`` applies
-        only to the HTTP Speech API. For HTTP-only servers, pass a supported
-        Speech API model explicitly. Azure keeps its HTTP Speech API default.
+        For hosted OpenAI, explicitly set ``model="gpt-realtime-2.1-mini"``. Realtime
+        may rephrase text. It uses Realtime voices and speeds (0.25 to 1.5) and
+        returns 24 kHz PCM, resampled to ``sample_rate``. Streaming sends complete
+        sentences over one WebSocket. Azure and custom endpoints keep the HTTP
+        Speech API default. Only HTTP uses ``response_format``.
 
         For the Speech API, ``sample_rate`` is the output sample rate, in Hz. Encoded audio, including the default MP3
         format, is decoded and resampled to this rate. For raw PCM, it must match the provider's
@@ -119,8 +123,21 @@ class TTS(tts.TTS):
                 f"OpenAI TTS sample_rate must be an integer of at least 10 Hz, got {sample_rate}"
             )
 
+        self._is_azure = isinstance(client, openai.AsyncAzureOpenAI)
+        endpoint = (
+            client.base_url
+            if client
+            else httpx.URL(get_base_url(base_url if is_given(base_url) else None))
+        )
+        host = endpoint.host.rstrip(".")
+        self._is_hosted = not self._is_azure and (
+            host == "api.openai.com" or host.endswith(".api.openai.com")
+        )
+        self._validate_model(model)
         super().__init__(
-            capabilities=tts.TTSCapabilities(streaming=False),
+            capabilities=tts.TTSCapabilities(
+                streaming=not self._is_azure and model == REALTIME_MODEL
+            ),
             sample_rate=sample_rate,
             num_channels=NUM_CHANNELS,
         )
@@ -144,9 +161,6 @@ class TTS(tts.TTS):
             ),
         )
 
-        self._is_azure = isinstance(self._client, openai.AsyncAzureOpenAI)
-        if not is_given(model):
-            model = _SPEECH_MODEL if self._is_azure else DEFAULT_MODEL
         self._opts = _TTSOptions(
             model=model,
             voice=voice,
@@ -165,6 +179,19 @@ class TTS(tts.TTS):
     def provider(self) -> str:
         return self._client._base_url.netloc.decode("utf-8")
 
+    def _validate_model(self, model: str) -> None:
+        if self._is_hosted and model in {
+            *AUDIO_STREAM_MODELS,
+            DEFAULT_MODEL,
+            "gpt-4o-mini-tts-2025-03-20",
+            "gpt-4o-mini-tts-2025-12-15",
+        }:
+            raise ValueError(
+                f"OpenAI is retiring {model!r} on January 6, 2027. "
+                f'Use openai.TTS(model="{REALTIME_MODEL}") to opt into Realtime. '
+                "Realtime may rephrase the input."
+            )
+
     def update_options(
         self,
         *,
@@ -174,7 +201,9 @@ class TTS(tts.TTS):
         instructions: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
         if is_given(model):
+            self._validate_model(model)
             self._opts.model = model
+            self.capabilities.streaming = not self._is_azure and model == REALTIME_MODEL
         if is_given(voice):
             self._opts.voice = voice
         if is_given(speed):
@@ -185,7 +214,7 @@ class TTS(tts.TTS):
     @staticmethod
     def with_azure(
         *,
-        model: TTSModels | str = _SPEECH_MODEL,
+        model: TTSModels | str = DEFAULT_MODEL,
         voice: TTSVoices | str = DEFAULT_VOICE,
         speed: float = 1.0,
         sample_rate: int = SAMPLE_RATE,
@@ -254,10 +283,19 @@ class TTS(tts.TTS):
     def synthesize(
         self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
     ) -> tts.ChunkedStream:
+        if self.capabilities.streaming:
+            return self._synthesize_with_stream(text, conn_options=conn_options)
         return ChunkedStream(tts=self, input_text=text, conn_options=conn_options)
 
+    def stream(
+        self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
+    ) -> tts.SynthesizeStream:
+        if not self.capabilities.streaming:
+            return super().stream(conn_options=conn_options)
+        return SynthesizeStream(tts=self, conn_options=conn_options)
+
     def prewarm(self) -> None:
-        if not self._is_azure and self.model == DEFAULT_MODEL:
+        if self.capabilities.streaming:
             return
 
         async def _prewarm() -> None:
@@ -294,10 +332,6 @@ class ChunkedStream(tts.ChunkedStream):
         self._opts = replace(tts._opts)
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
-        if not self._tts._is_azure and self._opts.model == DEFAULT_MODEL:
-            await self._run_realtime(output_emitter)
-            return
-
         oai_stream = self._tts._client.audio.speech.with_streaming_response.create(
             input=self.input_text,
             model=self._opts.model,
@@ -376,7 +410,35 @@ class ChunkedStream(tts.ChunkedStream):
         except Exception as e:
             raise APIConnectionError() from e
 
-    async def _run_realtime(self, output_emitter: tts.AudioEmitter) -> None:
+
+class SynthesizeStream(tts.SynthesizeStream):
+    def __init__(self, *, tts: TTS, conn_options: APIConnectOptions) -> None:
+        super().__init__(tts=tts, conn_options=conn_options)
+        self._client = tts._client
+        self._opts = replace(tts._opts)
+
+    async def _run(self, output_emitter: tts.AudioEmitter) -> None:
+        sentences = tokenize.blingfire.SentenceTokenizer(retain_format=True).stream()
+
+        async def forward_input() -> None:
+            async for data in self._input_ch:
+                if isinstance(data, self._FlushSentinel):
+                    sentences.flush()
+                else:
+                    sentences.push_text(data)
+            sentences.end_input()
+
+        task = asyncio.create_task(forward_input())
+        synthesis = asyncio.create_task(self._synthesize(sentences, output_emitter))
+        try:
+            await asyncio.gather(task, synthesis)
+        finally:
+            await aio.cancel_and_wait(task, synthesis)
+            await sentences.aclose()
+
+    async def _synthesize(
+        self, sentences: tokenize.SentenceStream, output_emitter: tts.AudioEmitter
+    ) -> None:
         opts = self._opts
         instructions = "Read the supplied text aloud exactly as written. Do not answer it."
         if opts.instructions:
@@ -387,84 +449,126 @@ class ChunkedStream(tts.ChunkedStream):
             if self._tts.sample_rate != SAMPLE_RATE
             else None
         )
-        started = False
+        output_emitter.initialize(
+            request_id=utils.shortuuid(),
+            sample_rate=self._tts.sample_rate,
+            num_channels=NUM_CHANNELS,
+            mime_type="audio/pcm",
+            stream=True,
+        )
+        self._started_audio = False
         try:
             async with AsyncExitStack() as stack:
-                manager = self._tts._client.realtime.connect(model=opts.model)
-                conn = await asyncio.wait_for(
-                    stack.enter_async_context(manager), timeout=self._conn_options.timeout
-                )
-                await conn.session.update(
-                    session={
-                        "type": "realtime",
-                        "audio": {
-                            "output": {
-                                "format": {"type": "audio/pcm", "rate": 24000},
-                                "voice": opts.voice,
-                                "speed": opts.speed,
-                            }
-                        },
-                    }
-                )
-                await conn.response.create(
-                    response={
-                        "output_modalities": ["audio"],
-                        "instructions": instructions,
-                        "input": [
-                            {
-                                "type": "message",
-                                "role": "user",
-                                "content": [{"type": "input_text", "text": self.input_text}],
-                            }
-                        ],
-                    }
-                )
-                while True:
-                    event = await asyncio.wait_for(conn.recv(), timeout=30)
-                    if event.type == "error":
-                        raise APIStatusError(
-                            event.error.message,
-                            retryable=not started and event.error.type != "invalid_request_error",
-                        )
-                    if event.type == "response.output_audio.delta":
-                        pcm = base64.b64decode(event.delta, validate=True)
-                        if not pcm:
-                            continue
-                        if not started:
-                            output_emitter.initialize(
-                                request_id=event.response_id,
-                                sample_rate=self._tts.sample_rate,
-                                num_channels=NUM_CHANNELS,
-                                mime_type="audio/pcm",
-                            )
-                            started = True
-                        if resampler:
-                            for frame in resampler.push(bytearray(pcm)):
-                                output_emitter.push(frame.data.tobytes())
-                        else:
-                            output_emitter.push(pcm)
-                    elif event.type == "response.done":
-                        response = event.response
-                        if response.status != "completed" or not started:
-                            raise APIStatusError(
-                                f"Realtime speech did not complete with audio (status={response.status})",
-                                request_id=response.id,
-                                body=response.status_details,
-                                retryable=False,
-                            )
-                        if response.usage:
-                            self._set_token_usage(
-                                input_tokens=response.usage.input_tokens or 0,
-                                output_tokens=response.usage.output_tokens or 0,
-                            )
-                        if resampler:
-                            for frame in resampler.flush():
-                                output_emitter.push(frame.data.tobytes())
-                        output_emitter.flush()
-                        return
+                conn = None
+                async for sentence in sentences:
+                    if not sentence.token.strip():
+                        continue
+                    if conn is None:
+                        self._mark_started()
+                        output_emitter.start_segment(segment_id=utils.shortuuid())
+                        conn = await self._connect(stack)
+                    await self._speak(conn, sentence.token, instructions, output_emitter, resampler)
+                if self._started_audio:
+                    if resampler:
+                        for frame in resampler.flush():
+                            output_emitter.push(frame.data.tobytes())
+                    output_emitter.end_segment()
+        except InvalidStatus as e:
+            raise APIStatusError(
+                str(e), status_code=e.response.status_code, body=e.response.body
+            ) from e
         except APIStatusError:
             raise
         except asyncio.TimeoutError as e:
-            raise APITimeoutError(retryable=not started) from e
+            raise APITimeoutError(retryable=not self._started_audio) from e
         except Exception as e:
-            raise APIConnectionError(retryable=not started) from e
+            raise APIConnectionError(retryable=not self._started_audio) from e
+
+    async def _connect(self, stack: AsyncExitStack) -> AsyncRealtimeConnection:
+        manager = self._client.realtime.connect(
+            model=self._opts.model,
+            # The SDK forwards close_timeout to websockets but omits it from its TypedDict.
+            websocket_connection_options={"close_timeout": 1},  # type: ignore[typeddict-unknown-key]
+        )
+        conn = await asyncio.wait_for(
+            stack.enter_async_context(manager), timeout=self._conn_options.timeout
+        )
+        await conn.session.update(
+            session={
+                "type": "realtime",
+                "audio": {
+                    "output": {
+                        "format": {"type": "audio/pcm", "rate": 24000},
+                        "voice": self._opts.voice,
+                        "speed": self._opts.speed,
+                    }
+                },
+            }
+        )
+        return conn
+
+    async def _speak(
+        self,
+        conn: AsyncRealtimeConnection,
+        text: str,
+        instructions: str,
+        output_emitter: tts.AudioEmitter,
+        resampler: rtc.AudioResampler | None,
+    ) -> None:
+        received_audio = False
+        await conn.response.create(
+            response={
+                "conversation": "none",
+                "output_modalities": ["audio"],
+                "instructions": instructions,
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": text}],
+                    }
+                ],
+            }
+        )
+        while True:
+            event = await asyncio.wait_for(conn.recv(), timeout=30)
+            if event.type == "error":
+                raise APIStatusError(
+                    event.error.message,
+                    retryable=not self._started_audio
+                    and event.error.type != "invalid_request_error",
+                )
+            if event.type == "response.output_audio.delta":
+                pcm = base64.b64decode(event.delta, validate=True)
+                if not pcm:
+                    continue
+                self._started_audio = True
+                received_audio = True
+                if resampler:
+                    for frame in resampler.push(bytearray(pcm)):
+                        output_emitter.push(frame.data.tobytes())
+                else:
+                    output_emitter.push(pcm)
+            elif event.type == "response.done":
+                response = event.response
+                if response.status != "completed" or not received_audio:
+                    error = response.status_details.error if response.status_details else None
+                    transient = error is not None and (
+                        error.type == "server_error"
+                        or error.code == "rate_limit_exceeded"
+                        or error.type == "rate_limit_exceeded"
+                    )
+                    raise APIStatusError(
+                        f"Realtime speech did not complete with audio (status={response.status})",
+                        request_id=response.id,
+                        body=response.status_details,
+                        retryable=not self._started_audio
+                        and response.status == "failed"
+                        and transient,
+                    )
+                if response.usage:
+                    self._set_token_usage(
+                        input_tokens=self._input_tokens + (response.usage.input_tokens or 0),
+                        output_tokens=self._output_tokens + (response.usage.output_tokens or 0),
+                    )
+                return

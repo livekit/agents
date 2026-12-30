@@ -15,3 +15,22 @@ pip install livekit-plugins-openai
 ## Pre-requisites
 
 You'll need an API key from OpenAI. It can be set as an environment variable: `OPENAI_API_KEY`
+
+## Text to speech
+
+[OpenAI retires its Speech API models on January 6, 2027](https://developers.openai.com/api/docs/deprecations).
+On hosted OpenAI, omitting the model or selecting a retiring model raises
+`ValueError`. To opt into Realtime, set the model explicitly.
+
+```python
+from livekit.plugins import openai
+
+tts = openai.TTS(model="gpt-realtime-2.1-mini")
+```
+
+Realtime may rephrase the input. Check your voice and speed settings before
+migrating. Use `synthesize(text)` for complete text or `stream()` for incremental
+input. Each stream sends sentences over one WebSocket. Call `end_input()` to
+send the remaining text and finish the stream.
+
+Azure and custom endpoints keep the HTTP Speech API default.

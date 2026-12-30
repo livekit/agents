@@ -17,6 +17,9 @@ import httpx
 import httpx2
 import openai
 import pytest
+from websockets.datastructures import Headers
+from websockets.exceptions import InvalidStatus
+from websockets.http11 import Response
 
 from livekit.agents import APIConnectOptions, APIStatusError
 from livekit.agents.llm import CacheBreakpoint, ChatContext
@@ -330,7 +333,7 @@ async def _synthesize(tts: TTS) -> bytes:
 @pytest.mark.parametrize(
     "base_url", [None, "https://compatible.example.com/v1", "https://eu.api.openai.com/v1"]
 )
-async def test_tts_default_streams_realtime_pcm(
+async def test_tts_explicit_realtime_streams_pcm(
     monkeypatch: pytest.MonkeyPatch, rate: int, base_url: str | None
 ) -> None:
     if base_url is None:
@@ -338,7 +341,12 @@ async def test_tts_default_streams_realtime_pcm(
     else:
         monkeypatch.setenv("OPENAI_BASE_URL", base_url)
     tts = TTS(
-        api_key="test", voice="marin", speed=1.1, instructions="Speak softly.", sample_rate=rate
+        api_key="test",
+        model="gpt-realtime-2.1-mini",
+        voice="marin",
+        speed=1.1,
+        instructions="Speak softly.",
+        sample_rate=rate,
     )
     connection = AsyncMock()
     connection.recv.side_effect = [
@@ -363,7 +371,9 @@ async def test_tts_default_streams_realtime_pcm(
         try:
             audio = await _synthesize(tts)
             assert tts.model == "gpt-realtime-2.1-mini"
-            connect.assert_called_once_with(model=tts.model)
+            connect.assert_called_once_with(
+                model=tts.model, websocket_connection_options={"close_timeout": 1}
+            )
             output = connection.session.update.call_args.kwargs["session"]["audio"]["output"]
             assert output == {
                 "format": {"type": "audio/pcm", "rate": 24000},
@@ -404,22 +414,149 @@ async def test_tts_rejects_realtime_response_without_audio(status: str) -> None:
 async def test_tts_azure_keeps_speech_api_default() -> None:
     async with TTS.with_azure(api_key="test", **AZURE) as tts:
         assert tts.model == "gpt-4o-mini-tts"
+        assert not tts.capabilities.streaming
 
 
-@pytest.mark.parametrize("host", ["compatible.example.com", "api.openai.com"])
-async def test_tts_keeps_speech_api_for_explicit_model(host: str) -> None:
+@pytest.mark.parametrize("host", ["api.openai.com", "eu.api.openai.com"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        None,
+        "tts-1",
+        "tts-1-hd",
+        "gpt-4o-mini-tts",
+        "gpt-4o-mini-tts-2025-12-15",
+        "gpt-4o-mini-tts-2025-03-20",
+    ],
+)
+def test_tts_hosted_requires_opt_in(
+    host: str, model: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_BASE_URL", f"https://{host}/v1")
+    with pytest.raises(ValueError, match="gpt-realtime-2.1-mini"):
+        if model is None:
+            TTS(api_key="test")
+        else:
+            TTS(api_key="test", model=model)
+
+
+async def test_tts_hosted_rejects_legacy_model_update() -> None:
+    async with openai.AsyncClient(api_key="test", base_url="https://api.openai.com/v1") as client:
+        with pytest.raises(ValueError, match="gpt-realtime-2.1-mini"):
+            TTS(client=client, model="tts-1")
+        tts = TTS(client=client, model="gpt-realtime-2.1-mini")
+        with pytest.raises(ValueError, match="gpt-realtime-2.1-mini"):
+            tts.update_options(model="tts-1")
+        assert tts.capabilities.streaming
+        assert tts.model == "gpt-realtime-2.1-mini"
+
+
+@pytest.mark.virtual_time
+async def test_tts_realtime_stream_reuses_socket_before_end_input() -> None:
+    async with TTS(api_key="test", model="gpt-realtime-2.1-mini") as tts:
+        with patch.object(tts._client.realtime, "connect") as connect:
+            conn = connect.return_value.__aenter__.return_value
+            conn.recv.side_effect = [
+                SimpleNamespace(type="response.output_audio.delta", delta=base64.b64encode(PCM)),
+                SimpleNamespace(
+                    type="response.done", response=SimpleNamespace(status="completed", usage=None)
+                ),
+            ] * 2
+            async with tts.stream() as stream:
+                stream.push_text("Your appointment ")
+                stream.push_text("is confirmed. Please come early")
+                first = await asyncio.wait_for(stream.__anext__(), 1)
+                assert first.frame.data.tobytes().startswith(PCM[:100])
+                stream.push_text(" tomorrow.")
+                stream.end_input()
+                frames = [event async for event in stream]
+                assert frames[-1].is_final
+            connect.assert_called_once()
+            assert [
+                call.kwargs["response"]["input"][0]["content"][0]["text"].strip()
+                for call in conn.response.create.call_args_list
+            ] == ["Your appointment is confirmed.", "Please come early tomorrow."]
+            connect.return_value.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("status, attempts", [(401, 1), (404, 1), (429, 2)])
+async def test_tts_realtime_handshake_preserves_status(status: int, attempts: int) -> None:
+    async with TTS(api_key="test", model="gpt-realtime-2.1-mini") as tts:
+        with patch.object(tts._client.realtime, "connect") as connect:
+            connect.return_value.__aenter__.side_effect = InvalidStatus(
+                Response(status, "Rejected", Headers())
+            )
+            with pytest.raises(APIStatusError) as exc:
+                async with tts.stream(conn_options=APIConnectOptions(max_retry=1)) as stream:
+                    stream.push_text("Test")
+                    stream.end_input()
+                    await stream.__anext__()
+            assert exc.value.status_code == status
+            assert connect.call_count == attempts
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("audio_first", [False, True])
+async def test_tts_realtime_retries_transient_failure_only_before_audio(audio_first: bool) -> None:
+    async with TTS(api_key="test", model="gpt-realtime-2.1-mini") as tts:
+        with patch.object(tts._client.realtime, "connect") as connect:
+            conn = connect.return_value.__aenter__.return_value
+            delta = SimpleNamespace(type="response.output_audio.delta", delta=base64.b64encode(PCM))
+            error = SimpleNamespace(type="server_error", code=None)
+            failed = SimpleNamespace(
+                type="response.done",
+                response=SimpleNamespace(
+                    status="failed", id="resp", status_details=SimpleNamespace(error=error)
+                ),
+            )
+            done = SimpleNamespace(
+                type="response.done", response=SimpleNamespace(status="completed", usage=None)
+            )
+            conn.recv.side_effect = [delta, failed] if audio_first else [failed, delta, done]
+            async with tts.stream(conn_options=APIConnectOptions(max_retry=1)) as stream:
+                stream.push_text("Test")
+                stream.end_input()
+                if audio_first:
+                    with pytest.raises(APIStatusError):
+                        async for _ in stream:
+                            pass
+                    assert connect.call_count == 1
+                else:
+                    assert [frame async for frame in stream]
+                    assert connect.call_count == 2
+
+
+@pytest.mark.parametrize("model", [None, "tts-1"])
+async def test_tts_custom_keeps_speech_api(model: str | None) -> None:
     def handler(request: httpx2.Request) -> httpx2.Response:
         assert request.url.path == "/v1/audio/speech"
-        assert json.loads(request.content)["model"] == "tts-1"
+        assert json.loads(request.content)["model"] == (model or "gpt-4o-mini-tts")
         return httpx2.Response(200, content=PCM, headers={"content-type": "audio/pcm"})
 
     async with openai.AsyncClient(
         api_key="test",
-        base_url=f"https://{host}/v1",
+        base_url="https://compatible.example.com/v1",
         http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
     ) as client:
-        tts = TTS(client=client, model="tts-1")
+        tts = TTS(client=client, model=model) if model else TTS(client=client)
+        assert not tts.capabilities.streaming
+        with pytest.raises(NotImplementedError):
+            tts.stream()
         assert (await _synthesize(tts))[: len(PCM)] == PCM
+
+
+async def test_tts_custom_model_update_switches_streaming() -> None:
+    async with TTS(api_key="test", base_url="https://api.openai.com.example.net/v1") as tts:
+        tts.update_options(model="gpt-realtime-2.1-mini")
+        assert tts.capabilities.streaming
+        with patch.object(tts._client.realtime, "connect") as connect:
+            async with tts.stream() as stream:
+                stream.end_input()
+                assert not [frame async for frame in stream]
+            connect.assert_not_called()
+        tts.update_options(model="tts-1")
+        assert not tts.capabilities.streaming
 
 
 @pytest.mark.parametrize("sample_rate", [-1, 0, 9, 10.5, float("nan"), float("inf")])
