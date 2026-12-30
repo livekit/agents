@@ -820,9 +820,8 @@ A message becomes new work only when it never left the ended task's queue, or wh
 refused it with `UnsupportedOperationError` and a terminal `taskState` in the error data. It then
 goes out once more, with the recent transcript that new work gets. This is also so when the backend
 answered the ended task under another open one: the session never sends the message there itself. If
-the backend refuses the new work too, or after any other error, it is not sent again, and the model
-reads the error. After a lost reply it is not sent again either, and the call reads that the message
-is not confirmed.
+the backend refuses the new work too, or after a lost reply or any other error, it is not sent
+again, and the model reads the error.
 
 **Example:** "Find a table Friday for six" becomes "Make it Saturday". Six remains the party
 size, and a Friday result cannot be presented as Saturday's booking. The same task receives

@@ -711,7 +711,7 @@ impl Delegation {
                                         self.progress(&mut ended).await?;
                                         return Ok(ended);
                                     }
-                                    // its work goes on in another task, which nobody watches yet
+                                    // its work is still open, here or in the task it was merged into, and nobody watches it
                                     RemoteEvent::Follow { .. } => {
                                         followed = Some(ended);
                                         break Ok(None);
