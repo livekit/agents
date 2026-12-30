@@ -950,6 +950,28 @@ async def test_a_task_canceled_while_its_answer_is_routed_stays_canceled(
     assert MERGED_INTO not in json.dumps(saved)
 
 
+async def test_an_answer_given_outside_an_endpoint_names_no_other_waiting_task(
+    a2a_door: Door, thread_storage: Storage
+) -> None:
+    """A standalone run answers friday while monday, the newer task, still waits."""
+    agent, booked, routed = yes_to_days("friday", "monday")
+    async with a2a_door(handler_for(agent, routed), inbox="queue", partition_key="desk") as door:
+        friday, monday = await waiting_days(door, "friday", "monday")
+        thread = friday["contextId"]
+        stores = _core._core_ContextStores(thread_storage.threads)
+        store = ContextStore(
+            activation=await stores.bound(thread, "desk"),
+            thread=Thread(thread_storage, thread, partition_key="desk"),
+        )
+        await agent.run("Yes, friday", context=store.bind(), delegation=routed)
+        store._close()
+        saved: list[Any] = [await get_task(door, task["id"], thread) for task in (friday, monday)]
+    states = [task["status"]["state"] for task in saved]
+    assert booked == ["friday"]
+    assert states == ["TASK_STATE_COMPLETED", "TASK_STATE_INPUT_REQUIRED"]
+    assert MERGED_INTO not in json.dumps(saved)
+
+
 @pytest.mark.parametrize("inbox", ["queue", "batch"])
 async def test_without_a_routing_model_the_agents_own_call_answers_and_ends_the_waiting_task(
     a2a_door: Door, peer: Peer, inbox: str

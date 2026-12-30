@@ -366,7 +366,7 @@ impl SessionRun {
     }
 
     /// A task's question is a copy of the one it forwards: the write that closes the original
-    /// completes a task that then waits on no open question, merged into the task that closed it.
+    /// completes a task that then waits on no open question, merged into the task whose turn closed it.
     async fn end_waits(&mut self, state: &Value) -> Result<(), StorageError> {
         // a run without the lease writes no state
         let Some(saved) = self.run.lease().and_then(|_| conversation(state)) else {
@@ -379,7 +379,9 @@ impl SessionRun {
                 continue;
             }
             let mut patch = TaskPatch::default();
+            // outside an endpoint, a saved conversation still names its last task
             if let Some(closed_by) = closed_by
+                && !self.run.task_id().is_empty()
                 && self.run.partition().task(&closed_by).await?.is_some()
             {
                 patch.metadata = Some(merged_into(&closed_by));

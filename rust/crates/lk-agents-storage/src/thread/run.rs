@@ -315,6 +315,10 @@ impl Run {
     pub fn id(&self) -> &str {
         &self.run_id
     }
+    /// The task the run serves; empty outside an A2A endpoint.
+    pub fn task_id(&self) -> &str {
+        &self.task_id
+    }
     pub fn closed(&self) -> bool {
         self.closed
     }
