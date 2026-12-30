@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Sequence
 from typing import Any, Literal
 
@@ -62,8 +63,14 @@ def _apply_text_transforms(
     return _gen()
 
 
-_LATIN = r"a-zA-Z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f"
-_LATIN_LETTER = rf"[{_LATIN}]"
+_LATIN = (
+    r"a-zA-Z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u02af"
+    r"\u1e00-\u1eff"  # latin extended additional, e.g. vietnamese
+    r"\u2c60-\u2c7f\ua722-\ua7ff"  # latin extended-c and -d
+)
+# combining accents, which follow their letter in decomposed text: "e" + U+0301
+_ACCENTS = r"\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff"
+_LATIN_LETTER = rf"[{_LATIN}{_ACCENTS}]"
 # scripts written without spaces between words
 _UNSPACED_SCRIPTS = (
     _FLUSH_EMPHASIS_SCRIPTS + r"\u0e80-\u0eff"  # lao
@@ -74,8 +81,14 @@ _UNSPACED_SCRIPTS = (
 )
 # ``\w`` includes these, but ``\d`` does not: superscripts, subscripts, fractions, circled digits
 _OTHER_NUMBERS = r"\u00b2\u00b3\u00b9\u00bc-\u00be\u2070-\u24ff"
+# vowel signs and other marks that ``\w`` leaves out, e.g. in Hindi or Arabic
+_OTHER_MARKS = "".join(
+    char
+    for char in map(chr, range(0x0300, 0x2000))
+    if unicodedata.category(char) in ("Mn", "Mc") and not re.match(f"[{_UNSPACED_SCRIPTS}]", char)
+)
 # letters of the other scripts that separate words with spaces
-_OTHER_LETTER = rf"[^\W\d_{_LATIN}{_UNSPACED_SCRIPTS}{_OTHER_NUMBERS}]"
+_OTHER_LETTER = rf"(?:[^\W\d_{_LATIN}{_UNSPACED_SCRIPTS}{_OTHER_NUMBERS}]|[{_OTHER_MARKS}])"
 
 
 def _same_word_letter(char: str) -> str | None:
@@ -116,7 +129,9 @@ def replace(
         return f"(?<!{letter})" if letter else ""
 
     def _not_before_letter(key: str) -> str:
-        letter = _same_word_letter(key[-1:]) if whole_words else None
+        # an accent belongs to the letter before it, which decides the script
+        last = re.sub(f"[{_ACCENTS}]+$", "", key)[-1:]
+        letter = _same_word_letter(last) if whole_words else None
         return f"(?!{letter})" if letter else ""
 
     # single-pass alternation, longest key first so overlaps prefer the longer match

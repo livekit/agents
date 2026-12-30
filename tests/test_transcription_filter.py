@@ -377,7 +377,14 @@ async def test_emoji_filter():
             "A I said the email is again A I-made",
         ),
         ({"ИИ": "и-и"}, "ИИ в России", "и-и в России"),
-        ({"cafe": "X"}, "cafeé cafe", "cafeé X"),
+        ({"cafe": "X"}, "cafeé cafeế cafe", "cafeé cafeế X"),
+        ({"ti": "X"}, "tiếng ti", "tiếng X"),
+        ({"thế": "X"}, "thếm thế", "thếm X"),
+        # combining marks continue a word, on both sides and at the end of a key
+        ({"cafe": "X", "clair": "Y"}, "cafe\u0301 e\u0301clair", "cafe\u0301 e\u0301clair"),
+        ({"cafe\u0301": "X"}, "cafe\u0301s cafe\u0301", "cafe\u0301s X"),
+        ({"мои\u0306": "X"}, "мои\u0306ка мои\u0306", "мои\u0306ка X"),
+        ({"कम": "X"}, "कमी कम", "कमी X"),
         # digits and symbols may touch a key
         ({"kg": "kilograms", "C++": "C plus plus"}, "15kg C++20", "15kilograms C plus plus20"),
         ({"км": "километров"}, "15км² ½км", "15километров² ½километров"),
@@ -386,6 +393,7 @@ async def test_emoji_filter():
         ({"ລາວ": "X"}, "ພາສາລາວ", "ພາສາX"),
         ({"ខ្មែរ": "X"}, "ប្រទេសខ្មែរ", "ប្រទេសX"),
         ({"API": "A P I"}, "הAPI API를", "הA P I A P I를"),
+        ({"API": "A P I"}, "ที่API הַAPI", "ที่A P I הַA P I"),
     ],
 )
 async def test_replace(replacements: dict[str, str], text: str, expected: str):
