@@ -254,7 +254,7 @@ pub(super) async fn run(
     let request = RemoteInvocation {
         arguments,
         structured: false,
-        history: Vec::new(),
+        history: Some(Vec::new()),
         shared: None,
         configured_token: None,
         live: true,

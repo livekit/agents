@@ -169,7 +169,7 @@ class _core_RemoteInteraction:
         host: _Delegation,
         arguments: object,
         structured: bool,
-        history: Sequence[ChatItem],
+        history: Sequence[ChatItem] | None,
         token: str | None,
         thread_id: str | None,
         conn_options: APIConnectOptions | None,
