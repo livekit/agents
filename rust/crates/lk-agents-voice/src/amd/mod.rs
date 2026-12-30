@@ -41,8 +41,7 @@ pub enum AmdObservation {
     TurnCommitted {
         turn: TurnId,
         transcript: String,
-        /// The endpointing delay. With no speech boundary since the previous commit, the
-        /// participant's silence counts from `at` minus this delay.
+        /// The endpointing delay.
         eot_delay: Option<Duration>,
         /// The turn asked for no reply.
         skip_reply: bool,
