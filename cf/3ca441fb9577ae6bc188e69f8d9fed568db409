@@ -1,0 +1,23 @@
+rust/crates/lk-agents-voice/src/room_io/machine/output.rs
+  s_6224618701f7a8::t_695d33eacbf95b 139-140,142-143,149,159,164-169,171-174,387,798
+  s_6224618701f7a8::t_df9045ec42832c 773-789
+  s_6224618701f7a8::t_63863825919cd4 117-118
+  s_6224618701f7a8::t_8c20e6ec6e51a2 141,163,170,175,383,386,404-405,460,556,733-757,759,765-766,797
+  s_6224618701f7a8::t_f2fef312447440 758,760-764,767-772,790-796
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cf3ca441fb9577ae6bc188e69f8d9fed568db409",
+  "prompts": {},
+  "sessions": {
+    "s_6224618701f7a8": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c7b9-3513-7991-9308-7187e6007bed",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
