@@ -1,0 +1,19 @@
+docs/proposals/amd.md
+  s_461a4871729dba::t_59d379906cf7f2 496-502
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "dfa56a8695194f942e97c92b6ddfb81d1d0407d6",
+  "prompts": {},
+  "sessions": {
+    "s_461a4871729dba": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3ed6e2e0-85c0-47f7-89a9-06d7a4492c8b",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
