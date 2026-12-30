@@ -1192,6 +1192,8 @@ class SpeechStream(stt.SpeechStream):
             "invalid_request",
             "chunk_size_exceeded",
             "unaccepted_terms",
+            "rate_limited",
+            "commit_throttled",
             "error",
         ):
             logger.error(
