@@ -303,18 +303,23 @@ async def test_a_close_before_the_transcript_of_a_commit_is_not_a_clean_end(
 
 
 async def test_disconnect_after_audio_reconnects(microsoft: MicrosoftAI) -> None:
-    """A socket lost after audio reconnects, as every streaming STT does."""
+    """A disconnect while input is open commits only the new audio on reconnect."""
     microsoft.drop_after_audio = True
     instance = _stt(microsoft)
     options = APIConnectOptions(max_retry=3, connect_timeout=0.2, read_timeout=0.2)
 
     async with instance, instance.stream(conn_options=options) as stream:
-        stream.push_frame(_audio(817))
+        stream.push_frame(_audio())
+        await until(lambda: len(microsoft.connections) == 2, "Microsoft AI did not reconnect")
+        microsoft.drop_after_audio = False
+        frame = _audio(817)
+        stream.push_frame(frame)
         stream.end_input()
         async for _ in stream:
             pass
 
     assert len(microsoft.connections) == 2
+    assert microsoft.commits == [bytes(frame.data)]
 
 
 SILENT, SPOKEN = b"\0\0" * 800, b"\x00\x40" * 800  # 50 ms frames, quiet and loud

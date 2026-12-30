@@ -361,6 +361,31 @@ fn an_experts_question_keeps_the_exact_body_live_for_answer_progress_and_outcome
 }
 
 #[test]
+fn a_live_tool_can_take_the_floor_after_its_speech_releases_playout() {
+    use crate::agent_session::machine::activity::scheduling::{SpeechKind, VoiceRunParticipation};
+    let mut driver = crate::agent_session::tests::driver();
+    let tool = running("lookup", 1);
+    let (speech, state) = driver.new_speech(Some(tool.speech), true);
+    assert!(driver.schedule_speech(
+        Ts::ZERO,
+        speech,
+        state,
+        SpeechKind::GenerateReply,
+        true,
+        false,
+        VoiceRunParticipation::Outside,
+        None,
+    ));
+    driver.advance_scheduling(Ts::ZERO);
+    driver.activity.tools.running.push(tool);
+    assert!(!driver.is_idle(), "playout still owns the floor");
+    driver.activity.speech_scheduler.spoken(speech, Ts::ZERO);
+    assert!(driver.is_idle(), "foreground must not wait for its own tool");
+    driver.activity.tools.running[0].updates = 1;
+    assert!(!driver.is_idle(), "a detached tool cannot excuse a winding-down speech");
+}
+
+#[test]
 fn foreground_holds_follow_the_captured_tool_owner_even_with_reused_call_ids() {
     use crate::agent_session::{SpeechCommand, VoiceCommandOrigin};
     let mut driver = crate::agent_session::tests::driver();
