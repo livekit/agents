@@ -1157,6 +1157,40 @@ async def test_language_codes_normalized_and_deduped():
     assert stt._opts.language_codes == ["en", "es"]
 
 
+async def test_language_codes_map_cantonese_mandarin_bokmal_and_hebrew_aliases():
+    """Hong Kong/Macau Chinese and explicit subtags/names resolve to AssemblyAI's
+    supported STT codes and deduplicate consistently."""
+    from livekit.plugins.assemblyai import STT
+
+    for raw, expected in (
+        ("zh-HK", "yue"),
+        ("zh-Hant-HK", "yue"),
+        ("zh-MO", "yue"),
+        ("zh-yue", "yue"),
+        ("Cantonese", "yue"),
+        ("cmn-HK", "zh"),
+        ("Mandarin", "zh"),
+        ("zh-CN", "zh"),
+        ("nb", "no"),
+        ("nb-NO", "no"),
+        ("nob", "no"),
+        ("nno", "nn"),
+        ("iw", "he"),
+    ):
+        stt = STT(api_key="test-key", language_code=raw)
+        assert stt._opts.language_codes == [expected]
+
+    deduped = STT(
+        api_key="test-key",
+        language_codes=["zh-HK", "yue", "Cantonese", "zh-CN", "Mandarin", "nb-NO", "no"],
+    )
+    assert deduped._opts.language_codes == ["yue", "zh", "no"]
+
+    # update_options uses the same normalization path.
+    deduped.update_options(language_codes=["zh-MO", "cmn-HK", "nb"])
+    assert deduped._opts.language_codes == ["yue", "zh", "no"]
+
+
 async def test_language_code_and_language_codes_mutually_exclusive():
     """Passing both spellings raises — they fill the same server field."""
     from livekit.plugins.assemblyai import STT
