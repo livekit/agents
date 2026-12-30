@@ -4,7 +4,7 @@ import json
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Literal, TypedDict
 
 import httpx2 as httpx
@@ -42,7 +42,9 @@ from openai.types.responses import (
     ResponseCreatedEvent,
     ResponseErrorEvent,
     ResponseFailedEvent,
+    ResponseFunctionToolCall,
     ResponseIncompleteEvent,
+    ResponseOutputItem,
     ResponseOutputItemDoneEvent,
     ResponseOutputMessage,
     ResponseTextConfig,
@@ -262,21 +264,14 @@ class _ResponseCache:
     _active_streams: int = 0
     _parallel_generation: bool = False
     _response_id: str = ""
-    _chat_ctx: ChatContext | None = None
-    _pending_tool_calls: set[str] = field(default_factory=set[str])
+    # the input and output the server holds under _response_id, as wire items
+    _items: list[dict[str, object]] | None = None
 
-    def prepare(self, chat_ctx: ChatContext) -> tuple[ChatContext, str | None]:
-        if self._active_streams or self._chat_ctx is None or not self._response_id:
-            return chat_ctx, None
-        n = len(self._chat_ctx.items)
-        if not ChatContext(items=chat_ctx.items[:n]).is_equivalent(self._chat_ctx):
-            return chat_ctx, None
-        completed = {
-            item.call_id for item in chat_ctx.items[n:] if item.type == "function_call_output"
-        }
-        if not self._pending_tool_calls.issubset(completed):
-            return chat_ctx, None
-        return ChatContext(items=chat_ctx.items[n:]), self._response_id
+    def previous(self) -> tuple[str, list[dict[str, object]]] | None:
+        """The response the next request can continue, and the items the server holds for it."""
+        if self._active_streams or self._items is None or not self._response_id:
+            return None
+        return self._response_id, self._items
 
     def begin(self) -> None:
         self._parallel_generation |= self._active_streams > 0
@@ -286,16 +281,36 @@ class _ResponseCache:
         self._active_streams -= 1
         if self._active_streams == 0 and self._parallel_generation:
             self._response_id = ""
-            self._chat_ctx = None
-            self._pending_tool_calls.clear()
+            self._items = None
             self._parallel_generation = False
 
-    def complete(
-        self, response_id: str, chat_ctx: ChatContext, pending_tool_calls: set[str]
-    ) -> None:
+    def complete(self, response_id: str, items: list[dict[str, object]]) -> None:
         self._response_id = response_id
-        self._chat_ctx = chat_ctx
-        self._pending_tool_calls = set(pending_tool_calls)
+        self._items = items
+
+
+def _output_items(output: list[ResponseOutputItem]) -> list[dict[str, object]]:
+    """The output as the agent stores it: all text as one assistant message, then the function
+    calls. Reasoning and provider tools stay on the server."""
+    text = "".join(
+        part.text
+        for item in output
+        if isinstance(item, ResponseOutputMessage)
+        for part in item.content
+        if part.type == "output_text"
+    )
+    items: list[dict[str, object]] = [{"role": "assistant", "content": text}] if text else []
+    items += [
+        {
+            "type": "function_call",
+            "call_id": item.call_id,
+            "name": item.name,
+            "arguments": item.arguments,
+        }
+        for item in output
+        if isinstance(item, ResponseFunctionToolCall)
+    ]
+    return items
 
 
 class LLM(llm.LLM):
@@ -478,12 +493,6 @@ class LLM(llm.LLM):
             text_cfg.verbosity = opts.verbosity
             extra["text"] = text_cfg.model_dump(by_alias=True, exclude_unset=True)
 
-        input_chat_ctx = chat_ctx
-        if opts.store is not False:
-            input_chat_ctx, previous_response_id = self._response_cache.prepare(chat_ctx)
-            if previous_response_id is not None:
-                params["previous_response_id"] = previous_response_id
-
         # what the model refuses at its reasoning effort is left out; of the options, that can
         # only be the temperature
         view: dict[str, object] = {**extra, **params}
@@ -499,12 +508,13 @@ class LLM(llm.LLM):
             model=opts.model,
             strict_tool_schema=True,
             client=self._client,
-            chat_ctx=input_chat_ctx,
+            chat_ctx=chat_ctx,
             tools=tools or [],
             conn_options=conn_options,
             params=params,
             extra=extra,
-            full_chat_ctx=chat_ctx,
+            # read now: another stream may complete before this one is serialized
+            previous=self._response_cache.previous() if opts.store is not False else None,
             websocket=self._ws,
             cache=self._response_cache,
             provider_tool_type=self._provider_tool_type,
@@ -524,7 +534,7 @@ class LLMStream(llm.LLMStream):
         conn_options: APIConnectOptions,
         params: response_create_params.ResponseCreateParamsBase,
         extra: dict[str, object],
-        full_chat_ctx: llm.ChatContext,
+        previous: tuple[str, list[dict[str, object]]] | None,
         websocket: _ResponsesWebsocket | None,
         cache: _ResponseCache,
         provider_tool_type: type[llm.ProviderTool],
@@ -534,7 +544,6 @@ class LLMStream(llm.LLMStream):
         self._strict_tool_schema = strict_tool_schema
         self._response_id: str = ""
         self._response_completed: bool = False
-        self._pending_tool_calls = set[str]()
 
         self._client = client
         self._websocket = websocket
@@ -542,7 +551,8 @@ class LLMStream(llm.LLMStream):
         self._provider_tool_type = provider_tool_type
         self._params = params
         self._extra = extra
-        self._full_chat_ctx = full_chat_ctx.copy()
+        self._previous = previous
+        self._input_items: list[dict[str, object]] = []
 
     async def _run(self) -> None:
         self._cache.begin()
@@ -563,6 +573,16 @@ class LLMStream(llm.LLMStream):
 
         request = self._params.copy()
         request["model"] = self._model
+        # The agent merges a response's messages into one, whose phase can differ from the
+        # phase of each message on the server: do not compare it.
+        self._input_items = [{k: v for k, v in it.items() if k != "phase"} for it in chat_ctx]
+        if self._previous is not None:
+            response_id, held = self._previous
+            # Send only what the server does not hold. Any difference, such as an interrupted
+            # reply, sends the full context.
+            if self._input_items[: len(held)] == held:
+                chat_ctx = chat_ctx[len(held) :]
+                request["previous_response_id"] = response_id
         request["input"] = chat_ctx
 
         if self._websocket is not None:
@@ -673,7 +693,9 @@ class LLMStream(llm.LLMStream):
                 )
 
         self._response_completed = True
-        self._cache.complete(self._response_id, self._full_chat_ctx, self._pending_tool_calls)
+        self._cache.complete(
+            self._response_id, [*self._input_items, *_output_items(event.response.output)]
+        )
 
         chunk = None
         if usage := event.response.usage:
@@ -709,7 +731,6 @@ class LLMStream(llm.LLMStream):
                     ],
                 ),
             )
-            self._pending_tool_calls.add(event.item.call_id)
         elif isinstance(event.item, ResponseOutputMessage) and event.item.phase is not None:
             # Models like gpt-5.3-codex label assistant messages as intermediate
             # `commentary` or the `final_answer`
