@@ -56,7 +56,10 @@ fn presented(extra: &Extra) -> Vec<AskedBy> {
 /// The executions a message keeps for a remote question it presented.
 pub fn kept(extra: &Extra, question: &InputRequestRef) -> BTreeSet<String> {
     let mut saved = presented(extra).into_iter();
-    saved.find(|asked| asked.question == *question).map(|asked| asked.executions).unwrap_or_default()
+    saved
+        .find(|asked| asked.question == *question)
+        .map(|asked| asked.executions)
+        .unwrap_or_default()
 }
 
 /// Keeps every execution of a remote question on the message that presented it.

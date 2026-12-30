@@ -477,7 +477,9 @@ pub fn asked_by(
                 _ => None,
             })
             // the records of a child agent that ended
-            .chain(state.chat_history.iter().flat_map(|said| execution::kept(&said.extra, question)))
+            .chain(
+                state.chat_history.iter().flat_map(|said| execution::kept(&said.extra, question)),
+            )
             .collect(),
     };
     let recorded = !found.is_empty();
