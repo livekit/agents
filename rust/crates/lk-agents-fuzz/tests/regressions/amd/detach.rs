@@ -1,9 +1,14 @@
 //! Completion (spec §12.3).
 
 use super::{Call, listening};
+use lk_agents_abi::ChatItem;
 use lk_agents_fuzz::drive::Setup;
 use lk_agents_fuzz::fakes::amd::STAGE;
-use lk_agents_fuzz::input::{AmdVerdict, Count, Input, Knob, Millis, TurnMode};
+use lk_agents_fuzz::input::{
+    AgentText, AmdVerdict, Count, Input, Knob, Millis, Ref, ToolAnswer, ToolArgs, TurnMode,
+};
+use lk_agents_fuzz::record::Kind;
+use lk_agents_voice::events::SessionEvent;
 
 const LINE: &str = "Hello, this is the clinic.";
 /// About six seconds of speech: still playing when the box hangs up.
@@ -30,6 +35,45 @@ fn completion_into_a_handled_stage_cancels_a_generating_reply() {
     });
     assert_eq!(call.heard_reply("hello"), None, "an unplayed reply is cancelled");
     assert!(call.failures().is_empty(), "{:?}", call.failures());
+}
+
+/// A tool still running at a completion that forbids replies ends with its output on the record
+/// and no follow-up, however long it takes. When replies stay allowed, its follow-up plays.
+#[test]
+fn a_tool_that_outlives_a_forbidding_completion_gets_no_follow_up() {
+    for (forbid, tool_ms) in [(true, 100), (true, 20_000), (false, 100)] {
+        let setup = Setup { tools: vec!["lookup".into()], ..listening() };
+        let call = Call::run(setup, async |call| {
+            call.send(Input::GenerateReply { user_input: None, instructions: None, allow: None })
+                .await;
+            call.advance(50).await;
+            let (chat, name) = (Ref::new(0), "lookup".into());
+            call.send(Input::LlmToolCall { chat, name, args: ToolArgs("{}".into()) }).await;
+            call.send(Input::LlmEnd { chat }).await;
+            call.advance(200).await;
+            call.attach(None).await;
+            call.detach(AmdVerdict::Allow, forbid).await;
+            call.advance(tool_ms).await;
+            call.send(Input::ToolAnswered {
+                tool: Ref::new(0),
+                answer: ToolAnswer::Value,
+                text: AgentText("found".into()),
+            })
+            .await;
+            call.advance(100).await;
+            call.model_answers(LINE).await;
+            call.advance(3_000).await;
+        });
+        let case = format!("forbid={forbid} tool_ms={tool_ms}");
+        let asked = call.run.record.resources(Kind::Chat).count();
+        assert_eq!(asked, if forbid { 1 } else { 2 }, "{case}: model requests");
+        let saved = call.run.record.host_view().events().into_iter().any(|(_, event)| {
+            matches!(event, SessionEvent::ConversationItemAdded { item, .. }
+                if matches!(item.as_ref(), ChatItem::FunctionCallOutput(o) if o.output.contains("found")))
+        });
+        assert!(saved, "{case}: the output is on the record");
+        assert!(call.failures().is_empty(), "{case}: {:?}", call.failures());
+    }
 }
 
 /// Completion after a decision is stored but before it is applied replaces it
