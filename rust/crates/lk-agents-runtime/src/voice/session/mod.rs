@@ -724,8 +724,8 @@ impl VoiceSession {
                     telemetry::TeardownOverrun { stage: telemetry::TeardownStage::SessionClose };
                 telemetry::measure(&session, &overrun, 1u64);
             }
-            // The loop ended: its close detached any AMD run, which now joins its legs and closes
-            // its models (`_teardown_activity` awaits `amd.aclose()`).
+            // The loop ended: its close detached any AMD run, which now joins its legs
+            // (`_teardown_activity` awaits `amd.aclose()`).
             let deadline = time.now().saturating_add(HOST_TEARDOWN_TIMEOUT);
             let late = amd.join(time.clock().as_ref(), deadline).await;
             if !late.is_empty() {
