@@ -1,4 +1,4 @@
-"""Fish Audio socket reuse regression."""
+"""Fish Audio TTS regressions: socket reuse and User-Agent."""
 
 import msgpack  # type: ignore[import-untyped]  # msgpack ships no type information
 from aiohttp import web
@@ -6,6 +6,7 @@ from aiohttp.test_utils import TestServer
 
 from livekit.agents import APIConnectOptions, http
 from livekit.plugins.fishaudio import TTS
+from livekit.plugins.fishaudio.tts import USER_AGENT
 
 
 async def test_a_short_reply_flushes_on_finish_and_the_next_reuses_its_socket() -> None:
@@ -53,3 +54,56 @@ async def test_a_short_reply_flushes_on_finish_and_the_next_reuses_its_socket() 
             assert connections == 1
         finally:
             await provider.aclose()
+
+
+async def test_both_tts_paths_name_the_plugin_in_the_user_agent() -> None:
+    """The one-shot POST /v1/tts and the /v1/tts/live socket both send the plugin's User-Agent.
+
+    https://github.com/livekit/agents/pull/9506
+    """
+    user_agents: dict[str, str] = {}
+    pcm = b"\x03\x00" * 2400
+
+    async def synthesize(request: web.Request) -> web.Response:
+        user_agents["http"] = request.headers.get("User-Agent", "")
+        return web.Response(body=pcm, content_type="audio/pcm")
+
+    async def speak(request: web.Request) -> web.StreamResponse:
+        user_agents["ws"] = request.headers.get("User-Agent", "")
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        async for msg in ws:
+            if msgpack.unpackb(msg.data, raw=False)["event"] == "stop":
+                await ws.send_bytes(
+                    msgpack.packb({"event": "audio", "audio": pcm}, use_bin_type=True)
+                )
+                await ws.send_bytes(
+                    msgpack.packb({"event": "finish", "reason": "stop"}, use_bin_type=True)
+                )
+        return ws
+
+    app = web.Application()
+    app.router.add_post("/v1/tts", synthesize)
+    app.router.add_get("/v1/tts/live", speak)
+    async with TestServer(app) as server, http.open() as session:
+        provider = TTS(
+            api_key="key",
+            output_format="pcm",
+            sample_rate=24000,
+            base_url=str(server.make_url("")),
+            http_session=session,
+        )
+        options = APIConnectOptions(max_retry=0)
+        try:
+            async with provider.synthesize("Hello.", conn_options=options) as chunked:
+                # the last frame is padded to a full frame with silence
+                assert b"".join([bytes(ev.frame.data) async for ev in chunked]).startswith(pcm)
+            async with provider.stream(conn_options=options) as stream:
+                stream.push_text("Hello.")
+                stream.end_input()
+                assert b"".join([bytes(ev.frame.data) async for ev in stream]) == pcm
+        finally:
+            await provider.aclose()
+
+    assert user_agents["http"] == USER_AGENT
+    assert user_agents["ws"] == USER_AGENT

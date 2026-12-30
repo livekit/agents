@@ -507,6 +507,7 @@ class ChunkedStream(tts.ChunkedStream):
                 headers={
                     "Authorization": f"Bearer {self._opts.api_key}",
                     "Content-Type": "application/msgpack",
+                    "User-Agent": USER_AGENT,
                     "model": self._opts.model,
                 },
                 data=_pack(payload),
