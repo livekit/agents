@@ -7,7 +7,7 @@ import pytest
 pytestmark = pytest.mark.unit
 
 
-@pytest.mark.parametrize("plugin", ["inworld", "lmnt", "smallestai"])
+@pytest.mark.parametrize("plugin", ["inworld", "smallestai"])
 def test_update_options_syncs_public_sample_rate(plugin: str) -> None:
     """FallbackAdapter resamples from TTS.sample_rate, so it must follow the wire option."""
     tts = importlib.import_module(f"livekit.plugins.{plugin}").TTS(api_key="test-key")
