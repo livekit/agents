@@ -3,7 +3,9 @@
 use lk_agents_abi::voice::session::UserTurnFailed;
 use lk_agents_abi::{ChatItem, Role};
 use lk_agents_fuzz::drive::{Case, Run, Setup, run, simulate};
-use lk_agents_fuzz::input::{Count, Input, Knob, Millis, Ref, TurnMode, UserText};
+use lk_agents_fuzz::input::{
+    AgentText, Count, Input, Knob, Millis, Ref, ToolAnswer, ToolArgs, TurnMode, UserText,
+};
 use lk_agents_fuzz::record::{Answer, Kind};
 use lk_agents_voice::agent::Source;
 use lk_agents_voice::{events::SessionEvent, trace::Step};
@@ -294,4 +296,33 @@ fn a_cancelled_turns_words_leave_the_next_turn_its_full_limit() {
     let run = played(&setup, inputs);
 
     assert_eq!(ended_events(&run), [false], "the second turn stays open below its own limit");
+}
+
+// Catches: the driver's release phase leaving a push-to-talk turn open. The session is not idle
+// while the turn is open, so a tool in `ctx.foreground()` waited until the close
+// (`speech_settles`, survey seed 173).
+#[test]
+fn a_turn_left_open_is_cancelled_before_the_run_settles() {
+    let inputs = vec![
+        Input::StartUserTurn {},
+        Input::GenerateReply { user_input: None, instructions: None, allow: None },
+        wait(20),
+        Input::LlmToolCall {
+            chat: Ref::new(0),
+            name: "lookup".into(),
+            args: ToolArgs("{}".into()),
+        },
+        Input::LlmEnd { chat: Ref::new(0) },
+        wait(20),
+        Input::ToolAnswered {
+            tool: Ref::new(0),
+            answer: ToolAnswer::AfterIdle,
+            text: AgentText(String::new()),
+        },
+        wait(20),
+    ];
+    let outcome = run(Case { setup: push_to_talk(), inputs, ..Case::default() });
+    let failed: Vec<_> = outcome.failures.iter().map(|f| f.contract.as_str()).collect();
+    assert!(!failed.contains(&"speech_settles"), "{failed:?}");
+    assert!(outcome.expectations.get("speech_settles").is_some_and(|n| *n > 0));
 }
