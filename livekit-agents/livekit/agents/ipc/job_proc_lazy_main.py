@@ -50,6 +50,7 @@ from .proto import (
     InferenceRequest,
     InferenceResponse,
     InitializeRequest,
+    JobProgress,
     JoinTiming,
     ShutdownRequest,
     ShutdownRequestAck,
@@ -529,6 +530,11 @@ class _JobProc:
             raise
         self._entrypoint_span_context = trace.set_span_in_context(job_span)
 
+        async def report_step(step: int) -> None:
+            # Bound the time spent on optional child-to-parent telemetry.
+            with contextlib.suppress(OSError, asyncio.TimeoutError, aio.duplex_unix.DuplexClosed):
+                await asyncio.wait_for(self._client.send(JobProgress(step)), timeout=0.05)
+
         async def _traceable_entrypoint(job_ctx: JobContext) -> None:
             with tracer.use_span(
                 job_span, end_on_exit=False, record_exception=False, set_status_on_exception=False
@@ -537,6 +543,8 @@ class _JobProc:
                 if (monitor := loop_monitor.get_monitor(asyncio.get_running_loop())) is not None:
                     monitor.set_report_context(contextvars.copy_context())
                 try:
+                    job_ctx._on_first_connect = lambda: report_step(2)
+                    await report_step(1)
                     await self._job_entrypoint_fnc(job_ctx)
                 except asyncio.CancelledError:
                     job_span.add_event("entrypoint_cancelled")

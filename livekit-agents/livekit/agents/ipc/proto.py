@@ -306,7 +306,20 @@ class CreateJobTokenResponse:
         self.error = channel.read_string(b)
 
 
+@dataclass
+class JobProgress:
+    MSG_ID: ClassVar[int] = 15
+    step: int = 0  # 1 = calling entrypoint, 2 = starting connect
+
+    def write(self, b: io.BytesIO) -> None:
+        channel.write_int(b, self.step)
+
+    def read(self, b: io.BytesIO) -> None:
+        self.step = channel.read_int(b)
+
+
 IPC_MESSAGES = {
+    JobProgress.MSG_ID: JobProgress,
     InitializeRequest.MSG_ID: InitializeRequest,
     InitializeResponse.MSG_ID: InitializeResponse,
     PingRequest.MSG_ID: PingRequest,

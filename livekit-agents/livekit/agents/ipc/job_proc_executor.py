@@ -43,6 +43,7 @@ class ProcJobExecutor(SupervisedProc):
         mp_ctx: BaseContext,
         loop: asyncio.AbstractEventLoop,
         http_proxy_from_env: bool = False,
+        on_progress: Callable[[int], None] | None = None,
         on_join_timing: Callable[[agent.JobJoinTiming], None] | None = None,
         create_job_token: Callable[[str, str], Awaitable[agent.CreateJobTokenResponse]]
         | None = None,
@@ -70,6 +71,7 @@ class ProcJobExecutor(SupervisedProc):
         self._simulation_end_fnc = simulation_end_fnc
         self._session_end_timeout = session_end_timeout
         self._inference_executor = inference_executor
+        self._on_progress = on_progress
         self._on_join_timing = on_join_timing
         self._inference_tasks: set[asyncio.Task[None]] = set()
         self._create_job_token = create_job_token
@@ -136,6 +138,8 @@ class ProcJobExecutor(SupervisedProc):
                     task = asyncio.create_task(self._do_inference_task(msg))
                     self._inference_tasks.add(task)
                     task.add_done_callback(self._inference_tasks.discard)
+                if isinstance(msg, proto.JobProgress) and self._on_progress:
+                    self._on_progress(msg.step)
                 if isinstance(msg, proto.JoinTiming) and self._on_join_timing:
                     self._on_join_timing(msg.timing)
                 if isinstance(msg, proto.CreateJobTokenRequest):

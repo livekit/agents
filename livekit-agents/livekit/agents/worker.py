@@ -22,6 +22,7 @@ import json
 import math
 import multiprocessing as mp
 import os
+import struct
 import sys
 import threading
 import time
@@ -852,6 +853,11 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 self._job_lifecycle_tasks.add(t)
                 t.add_done_callback(self._job_lifecycle_tasks.discard)
 
+            def _send_progress(proc: ipc.job_executor.JobExecutor, step: int) -> None:
+                t = self._loop.create_task(self._report_progress(proc, step))
+                self._job_lifecycle_tasks.add(t)
+                t.add_done_callback(self._job_lifecycle_tasks.discard)
+
             def _send_join_timing(
                 proc: ipc.job_executor.JobExecutor, timing: agent.JobJoinTiming
             ) -> None:
@@ -879,6 +885,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             self._proc_pool.on("process_started", _update_job_status)
             self._proc_pool.on("process_closed", _update_job_status)
             self._proc_pool.on("process_job_launched", _update_job_status)
+            self._proc_pool.on("process_job_progress", _send_progress)
             self._proc_pool.on("process_job_connected", _send_join_timing)
             await self._proc_pool.start()
 
@@ -1850,6 +1857,21 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         msg = agent.WorkerMessage(update_worker=update)
         with contextlib.suppress(utils.aio.ChanClosed):
             await self._queue_msg(msg)
+
+    async def _report_progress(self, proc: ipc.job_executor.JobExecutor, step: int) -> None:
+        info = proc.running_job
+        if info is None or info.job.state.started_at <= 0 or step not in (1, 2):
+            return
+
+        # LOCAL EXPERIMENT ONLY. Temporary protobuf fixed64 fields 1001/1002.
+        # Replace with generated fields and negotiate support before deployment.
+        update = agent.UpdateJobStatus(job_id=info.job.id, status=agent.JobStatus.JS_RUNNING)
+        tag = ((1000 + step) << 3) | 1
+        update.MergeFromString(
+            bytes([128 | (tag & 127), tag >> 7]) + struct.pack("<Q", info.job.state.started_at)
+        )
+        with contextlib.suppress(utils.aio.ChanClosed):
+            await self._queue_msg(agent.WorkerMessage(update_job=update))
 
     async def _update_job_status(
         self,

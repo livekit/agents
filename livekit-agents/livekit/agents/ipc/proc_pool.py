@@ -23,6 +23,7 @@ EventTypes = Literal[
     "process_ready",
     "process_closed",
     "process_job_launched",
+    "process_job_progress",
     "process_job_connected",
 ]
 
@@ -309,6 +310,7 @@ class ProcPool(utils.EventEmitter[EventTypes]):
                 close_timeout=self._close_timeout,
                 session_end_timeout=self._session_end_timeout,
                 inference_executor=self._inf_executor,
+                on_progress=lambda step: self.emit("process_job_progress", proc, step),
                 mp_ctx=self._mp_ctx,
                 loop=self._loop,
                 ping_interval=2.5,

@@ -282,6 +282,7 @@ class JobContext:
 
         self._connected = False
         # monotonic, the first connect() call: the end of the entrypoint's own work before it
+        self._on_first_connect: Callable[[], Coroutine[None, None, None]] | None = None
         self._connect_called_mono = 0.0
         # monotonic, connect() returned: the SDK returns once the primary transport connected
         self._connected_mono = 0.0
@@ -815,7 +816,10 @@ class JobContext:
         async with self._lock:
             if self._connected:
                 return
-            self._connect_called_mono = self._connect_called_mono or time.monotonic()
+            if not self._connect_called_mono:
+                self._connect_called_mono = time.monotonic()
+                if self._on_first_connect:
+                    await self._on_first_connect()
 
             encryption = encryption or e2ee
             room_options = rtc.RoomOptions(
