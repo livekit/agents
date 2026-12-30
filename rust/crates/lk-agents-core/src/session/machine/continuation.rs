@@ -2,6 +2,8 @@ use super::{
     ChildCallStatus, PendingChildCall, RoutingError, Session, SessionEffect, SessionFrame,
     TextSessionError, TextSessionTurn, transfer,
 };
+use crate::agent_run::execution;
+use crate::session::input;
 use lk_agents_abi::agent::run::{RunOutcome, RunResult};
 use lk_agents_abi::{ChatItem, FunctionCallOutput, Ts};
 use serde_json::Value;
@@ -352,6 +354,8 @@ impl Session {
             value => value.to_string(),
         };
         self.resolve_call(&pending, text, false, now, effects)?;
+        // a remote question outlives the child's records of the tasks that were asked it
+        let waits = input::waits(&self.state);
         // Move, rather than alias, the two frames while transferring dialogue.
         let mut child = self.state.frames.remove(&active_id).expect("the active frame exists");
         child.completed = true;
@@ -362,6 +366,16 @@ impl Session {
         // completed child would grow a long-lived conversation without bound.
         self.state.active_frame_id = parent_call.frame_id;
         self.state.ancestors.pop();
+        for (question, tasks) in waits {
+            let Some((remote_id, task, request_id)) = question.remote() else { continue };
+            let saved = &self.state.remote_agents[remote_id].tasks[&task.task_id];
+            let presented = saved.input_requests[request_id].presented_message_id.as_ref();
+            if let Some(id) = presented
+                && let Some(said) = self.state.chat_history.iter_mut().find(|said| said.id == *id)
+            {
+                execution::keep(&mut said.extra, question, tasks);
+            }
+        }
         Ok(())
     }
 

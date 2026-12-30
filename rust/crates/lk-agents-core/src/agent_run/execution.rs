@@ -2,10 +2,13 @@ use lk_agents_abi::llm::chat_context::Extra;
 use lk_agents_abi::session::InputRequestRef;
 use lk_agents_abi::{ChatItem, ChatMessage, Role};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 // Conversational identity travels with saved history, independently of invocation ids.
 
 pub(crate) const EXECUTION_KEY: &str = "lk.execution";
+/// On the message that presented remote questions: every execution each one was asked on.
+const ASKED_BY_KEY: &str = "lk.asked_by";
 
 #[derive(Serialize, Deserialize)]
 struct Execution {
@@ -14,6 +17,12 @@ struct Execution {
     /// The remote question a saved call asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     question: Option<InputRequestRef>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AskedBy {
+    question: InputRequestRef,
+    executions: BTreeSet<String>,
 }
 
 fn stored(extra: &Extra) -> Option<Execution> {
@@ -30,18 +39,37 @@ pub fn asked(extra: &Extra, question: &InputRequestRef) -> Option<String> {
     stored(extra).filter(|state| state.question.as_ref() == Some(question)).map(|state| state.id)
 }
 
-/// The remote question that a saved call asked, with its execution.
-pub fn question(extra: &Extra) -> Option<(InputRequestRef, String)> {
-    let state = stored(extra)?;
-    Some((state.question?, state.id))
-}
-
 /// Records the execution a saved item belongs to, and the remote question a call asked.
 pub fn record(extra: &mut Extra, id: &str, question: Option<&InputRequestRef>) {
     let state = Execution { id: id.to_owned(), pending: false, question: question.cloned() };
     extra.insert(
         EXECUTION_KEY.into(),
         serde_json::to_value(state).expect("execution identity contains only plain data"),
+    );
+}
+
+fn presented(extra: &Extra) -> Vec<AskedBy> {
+    let saved = extra.get(ASKED_BY_KEY).cloned();
+    saved.and_then(|saved| serde_json::from_value(saved).ok()).unwrap_or_default()
+}
+
+/// The executions a message keeps for a remote question it presented.
+pub fn kept(extra: &Extra, question: &InputRequestRef) -> BTreeSet<String> {
+    let mut saved = presented(extra).into_iter();
+    saved
+        .find(|asked| asked.question == *question)
+        .map(|asked| asked.executions)
+        .unwrap_or_default()
+}
+
+/// Keeps every execution of a remote question on the message that presented it.
+pub fn keep(extra: &mut Extra, question: InputRequestRef, executions: BTreeSet<String>) {
+    let mut saved = presented(extra);
+    saved.retain(|asked| asked.question != question);
+    saved.push(AskedBy { question, executions });
+    extra.insert(
+        ASKED_BY_KEY.into(),
+        serde_json::to_value(saved).expect("execution identity contains only plain data"),
     );
 }
 

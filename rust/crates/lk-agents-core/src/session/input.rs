@@ -4,6 +4,7 @@
 use super::{InputAdmission, InputCandidate, InputRoute, SessionSnapshot};
 use crate::agent_run::execution;
 use crate::delegation::remote::journal;
+use lk_agents_abi::delegation::remote::RemoteTaskRef;
 use lk_agents_abi::errors::Invalid;
 use lk_agents_abi::session::{
     InputObservation, InputRequestRef, InputRequestState, SessionInputCommand,
@@ -452,14 +453,18 @@ pub fn execution_of(state: &SessionSnapshot, item_id: &str) -> Option<String> {
     frames.find_map(|f| execution::recorded_by(&f.history, item_id))
 }
 
-/// Whether a question was asked on `execution`. The session records that when it retains the
-/// question, and every task that was asked the same remote question can answer it: a call
-/// without a record counts when its saved reply asked it, not an earlier question that the
-/// peer repeats with the same message. A question no call can be told for belongs to the turn
-/// that presented it; an unknown source counts as asked.
-pub fn asked_on(state: &SessionSnapshot, candidate: &InputCandidate, execution: &str) -> bool {
+/// The executions a question was asked on; none when no saved item tells. The session records
+/// that when it retains the question, and every task that was asked the same remote question can
+/// answer it: a call without a record counts when its saved reply asked it, not an earlier
+/// question that the peer repeats with the same message. A question no call can be told for
+/// belongs to the turn that presented it, in the message `presented`.
+pub fn asked_by(
+    state: &SessionSnapshot,
+    question: &InputRequestRef,
+    presented: Option<&str>,
+) -> BTreeSet<String> {
     let items = || state.frames.values().flat_map(|frame| &frame.history);
-    let mut found: Vec<String> = match &candidate.reference {
+    let mut found: BTreeSet<String> = match question {
         InputRequestRef::Agent { agent_id, request_id } => state
             .frames
             .get(&lk_agents_abi::text_session::FrameId { value: agent_id.clone() })
@@ -467,15 +472,19 @@ pub fn asked_on(state: &SessionSnapshot, candidate: &InputCandidate, execution: 
             .and_then(|input| execution::recorded(&input.source_message.extra))
             .into_iter()
             .collect(),
-        question @ InputRequestRef::RemoteTask { .. } => items()
+        InputRequestRef::RemoteTask { .. } => items()
             .filter_map(|item| match item {
                 ChatItem::FunctionCall(call) => execution::asked(&call.extra, question),
                 _ => None,
             })
+            // the records of a child agent that ended
+            .chain(
+                state.chat_history.iter().flat_map(|said| execution::kept(&said.extra, question)),
+            )
             .collect(),
     };
     let recorded = !found.is_empty();
-    let calls: Vec<&str> = match &candidate.reference {
+    let calls: Vec<&str> = match question {
         InputRequestRef::Agent { .. } if recorded => Vec::new(),
         InputRequestRef::Agent { agent_id, request_id } => state
             .frames
@@ -485,10 +494,10 @@ pub fn asked_on(state: &SessionSnapshot, candidate: &InputCandidate, execution: 
             .into_iter()
             .collect(),
         InputRequestRef::RemoteTask { remote_id, task, request_id } => {
-            let told: BTreeSet<&str> = items()
+            let untold: BTreeSet<&str> = items()
                 .filter_map(|item| match item {
-                    ChatItem::FunctionCall(call) => {
-                        execution::recorded(&call.extra).map(|_| call.id.as_str())
+                    ChatItem::FunctionCall(call) if execution::recorded(&call.extra).is_none() => {
+                        Some(call.id.as_str())
                     }
                     _ => None,
                 })
@@ -502,7 +511,7 @@ pub fn asked_on(state: &SessionSnapshot, candidate: &InputCandidate, execution: 
                         .and_then(|saved| saved.input_requests.get(request_id))
                         .is_some_and(|input| input.source_message_id.is_some())
                 })
-                // the replay is costly: records alone answer when every call to the task has one
+                // the replay is costly: records alone answer when every saved call to the task has one
                 .filter(|remote| {
                     let mut requests = remote.requests.values();
                     !recorded
@@ -511,7 +520,7 @@ pub fn asked_on(state: &SessionSnapshot, candidate: &InputCandidate, execution: 
                                 && request
                                     .origin
                                     .as_ref()
-                                    .is_some_and(|call| !told.contains(call.call_id.as_str()))
+                                    .is_some_and(|call| untold.contains(call.call_id.as_str()))
                         })
                 })
                 .map(|remote| journal::asking_calls(remote_id, remote, task, request_id))
@@ -525,40 +534,47 @@ pub fn asked_on(state: &SessionSnapshot, candidate: &InputCandidate, execution: 
         });
         own.or_else(|| execution_of(state, id))
     }));
-    if !recorded {
-        if found.is_empty() {
-            found.extend(execution_of(state, &candidate.presentation.id));
-        }
-        log::warn!(
-            target: lk_agents_abi::LOG_TARGET,
-            "no task is recorded for the question {:?}; taking it from the message order: {found:?}",
-            candidate.reference
-        );
+    if found.is_empty()
+        && let Some(id) = presented
+    {
+        found.extend(execution_of(state, id));
     }
-    found.is_empty() || found.iter().any(|on| on == execution)
+    found
 }
 
 /// The executions that asked each question which is still open.
 pub type Waits = BTreeMap<InputRequestRef, BTreeSet<String>>;
 
-/// The open questions of a conversation, by the records that the asking turns left.
+/// The open questions of a conversation whose executions a saved item tells.
 pub fn waits(state: &SessionSnapshot) -> Waits {
-    let mut waits = Waits::new();
-    for (agent_id, frame) in &state.frames {
-        let local = frame.input_requests.iter().filter_map(|(request_id, input)| {
+    let local = state.frames.iter().flat_map(|(agent_id, frame)| {
+        frame.input_requests.iter().map(|(request_id, input)| {
             let agent_id = agent_id.value.clone();
             let question = InputRequestRef::Agent { agent_id, request_id: request_id.clone() };
-            Some((question, execution::recorded(&input.source_message.extra)?))
-        });
-        let forwarded = frame.history.iter().filter_map(|item| match item {
-            ChatItem::FunctionCall(call) => execution::question(&call.extra),
-            _ => None,
-        });
-        for (question, asked_by) in local.chain(forwarded) {
-            if let Some((InputRequestState::Open | InputRequestState::Responding, _)) =
-                occurrence(state, &question)
-            {
-                waits.entry(question).or_default().insert(asked_by);
+            (question, &input.presented_message_id)
+        })
+    });
+    let forwarded = state.remote_agents.iter().flat_map(|(remote_id, remote)| {
+        remote.tasks.iter().flat_map(move |(task_id, saved)| {
+            saved.input_requests.iter().map(move |(request_id, input)| {
+                let task = RemoteTaskRef {
+                    context_id: saved.task.context_id.clone(),
+                    task_id: task_id.clone(),
+                };
+                let (remote_id, request_id) = (remote_id.clone(), request_id.clone());
+                let question = InputRequestRef::RemoteTask { remote_id, task, request_id };
+                (question, &input.presented_message_id)
+            })
+        })
+    });
+    let mut waits = Waits::new();
+    for (question, presented) in local.chain(forwarded) {
+        if let Some((InputRequestState::Open | InputRequestState::Responding, _)) =
+            occurrence(state, &question)
+        {
+            let executions = asked_by(state, &question, presented.as_deref());
+            if !executions.is_empty() {
+                waits.insert(question, executions);
             }
         }
     }
