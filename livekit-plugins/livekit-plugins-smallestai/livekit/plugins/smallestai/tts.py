@@ -634,19 +634,25 @@ class SynthesizeStream(tts.SynthesizeStream):
         while True:
             now = event_loop.time()
             finalized_at = ctx_state["finalized_at"]
-            if _is_drained(
-                received_chunk=received_chunk,
-                finalized_at=finalized_at,
-                last_event_time=last_event_time,
-                now=now,
-            ):
-                return False
             wait_timeout = _drain_wait_timeout(
                 received_chunk=received_chunk,
                 finalized_at=finalized_at,
                 last_event_time=last_event_time,
                 now=now,
             )
+            # `wait_timeout <= 0` and `_is_drained(...)` are normally equivalent, but each
+            # is computed with its own floating-point subtraction, so right at the drain
+            # deadline they can disagree by a sliver. Check both: aiohttp's ws.receive()
+            # treats a falsy `timeout` as *no* timeout at all (`timeout or
+            # self._timeout.ws_receive`), so a `wait_timeout` of exactly 0 must never
+            # reach `_recv_one` - that would hang forever instead of ending the segment.
+            if wait_timeout <= 0 or _is_drained(
+                received_chunk=received_chunk,
+                finalized_at=finalized_at,
+                last_event_time=last_event_time,
+                now=now,
+            ):
+                return False
             try:
                 msg = await self._recv_one(ws, timeout=wait_timeout)
             except asyncio.TimeoutError:

@@ -9,7 +9,7 @@ from dataclasses import replace
 
 import pytest
 
-from livekit.agents import tokenize
+from livekit.agents import APIConnectOptions, tokenize
 from livekit.agents.utils import aio
 from livekit.plugins.smallestai import tts as smallestai_tts
 from livekit.plugins.smallestai.tts import (
@@ -108,6 +108,32 @@ def test_drain_wait_timeout_caps_to_remaining_drain_window() -> None:
     ) == pytest.approx(0.0)
 
 
+async def test_recv_task_never_passes_a_zero_timeout_to_ws_receive(monkeypatch) -> None:
+    """Regression: `_drain_wait_timeout` and `_is_drained` are each computed with their
+    own floating-point subtraction, so right at the drain deadline they can disagree -
+    `_drain_wait_timeout` saying "nothing left" while `_is_drained` hasn't quite agreed
+    yet. aiohttp's `ws.receive()` treats a falsy `timeout` as *no* timeout at all
+    (`timeout or self._timeout.ws_receive`), so a `wait_timeout` of exactly 0 reaching
+    `_recv_one` would hang forever instead of ending the segment."""
+    monkeypatch.setattr(smallestai_tts, "_drain_wait_timeout", lambda **_: 0.0)
+    monkeypatch.setattr(smallestai_tts, "_is_drained", lambda **_: False)
+
+    class _NeverReceivedWS:
+        async def receive(self, timeout: float) -> None:
+            raise AssertionError(f"ws.receive() must not be called once drained ({timeout=})")
+
+    provider = SmallestTTS(api_key="test-key")
+    try:
+        stream = _bare_stream(provider)
+        ctx_state = {"opened": True, "finalized": True, "finalized_at": 0.0}
+        drained_confidently = await asyncio.wait_for(
+            stream._recv_task(_NeverReceivedWS(), None, ctx_state), timeout=1.0
+        )
+        assert drained_confidently is False
+    finally:
+        await provider.aclose()
+
+
 class _FailingSentenceStream(tokenize.SentenceStream):
     def push_text(self, text: str) -> None:
         raise ValueError("tokenizer exploded")
@@ -144,6 +170,7 @@ def _bare_stream(provider: SmallestTTS) -> smallestai_tts.SynthesizeStream:
     stream = object.__new__(smallestai_tts.SynthesizeStream)
     stream._tts = provider
     stream._opts = replace(provider._opts)
+    stream._conn_options = APIConnectOptions()
     stream._input_ch = aio.Chan()
     stream._started_time = 0.0
     return stream
