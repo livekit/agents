@@ -22,10 +22,15 @@ impl Amd {
         if t.decided || t.prediction.is_none() {
             return;
         }
-        t.decided = true;
         if t.agent_changed {
             return self.finish(AmdReason::AgentChanged);
         }
+        // An older turn's voicemail message, cancelled when this turn committed, has not ended:
+        // its `Done` decides, once it is known whether the message played.
+        if self.stage == Stage::MachineVm && self.voicemail.attempt.is_some() {
+            return;
+        }
+        t.decided = true;
         let decision = self.reply_rule(turn);
         // Decided now: a later turn's prediction can arrive while the reply plays.
         let words = self.shows_agent_words();
@@ -73,7 +78,7 @@ impl Amd {
         match self.stage {
             Stage::MachineVm => {
                 let vm = &self.voicemail;
-                if vm.played || vm.attempt.is_some() || vm.reserved.is_some() {
+                if vm.played || vm.reserved.is_some() {
                     return ReplyDecision::deny();
                 }
                 self.voicemail.reserved = Some(turn);
@@ -205,6 +210,8 @@ impl Amd {
             SpeechObservation::Done { interrupted, failed } => {
                 self.speeches.remove(&speech);
                 self.voicemail_done(speech, interrupted || failed);
+                // A newer turn may have waited for the voicemail message to end.
+                self.decide();
             }
         }
     }

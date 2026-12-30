@@ -517,8 +517,11 @@ Python times `classify` alone, after the late-final wait.
   speech clock measures that silence as the gate does: from the latest speech end, or
   from the commit minus `eot_delay` when no boundary came since the previous commit.
 - **Voicemail** (spec §10.4). The reservation belongs to the turn that was allowed
-  the message and is released when a newer turn commits. A reply is denied while an
-  attempt is in flight. The message counts as played only if its speech finished not
+  the message and is released when a newer turn commits. A newer `machine-vm` turn is
+  not decided while an older attempt is in flight: the commit cancels that speech, but
+  its `Done` can arrive after the newer turn's prediction. The turn is decided at that
+  `Done`, denied if the message played and allowed if it was cut. Python awaits the
+  interrupted speech instead. The message counts as played only if its speech finished not
   interrupted and not failed, no assistant item was interrupted (a TTS failure
   partway), playout advanced, and the run was still active. An interrupted attempt
   can be retried. After a played message, `ivr_instructions` gain the "already
