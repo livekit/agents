@@ -32,7 +32,7 @@ from livekit.agents import (
 )
 from livekit.agents.a2a import A2ASessionContext
 from livekit.agents.evals import Judge, JudgeGroup, JudgmentResult
-from livekit.agents.llm import LLM, ChatContext, ChatItem, Toolset
+from livekit.agents.llm import LLM, ChatContext, ChatItem, ToolError, Toolset
 from livekit.agents.storage import ContextStore
 from livekit.agents.voice.events import (
     AgentStateChangedEvent,
@@ -532,6 +532,33 @@ async def test_a_caller_reads_a_returned_failure_but_never_a_raised_one(
 
     assert status["state"] == "TASK_STATE_FAILED"
     told = "An internal error occurred" if raises else "No table at 7."
+    assert status["message"]["parts"] == [{"text": told}]  # type: ignore[index]
+
+
+@pytest.mark.parametrize("inbox", ["queue", "live"])
+@pytest.mark.parametrize(
+    ("error", "told"),
+    [
+        (ToolError("No table at 7."), "No table at 7."),
+        (ValueError("no credits remaining"), "An internal error occurred"),
+    ],
+)
+async def test_a_generator_handler_gives_the_caller_a_reason_by_raising_a_tool_error(
+    a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]],
+    inbox: str,
+    error: Exception,
+    told: str,
+) -> None:
+    """A generator can't return `Failed(error)`."""
+
+    async def handler(ctx: A2ASessionContext) -> AsyncIterator[str]:
+        yield "Looking. "
+        raise error
+
+    async with a2a_door(handler, inbox=inbox) as door:
+        status = final_status(await stream_turn(door, "a table?"))
+
+    assert status["state"] == "TASK_STATE_FAILED"
     assert status["message"]["parts"] == [{"text": told}]  # type: ignore[index]
 
 

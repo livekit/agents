@@ -10,7 +10,8 @@ from .._generated.a2a_client import Message
 from .._generated.run_result import _Settled
 from .._generated.storage_class import TaskRecord
 from .._generated.storage_turn import HandlerOutput, ToolExecution, TurnContext
-from ..llm import ChatContext, ChatMessage
+from .._generated.tool_outcomes import Failed
+from ..llm import ChatContext, ChatMessage, ToolError
 from ..log import logger
 from ..voice.agent_run import RunHooks, reset_run_hooks, set_run_hooks
 from . import StorageError, Thread
@@ -124,6 +125,8 @@ class _TurnHost:
                 output = await cast(Awaitable[object], call)
         except StorageError:
             raise
+        except ToolError as e:  # its message is for the caller's model, as in a tool
+            output = Failed(e.message)
         except Exception as e:
             logger.exception(
                 "the a2a_session handler raised; the task fails",
