@@ -33,9 +33,11 @@ from .version import __version__
 
 if TYPE_CHECKING:
     from . import realtime, responses, tools
+    from .decision_model import DecisionModel
     from .embeddings import EmbeddingData, create_embeddings
     from .llm import LLM, LLMStream
     from .models import (
+        DecisionModels,
         OpenRouterProviderPreferences,
         OpenRouterWebPlugin,
         STTModels,
@@ -46,6 +48,7 @@ if TYPE_CHECKING:
     from .tts import TTS
 
 _EXPORTS = {
+    "DecisionModel": ("decision_model", "DecisionModel"),
     "STT": ("stt", "STT"),
     "TTS": ("tts", "TTS"),
     "LLM": ("llm", "LLM"),
@@ -55,6 +58,7 @@ _EXPORTS = {
     **{
         name: ("models", name)
         for name in (
+            "DecisionModels",
             "OpenRouterProviderPreferences",
             "OpenRouterWebPlugin",
             "STTModels",
@@ -82,6 +86,8 @@ def __dir__() -> list[str]:
 
 
 __all__ = [
+    "DecisionModel",
+    "DecisionModels",
     "STT",
     "TTS",
     "LLM",

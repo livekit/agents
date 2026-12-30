@@ -120,7 +120,7 @@ Timer/external-event waits are execution scheduling facts, not additional A2A st
 | `GetTask`, `tasks/get` | an actual task, with `historyLength`; Message-only exchanges have none |
 | `ListTasks`, `tasks/list` | tracked work for `contextId`, filtered by status and paged by `pageSize` / `pageToken` |
 | `CancelTask`, `tasks/cancel` | explicit cancellation through the execution owner; terminal tasks are not cancelable |
-| `SubscribeToTask`, `tasks/resubscribe` | with durable streams, the task's events after a cursor, then live ones until its terminal status or a question; otherwise unsupported |
+| `SubscribeToTask`, `tasks/resubscribe` | with durable streams, the task as it stands, or its events after a cursor (`-1` for all); then live events until its terminal status or a question; otherwise unsupported |
 
 Task methods currently need LiveKit's additional `contextId` beside `id`. A stock client
 that sends only an ID gets `TaskNotFoundError`. This addressing restriction remains separate
@@ -151,7 +151,10 @@ on agentstore; local storage keeps it in the directory's `streams.sqlite`, which
 thread clears.
 `SubscribeToTask` with `id`, `contextId` and `offset` (or `Last-Event-ID`) replays the events
 after that cursor, then follows the task until its terminal status, or until it waits on a
-question with nothing after it; without a cursor it starts at the task's first event. A question
+question with nothing after it; `offset` `-1` replays from the first event. Without a cursor it
+begins, as A2A asks, with the task as it stands, at the cursor of its last event; a task that
+ended, or waits on a question, without its stream saying so, has its stored status there. A
+terminal task whose stream exists gets its `Task` rather than `UnsupportedOperationError`. A question
 leaves the stream open, so after the answer a replay goes on with the answer's turn. A resent
 message is answered from its task and adds nothing to the stream, and of two answers to one
 question only the first to write keeps its events there; the other's are sent without an `id:`
@@ -160,7 +163,9 @@ when the stream does not exist yet, keeps nothing, and the stream is closed ther
 thread. An event the stream failed to
 keep is still sent, without an `id:`, and the stream is closed there, so a reader never resumes
 across a gap. A task can also end without its stream closing, when it is canceled or its worker
-is lost. Either way the subscription ends with the task's stored status, without an `id:`; a
+is lost. Either way a subscription from a cursor ends with the task's stored status, without an
+`id:` (one without a cursor to a task that had already ended, or whose stream is closed, has it in
+the `Task` it begins with); a
 task that ended while the stream was open is noticed within one long-poll, and ends it after five
 more seconds with nothing new, so a turn's last events are not cut off. A caller whose events are kept
 and whose response falls behind is sent each event as it makes room, rather than detached at
@@ -169,7 +174,7 @@ an error, and resumes from its last cursor. A resent message's caller has no cur
 detached at once, as without durable streams. An answer another answer beat is paced the same
 way, but its events have no cursor either: once detached, it recovers with `GetTask`. An event stream with nothing to send for 15 seconds sends an SSE comment
 (`: keep-alive`), so a subscription whose caller left ends even while its task is quiet; a
-subscription with nothing to replay to a running task begins with one, once the task, the
+subscription with nothing to send yet begins with one, once the task, the
 stream and the offset are known good, so a refusal is still one JSON body. Without durable streams, events have no cursor: reconnect with
 `GetTask` to recover the current state/output, not past chunks. A public tool feed needs its own authorization,
 filtering and reconnect contract; the admin journal is not that feed.
@@ -217,6 +222,7 @@ and must not be interpreted as instructions or authorization.
 | `livekit/channel` | `Message.metadata` | ingress/client | String channel name; absent means `a2a`. Used to select the endpoint's request policy. |
 | `livekit/kind` | `Message.metadata` | delegating caller | String `delegation`: an agent is asking on a person's behalf. Set on every delegated message, never a person's direct message. Overrides channel selection to `delegation`. |
 | `livekit/kind` | `Part.metadata` on the conversation data part | delegating caller | String `chat_ctx`; identifies the payload defined below. |
+| `livekit/answerContextId` | `Part.metadata` on the conversation data part | delegating caller | Optional ID of the first line sent ahead of older ones, so that an answer comes with its question. Show this line and those after it with the answer, and omit them from the task's saved dialogue: a later message sends them again in order. |
 | `livekit/reason` | `CancelTask` request `params.metadata` | client | Free-text cancellation reason; `caller-canceled` when a delegating caller cancels. |
 | `livekit/reason` | `Task.metadata` and final `TaskStatusUpdateEvent.metadata` after cancellation | server | String cancellation reason supplied by the client. |
 | `livekit/reason` | failed task's `status.message.metadata` | server | String failure code from the errors table below. |
@@ -298,10 +304,9 @@ service's returned `contextId` and pending task ID for subsequent replies.
 
 ### Conversation data part
 
-A delegating caller with no thread to share may attach its conversation
-so far as one `DataPart` on the message, tagged `livekit/kind: chat_ctx`, to
-an endpoint whose card lists the LiveKit extension; other servers receive text
-only:
+A delegating caller may attach conversation context as one `DataPart` on the
+message, tagged `livekit/kind: chat_ctx`, when the endpoint advertises the LiveKit
+extension. Other servers receive the business payload alone.
 
 ```json
 {
@@ -331,10 +336,18 @@ only:
 
 `data` is the `livekit-agents` chat context JSON: `items`, each with
 `id`, `type` (`message`, `function_call`, `function_call_output`), the fields of that type, and `created_at` in seconds.
-The endpoint reads it as the caller's history and must not store it as its
-own; the message's text parts are the turn. The part is omitted when the
-caller shares its thread, since the endpoint then reads the caller's
-history from it.
+The endpoint keeps the caller's history separate from its own chat messages
+and public task history. An open task can retain bounded dialogue privately
+until it ends. The message's text parts are the turn. The remote delegation tool includes
+a [bounded caller and frontend transcript](../delegation.md#caller-transcript) by default, even on
+a shared thread. The receiving partition may lack recent turns on the caller's
+partition. Explicit history supplied to the low-level client still requires a
+separate conversation.
+
+The message text comes from the delegating agent, which can be wrong. The transcript
+shows who said what: when the agent forwards a caller's answer, that answer is also
+the transcript's last line. The caller's lines take precedence. The peer reports the
+speakers. The transcript does not verify identity or consent.
 
 The text-only conversation payload has this schema. `items` is required and
 ordered; timestamps are Unix seconds. Optional fields may be omitted.

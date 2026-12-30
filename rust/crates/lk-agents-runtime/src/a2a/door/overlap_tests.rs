@@ -200,7 +200,7 @@ async fn live_continuation_can_ask_while_a_peer_streams_on_the_same_door() {
             let replay = frames(
                 &door,
                 "SubscribeToTask",
-                json!({"id":task_id, "contextId":task["contextId"]}),
+                json!({"id":task_id, "contextId":task["contextId"], "offset":"-1"}),
             )
             .await;
             assert!(replay.ends_with(&answered));

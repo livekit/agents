@@ -316,6 +316,7 @@ pub struct TaskPatch {
     /// Merged over the row's `data.metadata`; an empty map changes nothing.
     pub metadata: Option<Map<String, Value>>,
     pub ask: Option<Ask>,
+    pub caller_transcript: Option<Vec<super::CallerLine>>,
     pub status_message: Option<a2a::Message>,
     pub history: Option<Vec<a2a::Message>>,
     pub artifacts: Option<Vec<a2a::Artifact>>,
@@ -401,7 +402,17 @@ pub fn merge_write(
         data,
         internal: {
             let answered = patch.answered;
-            (ask.is_some() || answered).then_some(TaskInternal { ask, answered })
+            // cleared by the database, which decides whether the task really ends
+            let caller_transcript = patch.caller_transcript.unwrap_or_else(|| {
+                base.and_then(|b| b.internal.as_ref())
+                    .map(|i| i.caller_transcript.clone())
+                    .unwrap_or_default()
+            });
+            (ask.is_some() || answered || !caller_transcript.is_empty()).then_some(TaskInternal {
+                ask,
+                answered,
+                caller_transcript,
+            })
         },
     })
 }
@@ -609,6 +620,27 @@ mod tests {
             now = at;
         }
         assert!(now >= t0 + ms(1000) && now < t0 + ms(1000) + ms(5000));
+    }
+
+    #[test]
+    fn every_write_carries_the_private_caller_transcript() {
+        let lines = vec![crate::storage::CallerLine {
+            id: "m".into(),
+            text: "Which airport?".into(),
+            from_frontend: true,
+            interrupted: true,
+        }];
+        let patch = TaskPatch { caller_transcript: Some(lines.clone()), ..TaskPatch::default() };
+        let task = merge_write("flight", None, TaskState::InputRequired, patch).unwrap();
+        let resumed =
+            merge_write("flight", Some(&task), TaskState::Working, TaskPatch::default()).unwrap();
+        assert_eq!(resumed.internal.as_ref().unwrap().caller_transcript, lines);
+        for status in
+            [TaskState::Completed, TaskState::Canceled, TaskState::Failed, TaskState::Rejected]
+        {
+            let done = merge_write("flight", Some(&resumed), status, TaskPatch::default()).unwrap();
+            assert_eq!(done.internal.unwrap().caller_transcript, lines);
+        }
     }
 
     #[test]

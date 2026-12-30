@@ -27,8 +27,8 @@ from livekit.agents.vad import VAD
 
 PLUGINS = Path(__file__).parents[2] / "python" / "livekit-plugins"
 PACKAGES = sorted(m.name for m in pkgutil.iter_modules(livekit.plugins.__path__))
-PROVIDER_BASES = (stt.STT, tts.TTS, llm.LLM, VAD, RealtimeModel)
-Provider = stt.STT | tts.TTS | llm.LLM | VAD | RealtimeModel
+PROVIDER_BASES = (stt.STT, tts.TTS, llm.LLM, llm.DecisionModel, VAD, RealtimeModel)
+Provider = stt.STT | tts.TTS | llm.LLM | llm.DecisionModel | VAD | RealtimeModel
 CREDENTIAL_ARGS = ("api_key", "api_secret")
 BROKEN_EXPORTS = {
     "ai_coustics": "livekit-plugins-ai-coustics 0.3.5 lists LiveKitCloud in __all__ but its "
@@ -62,6 +62,10 @@ def _extra_args() -> dict[str, dict[str, object]]:
         },
         "langchain.LLMAdapter": {"graph": graph.compile()},
         "clova.STT": {"secret": "test-key", "invoke_url": "https://clova.invalid"},
+        "microsoft_ai.DecisionModel": {
+            "url": "https://microsoft.invalid/decisions",
+            "model": "test",
+        },
         "microsoft_ai.STT": {
             "vad": silero.VAD.load(),
             "url": "wss://microsoft.invalid/stt",

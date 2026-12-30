@@ -184,6 +184,8 @@ pub struct Handle {
     pub batch: Vec<Message>,
     /// The request that started the handler, even when it answers an older task.
     pub receipt_id: String,
+    /// Model-only transcript notes indexed by the first business part of each request.
+    pub caller_transcript: Vec<(usize, String)>,
     /// The task that carries the reply.
     pub task_id: String,
     /// Without the partition's lease (`concurrent`) context fields are not written.

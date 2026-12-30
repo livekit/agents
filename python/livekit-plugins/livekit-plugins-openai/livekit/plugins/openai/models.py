@@ -313,3 +313,6 @@ class OpenRouterProviderPreferences(TypedDict, total=False):
     quantizations: list[str]
     sort: Literal["price", "throughput", "latency"]
     max_price: dict[str, float]
+
+
+DecisionModels = Literal["gpt-6-luna"]

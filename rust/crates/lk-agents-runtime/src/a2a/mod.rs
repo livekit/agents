@@ -655,6 +655,7 @@ impl Turn {
             policy,
             call.managed.clone(),
             call.spawner.clone(),
+            handle.caller_transcript,
         );
         if policy == Policy::Live && handle.endpoint == self.endpoint {
             handler.publisher =

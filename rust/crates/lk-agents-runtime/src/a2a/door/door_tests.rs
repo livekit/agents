@@ -44,6 +44,8 @@ macro_rules! host {
 }
 
 // After `host!`, which its tests use.
+#[path = "snapshot_tests.rs"]
+mod snapshot;
 #[path = "subscription_tests.rs"]
 mod subscription;
 
@@ -775,7 +777,9 @@ async fn a_subscription_ends_at_a_terminal_task_whose_stream_is_open() {
     assert!(sent.iter().all(|(cursor, _)| cursor.is_some()));
     let canceled = frames(&door, "CancelTask", reference.clone()).await;
     assert_eq!(canceled[0].1["status"]["state"], "TASK_STATE_CANCELED");
-    let replay = frames_settled(&door, &clock, "SubscribeToTask", reference).await;
+    let mut replay = reference;
+    replay["offset"] = json!("-1");
+    let replay = frames_settled(&door, &clock, "SubscribeToTask", replay).await;
     let (kept, last) = replay.split_at(replay.len() - 1);
     assert_eq!(kept, &sent[..]);
     assert_eq!(last[0].0, None);
@@ -818,7 +822,9 @@ async fn a_reader_stops_at_a_gap_and_gets_the_stored_status() {
     let answered = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "answer", "contextId": context, "taskId": id, "role": "ROLE_USER", "parts": [{"text": "Ada"}]}})).await;
     assert!(answered.iter().all(|(cursor, _)| cursor.is_none()));
     assert_eq!(state(&answered.last().unwrap().1), Some("TASK_STATE_COMPLETED"));
-    let replay = frames(&door, "SubscribeToTask", json!({"id": id, "contextId": context})).await;
+    let replay =
+        frames(&door, "SubscribeToTask", json!({"id": id, "contextId": context, "offset": "-1"}))
+            .await;
     let (kept, last) = replay.split_at(replay.len() - 1);
     assert_eq!(kept, &sent[..]);
     assert_eq!(last[0].0, None);
@@ -845,9 +851,12 @@ async fn a_burst_is_kept_in_order_with_contiguous_cursors() {
     }
     assert_eq!(state(&sent.last().unwrap().1), Some("TASK_STATE_COMPLETED"));
     let task = &sent[0].1["task"];
-    let replay =
-        frames(&door, "SubscribeToTask", json!({"id": task["id"], "contextId": task["contextId"]}))
-            .await;
+    let replay = frames(
+        &door,
+        "SubscribeToTask",
+        json!({"id": task["id"], "contextId": task["contextId"], "offset": "-1"}),
+    )
+    .await;
     assert_eq!(replay, sent);
     door.aclose().await;
     store.close().await;
@@ -862,7 +871,7 @@ async fn a_subscription_ends_at_a_question_and_a_replay_follows_its_answer() {
     let asked = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
     assert_eq!(state(&asked.last().unwrap().1), Some("TASK_STATE_INPUT_REQUIRED"));
     let task = asked[0].1["task"].clone();
-    let reference = json!({"id": task["id"], "contextId": task["contextId"]});
+    let reference = json!({"id": task["id"], "contextId": task["contextId"], "offset": "-1"});
     assert_eq!(frames(&door, "SubscribeToTask", reference.clone()).await, asked);
     let answered = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "answer", "contextId": task["contextId"], "taskId": task["id"], "role": "ROLE_USER", "parts": [{"text": "Ada"}]}})).await;
     assert_eq!(state(&answered.last().unwrap().1), Some("TASK_STATE_COMPLETED"));
@@ -918,9 +927,12 @@ async fn a_second_answer_does_not_close_the_stream_the_first_writes() {
     while second.next().await.unwrap().is_some() {}
     assert!(answered.iter().all(|(cursor, _)| cursor.is_some()), "{answered:?}");
     assert_eq!(state(&answered.last().unwrap().1), Some("TASK_STATE_COMPLETED"));
-    let replay =
-        frames(&door, "SubscribeToTask", json!({"id": task["id"], "contextId": task["contextId"]}))
-            .await;
+    let replay = frames(
+        &door,
+        "SubscribeToTask",
+        json!({"id": task["id"], "contextId": task["contextId"], "offset": "-1"}),
+    )
+    .await;
     assert_eq!(replay, [asked, answered].concat());
     door.aclose().await;
     store.close().await;
@@ -960,9 +972,12 @@ async fn a_replay_ending_at_an_answered_question_sends_the_stored_one() {
     let stored = answered.last().unwrap().1.clone();
     assert_eq!(state(&stored), Some("TASK_STATE_INPUT_REQUIRED"));
 
-    let replay =
-        frames(&door, "SubscribeToTask", json!({"id": task["id"], "contextId": task["contextId"]}))
-            .await;
+    let replay = frames(
+        &door,
+        "SubscribeToTask",
+        json!({"id": task["id"], "contextId": task["contextId"], "offset": "-1"}),
+    )
+    .await;
     let (kept, last) = replay.split_at(replay.len() - 1);
     assert_eq!(kept, &asked[..]);
     assert_eq!(last[0].0, None);
@@ -1025,9 +1040,12 @@ async fn a_resent_message_does_not_write_its_task_stream_again() {
     let resent = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "contextId": task["contextId"], "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
     assert_eq!(resent[0].1["task"]["id"], task["id"]);
     assert!(resent.iter().all(|(cursor, _)| cursor.is_none()), "{resent:?}");
-    let replay =
-        frames(&door, "SubscribeToTask", json!({"id": task["id"], "contextId": task["contextId"]}))
-            .await;
+    let replay = frames(
+        &door,
+        "SubscribeToTask",
+        json!({"id": task["id"], "contextId": task["contextId"], "offset": "-1"}),
+    )
+    .await;
     assert_eq!(replay, asked);
     door.aclose().await;
     store.close().await;
@@ -1053,9 +1071,13 @@ async fn a_continuation_does_not_append_across_an_open_gap() {
     let answered = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "answer", "contextId": context, "taskId": id, "role": "ROLE_USER", "parts": [{"text": "Ada"}]}})).await;
     assert!(answered.iter().all(|(cursor, _)| cursor.is_none()), "{answered:?}");
     assert_eq!(state(&answered.last().unwrap().1), Some("TASK_STATE_COMPLETED"));
-    let replay =
-        frames_settled(&door, &clock, "SubscribeToTask", json!({"id": id, "contextId": context}))
-            .await;
+    let replay = frames_settled(
+        &door,
+        &clock,
+        "SubscribeToTask",
+        json!({"id": id, "contextId": context, "offset": "-1"}),
+    )
+    .await;
     let (kept, last) = replay.split_at(replay.len() - 1);
     assert_eq!(kept.len(), asked.len() + 1);
     assert_eq!(kept[..asked.len()], asked[..]);
@@ -1151,9 +1173,12 @@ async fn a_live_follow_up_does_not_write_the_running_tasks_stream() {
         sent.push(frame_of(&frame));
     }
     while follow.next().await.unwrap().is_some() {}
-    let replay =
-        frames(&door, "SubscribeToTask", json!({"id": task["id"], "contextId": task["contextId"]}))
-            .await;
+    let replay = frames(
+        &door,
+        "SubscribeToTask",
+        json!({"id": task["id"], "contextId": task["contextId"], "offset": "-1"}),
+    )
+    .await;
     assert_eq!(replay, sent);
     door.aclose().await;
     store.close().await;
