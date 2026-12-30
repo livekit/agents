@@ -27,11 +27,13 @@ fn frontend(script: PeerScript, routing: bool) -> Setup {
 /// The person on the call and the frontend model: each new model request is answered in turn.
 /// A request offering the remote call router or the response recogniser gets `verdict` and
 /// `recognised`; the frontend says a line, or calls the desk when `next_call` holds a request.
+/// The next request offering the tool `fails` names fails instead.
 struct Call {
     answered: BTreeSet<u32>,
     pub next_call: Option<String>,
     pub verdict: &'static str,
     pub recognised: &'static str,
+    pub fails: Option<&'static str>,
 }
 
 impl Call {
@@ -41,6 +43,7 @@ impl Call {
             next_call: None,
             verdict: r#"{"action":"respond","candidate":0,"response":0}"#,
             recognised: r#"{"candidates":[0],"unclear":false}"#,
+            fails: None,
         }
     }
 
@@ -59,6 +62,10 @@ impl Call {
                 };
                 let at = Ref::new(chat);
                 let offers = |name: &str| tools.iter().any(|t| t == name);
+                if self.fails.take_if(|tool| offers(tool)).is_some() {
+                    run.apply(&Input::LlmFail { chat: at }).await;
+                    continue;
+                }
                 let first = if offers(lk_agents_core::delegation::remote::routing::TOOL) {
                     Input::LlmToolCall {
                         chat: at,

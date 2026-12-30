@@ -22,16 +22,24 @@ use crate::{
 pub struct FakeLlm {
     registry: Arc<Registry>,
     reused_call_ids: bool,
+    /// Serves requests no speech owns: the session arms no retry for them.
+    outside_speech: bool,
 }
 
 impl FakeLlm {
     pub fn new(registry: Arc<Registry>) -> Arc<Self> {
-        Arc::new(FakeLlm { registry, reused_call_ids: false })
+        Arc::new(FakeLlm { registry, reused_call_ids: false, outside_speech: false })
+    }
+
+    /// The model of the routers or the keyterm detector. Its failures are left out of the record:
+    /// `provider_reports_each_failure_once` matches them to the retries a speech arms.
+    pub fn outside_speech(registry: Arc<Registry>) -> Arc<Self> {
+        Arc::new(FakeLlm { registry, reused_call_ids: false, outside_speech: true })
     }
 
     /// A provider whose call IDs are unique within each reply, rather than the conversation.
     pub fn reusing_call_ids(registry: Arc<Registry>) -> Arc<Self> {
-        Arc::new(FakeLlm { registry, reused_call_ids: true })
+        Arc::new(FakeLlm { registry, reused_call_ids: true, outside_speech: false })
     }
 }
 
@@ -51,7 +59,9 @@ impl Llm for FakeLlm {
     }
 
     fn failed(&self, _error: ProviderError, recoverable: bool) {
-        self.registry.record_failed(Kind::Chat, recoverable);
+        if !self.outside_speech {
+            self.registry.record_failed(Kind::Chat, recoverable);
+        }
     }
 
     fn chat<'a>(
