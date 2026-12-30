@@ -16,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+import msgpack
 import pytest
 from aiohttp import web
 from google.genai import types
@@ -33,6 +34,7 @@ from livekit.plugins import (
     deepgram,
     elevenlabs,
     fireworksai,
+    fishaudio,
     gladia,
     gnani,
     google,
@@ -98,6 +100,12 @@ def _deepgram_interim(text: str) -> Frame:
 def _azure(path: str, body: dict[str, object]) -> str:
     """A Speech service message: its header block, then its JSON body."""
     return f"Path: {path}\r\nX-RequestId: R\r\n\r\n{json.dumps(body)}"
+
+
+def _fishaudio(kind: str, **fields: object) -> bytes:
+    packed = msgpack.packb({"type": kind, **fields})
+    assert isinstance(packed, bytes)
+    return packed
 
 
 def _gladia(peer: WsPeer) -> stt.STT:
@@ -193,6 +201,14 @@ CASES: dict[str, SttCase] = {
         make=lambda peer: fireworksai.STT(api_key="key", base_url=peer.ws_url),
         speech=[{"segments": [{"id": 0, "text": "hello", "words": [{"word": "hello"}]}]}],
         error=None,
+    ),
+    "fishaudio": SttCase(
+        make=lambda peer: fishaudio.STT(api_key="key", base_url=peer.url),
+        speech=[
+            _fishaudio("speech_start", turn_index=0, audio_ms=0),
+            _fishaudio("user_turn_taken", turn_index=0, audio_ms=0),
+        ],
+        error=[_fishaudio("error", code=400, error_type="invalid_config", recoverable=False)],
     ),
     "gladia": SttCase(
         make=_gladia,
