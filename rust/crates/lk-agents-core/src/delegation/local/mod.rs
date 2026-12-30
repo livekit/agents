@@ -83,7 +83,8 @@ pub fn settle(result: &Result<RunResult, RunError>, output: Option<&Value>) -> S
     let result = match result {
         Ok(result) => result,
         Err(RunError::Cancelled) => return Step::Done(ToolOutcome::Cancelled),
-        Err(error) => return Step::Done(ToolOutcome::Failed(error.to_string())),
+        // its text is not for the parent's model, as when a tool raises
+        Err(_) => return Step::Done(ToolOutcome::Internal),
     };
     match &result.outcome {
         RunOutcome::Completed { output: Output::Text(text) } => {
@@ -174,6 +175,8 @@ mod tests {
         assert!(matches!(settle(&silent, None), Step::Done(ToolOutcome::ToolError(_))));
         let cancelled = Err(RunError::Cancelled);
         assert_eq!(settle(&cancelled, None), Step::Done(ToolOutcome::Cancelled));
+        let failed = Err(RunError::Host("no credits remaining".into()));
+        assert_eq!(settle(&failed, None), Step::Done(ToolOutcome::Internal));
     }
 
     #[test]

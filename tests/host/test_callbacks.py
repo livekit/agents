@@ -17,6 +17,7 @@ from pydantic import AfterValidator, BaseModel, Field
 from livekit import rtc
 from livekit.agents import (
     Agent,
+    APIError,
     Completed,
     DelegationOptions,
     Failed,
@@ -560,6 +561,24 @@ async def test_a_generator_handler_gives_the_caller_a_reason_by_raising_a_tool_e
 
     assert status["state"] == "TASK_STATE_FAILED"
     assert status["message"]["parts"] == [{"text": told}]  # type: ignore[index]
+
+
+async def test_a_failed_child_agents_error_stays_private() -> None:
+    """The parent's model read a provider's billing error, which had failed the child's run."""
+    failure = APIError("no credits remaining", kind="invalid_request")
+    child = Agent(name="booking", instructions="Book.", output_type=str, llm=FakeLLM([failure]))
+    parent = Agent(
+        instructions="Delegate bookings.",
+        tools=[child.as_tool()],
+        llm=FakeLLM([tool_call("booking"), "Sorry."]),
+    )
+
+    result = await parent.run("One night")
+
+    result.expect.next_event().is_function_call(name="booking")
+    result.expect.next_event().is_function_call_output(
+        output="An internal error occurred", is_error=True
+    )
 
 
 # -- a call's hooks, nodes and speech callbacks
