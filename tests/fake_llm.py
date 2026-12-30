@@ -12,6 +12,7 @@ from livekit.agents.llm import (
     ChatChunk,
     ChatContext,
     ChoiceDelta,
+    CompletionUsage,
     FunctionToolCall,
     LLMStream,
     Tool,
@@ -34,6 +35,7 @@ class FakeLLMResponse(BaseModel):
     ttft: float
     duration: float
     tool_calls: list[FunctionToolCall] = Field(default_factory=list)
+    usage: CompletionUsage | None = None
 
     def speed_up(self, factor: float) -> FakeLLMResponse:
         obj = copy.deepcopy(self)
@@ -99,6 +101,8 @@ class FakeLLMStream(LLMStream):
         await asyncio.sleep(resp.duration - (time.perf_counter() - start_time))
 
         self._send_chunk(tool_calls=resp.tool_calls)
+        if resp.usage is not None:
+            self._event_ch.send_nowait(ChatChunk(id=str(id(self)), usage=resp.usage))
 
     def _send_chunk(
         self, *, delta: str | None = None, tool_calls: list[FunctionToolCall] | None = None

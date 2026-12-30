@@ -1247,7 +1247,13 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         if reply.fut is not None and not reply.fut.done():
             reply.fut.set_exception(llm.RealtimeError("the reply ended before it started"))
         if reply.exposed and not reply.ambient:
-            self._emit_metrics(reply)
+            duration = time.time() - reply.created_at
+            task = reply.llm_task
+            if task is not None and not task.done() and not reply.cancelled:
+                # the LLM sends its usage when it is done, which can be after the reply ends
+                task.add_done_callback(lambda _: self._emit_metrics(reply, duration))
+            else:
+                self._emit_metrics(reply, duration)
 
     def _cancel_reply(self, reply: _Reply) -> None:
         reply.cancelled = True
@@ -1568,8 +1574,7 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
 
     # -- metrics -----------------------------------------------------------------------
 
-    def _emit_metrics(self, reply: _Reply) -> None:
-        duration = time.time() - reply.created_at
+    def _emit_metrics(self, reply: _Reply, duration: float) -> None:
         ttft = -1.0
         if reply.first_audio_at is not None:
             ttft = reply.first_audio_at - reply.created_at
