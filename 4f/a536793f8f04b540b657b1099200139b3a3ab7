@@ -1,0 +1,23 @@
+docs/proposals/amd.md
+  s_61ffd2d4bd187d::t_73abd907fbdd93 399-400
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate.rs
+  s_61ffd2d4bd187d::t_75df80b8e9cb44 31,257-261
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_lifecycle_tests.rs
+  s_61ffd2d4bd187d::t_49317004fe01ca 144-145,147-173,175-180,182,184-187
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4fa536793f8f04b540b657b1099200139b3a3ab7",
+  "prompts": {},
+  "sessions": {
+    "s_61ffd2d4bd187d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_61ffd2d4bd187d",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
