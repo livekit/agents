@@ -14,6 +14,7 @@ from livekit.agents import (
     APIConnectionError,
     APIConnectOptions,
     APIError,
+    LanguageCode,
     http,
     tokenize,
     tts,
@@ -52,6 +53,7 @@ class _TTSOptions:
     output_format: OutputFormat
     sample_rate: int
     voice_id: NotGivenOr[str]
+    language: NotGivenOr[LanguageCode]
     base_url: str
     api_key: str
     latency_mode: LatencyMode
@@ -123,6 +125,7 @@ class _Request(TypedDict):
     top_p: float
     temperature: float
     features: list[str]
+    language: NotRequired[str]
     max_new_tokens: NotRequired[int]
     min_chunk_length: NotRequired[int]
     condition_on_previous_chunks: NotRequired[bool]
@@ -150,6 +153,7 @@ class TTS(tts.TTS):
         api_key: NotGivenOr[str] = NOT_GIVEN,
         model: TTSModels | str = DEFAULT_MODEL,
         voice_id: NotGivenOr[str] = DEFAULT_VOICE_ID,
+        language: NotGivenOr[str] = NOT_GIVEN,
         output_format: OutputFormat = "wav",
         sample_rate: NotGivenOr[int] = NOT_GIVEN,
         base_url: NotGivenOr[str] = NOT_GIVEN,
@@ -181,6 +185,10 @@ class TTS(tts.TTS):
                 ``"s3-pro"``, or ``"drama-3"``. Defaults to ``"s3-pro"``.
             voice_id (NotGivenOr[str]): Voice model ID. Fish Audio's API refers to this
                 as ``reference_id``; it's the same value either way.
+            language (NotGivenOr[str]): Language of the input text, as a BCP-47 tag such as
+                ``"en"`` or ``"es-MX"``. Fish uses it when normalizing numbers, dates and
+                abbreviations; it doesn't change the voice or accent. Unset detects the
+                language from the text.
             output_format (OutputFormat): Audio output format. Defaults to ``"wav"``.
             sample_rate (int): Audio sample rate in Hz.
             base_url (NotGivenOr[str]): Custom base URL. Defaults to ``https://api.fish.audio``.
@@ -265,6 +273,7 @@ class TTS(tts.TTS):
             output_format=output_format,
             sample_rate=resolved_sample_rate,
             voice_id=voice_id,
+            language=LanguageCode(language) if is_given(language) else NOT_GIVEN,
             base_url=base_url if is_given(base_url) else DEFAULT_BASE_URL,
             api_key=fish_api_key,
             latency_mode=latency_mode,
@@ -320,6 +329,7 @@ class TTS(tts.TTS):
         *,
         model: NotGivenOr[TTSModels | str] = NOT_GIVEN,
         voice_id: NotGivenOr[str] = NOT_GIVEN,
+        language: NotGivenOr[str] = NOT_GIVEN,
         latency_mode: NotGivenOr[LatencyMode] = NOT_GIVEN,
         chunk_length: NotGivenOr[int] = NOT_GIVEN,
         speed: NotGivenOr[float] = NOT_GIVEN,
@@ -362,6 +372,8 @@ class TTS(tts.TTS):
                 self._opts.normalize_loudness = NOT_GIVEN
         if is_given(voice_id):
             self._opts.voice_id = voice_id
+        if is_given(language):
+            self._opts.language = LanguageCode(language)
         if is_given(latency_mode):
             self._opts.latency_mode = latency_mode
         if is_given(chunk_length):
@@ -482,6 +494,8 @@ def _build_tts_request(opts: _TTSOptions, *, text: str = "") -> _Request:
         # every synthesis request runs with the quality guard enabled.
         features=["quality-guard"],
     )
+    if is_given(opts.language):
+        request["language"] = opts.language
     # Generation-tuning fields have no plugin default: they are omitted unless
     # set so Fish's server-side defaults stay in effect.
     if is_given(opts.max_new_tokens):
