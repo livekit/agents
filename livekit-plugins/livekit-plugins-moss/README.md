@@ -1,19 +1,20 @@
 # Moss plugin for LiveKit Agents
 
-Use [Moss Inference](https://docs.moss.dev/docs/inference/overview) as the LLM in your LiveKit
+Use [Moss Inference](https://www.moss.dev/docs/inference/overview) as the LLM in your LiveKit
 agents. Moss Inference is an OpenAI-compatible inference API built for real-time AI agents, and
-this plugin connects an agent to its `moss/fastlane-1` model.
+this plugin connects an agent to its fastlane models.
 
-## The model
+## The models
 
-`moss/fastlane-1` is Moss's own low-latency model. It runs on Moss GPUs and is the default for
-this plugin. It supports tool calls and structured output.
+The fastlane models are Moss's own low-latency models. They run on Moss GPUs and support tool
+calls and structured output.
 
-| Model | Time to first token |
+| Model | Notes |
 | --- | --- |
-| `moss/fastlane-1` | Under 200 ms on supported fast-lane workloads |
+| `moss/fastlane-beta` | fastlane-1.5, the newest model and the default for this plugin. |
+| `moss/fastlane-1` | Time to first token under 200 ms on supported fast-lane workloads. |
 
-See [Models](https://docs.moss.dev/docs/inference/models) for details and pricing.
+See [Models](https://www.moss.dev/docs/inference/models) for details and pricing.
 
 ## Installation
 
@@ -23,7 +24,7 @@ pip install livekit-plugins-moss
 
 ## Pre-requisites
 
-Sign up in the [Moss portal](https://portal.usemoss.dev), then get your credentials there:
+Sign up in the [Moss portal](https://portal.moss.dev), then get your credentials there:
 
 1. Open **Configure → Connect** and copy the **Project ID**.
 2. On the same page, select **Create a key** and copy it. The portal shows a key only once.
@@ -37,7 +38,7 @@ export MOSS_PROJECT_KEY=your_project_key
 
 ## Usage
 
-`moss.LLM()` reads the credentials from the environment and uses `moss/fastlane-1`:
+`moss.LLM()` reads the credentials from the environment and uses `moss/fastlane-beta`:
 
 ```python
 from livekit.agents import AgentSession
@@ -47,6 +48,12 @@ session = AgentSession(
     llm=moss.LLM(),
     # stt, tts, vad, ...
 )
+```
+
+To use fastlane-1, pass its model id:
+
+```python
+llm = moss.LLM(model="moss/fastlane-1")
 ```
 
 Credentials can also be passed as arguments:
@@ -65,7 +72,7 @@ same way as with any other LiveKit LLM.
 
 | Argument | Default | Description |
 | --- | --- | --- |
-| `model` | `"moss/fastlane-1"` | Model to use. |
+| `model` | `"moss/fastlane-beta"` | Model to use. |
 | `project_id` | `MOSS_PROJECT_ID` | Moss project ID. |
 | `project_key` | `MOSS_PROJECT_KEY` | Moss project key. |
 | `base_url` | `"https://inference.moss.dev/v1"` | Moss Inference endpoint. |
@@ -79,8 +86,8 @@ same way as with any other LiveKit LLM.
 
 ## Resources
 
-- [Moss Inference overview](https://docs.moss.dev/docs/inference/overview)
-- [Quickstart](https://docs.moss.dev/docs/inference/quickstart)
-- [Models](https://docs.moss.dev/docs/inference/models)
-- [OpenAI compatibility](https://docs.moss.dev/docs/inference/openai-compatibility)
+- [Moss Inference overview](https://www.moss.dev/docs/inference/overview)
+- [Quickstart](https://www.moss.dev/docs/inference/quickstart)
+- [Models](https://www.moss.dev/docs/inference/models)
+- [OpenAI compatibility](https://www.moss.dev/docs/inference/openai-compatibility)
 - [LLMs in LiveKit Agents](https://docs.livekit.io/agents/models/llm/)

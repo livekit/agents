@@ -18,7 +18,7 @@ def _credentials(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_defaults() -> None:
     llm = moss.LLM()
-    assert llm.model == "moss/fastlane-1"
+    assert llm.model == "moss/fastlane-beta"
     assert llm.provider == "Moss"
     assert str(llm._client.base_url) == "https://inference.moss.dev/v1/"
     assert llm._client.api_key == "env-id:env-key"

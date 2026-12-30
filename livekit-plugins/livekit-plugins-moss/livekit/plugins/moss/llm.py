@@ -33,7 +33,7 @@ class LLM(OpenAILLM):
     def __init__(
         self,
         *,
-        model: str | MossChatModels = "moss/fastlane-1",
+        model: str | MossChatModels = "moss/fastlane-beta",
         project_id: NotGivenOr[str] = NOT_GIVEN,
         project_key: NotGivenOr[str] = NOT_GIVEN,
         base_url: str = MOSS_BASE_URL,
