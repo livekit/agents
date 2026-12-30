@@ -70,18 +70,22 @@ impl Completion {
     pub fn resolve(self, outcome: Result<(), AgentClientError>) {
         match self {
             Self::Submission { outcome: stored, done } => {
-                *stored.lock() =
-                    Some(outcome.map_err(|error| RemoteInputFailure { error, not_taken: false }));
+                *stored.lock() = Some(outcome.map_err(|error| RemoteInputFailure {
+                    error,
+                    not_taken: false,
+                    ended: false,
+                }));
                 done.resolve(());
             }
             Self::Cancellation { done, .. } => done.resolve(outcome),
         }
     }
 
-    pub fn not_taken(self, error: AgentClientError) {
+    /// The peer never took the message; `ended` when it said that the task has ended.
+    pub fn not_taken(self, error: AgentClientError, ended: bool) {
         match self {
             Self::Submission { outcome, done } => {
-                *outcome.lock() = Some(Err(RemoteInputFailure { error, not_taken: true }));
+                *outcome.lock() = Some(Err(RemoteInputFailure { error, not_taken: true, ended }));
                 done.resolve(());
             }
             Self::Cancellation { done, .. } => done.resolve(Err(error)),
@@ -139,11 +143,12 @@ impl Driver {
                 response_claim,
             })
             .await
-            .map_err(|_| RemoteInputFailure { error: ended(), not_taken: true })?;
-        receipt
-            .wait()
-            .await
-            .map_err(|_| RemoteInputFailure { error: ended(), not_taken: false })?;
+            .map_err(|_| RemoteInputFailure { error: ended(), not_taken: true, ended: false })?;
+        receipt.wait().await.map_err(|_| RemoteInputFailure {
+            error: ended(),
+            not_taken: false,
+            ended: false,
+        })?;
         outcome.lock().take().expect("only the submitting waiter takes a settled outcome")
     }
 }

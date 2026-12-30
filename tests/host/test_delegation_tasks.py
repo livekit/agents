@@ -1246,6 +1246,26 @@ async def test_a_follow_up_refused_because_its_task_just_ended_is_new_work(peer:
         refused, sent = peer.messages[1:]
         assert "taskId" not in sent and sent["parts"][0] == refused["parts"][0]
         assert sent["contextId"] == "remote-context"
+        items = sent["parts"][1]["data"]["items"]
+        assert [i["content"] for i in items if i["role"] == "user"] == [
+            ["Book Friday"],
+            ["Actually Saturday"],
+        ]
+
+
+async def test_the_refusal_alone_makes_a_follow_up_new_work(peer: Peer) -> None:
+    """The task read after the refusal can still show it open."""
+    peer.hold = True
+    peer.refuses = lambda message: TASK_ENDED if message.get("taskId") == "remote-task" else None
+    async with travel_desk(peer, "continue", "remote-task") as session:
+        [stale] = travel_task({"contextId": "remote-context"}, "remote-task", "", completed=True)
+        peer.task_snapshot = {**stale["task"], "status": {"state": "TASK_STATE_WORKING"}}
+        peer.events = lambda message: travel_task(message, "second", "Moved", completed=True)
+        await session.generate_reply(user_input="Actually Saturday")
+        await until(
+            lambda: call_outputs(session)[-1].output == "Moved", "the refused words were lost"
+        )
+        assert "taskId" not in peer.messages[2] and len(peer.messages) == 3
 
 
 async def test_a_repeat_of_the_answer_that_ended_its_task_sends_nothing(peer: Peer) -> None:
@@ -1414,11 +1434,12 @@ async def test_a_follow_up_that_arrives_while_another_reads_the_end_is_its_own_w
 @pytest.mark.parametrize(
     "error",
     [
+        {"code": -32004, "message": "the task is terminal"},
         {"code": -32004, "message": "busy", "data": {"runningTaskId": "other"}},
         {"code": -32602, "message": "invalid message"},
         {"code": -32603, "message": "internal error"},
     ],
-    ids=["busy", "invalid", "internal"],
+    ids=["no-state", "busy", "invalid", "internal"],
 )
 async def test_a_follow_up_that_failed_for_another_reason_is_not_sent_again(
     peer: Peer, error: dict[str, Any]

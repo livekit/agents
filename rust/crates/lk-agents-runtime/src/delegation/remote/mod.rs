@@ -344,6 +344,7 @@ impl RemoteInteraction {
             response_claim: None,
             ended_task: None,
             repeats: false,
+            answers: false,
             routed: None,
         };
         // The process's task: a dropped `run` leaves it to the host, which stops it in the same
@@ -374,11 +375,16 @@ struct Delegation {
     ended_task: Option<String>,
     /// The routing model found that existing work covers this call: it never starts new work.
     repeats: bool,
+    /// This call carries the answer to a task's question: it never starts new work.
+    answers: bool,
     /// What admitted this call to an existing task, to admit it again when that task has ended.
-    routed: Option<Routed>,
+    routed: Option<CallRoutingRequest>,
 }
 
-type Routed = (CallRoutingRequest, Option<Result<CallRoute, ProviderError>>);
+/// The call as one that names no task.
+fn new_work(routing: CallRoutingRequest) -> CallRoutingRequest {
+    CallRoutingRequest { selected_task: None, ..routing }
+}
 
 enum Prepared {
     /// Nothing is left to run; the call reads this fact.
@@ -459,6 +465,7 @@ impl Delegation {
             ),
         };
         self.repeats = matches!(verdict, Some(Ok(CallRoute::Skip(_))));
+        self.answers = matches!(verdict, Some(Ok(CallRoute::Respond(_) | CallRoute::Answer(_))));
         let candidate: Arc<dyn RemoteTaskDriver> = self.driver.clone();
         let mut admitted = owner
             .admit_call(&routing, verdict.clone(), usage, Arc::downgrade(&candidate))
@@ -498,19 +505,23 @@ impl Delegation {
             if !failure.not_taken {
                 return Err(failure.error);
             }
-            // admitted again, a message that its ended task never took is new work; an answer is not
+            // an ended task never took this message: it is new work, but an answer or a repeat is not
             let candidate = Arc::downgrade(&candidate);
-            let again =
-                owner.admit_call(&routing, verdict.clone(), Default::default(), candidate).await;
+            let (again, verdict) = if failure.ended && !(self.answers || self.repeats) {
+                (new_work(routing), Some(Ok(CallRoute::New)))
+            } else {
+                (routing, verdict)
+            };
+            let again = owner.admit_call(&again, verdict, Default::default(), candidate).await;
             if again.map_err(input_error)?.admission != CallAdmission::New {
                 return Err(failure.error);
             }
             task = None;
+        } else if task.is_some() {
+            self.routed = Some(routing);
         }
         if task.is_none() {
             self.ended_task = task_id;
-        } else {
-            self.routed = Some((routing, verdict));
         }
         self.response_claim = admitted.response_claim;
         let mut state = self.interaction.0.lock();
@@ -668,20 +679,19 @@ impl Delegation {
                 };
                 let driver = self.driver.clone();
                 let sent = loop {
-                    let answers =
-                        self.interaction.0.lock().policy.snapshot().input_request.is_some();
                     match self.send_prepared(arguments.clone(), structured).await? {
                         Ok(reply) => break self.claim_reply(reply, Some(driver.call_id())).await,
                         Err(error) => {
-                            let Some(mut ended) = self.refused_as_ended(&error).await else {
+                            let Some(ended) = self.refused_as_ended(&error).await else {
                                 break Err(error.into());
                             };
-                            if answers {
+                            if self.answers {
                                 break Err(AgentClientError::InvalidInput(
                                     lk_agents_core::session::remote::TASK_ENDED.into(),
                                 ));
                             }
                             if self.repeats {
+                                let mut ended = ended?;
                                 if !matches!(ended, RemoteEvent::Outcome { .. }) {
                                     return Ok(settled(facts::TRACKED));
                                 }
@@ -696,9 +706,11 @@ impl Delegation {
                                 self.interaction.0.lock().call.output_id(),
                                 self.driver.configuration.clone(),
                             );
-                            if let (Some(owner), Some((routing, verdict))) =
+                            if let (Some(owner), Some(routing)) =
                                 (&self.request.owner, self.routed.take())
                             {
+                                let (routing, verdict) =
+                                    (new_work(routing), Some(Ok(CallRoute::New)));
                                 let candidate: Arc<dyn RemoteTaskDriver> = self.driver.clone();
                                 let candidate = Arc::downgrade(&candidate);
                                 owner

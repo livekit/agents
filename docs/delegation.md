@@ -798,8 +798,9 @@ Routing never cancels or replaces a task. The call reads:
 | It passed on the answer to a question of a task that has ended | `the task has ended; start new work without task_id` |
 
 A message becomes new work only when it never left the ended task's queue, or when the backend
-refused it with `UnsupportedOperationError` and no `runningTaskId`, the answer to a message for an
-ended task. After a lost reply or any other error it is not sent again.
+refused it with `UnsupportedOperationError` and a terminal `taskState` in the error data. It then
+goes out once more, with the recent transcript that new work gets. After a lost reply or any other
+error it is not sent again, and the model reads the error.
 
 **Example:** "Find a table Friday for six" becomes "Make it Saturday". Six remains the party
 size, and a Friday result cannot be presented as Saturday's booking. The same task receives

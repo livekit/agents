@@ -253,8 +253,7 @@ impl Delegation {
                         self.journal.as_ref().is_some_and(|read| read.observed_message(id))
                     });
                 let ended = matches!(event, Ok(RemoteEvent::Outcome { .. }));
-                if refused && ended {
-                    // the peer refused a message to a task that has just ended
+                if refused {
                     error = AgentClientError::InvalidInput(
                         lk_agents_core::session::remote::TASK_ENDED.into(),
                     );
@@ -266,8 +265,8 @@ impl Delegation {
                 if taken {
                     self.call_forwarded(command.call_id.as_deref(), self.driver.call_id());
                     command.done.resolve(Ok(()));
-                } else if refused && ended {
-                    command.done.not_taken(error);
+                } else if refused {
+                    command.done.not_taken(error, true);
                 } else {
                     command.done.resolve(Err(error));
                 }
@@ -385,22 +384,16 @@ impl Delegation {
         self.interaction.reconciled_lost(a2a::StreamResponse::Task(task))?.ok_or(error).map(Some)
     }
 
-    /// The outcome of a saved task that ended unseen, when that is why the peer refused a message
-    /// to it. The read is saved, and each message that waits for the task returns to its own call.
-    pub(super) async fn refused_as_ended(&mut self, error: &ClientError) -> Option<RemoteEvent> {
-        let state = self.interaction.0.lock().policy.snapshot();
-        let (task_id, context_id) = (state.pending_task_id?, state.context_id?);
-        let owner = self.request.owner.clone()?;
-        if !refused_ended_task(error) {
+    /// Reads and saves how a task ended unseen, when the peer refused a message for that reason.
+    /// Each message that waits for the task returns to its own call.
+    pub(super) async fn refused_as_ended(
+        &mut self,
+        error: &ClientError,
+    ) -> Option<Result<RemoteEvent, AgentClientError>> {
+        if self.request.owner.is_none() || !refused_ended_task(error) {
             return None;
         }
-        let event = self.reconcile_task().await.ok()?;
-        let task = lk_agents_abi::delegation::remote::RemoteTaskRef { task_id, context_id };
-        let observed = lk_agents_abi::session::SessionRecovery::Observation(task);
-        let saved = owner.recover(&state.id.remote_id, &state.id.endpoint, &observed).await;
-        if !matches!(saved, Ok(Some(RemoteRecovery::Observed(_)))) {
-            return None;
-        }
+        let event = self.reconcile_task().await;
         self.end_commands().await;
         Some(event)
     }
@@ -409,9 +402,12 @@ impl Delegation {
     pub(super) async fn end_commands(&mut self) {
         self.commands.close();
         while let Some(command) = self.commands.recv().await {
-            command.done.not_taken(AgentClientError::InvalidInput(
-                "the remote task observer ended before this command ran".into(),
-            ));
+            command.done.not_taken(
+                AgentClientError::InvalidInput(
+                    "the remote task observer ended before this command ran".into(),
+                ),
+                false,
+            );
         }
         self.driver.close().await;
     }
