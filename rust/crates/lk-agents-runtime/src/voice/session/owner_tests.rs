@@ -636,3 +636,168 @@ async fn the_report_belongs_to_the_starting_job_and_a_redacted_one_keeps_no_cont
     assert!(!owner.accepts_event("user_input_transcribed".into()));
     assert!(owner.accepts_event("error".into()) && owner.accepts_event("close".into()));
 }
+
+#[tokio::test]
+async fn session_storage_distinguishes_restored_history_from_explicit_history() {
+    use crate::persistence::context::store::ContextStore;
+    use lk_agents_abi::storage::context::ContextActivation as _;
+    use lk_agents_abi::voice::session_storage::SessionStorage as _;
+    use lk_agents_abi::voice::store::{VoiceHistory, VoiceStorage as _};
+    use lk_agents_abi::{ChatItem, ChatMessage, Role};
+    use std::time::{Duration, SystemTime};
+
+    let msg = |id: &str, role, text: &str, secs: u64| {
+        ChatItem::Message(ChatMessage::text(
+            id,
+            role,
+            text,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+        ))
+    };
+    let env = ProcessEnv::current_runtime();
+    let (namespace, thread_id) = local_thread(&env).await;
+    let backend = namespace.storage().await.unwrap();
+
+    // Seed Call 1's committed conversation on the thread's partition.
+    let first_call =
+        vec![msg("u1", Role::User, "hello", 1), msg("a1", Role::Assistant, "First.", 2)];
+    let writer = Arc::new(
+        crate::voice::store::VoiceStore::bound(
+            backend.clone(),
+            thread_id.clone(),
+            "desk".into(),
+            None,
+            lk_agents_abi::telemetry::Cx::NONE,
+        )
+        .await
+        .unwrap(),
+    );
+    let acquired = writer.acquire(1, VoiceHistory::new(first_call.clone())).await.unwrap();
+    writer.checkpoint(1, 1, "desk".into(), acquired).await.unwrap();
+    let saved = writer
+        .conversation(lk_agents_abi::voice::store::VoiceConversationProgress {
+            sequence: 2,
+            history: VoiceHistory::new(first_call.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved.items, first_call);
+    lk_agents_abi::voice::store::VoiceStore::aclose(writer.as_ref()).await.unwrap();
+
+    // 1. Bound durable thread restores both `history` and `stored_history` baseline.
+    let bound = Arc::new(
+        ContextStore::bound(
+            backend.clone(),
+            thread_id.clone(),
+            "desk".into(),
+            lk_agents_abi::telemetry::Cx::NONE,
+        )
+        .await
+        .unwrap(),
+    );
+    let reopened = SessionStorage::new(
+        &env,
+        Some(Arc::clone(&namespace)),
+        Some(thread_id.clone()),
+        "desk".into(),
+        "desk".into(),
+        None,
+    );
+    reopened.use_activation(Arc::clone(&bound)).unwrap();
+    let ready = reopened.open_ready(&lk_agents_abi::telemetry::Cx::NONE).await.unwrap();
+    assert_eq!(ready.history(), Some(first_call.clone()));
+    assert_eq!(ready.stored_history(), first_call);
+    reopened.aclose().await;
+    bound.close();
+
+    // 2. Bound durable thread prefers fresher partition rows committed after `ContextStore::bound`.
+    let stale_bound = Arc::new(
+        ContextStore::bound(
+            backend.clone(),
+            thread_id.clone(),
+            "desk".into(),
+            lk_agents_abi::telemetry::Cx::NONE,
+        )
+        .await
+        .unwrap(),
+    );
+    let fresher_call = vec![
+        msg("u1", Role::User, "hello", 1),
+        msg("a1", Role::Assistant, "First.", 2),
+        msg("u2", Role::User, "foreign", 3),
+    ];
+    let foreign = Arc::new(
+        crate::voice::store::VoiceStore::bound(
+            backend.clone(),
+            thread_id.clone(),
+            "desk".into(),
+            None,
+            lk_agents_abi::telemetry::Cx::NONE,
+        )
+        .await
+        .unwrap(),
+    );
+    let _ = foreign.acquire(1, VoiceHistory::new(fresher_call.clone())).await.unwrap();
+    foreign
+        .conversation(lk_agents_abi::voice::store::VoiceConversationProgress {
+            sequence: 1,
+            history: VoiceHistory::new(fresher_call.clone()),
+        })
+        .await
+        .unwrap();
+    lk_agents_abi::voice::store::VoiceStore::aclose(foreign.as_ref()).await.unwrap();
+
+    let reopened = SessionStorage::new(
+        &env,
+        Some(Arc::clone(&namespace)),
+        Some(thread_id.clone()),
+        "desk".into(),
+        "desk".into(),
+        None,
+    );
+    reopened.use_activation(Arc::clone(&stale_bound)).unwrap();
+    let ready = reopened.open_ready(&lk_agents_abi::telemetry::Cx::NONE).await.unwrap();
+    assert_eq!(ready.history(), Some(fresher_call.clone()));
+    assert_eq!(ready.stored_history(), fresher_call);
+    reopened.aclose().await;
+    stale_bound.close();
+
+    // 3. Unbound durable thread with explicit `initial_history` keeps `history == None` and empty
+    // stored baseline so the caller's explicit `chat_ctx` is preserved without overwriting DB rows.
+    let explicit = vec![msg("ex", Role::User, "explicit", 1)];
+    let with_explicit = SessionStorage::new(
+        &env,
+        Some(Arc::clone(&namespace)),
+        Some(thread_id.clone()),
+        "desk".into(),
+        "desk".into(),
+        Some(explicit),
+    );
+    let ready = with_explicit.open_ready(&lk_agents_abi::telemetry::Cx::NONE).await.unwrap();
+    assert_eq!(ready.history(), None);
+    assert!(ready.stored_history().is_empty());
+    with_explicit.aclose().await;
+
+    // 4. Bound context + explicit `initial_history` is still refused.
+    let bound = Arc::new(
+        ContextStore::bound(
+            backend,
+            thread_id.clone(),
+            "desk".into(),
+            lk_agents_abi::telemetry::Cx::NONE,
+        )
+        .await
+        .unwrap(),
+    );
+    let conflict = SessionStorage::new(
+        &env,
+        Some(namespace),
+        Some(thread_id),
+        "desk".into(),
+        "desk".into(),
+        Some(vec![msg("ex", Role::User, "explicit", 1)]),
+    );
+    conflict.use_activation(Arc::clone(&bound)).unwrap();
+    assert!(conflict.open_ready(&lk_agents_abi::telemetry::Cx::NONE).await.is_err());
+    bound.close();
+}

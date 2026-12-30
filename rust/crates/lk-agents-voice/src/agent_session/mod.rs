@@ -130,6 +130,9 @@ pub struct SessionParts {
     /// has it).
     pub agent: String,
     pub chat_ctx: Option<Vec<lk_agents_abi::ChatItem>>,
+    /// Partition rows already observed in storage at startup; establishes the reconciliation
+    /// baseline before the first turn acquires the partition.
+    pub stored_history: Vec<lk_agents_abi::ChatItem>,
     pub session_id: String,
     /// The random value the runtime drew for this session's ids (`types::ids`).
     pub id_seed: u64,
@@ -151,6 +154,7 @@ impl VoiceSessionState {
             room_link,
             agent,
             chat_ctx: opening_items,
+            stored_history,
             session_id,
             id_seed,
             storage_enabled,
@@ -158,7 +162,7 @@ impl VoiceSessionState {
         } = parts;
         let mut chat_ctx = crate::agent::SessionChatCtx::new(&agent);
         if let Some(items) = opening_items {
-            chat_ctx.update_agent_chat_ctx(items, &agent);
+            chat_ctx.open_history(items, &stored_history, &agent);
         }
         let cfg = config.effective();
         VoiceSessionState {
@@ -200,7 +204,7 @@ impl VoiceSessionState {
             amd: None,
             blocking: Default::default(),
             item_turns: Default::default(),
-            storage: storage::StorageTurns::new(storage_enabled),
+            storage: storage::StorageTurns::new(storage_enabled, stored_history),
             experts: Default::default(),
             local_inputs: Default::default(),
             user_turns: Default::default(),

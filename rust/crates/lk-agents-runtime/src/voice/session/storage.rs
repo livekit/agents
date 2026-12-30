@@ -39,6 +39,8 @@ pub(super) struct Opened {
     owns_activation: bool,
     session_sink: parking_lot::Mutex<Option<SessionSinkGuard>>,
     history: Option<Vec<ChatItem>>,
+    /// Partition rows read from storage at open; establishes the driver's baseline.
+    stored: Vec<ChatItem>,
 }
 
 /// The supplied thread's partition, as it loaded.
@@ -81,13 +83,11 @@ impl SessionStorage {
                 "explicit history cannot be combined with a bound context".into(),
             ));
         }
-        let history = match &activation {
+        let bound_history = match &activation {
             Some(activation) => activation.bound_history()?,
-            None => self.initial_history.clone(),
+            None => None,
         };
-        if activation.is_some()
-            && let Some(history) = &history
-        {
+        if let Some(history) = &bound_history {
             lk_agents_core::session::validate_resume(history)
                 .map_err(|error| StorageError::Invalid(error.to_string()))?;
         }
@@ -100,26 +100,40 @@ impl SessionStorage {
                 activation: activation
                     .map(Ok)
                     .unwrap_or_else(|| ContextStore::new(Vec::new(), None, false))?,
-                history,
+                history: bound_history.or_else(|| self.initial_history.clone()),
+                stored: Vec::new(),
             });
         };
         let store = VoiceStore::bound_with_activation(
             namespace.storage().await?,
             thread_id.clone(),
             self.partition_key.clone(),
-            history,
+            self.initial_history.clone(),
             cx.clone(),
             activation,
         )
         .await?;
         let store = Arc::new(store);
+        let stored = store.initial_history();
+        let history = match (&stored, bound_history) {
+            (Some(db), Some(bound)) if db.is_empty() && !bound.is_empty() => Some(bound),
+            (Some(db), _) => Some(db.clone()),
+            (None, bound) => bound,
+        };
+        if let Some(history) = &history
+            && self.initial_history.is_none()
+        {
+            lk_agents_core::session::validate_resume(history)
+                .map_err(|error| StorageError::Invalid(error.to_string()))?;
+        }
         let session_sink = store.activation().attach_session_sink(store.session_sink())?;
         Ok(Opened {
             scope_id,
             activation: store.activation(),
             owns_activation: false,
             session_sink: parking_lot::Mutex::new(Some(session_sink)),
-            history: store.initial_history(),
+            history,
+            stored: stored.unwrap_or_default(),
             partition_key: Some(Partition {
                 namespace: Arc::clone(namespace),
                 thread_id: thread_id.clone(),
@@ -141,6 +155,10 @@ impl Opened {
 
     pub(super) fn history(&self) -> Option<Vec<ChatItem>> {
         self.history.clone()
+    }
+
+    pub(super) fn stored_history(&self) -> Vec<ChatItem> {
+        self.stored.clone()
     }
 }
 

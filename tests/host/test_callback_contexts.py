@@ -11,7 +11,7 @@ import json
 import logging
 import threading
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TypedDict
 
@@ -378,6 +378,163 @@ async def test_a_plain_context_starts_a_new_conversation_each_run() -> None:
     assert first.output == "One." and second.output == "Two."
     assert app.session.kind == "empty"
     assert (await store.load_session()).kind == "empty"
+
+
+@pytest.mark.parametrize("durable", [True, False], ids=["durable_thread", "in_memory_store"])
+async def test_a_second_call_restores_history_and_keeps_it_across_context_updates(
+    thread_storage: Storage,
+    durable: bool,
+) -> None:
+    """A bound call's `history` holds the earlier call's conversation once `start()` returns,
+    survives live `update_chat_ctx` replacements, and continues without repeating it."""
+    thread_id = (await thread_storage.threads.create_thread()).thread_id if durable else None
+    memory_store = None if durable else ContextStore()
+    model = FakeLLM(["First.", "Second."])
+
+    @asynccontextmanager
+    async def call() -> AsyncIterator[VoiceSession[None]]:
+        if durable:
+            assert thread_id is not None
+            activation = await _core._core_ContextStores(thread_storage.threads).bound(
+                thread_id, "desk"
+            )
+            thread = Thread(thread_storage, thread_id, partition_key="desk")
+            store = ContextStore(activation=activation, thread=thread)
+        else:
+            assert memory_store is not None
+            store = memory_store
+        async with VoiceSession(llm=model, context=store.bind()) as session:
+            await session.start(Agent(name="desk", instructions="Help."))
+            yield session
+        if durable:
+            store._close()
+
+    def said(history: llm.ChatContext) -> list[str | None]:
+        return [m.text_content for m in history.messages() if m.role != "system"]
+
+    async with call() as first:
+        assert said(first.history) == []
+        await first.generate_reply(user_input="hello")
+
+    async with call() as second:
+        assert said(second.history) == ["hello", "First."]
+
+        # Updating the model context (keeping or trimming restored messages) must not erase them
+        # from `session.history`.
+        kept = list(second.history.items)
+        second._running.update_chat_ctx(kept)
+        await second.generate_reply(user_input="again")
+        conversation = ["hello", "First.", "again", "Second."]
+        assert said(second.history) == conversation
+
+        # Trimming the model view to the latest turn still preserves earlier calls in history.
+        trimmed = [
+            m for m in second.history.items if m.type == "message" and m.text_content == "again"
+        ]
+        second._running.update_chat_ctx(trimmed)
+        await until(
+            lambda: (
+                [m.text_content for m in second._agent_chat_ctx().messages() if m.role != "system"]
+                == ["again"]
+            ),
+            "model context update did not apply",
+        )
+        assert said(second.history) == conversation
+
+    assert said(model.requests[1]) == ["hello", "First.", "again"]
+    if durable:
+        assert thread_id is not None
+        saved = await Thread(thread_storage, thread_id).partition("desk").history()
+        assert said(saved) == conversation
+
+
+async def test_an_explicit_start_history_survives_context_updates() -> None:
+    """Messages supplied to `start(chat_ctx=...)` stay in `session.history` after a live model
+    context update."""
+    opening = ChatContext.empty()
+    opening.add_message(role="user", content="carried over")
+    opening.add_message(role="assistant", content="Welcome back.")
+
+    def said(history: llm.ChatContext) -> list[str | None]:
+        return [m.text_content for m in history.messages() if m.role != "system"]
+
+    async with VoiceSession(llm=FakeLLM(["Done."])) as session:
+        await session.start(Agent(name="desk", instructions="Help."), chat_ctx=opening)
+        assert said(session.history) == ["carried over", "Welcome back."]
+        session._running.update_chat_ctx(list(session.history.items))
+        await session.generate_reply(user_input="next")
+        assert said(session.history) == ["carried over", "Welcome back.", "next", "Done."]
+
+
+async def test_a_returning_call_rebases_a_foreign_edit_made_before_its_first_turn(
+    thread_storage: Storage,
+) -> None:
+    """A returning call's restored rows carry the partition's stored baseline, so a foreign edit
+    committed between `start()` and the first turn rebases cleanly instead of conflicting."""
+    thread_id = (await thread_storage.threads.create_thread()).thread_id
+    model = FakeLLM(["First.", "Second."])
+
+    def said(history: llm.ChatContext) -> list[str | None]:
+        return [m.text_content for m in history.messages() if m.role != "system"]
+
+    @asynccontextmanager
+    async def open_bound() -> AsyncIterator[ContextStore]:
+        activation = await _core._core_ContextStores(thread_storage.threads).bound(
+            thread_id, "desk"
+        )
+        store = ContextStore(
+            activation=activation, thread=Thread(thread_storage, thread_id, partition_key="desk")
+        )
+        try:
+            yield store
+        finally:
+            store._close()
+
+    async with open_bound() as store:
+        async with VoiceSession(llm=model, context=store.bind()) as first:
+            await first.start(Agent(name="desk", instructions="Help."))
+            await first.generate_reply(user_input="hello")
+
+    async with open_bound() as store:
+        async with VoiceSession(llm=model, context=store.bind()) as second:
+            await second.start(Agent(name="desk", instructions="Help."))
+            assert said(second.history) == ["hello", "First."]
+
+            # Before Call 2's first turn acquires the partition, another writer edits a Call 1 row.
+            stored_items = list(
+                (await Thread(thread_storage, thread_id).partition("desk").history()).items
+            )
+            edited_items = [
+                item.model_copy(update={"content": ["hello (edited)"]})
+                if item.type == "message" and item.text_content == "hello"
+                else item
+                for item in stored_items
+            ]
+            async with open_bound() as foreign_store:
+                async with VoiceSession(
+                    llm=FakeLLM(["Foreign."]), context=foreign_store.bind()
+                ) as other:
+                    await other.start(Agent(name="desk", instructions="Help."))
+                    other._running.update_chat_ctx(edited_items)
+                    await other.generate_reply(user_input="side note")
+
+            assert said(await Thread(thread_storage, thread_id).partition("desk").history()) == [
+                "hello (edited)",
+                "First.",
+                "side note",
+                "Foreign.",
+            ]
+
+            # Call 2's first turn rebases cleanly onto the foreign edit and addition.
+            await second.generate_reply(user_input="again")
+            assert said(second.history) == [
+                "hello (edited)",
+                "First.",
+                "side note",
+                "Foreign.",
+                "again",
+                "Second.",
+            ]
 
 
 @pytest.mark.parametrize("application", [None, object()], ids=["no context", "plain object"])

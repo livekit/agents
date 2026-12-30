@@ -943,6 +943,13 @@ impl lk_agents_abi::voice::session::VoiceSession for VoiceSession {
 }
 
 impl VoiceSession {
+    /// Partition rows read from storage before `start()`.
+    pub(crate) fn set_stored_history(&self, stored: Vec<lk_agents_abi::ChatItem>) {
+        if let Stage::Ready(ready) = &mut *self.stage.lock() {
+            ready.builder.stored_history = stored;
+        }
+    }
+
     /// The span the session's spans continue, the job they record for and the spans `start()`
     /// reserved; before `start()`.
     pub(crate) fn trace_under(

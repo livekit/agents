@@ -477,6 +477,25 @@ impl SessionChatCtx {
         Ok(changed)
     }
 
+    /// Opening conversation at session start: visible in both the driving agent's view and
+    /// `session.history`. Rows matching the partition's `stored` baseline start as `Stored`.
+    pub fn open_history(&mut self, items: Vec<ChatItem>, stored: &[ChatItem], agent: &str) {
+        self.view_revision += 1;
+        self.agent = agent.to_owned();
+        let stored: BTreeMap<&str, &ChatItem> =
+            stored.iter().map(|item| (item.id(), item)).collect();
+        for item in items {
+            let (committed, outcome) = self.insert(item, Source::HostCtx, Visibility::Both, agent);
+            if outcome != CommitOutcome::Filtered
+                && let Some(entry) =
+                    self.items.iter_mut().find(|entry| entry.item.id() == committed.item.id())
+                && stored.get(entry.item.id()).is_some_and(|row| same_payload(row, &entry.item))
+            {
+                entry.revision = HistoryRevision::Stored;
+            }
+        }
+    }
+
     /// `agent`'s view becomes exactly `items` (the version is kept).
     /// Dropped items stay in history; known items are promoted in place; new ones are `HostCtx`,
     /// frame-only.
@@ -1112,5 +1131,61 @@ mod tests {
             )
             .unwrap();
         assert_eq!(context.history().cloned().collect::<Vec<_>>(), [item("final words")]);
+    }
+
+    #[test]
+    fn open_history_survives_context_updates_and_tracks_stored_baseline() {
+        let msg = |id: &str, role, text: &str, secs: u64| {
+            ChatItem::Message(ChatMessage::text(
+                id,
+                role,
+                text,
+                SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+            ))
+        };
+        let hello = msg("u1", Role::User, "hello", 1);
+        let first = msg("a1", Role::Assistant, "First.", 2);
+        let stored = vec![hello.clone(), first.clone()];
+
+        let mut ctx = SessionChatCtx::new("desk");
+        ctx.open_history(stored.clone(), &stored, "desk");
+        assert_eq!(ctx.history().cloned().collect::<Vec<_>>(), stored);
+        assert_eq!(ctx.agent_chat_ctx().items, stored);
+
+        // Replacing the model view keeps every opening item in history, including dropped ones.
+        let private = msg("note", Role::System, "context note", 3);
+        ctx.update_agent_chat_ctx(vec![first.clone(), private.clone()], "desk");
+        assert_eq!(ctx.history().cloned().collect::<Vec<_>>(), stored);
+        assert_eq!(ctx.agent_chat_ctx().items, [first.clone(), private]);
+
+        // Items matching `stored` start as `Stored`, so a foreign edit or retirement rebases
+        // cleanly without conflict.
+        let edited = msg("u1", Role::User, "hello (edited)", 1);
+        let mut ctx = SessionChatCtx::new("desk");
+        ctx.open_history(stored.clone(), &stored, "desk");
+        assert!(
+            ctx.reload_transport(
+                &stored,
+                vec![edited.clone()],
+                std::slice::from_ref(&edited),
+                &Default::default(),
+                "desk",
+            )
+            .unwrap()
+        );
+        assert_eq!(ctx.history().cloned().collect::<Vec<_>>(), [edited]);
+
+        // A local edit over a stored opening item still conflicts with an unread foreign edit.
+        let mut ctx = SessionChatCtx::new("desk");
+        ctx.open_history(stored.clone(), &stored, "desk");
+        ctx.update_agent_chat_ctx(
+            vec![msg("u1", Role::User, "local edit", 1), first.clone()],
+            "desk",
+        );
+        let foreign = vec![msg("u1", Role::User, "foreign edit", 1), first];
+        let conflict = ctx
+            .reload_transport(&stored, foreign.clone(), &foreign, &Default::default(), "desk")
+            .unwrap_err();
+        assert_eq!(conflict.items, ["u1"]);
     }
 }

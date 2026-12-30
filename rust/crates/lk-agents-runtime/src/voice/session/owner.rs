@@ -354,6 +354,7 @@ impl Inner {
             VoiceSession::new(&self.env, bindings.room, args, Some(self.options.clone()))
                 .map_err(|error| HostError::new(error.to_string()))?,
         );
+        session.set_stored_history(ready.stored_history());
         session.attach_recorder(self.recorder.get().cloned());
         let in_session = trace.clone().under::<telemetry::AgentSession>(opening.session.context);
         if let Some(run) = &job_run {
