@@ -144,29 +144,24 @@ pub fn request(
 ) -> Result<CallRoutingRequest, StorageError> {
     let remote = crate::session::remote::state(state, remote_id, endpoint)?;
     let mut selected_task = selected_task
-        // an ID that no remote has saved, or that names ended work, names no task; words held as
-        // the answer to the ended task's own question are not a request of their own
-        .filter(|task_id| {
-            state.remote_agents.values().any(|remote| remote.tasks.contains_key(*task_id))
-                && !ended(remote, task_id)
-                || offered.iter().any(|candidate| {
-                    candidate.response.is_some()
-                        && candidate.reference.remote().is_some_and(|(owner, target, _)| {
-                            owner == remote_id && target.task_id == *task_id
-                        })
-                })
-        })
         .map(|task_id| {
-            let remote =
-                remote.filter(|remote| remote.tasks.contains_key(task_id)).ok_or_else(|| {
-                    invalid(
-                        "the task belongs to another remote agent in this conversation; use that \
-                         agent's tool for it, or omit task_id to start new work here",
-                    )
-                })?;
-            crate::session::remote::task(remote, task_id)
+            let remote = remote.ok_or_else(|| invalid("this remote has no known tasks"))?;
+            crate::session::remote::known_task(remote, task_id)
         })
         .transpose()?;
+    // words held as the answer to an ended task's own question are not a request of their own
+    if let Some(selected) = &selected_task
+        && ended(remote, &selected.task_id)
+        && offered.iter().any(|candidate| {
+            candidate.response.is_some()
+                && candidate
+                    .reference
+                    .remote()
+                    .is_some_and(|(owner, target, _)| owner == remote_id && target == selected)
+        })
+    {
+        return Err(invalid(crate::session::remote::TASK_ENDED));
+    }
     let mut candidates = Vec::new();
     if let Some(remote) = remote {
         for (task_id, saved) in &remote.tasks {

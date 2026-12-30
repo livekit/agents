@@ -412,6 +412,7 @@ fn a_skip_of_a_task_that_waits_for_input_continues_it() {
 fn an_ended_task_is_new_work_when_named_and_when_it_ends_while_the_model_judges() {
     let (mut state, judged) = running();
     let task = judged.candidates[0].task.clone();
+    state.chat_history.push(message("later", Role::User, "Saturday"));
     let named = |state: &SessionSnapshot, offered: &[InputCandidate]| {
         request(state, REMOTE, ENDPOINT, json!({"request":"Saturday"}), Some("flight"), offered)
     };
@@ -477,21 +478,6 @@ fn an_answer_in_the_calls_own_words_follows_an_open_task_and_is_refused_by_an_en
     observe(&mut state, status("TASK_STATE_COMPLETED"));
     let refused = admit(&state, &judged, Some(Ok(route))).unwrap_err();
     assert!(refused.to_string().contains(crate::session::remote::TASK_ENDED), "{refused}");
-}
-
-#[test]
-fn an_id_no_remote_has_saved_names_nothing_while_another_remotes_task_is_refused() {
-    let (mut state, _) = running();
-    let named = |state: &SessionSnapshot, id: &str| {
-        request(state, "hotels", "https://hotels.test", json!({}), Some(id), &[])
-    };
-    assert_eq!(named(&state, "f_12345").unwrap().selected_task, None);
-    let refused = named(&state, "flight").unwrap_err();
-    assert!(refused.to_string().contains("belongs to another remote agent"), "{refused}");
-
-    // a task that retention removed is no longer saved anywhere
-    state.remote_agents.get_mut(REMOTE).unwrap().tasks.remove("flight");
-    assert_eq!(named(&state, "flight").unwrap().selected_task, None);
 }
 
 #[test]

@@ -52,7 +52,7 @@ from tests.fakes import (
     until,
 )
 
-from .a2a_peer import TASK_ENDED, Peer, serving
+from .a2a_peer import TASK_ENDED, Peer
 
 
 @dataclass
@@ -258,29 +258,28 @@ async def test_custom_remote_schema_keeps_business_data_and_strips_task_routing(
     assert peer.messages[1]["contextId"] == "trip"
 
 
-async def test_another_remotes_task_returns_tool_feedback_without_dispatch(peer: Peer) -> None:
-    async with serving() as hotels:
-        remotes = [RemoteAgent(peer.url, name="flights"), RemoteAgent(hotels.url, name="hotels")]
-        agent = Agent(
-            name="desk",
-            instructions="Help.",
-            tools=[remote.as_tool() for remote in remotes],
-            llm=FakeLLM(
-                [
-                    tool_call("flights", request="Book"),
-                    "Booked.",
-                    tool_call("hotels", request="Correct it", task_id="remote-task"),
-                    "Which one do you mean?",
-                ]
-            ),
-        )
-        store = ContextStore()
-        await agent.run("Book", context=store.bind())
-        result = await agent.run("Correct it", context=store.bind())
-        outputs = [item for item in result.new_messages() if item.type == "function_call_output"]
-        assert outputs[-1].is_error
-        assert "belongs to another remote agent" in outputs[-1].output
-        assert not hotels.messages, "an ambiguous call must fail before the network send"
+async def test_unknown_task_returns_tool_feedback_without_dispatch(peer: Peer) -> None:
+    remote = RemoteAgent(peer.url, name="flights", description="Book flights.")
+    agent = Agent(
+        name="desk",
+        instructions="Help.",
+        tools=[remote.as_tool()],
+        llm=FakeLLM(
+            [
+                tool_call("flights", request="Book"),
+                "Booked.",
+                tool_call("flights", request="Correct it", task_id="missing"),
+                "That task cannot be continued.",
+            ]
+        ),
+    )
+    store = ContextStore()
+    await agent.run("Book", context=store.bind())
+    result = await agent.run("Correct it", context=store.bind())
+    outputs = [item for item in result.new_messages() if item.type == "function_call_output"]
+    assert outputs[-1].is_error
+    assert "unknown" in outputs[-1].output
+    assert len(peer.messages) == 1, "invalid task routing must fail before the network send"
 
 
 async def test_reused_provider_call_ids_do_not_recover_an_earlier_business_request(
@@ -1444,13 +1443,10 @@ async def test_a_follow_up_that_failed_for_another_reason_is_not_sent_again(
 
 
 @pytest.mark.parametrize("routed", [False, True], ids=["no-routing-model", "another-task-open"])
-@pytest.mark.parametrize("made_up", [None, "f_12345"], ids=["ended", "made-up"])
-async def test_a_call_that_names_no_open_task_is_new_work_in_its_conversation(
-    a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]],
-    made_up: str | None,
-    routed: bool,
+async def test_a_call_that_names_an_ended_task_is_new_work_in_its_conversation(
+    a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]], routed: bool
 ) -> None:
-    """A routing model chooses among the open tasks only; the call reads that its ID is not one."""
+    """The routing model is not asked, even with another task open; the call reads why it is new."""
     turns = ["Find a flight", *(["Find a hotel"] if routed else []), "The cheapest one"]
     release = asyncio.Event()
     received: list[tuple[str, str, str]] = []
@@ -1471,7 +1467,7 @@ async def test_a_call_that_names_no_open_task_is_new_work_in_its_conversation(
         calls = [item for item in history.items if item.type == "function_call"]
         if latest not in turns or any(latest in call.arguments for call in calls):
             return "Okay."
-        named = (made_up or received[0][1]) if latest == "The cheapest one" else None
+        named = received[0][1] if latest == "The cheapest one" else None
         return tool_call("travel", request=latest, task_id=named)
 
     def route(history: ChatContext) -> FunctionToolCall:
@@ -1496,7 +1492,7 @@ async def test_a_call_that_names_no_open_task_is_new_work_in_its_conversation(
             )
         )
         for index, (turn, reply) in enumerate(
-            zip(turns, ["prefer?", *(["Which city?"] if routed else []), "is running"], strict=True)
+            zip(turns, ["prefer?", *(["is running"] if routed else []), "is running"], strict=True)
         ):
             await session.generate_reply(user_input=turn)
             await until(
@@ -1509,16 +1505,13 @@ async def test_a_call_that_names_no_open_task_is_new_work_in_its_conversation(
         ended, latest = received[0], received[-1]
         assert latest[0] == "The cheapest one" and latest[1] != ended[1] and latest[2] == ended[2]
         fact = call_outputs(session)[-1].output
-        assert f"task {latest[1]} is running as new work, because task_id" in fact
-        assert f'"{made_up or ended[1]}" names no open task' in fact
+        assert f'{latest[1]} is running as new work, because task "{ended[1]}" has ended' in fact
         release.set()
         await until(
             lambda: "Booked the cheapest" in call_outputs(session)[-1].output,
             "the new work's result never arrived",
         )
-        if routed:
-            assert proposals[-1]["selected_task"] is None
-            assert [c["task_id"] for c in proposals[-1]["candidates"]] == [received[1][1]]
+        assert not proposals
 
 
 @pytest.mark.parametrize("action", ["continue", "respond"], ids=["new-words", "an-answer"])

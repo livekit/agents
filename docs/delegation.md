@@ -279,13 +279,11 @@ The remote tool has an optional `task_id` argument:
 {"request": "Why do you need the date?", "task_id": "booking-42"}
 ```
 
-The task must be an open task of that configured remote. Its saved state supplies `contextId`. An
-ID that no remote has saved in this conversation, or that names an ended task, names no task: a
-routing model can still match the call to an open task, otherwise it starts new work in the same
-conversation. Words recognized as the answer to the ended task's own question are the exception:
-they are not a request of their own, and the call reads that the task has ended. The ID of
-another remote's task returns tool feedback before dispatch, because the destination is ambiguous.
-Selecting a task can clarify or correct work; it does not by itself answer the
+The task must be known on that configured remote. An open task supplies its saved `contextId`. The
+ID of an ended task starts new work in the same conversation, without asking a routing model, also
+when another task is open. Words recognized as the answer to the ended task's own question are the
+exception: they are not a request of their own, and the call reads that the task has ended.
+Selecting a task can clarify or correct work. It cannot by itself answer the
 task's question. Input-occurrence IDs remain framework correlation and do not appear in the
 model's arguments.
 
@@ -310,9 +308,9 @@ waits for an answer, and its own call stays open. A task that ended first report
 instead. The session never sends the answer again by itself.
 
 `DelegationOptions(routing_model=None)` explicitly disables automatic routing. An explicit
-`task_id` then continues known work; omitting it, or naming no open task, starts new work. A
-mistyped ID of an open task therefore starts a second task, and so does the ID of a task that the
-backend merged into one that still runs. A card schema cannot declare a business field named
+`task_id` then continues open work. Omitting it starts new work, and so does the ID of a task that
+the backend merged into one that still runs. Unknown and foreign IDs return tool feedback before
+dispatch. A card schema cannot declare a business field named
 `task_id`; the framework strips that reserved argument before sending business data.
 
 New work reuses that remote's saved default A2A context for this conversation, without
@@ -404,7 +402,7 @@ request) so "the export" maps to an ID:
 | Where | What the model reads |
 | --- | --- |
 | A voice call's output while the task runs | `Remote task <id> is running ("<request>"). ... pass task_id "<id>"; never say the ID to the person.` |
-| The same output when the call's `task_id` names no open task | `Remote task <id> is running as new work, because task_id "<named id>" names no open task ("<request>"). ...` |
+| The same output when the call's `task_id` names an ended task | `Remote task <id> is running as new work, because task "<named id>" has ended ("<request>"). ...` |
 | Before the peer assigned an ID | The request was sent, but has no task ID yet, so it cannot be continued or cancelled by ID. |
 | A realtime call's output while its task waits for an answer | The same question output a text run records |
 | A text run's question output | `waiting for the person's answer to: <question>`, then `Asked by remote task <id>: ... pass task_id "<id>"` |
@@ -1075,10 +1073,10 @@ a nonrefundable deposit. The earlier "yes" does not approve the changed operatio
 
 #### A11. A task ID is unknown, ended or belongs elsewhere
 
-Validation rejects the ID of another remote's task before dispatch. An unknown ID or the ID of
-ended work names no task, so the call is [new work](#select-work-through-the-same-tool). Saved
-references grant no authority; access requires the configured remote, conversation and current
-credentials. Distinct remote identities at one URL remain separate.
+Validation rejects unknown and foreign IDs before dispatch. An explicit follow-up to
+finished work starts [new work](#select-work-through-the-same-tool). Saved references grant no
+authority. Access requires the configured remote, conversation and current credentials. Distinct
+remote identities at one URL remain separate.
 
 **Example:** The frontend calls the restaurant tool with a task ID belonging to the taxi
 backend. The framework rejects the call before sending anything. A saved restaurant task ID

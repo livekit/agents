@@ -41,12 +41,11 @@ pub fn request_summary(arguments: &Value) -> String {
 }
 
 /// The fact that releases a call's step while the remote works. `task_id` is `None` while the
-/// peer has not assigned one: the work cannot be targeted until it does. `not_open` is the
-/// ID the call named, when it names no open task and the call became new work.
-pub fn running(task_id: Option<&str>, request: &str, not_open: Option<&str>) -> String {
-    let new_work = not_open
-        .map(|id| format!(" as new work, because task_id {id:?} names no open task"))
-        .unwrap_or_default();
+/// peer has not assigned one: the work cannot be targeted until it does. `ended` is the
+/// ID the call named, when that task has ended and the call became new work.
+pub fn running(task_id: Option<&str>, request: &str, ended: Option<&str>) -> String {
+    let new_work =
+        ended.map(|id| format!(" as new work, because task {id:?} has ended")).unwrap_or_default();
     match task_id.filter(|id| !id.is_empty()) {
         Some(id) => format!(
             "Remote task {id} is running{new_work} ({request:?}). Its progress, questions and \

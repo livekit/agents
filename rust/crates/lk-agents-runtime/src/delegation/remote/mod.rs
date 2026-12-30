@@ -342,7 +342,7 @@ impl RemoteInteraction {
             driver,
             commands,
             response_claim: None,
-            not_open: None,
+            ended_task: None,
             repeats: false,
             routed: None,
         };
@@ -370,8 +370,8 @@ struct Delegation {
     driver: Arc<driver::Driver>,
     commands: tokio::sync::mpsc::Receiver<driver::Command>,
     response_claim: Option<Arc<RemoteResponseClaim>>,
-    /// The ID this call named, when it names no open task and the call became new work.
-    not_open: Option<String>,
+    /// The ID this call named, when that task has ended and the call became new work.
+    ended_task: Option<String>,
     /// The routing model found that existing work covers this call: it never starts new work.
     repeats: bool,
     /// What admitted this call to an existing task, to admit it again when that task has ended.
@@ -508,7 +508,7 @@ impl Delegation {
             task = None;
         }
         if task.is_none() {
-            self.not_open = task_id;
+            self.ended_task = task_id;
         } else {
             self.routed = Some((routing, verdict));
         }
@@ -710,7 +710,7 @@ impl Delegation {
                             state.policy =
                                 Policy::new(state.policy.snapshot().id).map_err(protocol)?;
                             let named = self.request.arguments.get("task_id");
-                            self.not_open = named.and_then(Value::as_str).map(str::to_owned);
+                            self.ended_task = named.and_then(Value::as_str).map(str::to_owned);
                         }
                     }
                 };
@@ -741,7 +741,7 @@ impl Delegation {
                 .filter(|id| !id.is_empty())
                 .or_else(|| self.interaction.0.lock().policy.snapshot().pending_task_id);
             let request = facts::request_summary(&self.request.arguments);
-            let fact = facts::running(task_id.as_deref(), &request, self.not_open.as_deref());
+            let fact = facts::running(task_id.as_deref(), &request, self.ended_task.as_deref());
             self.request
                 .host
                 .delegated(&self.request.cx, &self.request.context, fact)
