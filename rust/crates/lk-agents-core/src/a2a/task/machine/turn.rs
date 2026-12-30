@@ -298,8 +298,13 @@ impl TaskMachine {
         let batch: Vec<_> = turn.waiting.iter().chain(&turn.batch).cloned().collect();
         let message = batch_to_chat_message(&batch, turn.at, id);
         turn.user_message = Some(message.clone());
+        let mut spoken = batch.clone();
+        if turn.waiting.is_some() {
+            // the message taken along made the task, so its lines are the task's own
+            spoken[0].task_id = Some(turn.answer_task.clone());
+        }
         let caller_transcript =
-            crate::a2a::caller_history::model_context(&turn.batch, &mut turn.caller_transcript);
+            crate::a2a::caller_history::model_context(&spoken, &mut turn.caller_transcript);
         let saved = live.then(|| (message.id.clone(), turn.clone()));
         let handle = Handle {
             endpoint,

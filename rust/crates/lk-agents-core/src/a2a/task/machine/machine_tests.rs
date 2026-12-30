@@ -45,7 +45,11 @@ fn settlement(m: &mut TaskMachine, pending: Option<TaskRow>, output: HandlerOutp
     let mut op = step(m, Completion::Done);
     loop {
         op = match op {
-            Operation::ReadPending(_) => step(m, Completion::Task(pending.clone())),
+            Operation::ReadPending(named) => {
+                let read =
+                    |row: &TaskRow| named.is_some() || row.status == TaskState::InputRequired;
+                step(m, Completion::Task(pending.clone().filter(read)))
+            }
             Operation::Stage(staged) if staged.end.is_some() => return *staged,
             Operation::Stage(_) | Operation::Handle(_) => step(m, Completion::Done),
             Operation::Next(_) => {
@@ -143,6 +147,26 @@ fn a_completed_answer_still_hands_over_the_callers_lines() {
     let answer = settled.transitions.iter().find(|t| t.task_id == "waiting").unwrap();
     assert_eq!(answer.status, TaskState::Completed);
     assert_eq!(answer.patch.caller_transcript, Some(lines));
+}
+
+/// A correction whose turn comes first takes the task's own message along, with its lines.
+#[test]
+fn a_message_taken_along_keeps_its_callers_lines() {
+    use crate::a2a::caller_history::{CallerHistory, HistorySharing};
+    use lk_agents_abi::{ChatMessage, Role, a2a::metadata::KIND_KEY};
+    let said = ChatMessage::text("u1", Role::User, "From Newark", std::time::UNIX_EPOCH);
+    let said = [lk_agents_abi::ChatItem::Message(said)];
+    let history = CallerHistory::from_chat_items(&said, None, &HistorySharing::default()).unwrap();
+    let mut first = machine(Policy::Queue).message.to_a2a();
+    first.parts.push(history.to_part().unwrap());
+    first.metadata = Some([(KIND_KEY.to_owned(), "delegation".into())].into());
+    let mut waiting = TaskRow { task_id: "waiting".into(), ..row(TaskState::Submitted) };
+    waiting.data.history = vec![first];
+    let mut m = continuing(Policy::Queue, Some("waiting"));
+    let settled = settlement(&mut m, Some(waiting), answered("Friday"));
+    let answer = settled.transitions.iter().find(|t| t.task_id == "waiting").unwrap();
+    let kept = answer.patch.caller_transcript.as_ref().unwrap();
+    assert_eq!(kept.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(), ["From Newark"]);
 }
 
 #[test]
