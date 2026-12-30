@@ -21,6 +21,7 @@
 pub mod callee;
 pub mod classifier;
 mod executor;
+pub mod host;
 pub mod prompts;
 mod stt;
 
@@ -155,6 +156,7 @@ pub struct AmdRun {
     outcome: signal::Cell<Option<Outcome>>,
     /// Shared with the host's reader, which polls it without holding the lock across a wait.
     events: Arc<parking_lot::Mutex<Option<Receiver<AmdEvent>>>>,
+    phase: Arc<parking_lot::Mutex<lk_agents_abi::voice::amd::AmdLifecycle>>,
     _close_on_drop: DropGuard,
 }
 
@@ -201,6 +203,11 @@ impl AmdRun {
             Some(events) => events.poll_recv(cx),
             None => std::task::Poll::Ready(None),
         }))
+    }
+
+    /// Where the run is: `pending` until it listens, then `active`, then `finished`.
+    pub fn lifecycle(&self) -> lk_agents_abi::voice::amd::AmdLifecycle {
+        *self.phase.lock()
     }
 }
 
@@ -259,6 +266,7 @@ async fn enter_with(
     let (events_tx, events) = tokio::sync::mpsc::channel(EVENTS_CAPACITY);
     let close = CancellationToken::new();
     let host_failed = CancellationToken::new();
+    let phase = Arc::new(parking_lot::Mutex::new(lk_agents_abi::voice::amd::AmdLifecycle::Pending));
     let (producer, outcome) = signal::once();
     let (entered_tx, entered) = tokio::sync::oneshot::channel();
     let executor = Executor::new(machine, peer.clone(), legs, reports_tx, events_tx);
@@ -276,6 +284,7 @@ async fn enter_with(
             reports,
             close: close.clone(),
             host_failed: host_failed.clone(),
+            phase: Arc::clone(&phase),
         },
         entered: entered_tx,
         outcome: producer,
@@ -291,7 +300,15 @@ async fn enter_with(
     match entered.await {
         Ok(Ok(())) => {
             let events = Arc::new(parking_lot::Mutex::new(Some(events)));
-            Ok(AmdRun { run, close, host_failed, outcome, events, _close_on_drop: close_on_drop })
+            Ok(AmdRun {
+                run,
+                close,
+                host_failed,
+                outcome,
+                events,
+                phase,
+                _close_on_drop: close_on_drop,
+            })
         }
         Ok(Err(refused)) => Err(refused),
         // The run's task ended before the session answered: the session is gone.

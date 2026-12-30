@@ -3,7 +3,8 @@
 This is a design proposal for answering-machine detection (AMD) in the voice core.
 The behavior it ports is specified by the Python implementation on `main`:
 [spec/amd.md](https://github.com/livekit/agents/blob/4de940988/spec/amd.md) (cited
-below as "spec §N") and `voice/amd/detector.py`. Nothing here is implemented.
+below as "spec §N") and `voice/amd/detector.py`. The gated design is implemented;
+`main`'s later `gate_replies=False` (detection without holding replies) is not ported.
 Existing contracts remain in [VoiceSession](../voice-session.md) and
 [internal testing](../internals/testing.md). After implementation, move accepted
 public behavior and internal contracts into their owning guides and retire this
@@ -691,12 +692,100 @@ bounded by their producers. The host's events queue holds `EVENTS_CAPACITY` (128
 events; past that the newest is dropped and logged, and `execute()` still returns the
 outcome.
 
+**Host.** The Python host first asks `VoiceSession.check_amd(amd_stt)`, which sends
+`AmdCommand::Check`: the session answers with the attach's refusals, in the same order,
+and installs nothing. The host then checks the classifier and the opening, creates the
+models named by strings, and enters the run with `VoiceSession.enter_amd(AmdEntry)`, so a
+refused instance creates no model and stays `initialized`. The check and the attach each
+take the session's handoff turn before they are sent, so an `update_agent()` called
+before them reaches the loop first and refuses them. The host reads the run through
+`_core.AmdRun` (`lifecycle`, `next_event`, `execute`, `aclose`,
+`listener_failed`). The host reads each model's label before the attach, and an error
+after the attach closes the accepted run and the models it created before
+`__aenter__` raises. The Python host owns the models it creates from strings: when the
+completion arrives it clears `session.amd`, then closes those models, then resolves
+`execute()` and fires `amd_completed`. The entry it sends marks every model as
+supplied, because the runtime has no `aclose` port for a host LLM or STT;
+`OwnedModels` and `ModelCloser` stay for a host that hands the runtime a closer. The
+executor forwards each prediction and the completion to the session's remote session
+host as it emits them, before the host reads them; a menu is not forwarded.
+
+The check and the attach wait for the session's handoff turn. An `update_agent()`
+holds that turn while it sets up the arriving agent's toolsets and until its command
+reaches the loop. So a toolset's `setup()` that awaits AMD entry deadlocks: the entry
+waits for the turn that the `setup()`'s own handoff holds. Enter AMD after the handoff
+landed.
+
 **Decision model.** A decision model is the `DecisionModel` port: `choose(cx,
 ChoiceRequest)` makes one `evaluate` call with one `Choice` decision. The request
 carries the input (request state and transcript), the decision's name and prompt, the
 options in order without descriptions, the connection options and the extra headers.
 It returns the chosen option, or `None` when the response holds no choice. A decision
 model never extracts menus.
+
+### Python host API
+
+`AMD`, its events and its errors follow `main`'s `voice/amd`. The differences that
+remain, and why:
+
+- **Options.** `AMD(session, *, llm=, stt=, participant_identity=, **options)` takes the
+  same keywords with the same defaults, typed by `AMDOptionsKwargs`. v2.0 declares every
+  default once, on the `AMDOptions` record in ABI, and a public constructor takes
+  `**options: Unpack[...]` ([bindings](../internals/bindings.md#boundary-values)). So
+  `inspect.signature(AMD)` shows `**options`, and the defaults are read from
+  `AMDOptions()`.
+- **Enums.** `AMDLifecycle`, `AMDCategory` and `AMDReason` are generated `StrEnum`s.
+  `AMDLifecycle`'s members have the string values `"initialized"`, `"pending"`,
+  `"active"` and `"finished"` instead of `auto()` numbers, and `str()` of a member is its
+  value. Identity comparisons are unchanged.
+- **Decision models.** AMD classifies with v2.0's own `llm.DecisionModel`
+  ([models](../models.md#decision-models)). It needs `choice` decisions and text input,
+  as on `main`.
+- **Entry checks.** There is no session-level `ivr_detection` in v2.0, so its check
+  does not exist. Entering on a session that is not running raises `RuntimeError("start
+  VoiceSession before entering AMD")`, `main`'s message with v2.0's class name.
+- **Options.** The four timeouts and `machine_silence_threshold` accept
+  `float("inf")`, as `main` does: the runtime maps it to `Duration::MAX`, on which every
+  deadline saturates, so it is no deadline. NaN is refused, as is a negative value.
+- **`push_audio`.** `AMD.push_audio(frame)` is removed. In v2.0 AMD's STT hears the
+  participant's frames on the session's AMD audio channel, which the router fills from
+  the participant the run listens to; no host API feeds it other frames.
+- **Binding records.** `livekit.agents.voice.amd` exports only the public API. The
+  records the host hands the runtime (`AmdEntry`, `AmdLlm`, `AmdDecision`, `AmdStt`,
+  `AmdClassifier`, `AmdChoiceRequest`, `AmdEvent`) carry no public `path` in ABI and stay
+  in `_generated.amd`.
+- **Speech under AMD.** `say()`, `generate_reply()` and `update_agent()` raise
+  `RuntimeError` while `session.amd` is set, with `main`'s messages. The core also
+  refuses a reply or a handoff that reaches it while the gate is attached, such as one a
+  tool asks for: the speech handle's `exception()` holds the refusal, or the handoff is
+  dropped (`HandoffRefused::AmdAttached`).
+- **DTMF tool.** `beta.send_dtmf_events` returns `ToolResult(..., reply_required=False)`
+  and raises `ToolError("Failed to send DTMF events.")` with no cause, as `main` does.
+  The core raises `SendDtmfError::Failed`, one fixed message, so the room's own error
+  never reaches the model or a log. A publish the host cancels is
+  `SendDtmfError::Cancelled`, raised as `asyncio.CancelledError`. v2.0's tool used to ask
+  for a follow-up reply after a send; it no longer does (`docs/tools.md`).
+- **Listeners.** As on `main`, `rtc.EventEmitter.emit` logs what a listener raises and
+  detection goes on, except for a `TypeError`: one from a prediction or menu listener
+  completes the run with `internal_error`. An `amd_completed` listener's error is only
+  logged. A prediction that completes the run (`human`, `machine-unavailable`, a
+  customer-handled stage, the uncertain limit) completes it before its listeners hear
+  it, so such a listener's error leaves the reason. The host hears each event after the
+  executor stepped past it, so a later input, such as a deadline, can complete the run
+  before a listener's failure on a non-completing prediction arrives; `main` runs
+  listeners inside the transition, so it has no such window.
+- **Speech after completion.** `session.amd` is `None`, and `say()`, `generate_reply()`
+  and `update_agent()` work, from the completing prediction on: its listeners can speak or
+  hand off, before AMD's STT stream and the models AMD created close (`main`'s `_finish`
+  detaches before `_cleanup` closes them).
+- **Logs.** A classifier failure outside the provider taxonomy logs "amd task failed" at
+  ERROR with only `error_type`, the exception's class name, as `main`'s `_on_task_done`.
+
+An Inference model's own `extra_headers` merge with a call's (`compose_extra`), the
+call's header winning on a shared name, as in `main`'s `inference.LLM.chat`, so AMD's
+feature header survives a model-level header map. Names compare case-insensitively, so
+the merged map holds one entry per header. A model's `extra_headers` that is not a map
+gives way to the call's.
 
 ### Ported unchanged
 
@@ -854,3 +943,5 @@ or the SIP answer path. Live simulations and room tests own those.
 3. The AMD executor with the classifier, STT and callee legs.
 4. Realtime commit paths, per-response instructions and tools.
 5. The Python host API and the authored stories from `tests/test_amd.py`.
+   [AMD test coverage](amd-test-coverage.md) maps each of `main`'s 228 AMD tests to the
+   v2.0 test, Rust unit test or DST story that covers it.
