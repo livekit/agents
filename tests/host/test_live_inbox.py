@@ -895,6 +895,30 @@ async def test_a_direct_message_completes_the_tasks_whose_questions_it_answers(
     assert booked == answered
 
 
+@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
+async def test_a_task_ends_when_its_question_that_was_not_shown_is_asked_again(
+    a2a_door: Door, inbox: str
+) -> None:
+    """One step asks to approve both days and shows only friday; monday is asked again later."""
+
+    def reply(chat_ctx: ChatContext) -> Reply:
+        said, days = last_said(chat_ctx), ["friday", "monday"][len(booked) :]
+        if said == "Book both":
+            return [tool_call("book", day=day) for day in days]
+        return tool_call("book", day=days[0]) if days else "Both are booked."
+
+    _, _, routed = yes_to_days("friday", "monday")
+    agent, booked = booking_desk(reply)
+    async with a2a_door(handler_for(agent, routed), inbox=inbox) as door:
+        [both] = await waiting_days(door, "both")
+        thread = both["contextId"]
+        for day in ("friday", "monday"):
+            await door.post("/v1", json=send(f"Yes, {day}", f"y-{day}", context_id=thread))
+        saved = await get_task(door, both["id"], thread)
+    assert booked == ["friday", "monday"]
+    assert saved["status"]["state"] == "TASK_STATE_COMPLETED"  # type: ignore[index]
+
+
 @pytest.mark.parametrize("ending", ["fails", "is canceled"])
 @pytest.mark.parametrize("inbox", ["queue", "batch"])
 async def test_a_direct_message_that_answers_nothing_and_does_not_complete_ends_no_waiting_task(

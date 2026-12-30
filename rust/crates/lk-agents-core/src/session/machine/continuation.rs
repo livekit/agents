@@ -3,8 +3,10 @@ use super::{
     TextSessionError, TextSessionTurn, transfer,
 };
 use crate::agent_run::execution;
+use crate::approval;
 use crate::session::input;
 use lk_agents_abi::agent::run::{RunOutcome, RunResult};
+use lk_agents_abi::session::InputRequestState;
 use lk_agents_abi::{ChatItem, ChatMessage, FunctionCallOutput, Role, Ts};
 use serde_json::Value;
 
@@ -492,6 +494,30 @@ pub(super) fn retain_input(
     }
     requirement.input_request.clone().unwrap_or_else(|| {
         let id = format!("{}/input/{}", requirement.invocation_id, requirement.call.id);
+        let asking = frame.history.iter().position(|item| item.id() == requirement.call.id);
+        if !frame.input_requests.contains_key(&id)
+            && let Some(at) = asking
+            && let (earlier, ChatItem::FunctionCall(again)) =
+                (&frame.history[..at], &frame.history[at])
+        {
+            // the same call asking again replaces its question that no message showed; the calls of
+            // one step come before all of its outputs, so each keeps its own
+            let repeated = |call_id: &str| {
+                earlier.iter().any(|item| {
+                    matches!(item, ChatItem::FunctionCall(call) if call.id == call_id
+                        && call.name == again.name
+                        && approval::identity(call) == approval::identity(again)
+                        && earlier.iter().any(|item| item.id() == call.output_id()))
+                })
+            };
+            if let Some(unshown) = frame.input_requests.values_mut().find(|input| {
+                input.state == InputRequestState::Open
+                    && input.presented_message_id.is_none()
+                    && input.origin.as_ref().is_some_and(|origin| repeated(&origin.call_id))
+            }) {
+                unshown.state = InputRequestState::Closed;
+            }
+        }
         frame.input_requests.entry(id.clone()).or_insert_with(|| {
             lk_agents_abi::session::AgentInputRequest {
                 state: lk_agents_abi::session::InputRequestState::Open,
