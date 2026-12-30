@@ -347,7 +347,7 @@ SELECT status FROM tasks WHERE partition_key = :partition_key AND task_id = :tas
 statement! {
     /// Fails a row no turn answered: a dead holder's, or one that never had its turn, which alone
     /// fails when `only_submitted`. A queued or claimed continuation still owns its target across
-    /// the lease handoff.
+    /// the lease handoff. Only the replies are kept of its `internal`.
     FailOrphan<'a> {
         partition_key: &'a str,
         task_id: &'a str,
@@ -356,7 +356,10 @@ statement! {
         only_submitted: bool,
     } => r#"
 UPDATE tasks
-SET status = 'failed', internal = NULL, data = jsonb_set(data, '$.status_message', jsonb(:status_message)),
+SET status = 'failed',
+  internal = CASE WHEN internal -> '$.replies' IS NOT NULL
+    THEN jsonb_object('replies', internal -> '$.replies') END,
+  data = jsonb_set(data, '$.status_message', jsonb(:status_message)),
   updated_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
 WHERE partition_key = :partition_key AND task_id = :task_id
   AND (status = 'submitted' OR (status = 'working' AND NOT :only_submitted))

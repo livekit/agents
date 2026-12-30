@@ -341,6 +341,39 @@ async fn a_superseded_completion_keeps_the_caller_transcript_until_the_task_ends
     assert!(row.internal.is_none_or(|internal| internal.caller_transcript.is_empty()));
 }
 
+/// The sweep ends a task as a turn does: its replies stay and the caller's lines go.
+#[tokio::test(start_paused = true)]
+async fn a_task_failed_by_the_sweep_keeps_only_its_replies() {
+    let db = database();
+    let thread = handle(&db).await;
+    let partition = thread.partition(PARTITION_KEY);
+    let owner = Holder::new("request");
+    let replies = vec![lk_agents_abi::storage::TaskReply {
+        message_id: "m_change".into(),
+        text: "Saturday it is".into(),
+    }];
+    let line = lk_agents_abi::storage::CallerLine {
+        id: "u1".into(),
+        text: "From Newark".into(),
+        from_frontend: false,
+        interrupted: false,
+    };
+    let patch = TaskPatch {
+        replies: replies.clone(),
+        caller_transcript: Some(vec![line]),
+        ..Default::default()
+    };
+    let mut run = partition.open(RunOptions::new("first", "book"), &owner).await.unwrap();
+    run.tasks().write("book", TaskState::Working, patch).await.unwrap();
+    run.commit(CommitOptions::default()).await.unwrap();
+
+    let failed = crate::thread::run::agent_message(Vec::new(), "book", "msg_failed".into());
+    let lost = lk_agents_abi::storage::thread::TaskReason::WorkerLost;
+    assert!(partition.fail_orphan("book", lost, &failed).await.unwrap());
+    let kept = partition.task("book").await.unwrap().unwrap().internal.unwrap();
+    assert_eq!(kept, lk_agents_abi::storage::TaskInternal { replies, ..Default::default() });
+}
+
 /// The exact wording of a question or a held-back answer never describes the outcome after it.
 #[tokio::test(start_paused = true)]
 async fn exact_wording_goes_with_the_outcome_it_belongs_to() {
