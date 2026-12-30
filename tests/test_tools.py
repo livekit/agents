@@ -957,6 +957,28 @@ class TestNullSentinelForDefaults:
         )
         assert args[0] == FloatSearch(offset=3.0, limit=20)
 
+    @pytest.mark.parametrize("inclusive", [True, False])
+    @pytest.mark.parametrize("offset", [0.0, 2.0, 10.0, 12.0, 15.0])
+    def test_numeric_bounds_select_the_matching_tool_default(self, offset: float, inclusive: bool):
+        class IntegerSearch(BaseModel):
+            offset: int
+            limit: int = Field(default=5, le=10)
+
+        class FloatSearch(BaseModel):
+            offset: float = Field(ge=2, le=12) if inclusive else Field(gt=2, lt=12)
+            limit: int = 20
+
+        @function_tool
+        async def search(query: IntegerSearch | FloatSearch) -> int:
+            """Search from the given offset."""
+            return query.limit
+
+        args, _ = prepare_function_arguments(
+            fnc=search, json_arguments={"query": {"offset": offset, "limit": None}}
+        )
+        in_range = 2 <= offset <= 12 if inclusive else 2 < offset < 12
+        assert args[0].limit == (20 if in_range else 5)
+
     def test_sentinel_flag_advertises_null_for_all_defaulted_shapes(self):
         schema = to_strict_json_schema(_DefaultedFieldsModel, null_sentinel_for_defaults=True)
         for field in ("count", "label", "value", "child"):

@@ -502,6 +502,16 @@ def _json_schema_matches(
     if isinstance(enum, list) and value not in enum:
         return False
 
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            return False
+        if "maximum" in schema and value > schema["maximum"]:
+            return False
+        if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
+            return False
+        if "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"]:
+            return False
+
     typ = schema.get("type")
     if isinstance(typ, list):
         return any(
