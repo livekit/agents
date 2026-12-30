@@ -15,6 +15,10 @@ pub const REPLY_AT_TAIL: &str = "New results arrived from background tool calls 
 /// The reference's `REPLY_INSTRUCTIONS_MAYBE_COVERED`.
 pub const REPLY_MAYBE_COVERED: &str = "New results arrived from background tool calls (call_ids: {call_ids}).\nYou may have already mentioned them in your most recent replies.\nIf you already told the user everything in these results, say nothing: end your reply at once, without a word.\nOtherwise, summarize only what you have not said yet, with a natural transition.\nNever repeat information you have already told the user.";
 
+/// Added to either template when calls failed: on its own, "new results arrived" makes the model
+/// report a success that never happened.
+pub const REPLY_FAILED: &str = "\nThese calls failed (call_ids: {call_ids}): nothing they were asked to do or find is confirmed.\nTell the user that it did not work, with any reason or option that the error gives.\nNever say or imply that it worked.";
+
 pub const MISSING_TOOL_OUTPUT: &str = "the tool executor did not report a result";
 
 /// `_RunningTasks` and the deferred reply (`AgentActivity`'s background tool calls), the open
@@ -318,6 +322,20 @@ impl Batch {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The line that names the calls that failed, if any did.
+    pub(crate) fn failure_notice(&self) -> Option<String> {
+        let failed: Vec<String> = self
+            .0
+            .iter()
+            .flat_map(|pending| &pending.items)
+            .filter_map(|item| match item {
+                ChatItem::FunctionCallOutput(o) if o.is_error => Some(o.call_id.clone()),
+                _ => None,
+            })
+            .collect();
+        (!failed.is_empty()).then(|| REPLY_FAILED.replace("{call_ids}", &python_list(&failed)))
     }
 }
 
