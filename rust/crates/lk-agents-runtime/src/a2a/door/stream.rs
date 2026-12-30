@@ -31,10 +31,8 @@ const ROOM_WAIT: Duration = Duration::from_secs(5);
 /// Where a publisher keeps its task's events: in the namespace's streams, by a writer of the
 /// owner's set on the runtime, waiting on the injected clock.
 pub struct Keeping<'a> {
-    /// For a continuation, the id of the stored question's status message it answers.
-    pub asked: Option<String>,
-    /// The id of the message the publisher answers: only the task it received, or the task
-    /// whose question it answers, is this publisher's to keep.
+    /// The previous exchange's stored status, if this message continues its stream.
+    pub previous: Option<a2a::TaskStatus>,
     pub message_id: String,
     pub streams: TaskStreams,
     pub spawner: &'a dyn Spawner,
@@ -63,10 +61,8 @@ pub struct Publisher {
 struct Shared {
     publication: Publication,
     observer: Option<Sender>,
-    /// The message was received for a task of its own, or answers its task's question, so its
-    /// events go in the task's stream. A resent message's answer is the original's, already kept
-    /// there, and a message joining a task another turn runs is that turn's to keep: theirs go
-    /// only to their observer.
+    /// Only a new task or a continuation of a finished exchange writes the stream.
+    /// Retries and messages joining an active turn go only to their observer.
     kept: bool,
 }
 
@@ -91,11 +87,8 @@ struct Queued {
 
 /// Where a publisher's events are kept for a resubscribing reader.
 enum TaskStream {
-    /// Opened by the first event, for its task. A continuation's (`Some`, with the id of the
-    /// question it answers) appends only right after that question: one that lost a write it
-    /// could not close has a gap no reader may cross.
-    Ready(TaskStreams, Option<Option<String>>),
-    /// Its writer; for a continuation, until its first append, the question's cursor it claims.
+    /// A continuation must claim the cursor of the previous exchange's final status.
+    Ready(TaskStreams, Option<Box<a2a::TaskStatus>>),
     Open(TaskStreams, Box<StreamWriter>, Option<String>),
     /// Closed with the task's terminal status: nothing follows.
     Closed,
@@ -124,11 +117,11 @@ impl Publisher {
         let message_id = keeping.as_ref().map(|keeping| keeping.message_id.clone());
         let places = Arc::new(tokio::sync::Semaphore::new(BACKLOG));
         let writer =
-            keeping.and_then(|Keeping { streams, spawner, owner, clock, asked, .. }| {
+            keeping.and_then(|Keeping { streams, spawner, owner, clock, previous, .. }| {
                 // Bounded by `places`: see there.
                 let (writer, queue) = mpsc::unbounded_channel();
                 let work = write(
-                    TaskStream::Ready(streams, continuing.is_some().then_some(asked)),
+                    TaskStream::Ready(streams, previous.map(Box::new)),
                     context.clone(),
                     request_id.clone(),
                     shared.clone(),
@@ -454,23 +447,23 @@ async fn persist(
     if let TaskStream::Ready(streams, continuing) = stream {
         let claim = match continuing {
             None => None,
-            Some(asked) => match question(streams, task_id, asked.as_deref(), clock).await {
+            Some(status) => match continuation(streams, task_id, status, clock).await {
                 // The claim tells whether another answer continues it already.
-                Question::At(at) => Some(at),
-                Question::Taken => {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id; "another answer continues the task's question; this continuation's events are not kept");
+                Continuation::At(at) => Some(at),
+                Continuation::Taken => {
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id; "another request continues the task; this continuation's events are not kept");
                     *stream = TaskStream::Failed;
                     return kept_none;
                 }
-                Question::Closed => {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id; "A2A task stream closed before the task's question; the continuation's events are not kept");
+                Continuation::Closed => {
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id; "A2A task stream closed before the task's last status; the continuation's events are not kept");
                     *stream = TaskStream::Failed;
                     return kept_none;
                 }
                 // Not kept, or not read: the stream ends here, so no later answer continues it
                 // across this one's events.
-                Question::Missing => {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id; "A2A task stream does not hold the task's question; the continuation's events are not kept");
+                Continuation::Missing => {
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id; "A2A task stream does not hold the task's last status; the continuation's events are not kept");
                     close_at_gap(streams, task_id, context).await;
                     *stream = TaskStream::Failed;
                     return kept_none;
@@ -488,8 +481,7 @@ async fn persist(
         run.iter().map(|queued| serde_json::to_value(&queued.event)).collect();
     let appended = match (records, claim.take()) {
         (Ok(records), None) => writer.append(&records, close).await.map(Some),
-        // Of the answers continuing one question, only the first to append after it keeps its
-        // events there.
+        // Only one continuation can append after this status.
         (Ok(records), Some(at)) => writer.append_after(&at, &records, close).await,
         (Err(error), _) => Err(lk_agents_storage::StorageError::NotSerializable(
             "A2A event".into(),
@@ -498,7 +490,7 @@ async fn persist(
     };
     match appended {
         Ok(None) => {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id; "another answer continues the task's question; this continuation's events are not kept");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id; "another request continues the task; this continuation's events are not kept");
             *stream = TaskStream::Failed;
             kept_none
         }
@@ -526,55 +518,44 @@ async fn close_at_gap(streams: &TaskStreams, task_id: &str, context: &str) {
     }
 }
 
-/// Where a continued task's question is in its stream.
-enum Question {
-    /// At this cursor, the stream's last record.
+/// Only a status at the end of the stream can be claimed by a new exchange.
+pub(super) enum Continuation {
     At(String),
-    /// Followed by other records: another answer continues it.
     Taken,
-    /// The stream is closed without it, at a gap.
     Closed,
-    /// Not there within [`SETTLE`](super::SETTLE), or the stream cannot be read.
     Missing,
 }
 
-/// The cursor of the question `asked` (its status message's id; without one, the stream's last
-/// question) in `task_id`'s stream. The turn that asked it keeps it after the task's row, so it
-/// is waited for, up to [`SETTLE`](super::SETTLE).
-async fn question(
+/// The row is committed before its status reaches the stream. Wait for that exact
+/// status so an intermediate working update cannot hand off an active writer.
+pub(super) async fn continuation(
     streams: &TaskStreams,
     task_id: &str,
-    asked: Option<&str>,
+    status: &a2a::TaskStatus,
     clock: &dyn Clock,
-) -> Question {
+) -> Continuation {
     let deadline = clock.now().saturating_add(super::SETTLE);
     let mut offset = lk_agents_storage::streams::START.to_owned();
-    let mut found: Option<String> = None;
-    let mut taken = false;
-    let settled = |found: &Option<String>, taken: bool| match found {
-        Some(_) if taken => Some(Question::Taken),
-        Some(at) => Some(Question::At(at.clone())),
-        None => None,
-    };
+    let mut position = Continuation::Missing;
     // Read through, then wait at the end for what is still to come.
     let mut live = false;
     loop {
         let batch = if live {
             let left = deadline.saturating_duration_since(clock.now());
             if left.is_zero() {
-                return settled(&found, taken).unwrap_or(Question::Missing);
+                return position;
             }
             let read = streams.read(task_id, &offset, true);
             match lk_agents_abi::timeout(clock, left, read).await {
                 Ok(batch) => batch,
-                Err(_) => return settled(&found, taken).unwrap_or(Question::Missing),
+                Err(_) => return position,
             }
         } else {
             streams.read(task_id, &offset, false).await
         };
         let batch = match batch {
             Ok(batch) => batch,
-            // The asking turn creates the stream after the task's row: an answer read from the
+            // The previous turn creates the stream after the task's row: a request reading the
             // row may come first. It is polled for until the deadline, not closed under that turn.
             Err(lk_agents_storage::StorageError::NotFound(_)) if clock.now() < deadline => {
                 let poll = clock.now().saturating_add(super::CREATE_POLL).min(deadline);
@@ -583,28 +564,25 @@ async fn question(
             }
             Err(error) => {
                 log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, error:% = error; "A2A task stream not read before its continuation");
-                return Question::Missing;
+                return Continuation::Missing;
             }
         };
         if batch.closed {
-            return Question::Closed;
+            return Continuation::Closed;
         }
         for (cursor, record) in &batch.records {
-            let this = matches!(
-                last_of(record),
-                super::Last::Question(id) if asked.is_none_or(|asked| id.as_deref() == Some(asked))
-            );
-            if this {
-                found = Some(cursor.clone());
-                taken = false;
-            } else if found.is_some() {
-                taken = true;
+            if matches!(
+                StreamResponse::deserialize(record),
+                Ok(StreamResponse::StatusUpdate(update)) if update.status == *status
+            ) {
+                position = Continuation::At(cursor.clone());
+            } else if matches!(position, Continuation::At(_)) {
+                position = Continuation::Taken;
             }
         }
-        // At the end of the stream, or waiting there: what was found is where it stands now.
         if batch.records.is_empty() || live {
-            if let Some(question) = settled(&found, taken) {
-                return question;
+            if !matches!(position, Continuation::Missing) {
+                return position;
             }
             live = true;
         }

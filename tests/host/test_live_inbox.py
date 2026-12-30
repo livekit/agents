@@ -1193,6 +1193,46 @@ async def test_a_batched_correction_keeps_its_task_when_another_message_follows(
                 ]
 
 
+async def test_overlapping_live_changes_keep_the_full_task_history(a2a_door: Door) -> None:
+    turns: list[str] = []
+    release = asyncio.Event()
+
+    async def book(ctx: A2ASessionContext) -> str:
+        # Streaming checkpoints let the next message enter the same live run.
+        await ctx.stream(chunks())
+        turns.append(ctx.message.text_content or "")
+        if len(turns) < 3:
+            await release.wait()
+        return "Booked"
+
+    async with (
+        a2a_door(book, inbox="live") as door,
+        streaming(door, send("Friday", "fri")) as first,
+    ):
+        await until(lambda: first.events and turns, "Friday did not start")
+        task, thread = str(first.task["id"]), str(first.task["contextId"])
+        saturday = send("Saturday", "sat", context_id=thread, task_id=task)
+        sunday = send("Sunday", "sun", context_id=thread, task_id=task)
+        async with streaming(door, saturday) as second:
+            await until(lambda: len(turns) == 2, "Saturday did not start")
+            async with streaming(door, sunday) as third:
+                try:
+                    await until(lambda: len(turns) == 3, "Sunday did not start")
+                finally:
+                    release.set()
+                streams = (first, second, third)
+                await asyncio.wait_for(asyncio.gather(*(s.reader for s in streams)), timeout=5)
+                saved = await get_task(door, task, thread)
+                assert saved["status"]["state"] == "TASK_STATE_COMPLETED"  # type: ignore[index]
+                history = saved["history"]
+                assert isinstance(history, list)
+                assert [m["messageId"] for m in history] == ["fri", "sat", "sun"]
+                assert turns == ["Friday", "Saturday", "Sunday"]
+                for stream in streams:
+                    assert stream.final()["taskId"] == task
+                    assert stream.answer() == ["Booked"]
+
+
 async def test_two_changes_in_one_batch_turn_end_on_their_task(a2a_door: Door) -> None:
     """The requests of a task end on that task when one `batch` turn takes both changes."""
     release = asyncio.Event()

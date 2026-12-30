@@ -19,6 +19,58 @@ host!(EndHost, |_ctx, turn| {
     HandlerOutput { output: Some(json!("done")), ..Default::default() }
 });
 
+host!(WorkingHost, |ctx, turn| {
+    turn.progress("checking".into()).await;
+    match ctx.batch.last().unwrap().message_id.as_deref() {
+        Some("start") => HandlerOutput {
+            status: Some(lk_agents_abi::storage::TaskState::Working),
+            ..Default::default()
+        },
+        Some("ask") => {
+            HandlerOutput { input_required: Some("Which seat?".into()), ..Default::default() }
+        }
+        _ => HandlerOutput { output: Some(json!("Booked")), ..Default::default() },
+    }
+});
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_working_tasks_follow_up_resumes_its_stream() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(WorkingHost));
+    let send = "SendStreamingMessage";
+    for id in ["ask", "complete"] {
+        let start = json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "Book"}]}});
+        let first = frames(&door, send, start).await;
+        let task = &first[0].1["task"];
+        let (cursor, status) = first.last().unwrap();
+        assert_eq!(state(status), Some("TASK_STATE_WORKING"));
+        let follow = json!({"message": {"messageId": id, "taskId": task["id"],
+            "contextId": task["contextId"], "role": "ROLE_USER", "parts": [{"text": "Friday"}]}});
+        let sent = frames(&door, send, follow.clone()).await;
+        assert!(sent.iter().all(|(cursor, _)| cursor.is_some()), "{sent:?}");
+        let resent = frames(&door, send, follow).await;
+        assert!(resent.iter().all(|(cursor, _)| cursor.is_none()));
+        let resume = json!({"id": task["id"], "contextId": task["contextId"], "offset": cursor});
+        let replay = frames(&door, "SubscribeToTask", resume).await;
+        assert_eq!(replay, sent);
+        if id == "ask" {
+            let status = &replay.last().unwrap().1["statusUpdate"]["status"];
+            assert_eq!(status["message"]["parts"][0]["text"], "Which seat?");
+        } else {
+            let answer = &replay[replay.len() - 2].1["artifactUpdate"]["artifact"];
+            assert_eq!(answer["parts"][0]["text"], "Booked");
+            assert_eq!(state(&replay.last().unwrap().1), Some("TASK_STATE_COMPLETED"));
+        }
+    }
+    door.aclose().await;
+    store.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replay_ending_at_working_sends_the_stored_question() {
+    replay_missing_question(Arc::new(WorkingHost)).await;
+}
+
 /// An exchange whose client leaves: every write after `gone` fails.
 struct Leaving {
     head: RequestHead,

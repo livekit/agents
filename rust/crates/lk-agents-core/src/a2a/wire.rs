@@ -28,6 +28,14 @@ fn timestamp<T: From<std::time::SystemTime>>(ms: i64) -> Option<T> {
     u64::try_from(ms).ok().map(|ms| (UNIX_EPOCH + Duration::from_millis(ms)).into())
 }
 
+pub fn task_status(row: &TaskRow) -> TaskStatus {
+    TaskStatus {
+        state: status(row.status),
+        message: row.data.status_message.clone(),
+        timestamp: timestamp(row.updated_at_ms),
+    }
+}
+
 pub fn task(row: &TaskRow, context: &str, history: Option<usize>, artifacts: bool) -> Task {
     let length = history.unwrap_or(row.data.history.len());
     let mut messages = row.data.history[row.data.history.len().saturating_sub(length)..].to_vec();
@@ -38,11 +46,7 @@ pub fn task(row: &TaskRow, context: &str, history: Option<usize>, artifacts: boo
     Task {
         id: row.task_id.clone(),
         context_id: context.to_owned(),
-        status: TaskStatus {
-            state: status(row.status),
-            message: row.data.status_message.clone(),
-            timestamp: timestamp(row.updated_at_ms),
-        },
+        status: task_status(row),
         artifacts: artifacts.then(|| row.data.artifacts.clone()).flatten(),
         history: (!messages.is_empty()).then_some(messages),
         metadata: (!row.data.metadata.is_empty())
@@ -150,6 +154,17 @@ pub fn artifact(
         },
         append: Some(append),
         last_chunk: Some(last),
+        metadata: None,
+    })
+}
+
+pub fn final_answer(row: &TaskRow, context: &str, answer: Artifact) -> StreamResponse {
+    StreamResponse::ArtifactUpdate(a2a::TaskArtifactUpdateEvent {
+        task_id: row.task_id.clone(),
+        context_id: context.into(),
+        artifact: answer,
+        append: Some(false),
+        last_chunk: Some(true),
         metadata: None,
     })
 }
@@ -306,14 +321,7 @@ impl Publication {
                     answer.artifact_id.clone_from(&self.artifact_id);
                     answer.name = Some(lk_agents_abi::a2a::metadata::ANSWER_ARTIFACT_NAME.into());
                 }
-                StreamResponse::ArtifactUpdate(a2a::TaskArtifactUpdateEvent {
-                    task_id: row.task_id.clone(),
-                    context_id: context.into(),
-                    artifact: answer,
-                    append: Some(false),
-                    last_chunk: Some(true),
-                    metadata: None,
-                })
+                final_answer(row, context, answer)
             });
         } else if result.overtaken && !self.text.is_empty() {
             let cleared = Some(String::new());

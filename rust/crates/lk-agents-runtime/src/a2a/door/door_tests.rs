@@ -847,10 +847,12 @@ async fn a_reader_stops_at_a_gap_and_gets_the_stored_status() {
     let replay =
         frames(&door, "SubscribeToTask", json!({"id": id, "contextId": context, "offset": "-1"}))
             .await;
-    let (kept, last) = replay.split_at(replay.len() - 1);
+    let (kept, last) = replay.split_at(replay.len() - 2);
     assert_eq!(kept, &sent[..]);
     assert_eq!(last[0].0, None);
-    assert_eq!(state(&last[0].1), Some("TASK_STATE_COMPLETED"));
+    assert_eq!(last[0].1["artifactUpdate"]["artifact"]["parts"][0]["text"], "Hello Ada");
+    assert_eq!(last[1].0, None);
+    assert_eq!(state(&last[1].1), Some("TASK_STATE_COMPLETED"));
     door.aclose().await;
     store.close().await;
 }
@@ -973,12 +975,14 @@ host!(AskingTwiceHost, |ctx, turn| {
 /// does not hold yet, ends with the stored question, not the replayed one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replay_ending_at_an_answered_question_sends_the_stored_one() {
-    let store = Backend::streaming_store().await;
-    let door = door(&store, Arc::new(AskingTwiceHost));
+    replay_missing_question(Arc::new(AskingTwiceHost)).await;
+}
+
+async fn replay_missing_question(host: Arc<dyn TurnHost>) {
+    let (store, door, clock) = frozen(host).await;
     let asked = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
     let task = asked[0].1["task"].clone();
-    // The answer's turn runs on a worker whose storage keeps no streams: the task's row asks the
-    // second question, its stream still ends at the first.
+    // A worker without durable streams stores the new question only on the task.
     let env = lk_agents_net::env::ProcessEnv::current_runtime();
     let local = Some(lk_agents_abi::storage::LocalStorageOptions {
         directory: Some(store.dir.as_ref().unwrap().display().to_string()),
@@ -994,8 +998,9 @@ async fn a_replay_ending_at_an_answered_question_sends_the_stored_one() {
     let stored = answered.last().unwrap().1.clone();
     assert_eq!(state(&stored), Some("TASK_STATE_INPUT_REQUIRED"));
 
-    let replay = frames(
+    let replay = frames_settled(
         &door,
+        &clock,
         "SubscribeToTask",
         json!({"id": task["id"], "contextId": task["contextId"], "offset": "-1"}),
     )
@@ -1100,12 +1105,14 @@ async fn a_continuation_does_not_append_across_an_open_gap() {
         json!({"id": id, "contextId": context, "offset": "-1"}),
     )
     .await;
-    let (kept, last) = replay.split_at(replay.len() - 1);
+    let (kept, last) = replay.split_at(replay.len() - 2);
     assert_eq!(kept.len(), asked.len() + 1);
     assert_eq!(kept[..asked.len()], asked[..]);
     assert_eq!(kept[asked.len()].1, stray);
     assert_eq!(last[0].0, None);
-    assert_eq!(state(&last[0].1), Some("TASK_STATE_COMPLETED"));
+    assert_eq!(last[0].1["artifactUpdate"]["artifact"]["parts"][0]["text"], "Hello Ada");
+    assert_eq!(last[1].0, None);
+    assert_eq!(state(&last[1].1), Some("TASK_STATE_COMPLETED"));
     door.aclose().await;
     store.close().await;
 }
