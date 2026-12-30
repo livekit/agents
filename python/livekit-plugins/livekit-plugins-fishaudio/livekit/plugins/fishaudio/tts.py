@@ -97,7 +97,9 @@ class _Error(TypedDict):
     does not exist. No ``finish`` follows it, and the socket can stay open."""
 
     event: Literal["error"]
-    error: NotRequired[str]
+    error: NotRequired[object]
+    """Why, as text. The session failed whatever this holds, so a value of any other type counts
+    as no text."""
 
 
 _Message = _Audio | _Finish | _Error
@@ -627,7 +629,8 @@ class SynthesizeStream(tts.WebSocketStream[_Message, bytes]):
                 )
             self.report(tts.SegmentDone(self._segment_id))
         elif message["event"] == "error":
-            detail = message.get("error", "")
+            text = message.get("error")
+            detail = text if isinstance(text, str) else ""
             # Fish refuses the same request again, so a refusal is not retried. Anything else is,
             # like a dropped connection: a concurrency refusal or a failure on Fish's side can pass.
             raise APIError(
