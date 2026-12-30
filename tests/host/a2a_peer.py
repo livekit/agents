@@ -49,6 +49,8 @@ class Peer:
         leaves the task working. A later ``GetTask`` reads the task's state."""
         self.lose_follow_ups: Literal["refused", "dropped"] | None = None
         """How a message for a known task fails: an error reply, or a closed connection."""
+        self.follow_up_error: str | None = None
+        """An unsupported-operation error for a follow-up to a known task."""
         self.read_gate: asyncio.Event | None = None
         """An optional boundary holding each reply to a ``GetTask`` of ``task_snapshot``."""
         self._task_states: dict[str, Json] = {}
@@ -140,10 +142,13 @@ class Peer:
         message = params["message"]
         self.messages.append(message)
         self.received.set()
-        if "taskId" in message and self.lose_follow_ups is not None:
+        if "taskId" in message and (self.lose_follow_ups or self.follow_up_error):
             if self.lose_follow_ups == "dropped":
                 raise ConnectionError
-            error = {"code": -32603, "message": "The expert is unavailable"}
+            if self.follow_up_error:
+                error = {"code": -32004, "message": self.follow_up_error}
+            else:
+                error = {"code": -32603, "message": "The expert is unavailable"}
             body = json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "error": error}).encode()
             await self._respond(writer, "application/json", body)
             return

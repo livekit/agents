@@ -99,11 +99,12 @@ pub(crate) enum SessionCommand {
             >,
         >,
     },
-    DefaultContext {
+    SendContext {
         remote_id: String,
         endpoint: String,
-        done:
-            signal::Producer<Option<Result<Option<String>, lk_agents_abi::storage::StorageError>>>,
+        task_id: Option<String>,
+        answer: Option<lk_agents_abi::session::InputRequestRef>,
+        done: Receipt<lk_agents_abi::session::RemoteSendContext>,
     },
     Recover {
         remote_id: String,
@@ -138,7 +139,7 @@ impl SessionCommand {
             Self::Flush { done } => done.resolve(Err(error)),
             Self::Input { done, .. } => done.resolve(Err(error)),
             Self::Apply { done, .. } => done.resolve(Err(error)),
-            Self::DefaultContext { done, .. } => done.resolve(Err(error)),
+            Self::SendContext { done, .. } => done.resolve(Err(error)),
             Self::Recover { done, .. } => done.resolve(Err(error)),
         }
     }
@@ -497,20 +498,26 @@ impl lk_agents_abi::session::SessionCommands for CommandPort {
         })
     }
 
-    fn default_context<'a>(
+    fn send_context<'a>(
         &'a self,
         remote_id: &'a str,
         endpoint: &'a str,
-    ) -> lk_agents_abi::BoxFuture<'a, Result<Option<String>, lk_agents_abi::storage::StorageError>>
-    {
+        task_id: Option<&'a str>,
+        answer: Option<&'a lk_agents_abi::session::InputRequestRef>,
+    ) -> lk_agents_abi::BoxFuture<
+        'a,
+        Result<lk_agents_abi::session::RemoteSendContext, lk_agents_abi::storage::StorageError>,
+    > {
         Box::pin(async move {
             use lk_agents_abi::storage::StorageError;
             let sender = &self.sender;
             let (done, settled) = signal::once();
             sender
-                .send(SessionCommand::DefaultContext {
+                .send(SessionCommand::SendContext {
                     remote_id: remote_id.into(),
                     endpoint: endpoint.into(),
+                    task_id: task_id.map(str::to_owned),
+                    answer: answer.cloned(),
                     done,
                 })
                 .await
@@ -632,15 +639,15 @@ mod tests {
     async fn owner_loss_settles_received_queued_and_capacity_waiting_commands() {
         let (port, mut owner) = CommandPort::channel(1, None);
         let survivor = port.clone();
-        let mut received = port.default_context("booking", "https://booking.test");
+        let mut received = port.send_context("booking", "https://booking.test", None, None);
         std::future::poll_fn(|cx| {
             assert!(received.as_mut().poll(cx).is_pending());
             std::task::Poll::Ready(())
         })
         .await;
         let unacknowledged = owner.recv().await.unwrap();
-        let mut queued = survivor.default_context("booking", "https://booking.test");
-        let mut waiting = port.default_context("booking", "https://booking.test");
+        let mut queued = survivor.send_context("booking", "https://booking.test", None, None);
+        let mut waiting = port.send_context("booking", "https://booking.test", None, None);
         std::future::poll_fn(|cx| {
             assert!(queued.as_mut().poll(cx).is_pending());
             assert!(waiting.as_mut().poll(cx).is_pending());
@@ -653,7 +660,7 @@ mod tests {
             assert!(matches!(receipt.await, Err(lk_agents_abi::storage::StorageError::Invalid(_))));
         }
         assert!(matches!(
-            survivor.default_context("booking", "https://booking.test").await,
+            survivor.send_context("booking", "https://booking.test", None, None).await,
             Err(lk_agents_abi::storage::StorageError::Invalid(_))
         ));
     }
