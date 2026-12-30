@@ -558,10 +558,13 @@ fn a_continued_tasks_outcome_is_on_the_newest_call() {
     }
 }
 
-/// A question of a continued task stays on the first call, and the outcome still moves on.
+/// A realtime question of a continued task stays on the first call, and the outcome still moves on.
 #[test]
 fn a_continued_tasks_question_is_on_the_first_call() {
-    let mut driver = delegating(&["a"]);
+    let mut driver = crate::agent_session::tests::realtime_driver();
+    driver.activity.toolset = lookup_agent();
+    delegate(&mut driver, "a");
+    record_running(&mut driver, "a");
     change(&mut driver, "a", "b");
     let question =
         ToolOutcome::InputRequired { question: "Window or aisle?".into(), verbatim: false };
