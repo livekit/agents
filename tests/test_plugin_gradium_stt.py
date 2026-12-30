@@ -493,6 +493,23 @@ def test_non_serializable_extra_json_config_is_rejected_at_construction():
         STT(api_key="test-key", extra_json_config={"keywords": {"words": {"Acme"}}})
 
 
+@pytest.mark.parametrize(
+    "ctor",
+    [
+        {"extra_json_config": {"temp": float("nan")}},
+        {"extra_json_config": {"keywords": {"words": ["Acme"], "boost": float("inf")}}},
+        {"temperature": float("nan")},
+        {"keywords": ["Acme"], "keyword_boost": float("-inf")},
+    ],
+)
+def test_non_finite_floats_are_rejected_at_construction(ctor):
+    """json.dumps writes them as bare NaN and Infinity by default, which is invalid JSON."""
+    from livekit.plugins.gradium import STT
+
+    with pytest.raises(ValueError, match="JSON serializable"):
+        STT(api_key="test-key", **ctor)
+
+
 async def test_socket_is_closed_when_the_setup_send_fails():
     """The stream only closes a socket `_connect_ws` returns, so a failed setup send must
     close it there, or each retry leaks a connection."""

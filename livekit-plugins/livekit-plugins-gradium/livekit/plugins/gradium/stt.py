@@ -226,7 +226,7 @@ def _merge_json_config(
 
     # fail here, where the bad value was passed, rather than on every stream's connect
     try:
-        json.dumps(config)
+        json.dumps(config, allow_nan=False)
     except (TypeError, ValueError) as e:
         raise ValueError(f"extra_json_config is not JSON serializable: {e}") from e
 
