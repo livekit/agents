@@ -174,18 +174,6 @@ struct Turn {
     no_reply: bool,
 }
 
-/// `AmdObservation::TurnCommitted`, as the machine reads it.
-struct Committed {
-    turn: TurnId,
-    transcript: String,
-    eot_delay: Option<Duration>,
-    skip_reply: bool,
-    bound: bool,
-    speaking: bool,
-    agent: String,
-    at: Ts,
-}
-
 /// The pending classifier request.
 #[derive(Debug)]
 struct Request {
@@ -255,10 +243,6 @@ struct SpeechClock {
     started_at: Option<Ts>,
     /// Speech since the last commit, not counting the open stretch.
     duration: Duration,
-    /// Where the participant's silence starts; `None` while they speak (`_speech_ended_at`).
-    ended_at: Option<Ts>,
-    /// A boundary came since the previous commit.
-    boundary_since_commit: bool,
 }
 
 /// One AMD run. See the module documentation.
@@ -414,28 +398,7 @@ impl Amd {
 
     fn observe(&mut self, now: Ts, observation: AmdObservation) {
         match observation {
-            AmdObservation::TurnCommitted {
-                turn,
-                transcript,
-                eot_delay,
-                skip_reply,
-                bound,
-                speaking,
-                agent,
-                at,
-            } => {
-                let committed = Committed {
-                    turn,
-                    transcript,
-                    eot_delay,
-                    skip_reply,
-                    bound,
-                    speaking,
-                    agent,
-                    at,
-                };
-                self.on_commit(now, committed);
-            }
+            commit @ AmdObservation::TurnCommitted { .. } => self.on_commit(now, commit),
             AmdObservation::TurnEnded { turn, how } => self.on_turn_ended(turn, how),
             AmdObservation::ReplyCreated { turn, speech } => self.on_reply_created(turn, speech),
             AmdObservation::Speech { speech, event, at } => self.on_speech(speech, event, at),
@@ -490,16 +453,12 @@ impl Amd {
             UserSpeechObservation::Started { at } => {
                 self.speech.speaking = true;
                 self.speech.started_at = Some(self.activated_at.map_or(at, |a| at.max(a)));
-                self.speech.ended_at = None;
-                self.speech.boundary_since_commit = true;
             }
             UserSpeechObservation::Ended { at } => {
                 self.speech.speaking = false;
                 if let Some(started) = self.speech.started_at.take() {
                     self.speech.duration += at.saturating_duration_since(started);
                 }
-                self.speech.ended_at = Some(at);
-                self.speech.boundary_since_commit = true;
             }
             UserSpeechObservation::Final { text, .. } => {
                 self.transcripts.push(Source::Session, &text, false);
@@ -509,40 +468,32 @@ impl Amd {
 
     // Turns.
 
-    fn on_commit(&mut self, now: Ts, commit: Committed) {
-        match self.lifecycle {
-            // `Detach` settles it.
-            Lifecycle::Finished(_) => {}
-            Lifecycle::Active if commit.bound => self.on_bound_commit(now, commit),
-            // Not bound to an AMD turn: the first row of the reply table. The gate tells, since a
-            // commit can reach it before it applies `Activated`.
-            Lifecycle::Pending | Lifecycle::Active => {
-                let decision = self.unbound_decision();
-                let turn = commit.turn;
-                self.answer(AmdAnswer::ReplyDecided { run: self.run, turn, decision });
-            }
-        }
-    }
-
-    fn on_bound_commit(&mut self, now: Ts, commit: Committed) {
-        let Committed {
+    fn on_commit(&mut self, now: Ts, commit: AmdObservation) {
+        let AmdObservation::TurnCommitted {
             turn,
             transcript: committed,
-            eot_delay,
             skip_reply,
+            bound,
             speaking,
             agent,
             at,
             ..
-        } = commit;
+        } = commit
+        else {
+            return;
+        };
+        // `Detach` settles it.
+        if self.finished() {
+            return;
+        }
+        // Not bound to an AMD turn: the first row of the reply table. The gate tells, since a
+        // commit can reach it before it applies `Activated`.
+        if !self.active() || !bound {
+            let decision = self.unbound_decision();
+            return self.answer(AmdAnswer::ReplyDecided { run: self.run, turn, decision });
+        }
         // The session cancelled the held reply when it committed this turn.
         self.held = None;
-        if !speaking && !self.speech.boundary_since_commit {
-            // No boundary since the previous commit: the silence starts where the endpointing
-            // delay puts it.
-            self.speech.ended_at = Some(at.saturating_sub(eot_delay.unwrap_or_default()));
-        }
-        self.speech.boundary_since_commit = false;
         let (transcript, late) = self.transcripts.end_turn(&committed);
         let mut speech_duration = std::mem::take(&mut self.speech.duration);
         if speaking && let Some(started) = self.speech.started_at {
@@ -923,14 +874,6 @@ impl Amd {
         }
         if self.uncertain >= self.options.max_uncertain_turns {
             self.finish(AmdReason::MaxUncertainTurns);
-        }
-        // The timeout limit completes before the decision unless the reply would wait for
-        // silence (`_update_idle`): `Detach` then settles the turn.
-        if self.timeouts >= self.options.max_inference_timeouts
-            && self.request.is_none()
-            && !self.reply_would_hold(now)
-        {
-            self.finish(AmdReason::InferenceTimeout);
         }
         for event in events {
             self.push(AmdEffect::Emit(AmdEvent::Prediction(event)));
