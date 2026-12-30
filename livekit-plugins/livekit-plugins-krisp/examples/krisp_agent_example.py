@@ -76,7 +76,7 @@ async def entrypoint(ctx: JobContext):
         vad=inference.VAD(),
         stt=openai.STT(model="whisper-1"),
         llm=openai.LLM(model="gpt-4o-mini"),
-        tts=openai.TTS(model="gpt-realtime-2.1-mini", voice="alloy"),
+        tts=openai.TTS(voice="alloy"),
         allow_interruptions=True,
         min_endpointing_delay=0.5,
         max_endpointing_delay=3.0,

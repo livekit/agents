@@ -381,7 +381,7 @@ class STT(stt.STT):
         session = AgentSession(
             stt=reson8.STT(model="rumble-2"),
             llm=openai.LLM(),
-            tts=openai.TTS(model="gpt-realtime-2.1-mini"),
+            tts=openai.TTS(),
             turn_handling={
                 "turn_detection": "stt",
                 "preemptive_generation": {"enabled": True},

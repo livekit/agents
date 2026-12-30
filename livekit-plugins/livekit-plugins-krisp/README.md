@@ -44,7 +44,7 @@ async def entrypoint(ctx: JobContext):
         vad=inference.VAD(),
         stt=openai.STT(),
         llm=openai.LLM(model="gpt-4o-mini"),
-        tts=openai.TTS(model="gpt-realtime-2.1-mini"),
+        tts=openai.TTS(),
     )
 
     # Start session with RoomIO and pass the FrameProcessor directly

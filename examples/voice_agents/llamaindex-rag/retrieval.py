@@ -48,7 +48,7 @@ class RetrievalAgent(Agent):
             ),
             stt=deepgram.STT(),
             llm=openai.LLM(),
-            tts=openai.TTS(model="gpt-realtime-2.1-mini"),
+            tts=openai.TTS(),
         )
         self.index = index
 

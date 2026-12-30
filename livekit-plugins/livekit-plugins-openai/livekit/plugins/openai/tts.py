@@ -47,7 +47,7 @@ SAMPLE_RATE = 24000
 NUM_CHANNELS = 1
 
 REALTIME_MODEL = "gpt-realtime-2.1-mini"
-DEFAULT_SPEECH_MODEL = "gpt-4o-mini-tts"
+LEGACY_DEFAULT_SPEECH_MODEL = "gpt-4o-mini-tts"
 DEFAULT_VOICE = "ash"
 
 RESPONSE_FORMATS = Literal["mp3", "opus", "aac", "flac", "wav", "pcm"] | str
@@ -135,7 +135,7 @@ class TTS(tts.TTS):
             host == "api.openai.com" or host.endswith(".api.openai.com")
         )
         if not is_given(model):
-            model = REALTIME_MODEL if self._is_hosted else DEFAULT_SPEECH_MODEL
+            model = REALTIME_MODEL if self._is_hosted else LEGACY_DEFAULT_SPEECH_MODEL
             if self._is_hosted:
                 logger.warning(
                     "Hosted OpenAI TTS now defaults to %s. Realtime may rephrase text "
@@ -193,7 +193,7 @@ class TTS(tts.TTS):
     def _validate_model(self, model: str) -> None:
         if self._is_hosted and model in {
             *AUDIO_STREAM_MODELS,
-            DEFAULT_SPEECH_MODEL,
+            LEGACY_DEFAULT_SPEECH_MODEL,
             "gpt-4o-mini-tts-2025-03-20",
             "gpt-4o-mini-tts-2025-12-15",
         }:
@@ -225,7 +225,7 @@ class TTS(tts.TTS):
     @staticmethod
     def with_azure(
         *,
-        model: TTSModels | str = DEFAULT_SPEECH_MODEL,
+        model: TTSModels | str = LEGACY_DEFAULT_SPEECH_MODEL,
         voice: TTSVoices | str = DEFAULT_VOICE,
         speed: float = 1.0,
         sample_rate: int = SAMPLE_RATE,
