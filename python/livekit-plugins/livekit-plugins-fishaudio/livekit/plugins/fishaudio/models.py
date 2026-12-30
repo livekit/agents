@@ -15,3 +15,6 @@ MP3Bitrate = Literal[64, 128, 192]
 
 OpusBitrate = Literal[-1000, 24000, 32000, 48000, 64000]
 """Opus bitrate in bps. ``-1000`` selects Fish Audio's automatic bitrate."""
+
+ConverseLanguages = Literal["en", "zh", "ja", "es", "pt", "fr", "de", "ko"]
+"""Languages the agent can speak in a Converse (Duplex API) conversation."""
