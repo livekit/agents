@@ -261,7 +261,7 @@ impl Driver {
                 );
                 return;
             }
-            SessionCommand::RemoteDriver { remote_id, endpoint, task, drivers, done } => {
+            SessionCommand::RemoteDriver { remote_id, endpoint, task, drivers, done, .. } => {
                 done.resolve(drivers.get(&self.session.snapshot(), &remote_id, &endpoint, &task));
                 return;
             }

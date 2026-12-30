@@ -117,13 +117,18 @@ impl Delegation {
     ) -> Result<Option<Arc<dyn RemoteTaskDriver>>, AgentClientError> {
         if let Some(owner) = &self.request.owner {
             let identity = self.interaction.0.lock().policy.snapshot().id;
+            let ours: Arc<dyn RemoteTaskDriver> = self.driver.clone();
             if let Some(existing) = owner
-                .remote_driver(&identity.remote_id, &identity.endpoint, task)
+                .remote_driver(
+                    &identity.remote_id,
+                    &identity.endpoint,
+                    task,
+                    Some(Arc::downgrade(&ours)),
+                )
                 .await
                 .map_err(input_error)?
             {
                 self.check_configuration(existing.as_ref())?;
-                let ours: Arc<dyn RemoteTaskDriver> = self.driver.clone();
                 if !Arc::ptr_eq(&existing, &ours) {
                     return Ok(Some(existing));
                 }
@@ -268,7 +273,7 @@ impl Delegation {
         let Some(owner) = &self.request.owner else { return Ok(false) };
         let identity = self.interaction.0.lock().policy.snapshot().id;
         let Some(driver) = owner
-            .remote_driver(&identity.remote_id, &identity.endpoint, &task)
+            .remote_driver(&identity.remote_id, &identity.endpoint, &task, None)
             .await
             .map_err(input_error)?
         else {

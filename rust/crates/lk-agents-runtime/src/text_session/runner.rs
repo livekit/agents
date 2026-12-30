@@ -104,6 +104,7 @@ impl lk_agents_abi::session::SessionCommands for Runner {
         remote_id: &'a str,
         endpoint: &'a str,
         task: &'a lk_agents_abi::delegation::remote::RemoteTaskRef,
+        claimant: Option<std::sync::Weak<dyn lk_agents_abi::a2a::remote::RemoteTaskDriver>>,
     ) -> lk_agents_abi::BoxFuture<
         'a,
         Result<
@@ -111,7 +112,9 @@ impl lk_agents_abi::session::SessionCommands for Runner {
             lk_agents_abi::storage::StorageError,
         >,
     > {
-        Box::pin(async move { self.commands()?.remote_driver(remote_id, endpoint, task).await })
+        Box::pin(async move {
+            self.commands()?.remote_driver(remote_id, endpoint, task, claimant).await
+        })
     }
 
     fn cancel_remote<'a>(

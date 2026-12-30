@@ -98,6 +98,8 @@ pub enum InputObservation {
     #[default]
     None,
     Note(String),
+    /// The note asks to clarify: the message must not be sent on as it is.
+    Unclear(String),
     Unrouted,
 }
 
@@ -174,11 +176,13 @@ pub trait SessionCommands: std::any::Any + Send + Sync {
     );
 
     /// Resolve through the saved operation-to-task association under the conversation owner.
+    /// A claimant is the call whose peer just named this task. A lookup alone has none.
     fn remote_driver<'a>(
         &'a self,
         remote_id: &'a str,
         endpoint: &'a str,
         task: &'a crate::delegation::remote::RemoteTaskRef,
+        claimant: Option<std::sync::Weak<dyn crate::a2a::remote::RemoteTaskDriver>>,
     ) -> crate::BoxFuture<
         'a,
         Result<

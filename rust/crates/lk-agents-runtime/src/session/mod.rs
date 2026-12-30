@@ -38,6 +38,7 @@ pub(crate) enum SessionCommand {
         remote_id: String,
         endpoint: String,
         task: lk_agents_abi::delegation::remote::RemoteTaskRef,
+        claimant: Option<Weak<dyn RemoteTaskDriver>>,
         drivers: Arc<drivers::Drivers>,
         done: Receipt<Option<Arc<dyn RemoteTaskDriver>>>,
     },
@@ -270,6 +271,7 @@ impl lk_agents_abi::session::SessionCommands for CommandPort {
         remote_id: &'a str,
         endpoint: &'a str,
         task: &'a lk_agents_abi::delegation::remote::RemoteTaskRef,
+        claimant: Option<Weak<dyn RemoteTaskDriver>>,
     ) -> lk_agents_abi::BoxFuture<'a, Result<Option<Arc<dyn RemoteTaskDriver>>, StorageError>> {
         Box::pin(async move {
             let (done, result) = signal::once();
@@ -278,6 +280,7 @@ impl lk_agents_abi::session::SessionCommands for CommandPort {
                     remote_id: remote_id.into(),
                     endpoint: endpoint.into(),
                     task: task.clone(),
+                    claimant,
                     drivers: self.drivers.clone(),
                     done,
                 })
