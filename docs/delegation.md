@@ -812,7 +812,7 @@ replaces a task. The call reads:
 | --- | --- |
 | Its message went to an existing task | `Follow-up forwarded to the existing task.` |
 | It sent nothing, because an open or just-ended task already covers it | `This request is already tracked by the existing remote task; ...` |
-| It repeats work that ended at the backend unseen | The outcome of that work |
+| It repeats work that ended at the backend unseen | The outcome of that work, or of the task it was merged into |
 | The backend refused its message because the task had ended there, even if the frontend had not seen that | The same as for any new work; the task is saved as ended |
 | It passed on the answer to a question of a task that has ended | `the task has ended; start new work without task_id` |
 

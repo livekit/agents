@@ -684,6 +684,7 @@ impl Delegation {
                     return Err(protocol("a new delegation needs prepared business input"));
                 };
                 let driver = self.driver.clone();
+                let mut followed = None;
                 let sent = loop {
                     match self.send_prepared(arguments.clone(), structured).await? {
                         Ok(reply) => break self.claim_reply(reply, Some(driver.call_id())).await,
@@ -696,22 +697,29 @@ impl Delegation {
                                     lk_agents_core::session::remote::TASK_ENDED.into(),
                                 ));
                             }
-                            if self.repeats {
-                                let mut ended = ended?;
-                                if !matches!(ended, RemoteEvent::Outcome { .. }) {
-                                    return Ok(settled(facts::TRACKED));
-                                }
-                                self.progress(&mut ended).await?;
-                                return Ok(ended);
-                            }
-                            // the saved task had ended unseen: the same words are new work, on a
-                            // driver of their own that no message to the ended task can reach
+                            // no message to the ended task can reach what this call does next
                             (self.driver, self.commands) = driver::Driver::channel(
                                 &self.background,
                                 self.driver.call_id().into(),
                                 self.interaction.0.lock().call.output_id(),
                                 self.driver.configuration.clone(),
                             );
+                            if self.repeats {
+                                let mut ended = ended?;
+                                match ended {
+                                    RemoteEvent::Outcome { .. } => {
+                                        self.progress(&mut ended).await?;
+                                        return Ok(ended);
+                                    }
+                                    // its work goes on in another task, which nobody watches yet
+                                    RemoteEvent::Follow { .. } => {
+                                        followed = Some(ended);
+                                        break Ok(None);
+                                    }
+                                    _ => return Ok(settled(facts::TRACKED)),
+                                }
+                            }
+                            // the saved task had ended unseen: the same words are new work
                             if let (Some(owner), Some(routing)) =
                                 (&self.request.owner, self.routed.take())
                             {
@@ -744,10 +752,10 @@ impl Delegation {
                         accepted = false;
                     }
                 }
-                if reply.is_none() && accepted {
+                if reply.is_none() && accepted && followed.is_none() {
                     return Ok(settled(facts::FORWARDED));
                 }
-                None
+                followed
             }
         };
         if self.request.live && accepted {

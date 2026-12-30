@@ -1376,6 +1376,29 @@ async def test_a_repeat_after_a_call_back_reads_how_its_unseen_work_ended(peer: 
         assert len(peer.messages) == 2, "a repeat must not become new work"
 
 
+async def test_a_repeat_after_a_call_back_follows_the_task_its_work_was_merged_into(
+    peer: Peer,
+) -> None:
+    peer.hold = True
+    store = ContextStore()
+    async with travel_desk(peer, "skip", "remote-task", store=store):
+        pass
+    peer.refuses = lambda message: TASK_ENDED if "taskId" in message else None
+    first = {"contextId": "remote-context"}
+    [merged] = travel_task(first, "remote-task", "", completed=True)
+    peer.task_states["remote-task"] = {**merged["task"], "metadata": {MERGED_INTO: "other"}}
+    [done] = travel_task(first, "other", "Booked for Friday", completed=True)
+    peer.task_snapshot = {**done["task"], "status": {"state": "TASK_STATE_WORKING"}}
+    peer.subscription = [done]
+    async with travel_desk(peer, "skip", "remote-task", store=store) as session:
+        await session.generate_reply(user_input="Is it booked?")
+        await until(
+            lambda: call_outputs(session)[-1].output == "Booked for Friday",
+            "nobody watched the other task",
+        )
+        assert len(peer.messages) == 2, "a repeat must not become new work"
+
+
 @contextlib.asynccontextmanager
 async def two_follow_ups_desk(
     peer: Peer, *, called_back: bool, routing_model: FakeLLM | None = None
