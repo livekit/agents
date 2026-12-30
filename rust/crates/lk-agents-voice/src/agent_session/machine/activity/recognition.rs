@@ -322,6 +322,8 @@ impl VoiceDriver {
     pub(super) fn correct_user_words(&mut self, now: Ts, promoted: PromotedWords, text: &str) {
         let turn = promoted.turn;
         let a = &mut self.activity;
+        // A realtime reply has no check of its own: a parked turn keeps the interim's verdict.
+        let rechecks = a.checks_user_turn && a.realtime().is_none();
         let mut item_id = None;
         if let Some(pending) = a.pending_turn.as_mut().filter(|t| t.info.turn_id == turn) {
             pending.corrected = promoted.replace(&mut pending.info.new_transcript, text);
@@ -330,7 +332,7 @@ impl VoiceDriver {
         } else if let Some(parked) =
             a.gate.as_mut().and_then(|gate| gate.parked_mut()).filter(|t| t.info.turn_id == turn)
         {
-            if promoted.replace(&mut parked.info.new_transcript, text) && a.checks_user_turn {
+            if promoted.replace(&mut parked.info.new_transcript, text) && rechecks {
                 // The verdict covered the interim: the reply's own check judges the final.
                 parked.edits.guardrail = None;
                 parked.edits.input_check = Some(InputCheck::default());
