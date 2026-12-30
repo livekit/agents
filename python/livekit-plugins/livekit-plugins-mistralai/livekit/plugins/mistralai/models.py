@@ -5,6 +5,11 @@ from .log import logger
 DEPRECATED_MODELS: dict[str, tuple[str, str]] = {
     "voxtral-mini-tts-2603": ("voxtral-mini-tts-3", "2027-04-30"),
     "voxtral-mini-tts-latest": ("voxtral-mini-tts-3", "2027-04-30"),
+    "voxtral-mini-transcribe-realtime-2602": ("voxtral-mini-transcribe-realtime-3", "2027-04-30"),
+    "voxtral-mini-realtime-2602": ("voxtral-mini-transcribe-realtime-3", "2027-04-30"),
+    "voxtral-mini-realtime-latest": ("voxtral-mini-transcribe-realtime-3", "2027-04-30"),
+    "voxtral-mini-2602": ("voxtral-mini-transcribe-3", "2027-04-30"),
+    "voxtral-mini-latest": ("voxtral-mini-transcribe-3", "2027-04-30"),
 }
 
 
@@ -41,10 +46,12 @@ ChatModels = Literal[
 ]
 
 STTModels = Literal[
-    "voxtral-mini-transcribe-realtime-2602",
-    "voxtral-mini-latest",
-    "voxtral-mini-2602",
-    "voxtral-mini-2507",
+    "voxtral-mini-transcribe-realtime-3",
+    "voxtral-mini-transcribe-realtime-3-1",
+    "voxtral-mini-transcribe-3",
+    "voxtral-mini-transcribe-3-1",
+    "voxtral-small-transcribe-3",
+    "voxtral-small-transcribe-3-1",
 ]
 
 TTSModels = Literal[

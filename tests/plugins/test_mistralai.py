@@ -8,7 +8,7 @@ import json
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
-import httpx as httpx1
+import httpx2
 import numpy as np
 import pytest
 from aiohttp import web
@@ -228,7 +228,7 @@ async def test_transcription_without_segment_timestamps_keeps_text() -> None:
         "segments": [{"text": "hello", "start": None, "end": None}],
     }
     async with _mistral_server([web.json_response(transcription)]) as (client, _):
-        model = STT(client=client)
+        model = STT(client=client, model="voxtral-mini-transcribe-3")
         frame = rtc.AudioFrame.create(sample_rate=16000, num_channels=1, samples_per_channel=160)
 
         result = await model.recognize(frame, conn_options=APIConnectOptions(max_retry=0))
@@ -347,7 +347,11 @@ async def test_transcription_never_combines_language_with_timestamps(language: s
     frame = rtc.AudioFrame.create(sample_rate=16000, num_channels=1, samples_per_channel=160)
     async with TestServer(app) as server:
         client = Mistral(api_key="test", server_url=str(server.make_url("")).rstrip("/"))
-        model = STT(client=client, language=language) if language else STT(client=client)
+        model = (
+            STT(client=client, model="voxtral-mini-transcribe-3", language=language)
+            if language
+            else STT(client=client, model="voxtral-mini-transcribe-3")
+        )
         try:
             result = await model.recognize(frame, conn_options=APIConnectOptions(max_retry=0))
         finally:
@@ -383,7 +387,7 @@ async def test_realtime_transcription_handshake_carries_client_headers() -> None
         client = Mistral(
             api_key="test",
             server_url=str(server.make_url("")).rstrip("/"),
-            async_client=httpx1.AsyncClient(headers={"X-Proxy-Token": "proxy-secret"}),
+            async_client=httpx2.AsyncClient(headers={"X-Proxy-Token": "proxy-secret"}),
         )
         model = STT(client=client, model="voxtral-mini-transcribe-realtime-2602")
         try:
@@ -470,7 +474,7 @@ async def test_closing_closes_the_client_it_created_and_keeps_a_supplied_one(
         created.append(Mistral(**kwargs))
         return created[-1]
 
-    def transports(client: Mistral) -> list[httpx1.Client | httpx1.AsyncClient | None]:
+    def transports(client: Mistral) -> list[httpx2.Client | httpx2.AsyncClient | None]:
         return [client.sdk_configuration.client, client.sdk_configuration.async_client]
 
     monkeypatch.setattr(importlib.import_module(provider.__module__), "Mistral", make)
