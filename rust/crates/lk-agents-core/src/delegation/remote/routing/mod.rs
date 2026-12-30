@@ -203,6 +203,9 @@ pub fn request(
                 messages: task_messages(remote, &task),
                 task,
                 state: saved.task.status.state.clone(),
+                question_unheard: saved.input_requests.values().any(|input| {
+                    input.state == InputRequestState::Open && input.presented_message_id.is_none()
+                }),
                 responses,
             });
         }

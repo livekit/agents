@@ -97,10 +97,12 @@ pub fn parse(arguments: &str, request: &CallRoutingRequest) -> Result<CallRoute,
     match (verdict.action, candidate, verdict.response) {
         (Action::New, None, None) if request.selected_task.is_none() => Ok(CallRoute::New),
         (Action::Unclear, None, None) => Ok(CallRoute::Unclear),
-        // only running work covers a request: a skip of any other task sends the call to it
+        // running work covers a request, and a question not heard yet is still to be asked: a skip
+        // of any other task sends the call to it
         (Action::Skip, Some(candidate), None)
             if request.selected_task.as_ref().is_none_or(|task| task == &candidate.task)
-                && matches!(candidate.state, TaskState::Submitted | TaskState::Working) =>
+                && (candidate.question_unheard
+                    || matches!(candidate.state, TaskState::Submitted | TaskState::Working)) =>
         {
             Ok(CallRoute::Skip(candidate.task.clone()))
         }
