@@ -14,8 +14,9 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from livekit import rtc
-from livekit.agents import APIConnectOptions, APIError, http, stt
+from livekit.agents import APIConnectionError, APIConnectOptions, APIError, http, stt
 from livekit.plugins import meta
+from tests.fakes import until
 
 ONE_TRY = APIConnectOptions(max_retry=0, retry_interval=0.0, connect_timeout=1.0, read_timeout=1.0)
 AUDIO = rtc.AudioFrame(b"x" * 3840, sample_rate=24_000, num_channels=1, samples_per_channel=1920)
@@ -31,6 +32,7 @@ class Muse:
 
     url: str = ""
     script: list[Step] = field(default_factory=list)
+    end_stream_code: int = 1000
     refuse: str | None = None
     received: list[tuple[str, object]] = field(default_factory=list)
     requests: list[web.Request] = field(default_factory=list)
@@ -67,7 +69,7 @@ async def muse() -> AsyncIterator[Muse]:
                     assert request.transport is not None
                     request.transport.close()
             elif json.loads(message.data) == {"type": "endStream"}:
-                await socket.close()
+                await socket.close(code=peer.end_stream_code)
         return socket
 
     app = web.Application()
@@ -113,20 +115,29 @@ async def test_handshake_precedes_audio_and_matches_contract(muse: Muse) -> None
     assert all(event.recognition_usage is None for event in events)
 
 
-async def test_connection_lost_after_audio_reconnects(muse: Muse) -> None:
-    """A connection lost after audio was sent reconnects, as every streaming STT does."""
-    muse.script = ["drop"]
+@pytest.mark.parametrize("ended", [False, True])
+async def test_disconnect_after_audio_retries_only_before_eof(muse: Muse, ended: bool) -> None:
+    if ended:
+        muse.end_stream_code = 1011
+    else:
+        muse.script = ["drop"]
     provider = meta.STT(api_key="key", url=muse.url)
     options = APIConnectOptions(max_retry=1, retry_interval=0.0, read_timeout=1.0)
 
-    async with provider.stream(conn_options=options) as stream:
+    async with provider, provider.stream(conn_options=options) as stream:
         stream.push_frame(AUDIO)
-        stream.end_input()
-        async for _ in stream:
-            pass
-    await provider.aclose()
+        if ended:
+            stream.end_input()
+            with pytest.raises(APIConnectionError, match="1011"):
+                async for _ in stream:
+                    pass
+        else:
+            await until(lambda: len(muse.requests) == 2, "the live stream reconnects")
+            stream.end_input()
+            async for _ in stream:
+                pass
 
-    assert len(muse.requests) == 2
+    assert len(muse.requests) == (1 if ended else 2)
 
 
 @pytest.mark.parametrize(
