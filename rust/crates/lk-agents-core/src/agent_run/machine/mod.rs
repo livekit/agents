@@ -456,18 +456,6 @@ impl AgentRun {
         self.input_offers = FrozenInputOffers::Captured(offered);
     }
 
-    /// Remove a remote from this invocation's tool admission as well as future model steps.
-    pub fn omit_remote_tools(&mut self, remote_id: &str) -> Vec<String> {
-        let names: Vec<_> = self
-            .agent
-            .tools
-            .extract_if(.., |tool| tool.remote.as_deref() == Some(remote_id))
-            .map(|tool| tool.spec.name)
-            .collect();
-        self.forwarded_tools.extend(names.iter().cloned());
-        names
-    }
-
     pub fn input_offers(&self) -> &[lk_agents_abi::session::InputCandidate] {
         match &self.input_offers {
             FrozenInputOffers::Captured(offered) => offered,
@@ -618,12 +606,17 @@ impl AgentRun {
                 if let Some(a) = self.phase.acting() {
                     a.calls.progress(call, message.clone(), silent, &mut fx);
                 }
-                if self.live_tools {
+                if self.live_tools
+                    && let Some(item) = self.phase.acting().and_then(|a| a.calls.running_call(call))
+                {
+                    let rendered = lk_agents_abi::llm::provider_format::tools::UPDATE_TEMPLATE
+                        .replace("{function_name}", &item.name)
+                        .replace("{message}", &message);
                     self.tool_settled(
                         call,
                         ToolOutcome::Update {
-                            raw: message.clone(),
-                            message,
+                            raw: message,
+                            message: rendered,
                             reply_required: !silent,
                         }
                         .into(),

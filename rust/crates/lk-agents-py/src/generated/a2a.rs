@@ -742,7 +742,7 @@ impl CoreRemoteInteraction {
         host: Bound<'_, PyAny>,
         arguments: Bound<'_, PyAny>,
         structured: bool,
-        history: Bound<'_, PyAny>,
+        history: Option<Bound<'_, PyAny>>,
         token: ::std::option::Option<::std::string::String>,
         thread_id: ::std::option::Option<::std::string::String>,
         conn_options: Option<Bound<'_, PyAny>>,
@@ -754,14 +754,18 @@ impl CoreRemoteInteraction {
         let env = crate::process::env();
         let host = crate::generated::a2a::DelegationHostProxy::from_host(host.as_any())?;
         let arguments = crate::py_values::value_from_py(arguments.as_any(), "arguments")?;
-        let history = history.try_iter().and_then(|items| {
-            items
-                .map(|item| {
-                    let item = item?;
-                    crate::generated::records::chat_items::chat_item_from_py(item.as_any())
+        let history = history
+            .map(|v| {
+                v.try_iter().and_then(|items| {
+                    items
+                        .map(|item| {
+                            let item = item?;
+                            crate::generated::records::chat_items::chat_item_from_py(item.as_any())
+                        })
+                        .collect::<PyResult<Vec<_>>>()
                 })
-                .collect::<PyResult<Vec<_>>>()
-        })?;
+            })
+            .transpose()?;
         let conn_options = conn_options
             .map(|v| crate::generated::records::connect::api_connect_options_from_py(v.as_any()))
             .transpose()?;

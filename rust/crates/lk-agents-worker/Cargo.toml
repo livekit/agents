@@ -12,7 +12,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 parking_lot.workspace = true
 livekit-protocol.workspace = true
 prost.workspace = true
-lk-agents-abi = { path = "../lk-agents-abi", features = ["serde"] }
+lk-agents-abi = { path = "../lk-agents-abi" }
 lk-agents-net = { path = "../lk-agents-net" }
 # The span API a job's root span and the endpoint exchanges record through. The exporter a job
 # registers with and the session report it uploads are `lk_agents_net::export`.

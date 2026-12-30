@@ -356,7 +356,7 @@ statement! {
         only_submitted: bool,
     } => r#"
 UPDATE tasks
-SET status = 'failed', data = jsonb_set(data, '$.status_message', jsonb(:status_message)),
+SET status = 'failed', internal = NULL, data = jsonb_set(data, '$.status_message', jsonb(:status_message)),
   updated_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
 WHERE partition_key = :partition_key AND task_id = :task_id
   AND (status = 'submitted' OR (status = 'working' AND NOT :only_submitted))
@@ -539,6 +539,7 @@ statement! {
     /// and the next turn supplies the outcome, or completion wins and admission
     /// refuses a late follow-up. Never publish the superseded answer, question or failure.
     /// A follow-up to a task merged into this one is this one's.
+    /// A task stored as ended loses its private `caller_transcript`.
     UpsertTask<'a> {
         partition_key: &'a str,
         version: i64,
@@ -557,7 +558,10 @@ INSERT INTO tasks
 SELECT :task_id, :partition_key,
   :name, :message_id, CASE WHEN pending THEN 'working' ELSE :status END,
   CASE WHEN pending THEN jsonb_remove(:data, '$.artifacts', '$.status_message', :verbatim_path) ELSE jsonb(:data) END,
-  CASE WHEN pending THEN jsonb_remove(:internal, '$.ask') ELSE jsonb(:internal) END,
+  CASE WHEN pending THEN jsonb_remove(:internal, '$.ask')
+    WHEN :status IN ('completed', 'failed', 'canceled', 'rejected')
+    THEN jsonb(NULLIF(json_remove(:internal, '$.caller_transcript'), '{}'))
+    ELSE jsonb(:internal) END,
   CAST(unixepoch('subsec') * 1000 AS INTEGER)
 FROM partitions, (
   SELECT CASE WHEN (:status = 'completed' AND json_type(:data, '$.artifacts') IS NOT NULL)
@@ -596,7 +600,11 @@ statement! {
 INSERT INTO tasks
   (task_id, partition_key, name, message_id, status, data, internal, updated_at_ms)
 SELECT :task_id, :partition_key,
-  :name, :message_id, :status, jsonb(:data), jsonb(:internal), CAST(unixepoch('subsec') * 1000 AS INTEGER)
+  :name, :message_id, :status, jsonb(:data),
+  CASE WHEN :status IN ('completed', 'failed', 'canceled', 'rejected')
+    THEN jsonb(NULLIF(json_remove(:internal, '$.caller_transcript'), '{}'))
+    ELSE jsonb(:internal) END,
+  CAST(unixepoch('subsec') * 1000 AS INTEGER)
 FROM partitions
 WHERE partition_key = :partition_key AND NOT EXISTS (SELECT 1 FROM events WHERE partition_key = :partition_key AND run_id = :run_id AND type = 'run_ended')
 ON CONFLICT(task_id) DO UPDATE SET

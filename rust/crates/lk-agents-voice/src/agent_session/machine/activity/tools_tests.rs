@@ -1,10 +1,12 @@
 use crate::agent_session::ToolUpdate;
 use crate::agent_session::machine::activity::scheduling::SpeechId;
-use crate::tool_executor::{HostedTool, Running, ToolOutcome};
+use crate::tool_executor::{HostedTool, Running, ToolOutcome, answer, pair_for};
 use lk_agents_abi::agent::{AgentCallbacks, Invocation};
 use lk_agents_abi::errors::HostError;
-use lk_agents_abi::{BoxFuture, HostRef, Ts};
+use lk_agents_abi::{BoxFuture, ChatItem, ChatMessage, HostRef, Role, Ts};
+use lk_agents_core::llm::provider_format::group_tool_calls;
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 #[test]
 fn a_tool_result_replacing_a_reloaded_output_notifies_history_observers() {
@@ -205,6 +207,35 @@ fn detached_tool_updates_get_distinct_provider_safe_call_ids() {
     let provider_safe =
         |id: &str| id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b));
     assert!(calls.iter().all(|id| provider_safe(id)), "{calls:?}");
+}
+
+/// The provider formats group the calls whose ids share the part before `/`, as a call and its
+/// later pairs do. A later pair is still sent where it arrived, not beside its first call.
+#[test]
+fn a_later_pair_is_sent_where_it_arrived() {
+    let mut run = running("run", 1);
+    run.call.id = "item_1/fnc_0".into();
+    let value = |text: &str| ToolOutcome::Value {
+        text: text.into(),
+        reply_required: true,
+        verbatim: false,
+        more: None,
+    };
+    let first = answer(&run.call, value("still running").into(), UNIX_EPOCH);
+    let words = ChatMessage::text("newer", Role::User, "Hello?", UNIX_EPOCH);
+    let last =
+        pair_for(&run, "item_1/fnc_0_final", value("done").into(), UNIX_EPOCH, || "item_2".into());
+    let items: [ChatItem; 5] = [
+        first.call.into(),
+        first.output.into(),
+        words.into(),
+        last.call.into(),
+        last.output.into(),
+    ];
+    let groups = group_tool_calls(&items).unwrap().groups;
+    let outputs = |i: usize| groups[i].tool_outputs.iter().map(|o| &*o.output).collect::<Vec<_>>();
+    assert_eq!(groups.len(), 3, "{groups:?}");
+    assert_eq!((outputs(0), outputs(2)), (vec!["still running"], vec!["done"]));
 }
 
 #[test]
