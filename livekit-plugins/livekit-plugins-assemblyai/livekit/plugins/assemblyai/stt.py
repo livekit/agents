@@ -733,6 +733,16 @@ class SpeechStream(stt.SpeechStream):
             config_msg["max_turn_silence"] = max_turn_silence
         if is_given(min_turn_silence):
             config_msg["min_turn_silence"] = min_turn_silence
+            # _connect_ws pairs max_turn_silence with min_turn_silence on U3 Pro
+            # models (outside manual mode) unless max_turn_silence was explicitly
+            # set; keep UpdateConfiguration consistent so raising min_turn_silence
+            # above the connect-time max_turn_silence does not get rejected.
+            if (
+                not is_given(self._opts.max_turn_silence)
+                and self._opts.speech_model in _U3_PRO_MODELS
+                and self._opts.mode != "manual"
+            ):
+                config_msg["max_turn_silence"] = min_turn_silence
         if is_given(end_of_turn_confidence_threshold):
             config_msg["end_of_turn_confidence_threshold"] = end_of_turn_confidence_threshold
         if is_given(continuous_partials):
