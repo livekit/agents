@@ -1145,3 +1145,6 @@ mod completed_child;
 
 #[path = "remote_stream_tests.rs"]
 mod lost_stream;
+
+#[path = "remote_change_tests.rs"]
+mod unconfirmed_change;

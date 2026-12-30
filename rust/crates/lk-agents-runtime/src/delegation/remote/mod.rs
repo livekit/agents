@@ -732,7 +732,11 @@ impl Delegation {
                     Next::Stop => return Ok(cancelled()),
                 }
             };
-            if matches!(event, RemoteEvent::Outcome { .. }) && !self.unconfirmed.is_empty() {
+            // only a voice session writes an outcome on a later call
+            if self.request.live
+                && matches!(event, RemoteEvent::Outcome { .. })
+                && !self.unconfirmed.is_empty()
+            {
                 self.credit_taken_change().await;
             }
             self.progress(&mut event).await?;

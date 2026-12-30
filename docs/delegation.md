@@ -426,14 +426,22 @@ Until the task ends, its first call keeps the running fact or the open question.
 written when the steps that made the first and the newest call are recorded, so a slow local tool
 in either step holds it back. If one of them never is, as when the session closes first, the other
 call takes the outcome. An answer that a voice session forwards by itself has no call, so the
-outcome stays on the newest call before it. If the reply to a message is lost and the task does not
-show the message yet, its call reads that the message is not confirmed. When the task ends, the
-session reads it once: the call gets the outcome if the task's history has the message. When a desk attaches a message that names no task to a running task,
-an outcome that arrives at the same moment can stay on the earlier call. When a message names a
-task that was merged into another, the outcome is the output of the other task's newest call,
-which can be older than that message. The application's
-`ToolCallEnded` still names the first call, whose body is what ended, and comes when the task ends,
-also while the history waits to write the outcome on the newest one.
+outcome stays on the newest call before it.
+
+If a message may have left but its reply is lost, and the task does not show the message yet, its
+call reads that the message is not confirmed. A message that never left, as when the connection is
+refused, is an error and can be sent again. When the task ends, a voice session reads it once, for
+at most 1.5 seconds. If the task's history has the message, its call gets the outcome. If the
+history does not have it, or the read fails or takes longer, the outcome stays on the earlier call
+and the message stays not confirmed: a peer may leave messages out of its history, so this does not
+prove that the task ignored it. The model is told to offer to send the message if the result does
+not show it.
+
+When a desk attaches a message that names no task to a running task, an outcome that arrives at the
+same moment can stay on the earlier call. When a message names a task that was merged into another,
+the outcome is the output of the other task's newest call, which can be older than that message. The
+application's `ToolCallEnded` still names the first call, whose body is what ended, and comes when
+the task ends, also while the history waits to write the outcome on the newest one.
 
 A pipeline voice call never rewrites the call's output while the task runs. The current status
 of each open task goes in the last message of the request instead, and is not saved in the

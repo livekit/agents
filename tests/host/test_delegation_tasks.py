@@ -2565,9 +2565,9 @@ async def test_one_utterance_answering_both_tasks_reaches_each_once(peer: Peer) 
 RESULTS = "New results arrived from background tool calls"
 FORWARDED = "Follow-up forwarded to the existing task."
 UNCONFIRMED_CHANGE = (
-    "The follow-up was sent to the existing task, but it is not confirmed that the task received "
-    "it. Do not send it again, and do not say that it was passed on or applied. The task's result "
-    "arrives separately and shows what it did."
+    "It is not confirmed that the existing task received this follow-up. Do not send it again "
+    "while the task runs, and do not say that it was passed on or applied. If the task's result "
+    "does not show it, say so and offer to send it."
 )
 ENDED = 'The request ("{}") has ended; its outcome, if any, is a later item.'
 
