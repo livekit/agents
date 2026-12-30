@@ -757,7 +757,8 @@ async def test_a_delegating_call_ends_with_its_live_tasks_result_after_a_change(
         return await desk.run(ctx.message, context=ctx.store.bind(app))
 
     def frontend(history: ChatContext) -> Reply:
-        text = history.items[-1].text_content if history.items[-1].type == "message" else None
+        last = before_status(history)[-1]
+        text = last.text_content if last.type == "message" else None
         if text == "Reserve a room.":
             return tool_call("hotel", request=text)
         if text == "Make it two nights.":
