@@ -1,12 +1,60 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import Callable
 from typing import Generic, TypeVar
 from urllib.parse import urlencode
 
+import aiohttp
+
+from livekit.agents import APIConnectionError
+from livekit.agents.utils.aio import WebSocketMonitor
+from livekit.agents.utils.aio.websocket import WebSocketCloseError
+
 T = TypeVar("T")
+
+# Sarvam closes an STT WebSocket after 2 hours with this code and reason. Other failures,
+# such as 60 s without audio, use the same code, so the reason has to match too.
+SESSION_LIMIT_CLOSE_CODE = 1008
+SESSION_LIMIT_CLOSE_REASON = "session time limit exceeded"
+# A connection this young can't have reached the limit, so the close is reported as an
+# error: reconnecting could go on forever.
+MIN_SESSION_LIMIT_AGE_S = 10.0
+# How long to wait for the close frame, which says why the connection ended, after a failed
+# write or a last message from Sarvam.
+CLOSE_FRAME_TIMEOUT_S = 1.0
+
+
+def is_session_limit_close(error: WebSocketCloseError) -> bool:
+    """Whether Sarvam closed the connection because it reached the 2-hour session limit."""
+    return (
+        error.close_code == SESSION_LIMIT_CLOSE_CODE
+        and isinstance(error.body, str)
+        and SESSION_LIMIT_CLOSE_REASON in error.body.lower()
+    )
+
+
+async def read_session_limit_close(
+    ws: aiohttp.ClientWebSocketResponse, *, liveness_timeout: float
+) -> WebSocketCloseError | None:
+    """Read up to the close frame and return it if it reports the session limit.
+
+    Anything else, including no close frame within ``CLOSE_FRAME_TIMEOUT_S``, returns ``None``.
+    """
+
+    async def read_to_close() -> None:
+        async for _ in WebSocketMonitor(ws, liveness_timeout=liveness_timeout):
+            pass
+
+    try:
+        await asyncio.wait_for(read_to_close(), CLOSE_FRAME_TIMEOUT_S)
+    except WebSocketCloseError as e:
+        return e if is_session_limit_close(e) else None
+    except (APIConnectionError, asyncio.TimeoutError):
+        pass
+    return None
 
 
 class PeriodicCollector(Generic[T]):
