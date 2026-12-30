@@ -5,7 +5,7 @@ use crate::agent::{Source, Visibility};
 use crate::agent_session::{Answer, VoiceDriver};
 use lk_agents_abi::session::{InputAdmission, InputObservation};
 use lk_agents_abi::storage::StorageError;
-use lk_agents_abi::{ChatMessage, Modality, Role};
+use lk_agents_abi::{ChatMessage, Role};
 use lk_agents_core::agent_run::RequestId as ModelRequestId;
 
 #[cfg(test)]
@@ -21,11 +21,11 @@ pub(crate) enum ReplyInputScope {
 
 impl ReplyInputScope {
     pub(crate) fn capture(
-        message: Option<&ChatMessage>,
+        message: Option<ChatMessage>,
         answers: &std::collections::BTreeSet<String>,
     ) -> Self {
         match message.filter(|message| message.role == Role::User) {
-            Some(message) => Self::Human(Box::new(message.clone())),
+            Some(message) => Self::Human(Box::new(message)),
             None => Self::Snapshot(answers.clone()),
         }
     }
@@ -77,7 +77,7 @@ impl VoiceDriver {
         }
     }
 
-    pub(crate) fn input_capture_pending(&self, speech: SpeechId) -> bool {
+    fn input_capture_pending(&self, speech: SpeechId) -> bool {
         self.activity
             .tools
             .replies
@@ -85,7 +85,7 @@ impl VoiceDriver {
             .is_some_and(|reply| matches!(reply.input_gate, ReplyInputGate::Capturing { .. }))
     }
 
-    pub(crate) fn begin_input_route(&mut self, speech: SpeechId, message: ChatMessage) {
+    fn begin_input_route(&mut self, speech: SpeechId, message: ChatMessage) {
         let request_id = self.session.ids.mint("input_route");
         if let Some(reply) = self.activity.tools.replies.get_mut(&speech) {
             if matches!(reply.input_scope, ReplyInputScope::AwaitingTranscript) {
@@ -201,9 +201,10 @@ impl VoiceDriver {
     /// Admission belongs to the conversation. Later replies and agent changes must retain
     /// its destination, even after the assistant reply awaiting the detector was interrupted.
     pub(crate) fn input_reserved(&mut self, message: ChatMessage, admission: InputAdmission) {
-        // Live forwarding gets a turn instruction alongside the tool filter below.
+        // Live forwarding gets a turn instruction below.
         // Its manual forwarding instruction must never enter the conversation history.
-        if let InputObservation::Note(note) = admission.observation
+        if let InputObservation::Note(note) | InputObservation::Unclear(note) =
+            admission.observation
             && !admission
                 .requests
                 .iter()
@@ -221,19 +222,54 @@ impl VoiceDriver {
         self.reserve_expert_responses(message, admission.requests);
     }
 
-    pub(crate) fn settle_canceled_input_plans(&mut self) -> bool {
+    /// Answers each waiting [`ReplyPlan`](crate::generation::ReplyPlan) whose record is ready, or
+    /// with `None` once its speech is gone or the close passed its edge. `true` when one was.
+    pub(crate) fn settle_reply_plans(&mut self) -> bool {
+        let mut ready = self.settle_canceled_input_plans();
+        let mut waiting = std::collections::VecDeque::new();
+        while let Some((call, plan)) = self.activity.reply_plans.pop_front() {
+            let canceled = self.reply_plan_canceled(plan.speech);
+            let committed =
+                plan.after.is_none_or(|after| self.activity.reply_predecessor_settled(after));
+            if !canceled && (!committed || self.input_capture_pending(plan.speech)) {
+                waiting.push_back((call, plan));
+                continue;
+            }
+            ready = true;
+            if canceled {
+                self.answer(Some(call), Answer::ReplyPlan(None));
+                continue;
+            }
+            self.activity.speech_scheduler.resume_after_tools(plan.speech);
+            if let Some(message) = plan.spec.new_message.as_ref().filter(|message| {
+                message.role == Role::User
+                    && message.raw_text_content().is_some_and(|text| !text.trim().is_empty())
+            }) {
+                self.begin_input_route(plan.speech, message.clone());
+                self.input_plans.insert(plan.speech, (call, plan));
+                continue;
+            }
+            self.answer(Some(call), Answer::ReplyPlan(Some(self.plan_reply(plan))));
+        }
+        self.activity.reply_plans = waiting;
+        ready
+    }
+
+    fn reply_plan_canceled(&self, speech: SpeechId) -> bool {
+        self.session.closing_past_edge()
+            || self
+                .activity
+                .speech_scheduler
+                .speech(speech)
+                .is_none_or(|state| state.interrupted() || state.done())
+    }
+
+    fn settle_canceled_input_plans(&mut self) -> bool {
         let canceled: Vec<_> = self
             .input_plans
             .keys()
             .copied()
-            .filter(|speech| {
-                self.session.closing_past_edge()
-                    || self
-                        .activity
-                        .speech_scheduler
-                        .speech(*speech)
-                        .is_none_or(|state| state.interrupted() || state.done())
-            })
+            .filter(|speech| self.reply_plan_canceled(*speech))
             .collect();
         let ready = !canceled.is_empty();
         for speech in canceled {
@@ -257,7 +293,7 @@ impl VoiceDriver {
         {
             run.add(&usage);
         }
-        let mut omitted = Vec::new();
+        let mut forwarding = Vec::new();
         if let Some(reply) = self.activity.tools.replies.get_mut(&speech) {
             let ReplyInputGate::Routing { request_id: current, human_id } = &reply.input_gate
             else {
@@ -298,13 +334,13 @@ impl VoiceDriver {
             };
             if let Some(Ok(admission)) = &result {
                 reply.input_offers(offered);
-                // A realtime provider may already have proposed a call. Bind the exclusion
+                // A realtime provider may already have proposed a call. Bind the acknowledgment
                 // to this reply before releasing queued calls, even without a pipeline plan.
                 for request in &admission.requests {
                     if let Some((remote, _, _)) = request.remote()
                         && self.session.experts.forwarding(request)
                     {
-                        omitted.extend(reply.omit_remote_tools(remote));
+                        forwarding.extend(reply.run.forwarding_remote(remote));
                     }
                 }
             } else {
@@ -313,36 +349,25 @@ impl VoiceDriver {
             reply.input_gate = ReplyInputGate::Ready;
         }
         let Some((call, mut plan)) = self.input_plans.remove(&speech) else { return };
-        let canceled = self.session.closing_past_edge()
-            || self
-                .activity
-                .speech_scheduler
-                .speech(speech)
-                .is_none_or(|state| state.interrupted() || state.done());
-        if canceled {
+        if self.reply_plan_canceled(speech) {
             self.answer(Some(call), Answer::ReplyPlan(None));
             return;
         }
-        if !omitted.is_empty() {
-            plan.spec.tools.retain(|tool| !omitted.contains(&tool.name));
-            if matches!(&plan.tool_choice, Some(lk_agents_abi::ToolChoice::Named(name)) if omitted.contains(name))
-                || plan.spec.tools.is_empty()
-            {
-                plan.tool_choice = Some(lk_agents_abi::ToolChoice::Forbidden);
-            }
+        if matches!(&plan.tool_choice, Some(lk_agents_abi::ToolChoice::Named(name)) if forwarding.contains(name))
+        {
+            plan.tool_choice = Some(lk_agents_abi::ToolChoice::Forbidden);
         }
         // A retry can be part of the plan before the router accepts the preceding prompt.
-        if let Some(questions) = self.session.experts.unanswered(speech) {
-            let session = &self.session;
-            plan.spec.turn_instructions =
-                Self::ask_instructions(&session.chat_ctx, &session.experts, &questions, false);
-        }
+        self.session.experts.retain_unanswered(speech);
+        // A destination, or a question about it, settles what this message still needs.
+        let settled = matches!(&result, Some(Ok(admission)) if !admission.requests.is_empty()
+            || matches!(admission.observation, InputObservation::Unclear(_)));
         let observation = match result {
-            Some(Ok(_)) if !omitted.is_empty() => format!(
+            Some(Ok(_)) if !forwarding.is_empty() => format!(
                 "The session is already forwarding the caller's entire message, including any additional request, \
                  to the existing task. Do not call {} or resend any part of the message. \
                  Wait for the result before saying the work is complete.",
-                omitted.join(" or "),
+                forwarding.join(" or "),
             ),
             // Disabled routing leaves the decision to this reply. Its tool filter and
             // context override need not match the session's history or the next reply.
@@ -381,6 +406,12 @@ impl VoiceDriver {
                 this message automatically as an answer."
                 .into(),
         };
+        // So does an instruction added here for it.
+        if (settled || !observation.is_empty())
+            && let Some(reply) = self.activity.tools.replies.get_mut(&speech)
+        {
+            reply.sent_to = None;
+        }
         if !observation.is_empty() {
             let instructions = plan.spec.turn_instructions.get_or_insert_default();
             if !instructions.is_empty() {
@@ -391,13 +422,12 @@ impl VoiceDriver {
         self.answer(Some(call), Answer::ReplyPlan(Some(self.plan_reply(plan))));
     }
 
-    pub(super) fn plan_reply(
+    fn plan_reply(
         &self,
         plan: crate::generation::ReplyPlan,
     ) -> Box<crate::generation::PlannedReply> {
-        let instructions = self.activity.instructions.render(Some(Modality::Audio));
-        let record = self.session.chat_ctx.agent_chat_ctx();
-        let request = plan.spec.plan(&record, &instructions, self.step.wall());
+        let choice = plan.tool_choice.as_ref();
+        let request = self.plan_request(plan.speech, &plan.spec, choice, &[]);
         let input_check =
             plan.spec.new_message.zip(plan.spec.input_check).map(|(message, mut check)| {
                 if let Some(id) = check.previous

@@ -33,8 +33,7 @@ pub struct TurnContext {
 
 /// A conversation tool's pending call, the one an `InputRequired` came from.
 #[crate::host(record(module = "storage_turn", extract, emit))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PendingCall {
     /// Canonical originating call item; provider IDs may repeat across model requests.
     pub id: String,
@@ -112,6 +111,12 @@ pub trait HandlerPort: std::any::Any + Send + Sync {
         &self,
         _request: Option<crate::telemetry::report::RecordingRequest>,
     ) -> Option<Arc<dyn RunRecording>> {
+        None
+    }
+
+    /// Model-only notes at business-part offsets in the current user message.
+    /// Some(empty) is the current request without shared dialogue. None is history.
+    fn caller_transcript(&self, _message_id: &str) -> Option<&[(usize, String)]> {
         None
     }
 

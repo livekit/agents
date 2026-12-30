@@ -547,9 +547,8 @@ pub enum ModelSlot {
 
 /// The io leg the host switches on or off. Video input is handled at the source.
 #[crate::host(wire_enum)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum IoKind {
     AudioInput,
     AudioOutput,

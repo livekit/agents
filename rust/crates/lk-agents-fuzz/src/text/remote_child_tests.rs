@@ -240,7 +240,7 @@ impl AgentCallbacks for Host {
                     RemoteInvocation {
                         arguments: serde_json::from_str(&call.arguments).unwrap(),
                         structured: false,
-                        history: invocation.history.clone(),
+                        history: Some(invocation.history.clone()),
                         shared: None,
                         configured_token: None,
                         live: false,

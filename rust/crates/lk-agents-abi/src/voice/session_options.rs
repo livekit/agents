@@ -20,9 +20,8 @@ pub struct UnknownLiteral {
     value: s.to_owned(),
     expected: "\"stt\", \"vad\", \"manual\" or \"realtime_llm\"",
 }))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Vocabulary)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Vocabulary, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum TurnDetection {
     Stt,
     Vad,
@@ -44,9 +43,8 @@ pub enum DetectorKind {
     value: s.to_owned(),
     expected: "\"fixed\" or \"dynamic\"",
 }))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum EndpointingMode {
     Fixed,
     Dynamic,
@@ -59,9 +57,8 @@ pub enum EndpointingMode {
     value: s.to_owned(),
     expected: "\"adaptive\" or \"vad\"",
 }))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum InterruptionMode {
     Adaptive,
     Vad,
