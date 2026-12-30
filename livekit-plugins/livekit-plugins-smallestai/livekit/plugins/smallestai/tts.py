@@ -58,8 +58,9 @@ _CONTINUATIONS_IDLE_TIMEOUT = 0.6
 # single long run-on sentence never provides that confirmation, so nothing would stream
 # until the whole reply finishes. Force an early release once that unconfirmed sentence
 # grows this long, so long single-sentence replies still stream instead of going silent.
-# Only applies to the plugin's own default tokenizer; an explicitly passed `tokenizer=`
-# stays in full control of its own boundaries.
+# Only applies to the plugin's own default tokenizer, and only right at a word boundary
+# (never mid-word): an explicitly passed `tokenizer=` stays in full control of its own
+# boundaries.
 _DEFAULT_TOKENIZER_FALLBACK_CHARS = 120
 
 
@@ -539,25 +540,37 @@ class SynthesizeStream(tts.SynthesizeStream):
                 ctx_state["opened"] = True
 
             sent_stream = self._opts.tokenizer.stream()
-            pending_chars = 0
+
+            def _flush_if_due() -> None:
+                # Read the tokenizer's own buffered length directly (never a separate
+                # counter kept in sync by hand) - a sentence can be confirmed and
+                # queued inside `push_text` itself, and only the stream's own state
+                # reliably reflects what's actually still unconfirmed afterward.
+                if (
+                    isinstance(sent_stream, tokenize.BufferedSentenceStream)
+                    and sent_stream.pending_input_len >= _DEFAULT_TOKENIZER_FALLBACK_CHARS
+                ):
+                    sent_stream.flush()
 
             async def _feed() -> None:
-                nonlocal pending_chars
                 async for data in self._input_ch:
                     if isinstance(data, self._FlushSentinel):
                         break
-                    sent_stream.push_text(data)
                     if self._opts.tokenizer_is_default:
-                        pending_chars += len(data)
-                        if pending_chars >= _DEFAULT_TOKENIZER_FALLBACK_CHARS:
-                            sent_stream.flush()
-                            pending_chars = 0
+                        # Only check right at a word boundary - either edge of `data`,
+                        # since real text deltas can carry their leading or trailing
+                        # space - so a forced release here never cuts a word in half.
+                        if data[:1].isspace():
+                            _flush_if_due()
+                        sent_stream.push_text(data)
+                        if data[-1:].isspace():
+                            _flush_if_due()
+                    else:
+                        sent_stream.push_text(data)
                 sent_stream.end_input()
 
             async def _consume() -> None:
-                nonlocal pending_chars
                 async for ev in sent_stream:
-                    pending_chars = 0
                     await _send_chunk(ev.token)
 
             feed_task = asyncio.create_task(_feed())

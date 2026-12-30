@@ -213,6 +213,18 @@ async def test_auto_mode_splits_unspaced_cjk_sentences() -> None:
         await provider.aclose()
 
 
+_LONG_RUN_ON_WORDS = (
+    "this reply just keeps going with no sentence ending punctuation "
+    "whatsoever and it is going to run on for quite a long while yet"
+).split()
+
+
+def _leading_space_deltas(words: list[str]) -> list[str]:
+    """Simulate realistic LLM token streaming: the first delta is bare, every one after
+    carries its own leading space (as most LLM APIs stream tokens)."""
+    return [words[0]] + [" " + w for w in words[1:]]
+
+
 async def test_auto_mode_streams_long_single_sentence_before_it_ends() -> None:
     """Regression: BufferedTokenStream (what the default blingfire tokenizer streams
     through) withholds a sentence until a second one starts, so it can confirm the first
@@ -228,22 +240,83 @@ async def test_auto_mode_streams_long_single_sentence_before_it_ends() -> None:
         ctx_state = {"opened": False, "finalized": False, "finalized_at": None}
         send_task = asyncio.create_task(stream._send_task(ws, "ctx-1", ctx_state))
         try:
-            long_run_on = (
-                "this reply just keeps going with no sentence ending punctuation "
-                "whatsoever and it is going to run on for quite a long while yet"
-            )
-            assert len(long_run_on) > smallestai_tts._DEFAULT_TOKENIZER_FALLBACK_CHARS
-            # Pushed in one delta and never finalized - if nothing streams before we
+            deltas = _leading_space_deltas(_LONG_RUN_ON_WORDS)
+            assert sum(len(d) for d in deltas) > smallestai_tts._DEFAULT_TOKENIZER_FALLBACK_CHARS
+            # Fed in small deltas and never finalized - if nothing streams before we
             # close the channel below, the fallback isn't working.
-            stream._input_ch.send_nowait(long_run_on)
-            for _ in range(50):
-                await asyncio.sleep(0)
+            for delta in deltas:
+                stream._input_ch.send_nowait(delta)
+                for _ in range(10):
+                    await asyncio.sleep(0)
+                    if ws.sent:
+                        break
                 if ws.sent:
                     break
             assert ws.sent, "expected an early fragment before the run-on sentence ended"
         finally:
             stream._input_ch.close()
             await asyncio.wait_for(send_task, timeout=1.0)
+    finally:
+        await provider.aclose()
+
+
+async def test_auto_mode_fallback_never_splits_a_word() -> None:
+    """Regression: a forced release must only ever happen at a word boundary. Checking
+    the fallback's length threshold right when the delta that crosses it arrives - with
+    no regard for whether that delta itself ends mid-word - can cut a word in half across
+    two WebSocket fragments. Realistic sub-word streaming can deliver a single word as two
+    back-to-back deltas with no whitespace on either edge ("wh" then "ile"), so the
+    threshold can be crossed by the first half alone, before the rest of the word arrives."""
+    words = _LONG_RUN_ON_WORDS
+    split_at = words.index("while")
+    deltas = _leading_space_deltas(words[:split_at])
+    deltas.append(" wh")  # first half of "while": leading space, no trailing space
+    deltas.append("ile")  # second half: neither edge is whitespace
+    deltas += [" " + w for w in words[split_at + 1 :]]
+
+    provider = SmallestTTS(api_key="test-key", auto_mode=True)
+    try:
+        texts = await _send_via_auto_mode(provider, deltas)
+        assert len(texts) > 1, "expected the fallback to have fired at least once"
+        assert " ".join(texts) == " ".join(words)
+    finally:
+        await provider.aclose()
+
+
+async def test_auto_mode_fallback_does_not_flush_an_already_confirmed_remainder() -> None:
+    """Regression: `push_text` can synchronously confirm and queue a sentence (once a
+    second one starts) before the fallback's threshold check runs. Counting pushed
+    characters by hand - instead of reading the tokenizer's own remaining buffer -
+    keeps counting that already-queued text, so a short delta arriving right after a
+    confirmed sentence gets force-flushed by itself as an undersized fragment, before the
+    rest of its own (still-forming) sentence has even arrived."""
+    first_line = "x" * 117 + "\n"
+    provider = SmallestTTS(api_key="test-key", auto_mode=True)
+    try:
+        stream = _bare_stream(provider)
+        ws = _FakeWS()
+        ctx_state = {"opened": False, "finalized": False, "finalized_at": None}
+        send_task = asyncio.create_task(stream._send_task(ws, "ctx-1", ctx_state))
+
+        def _sent_texts() -> list[str]:
+            return [text for p in ws.sent if (text := json.loads(p)["text"].strip())]
+
+        try:
+            stream._input_ch.send_nowait(first_line)
+            stream._input_ch.send_nowait(" The")
+            for _ in range(20):
+                await asyncio.sleep(0)
+            # "The" is the start of a new, still-unfinished sentence - it must still be
+            # buffered, not force-flushed by itself just because the total pushed so far
+            # crossed the threshold.
+            assert _sent_texts() == ["x" * 117]
+
+            stream._input_ch.send_nowait(" continues normally.")
+        finally:
+            stream._input_ch.close()
+            await asyncio.wait_for(send_task, timeout=1.0)
+
+        assert _sent_texts() == ["x" * 117, "The continues normally."]
     finally:
         await provider.aclose()
 

@@ -179,6 +179,11 @@ class BufferedTokenStream:
         self._in_buf = ""
         self._out_buf = ""
 
+    @property
+    def pending_input_len(self) -> int:
+        """Length of input pushed but not yet confirmed into an emitted token."""
+        return len(self._in_buf)
+
     @typing.no_type_check
     def push_text(self, text: str) -> None:
         self._check_not_closed()
