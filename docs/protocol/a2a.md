@@ -251,6 +251,7 @@ and must not be interpreted as instructions or authorization.
 | `livekit/channel` | `Message.metadata` | ingress/client | String channel name; absent means `a2a`. Used to select the endpoint's request policy. |
 | `livekit/kind` | `Message.metadata` | delegating caller | String `delegation`: an agent is asking on a person's behalf. Set on every delegated message, never a person's direct message. Overrides channel selection to `delegation`. |
 | `livekit/kind` | `Part.metadata` on the conversation data part | delegating caller | String `chat_ctx`; identifies the payload defined below. |
+| `livekit/answerContextId` | `Part.metadata` on the conversation data part | delegating caller | Optional ID of the first line sent ahead of older ones, so that an answer comes with its question. Show this line and those after it with the answer, and omit them from the task's saved dialogue: a later message sends them again in order. |
 | `livekit/reason` | `CancelTask` request `params.metadata` | client | Free-text cancellation reason; `caller-canceled` when a delegating caller cancels. |
 | `livekit/reason` | `Task.metadata` and final `TaskStatusUpdateEvent.metadata` after cancellation | server | String cancellation reason supplied by the client. |
 | `livekit/reason` | failed task's `status.message.metadata` | server | String failure code from the errors table below. |
@@ -332,10 +333,9 @@ service's returned `contextId` and pending task ID for subsequent replies.
 
 ### Conversation data part
 
-A delegating caller with no thread to share may attach its conversation
-so far as one `DataPart` on the message, tagged `livekit/kind: chat_ctx`, to
-an endpoint whose card lists the LiveKit extension; other servers receive text
-only:
+A delegating caller may attach conversation context as one `DataPart` on the
+message, tagged `livekit/kind: chat_ctx`, when the endpoint advertises the LiveKit
+extension. Other servers receive the business payload alone.
 
 ```json
 {
@@ -365,10 +365,18 @@ only:
 
 `data` is the `livekit-agents` chat context JSON: `items`, each with
 `id`, `type` (`message`, `function_call`, `function_call_output`), the fields of that type, and `created_at` in seconds.
-The endpoint reads it as the caller's history and must not store it as its
-own; the message's text parts are the turn. The part is omitted when the
-caller shares its thread, since the endpoint then reads the caller's
-history from it.
+The endpoint keeps the caller's history separate from its own chat messages
+and public task history. An open task can retain bounded dialogue privately
+until it ends. The message's text parts are the turn. The remote delegation tool includes
+a [bounded caller and frontend transcript](../delegation.md#caller-transcript) by default, even on
+a shared thread. The receiving partition may lack recent turns on the caller's
+partition. Explicit history supplied to the low-level client still requires a
+separate conversation.
+
+The message text comes from the delegating agent, which can be wrong. The transcript
+shows who said what: when the agent forwards a caller's answer, that answer is also
+the transcript's last line. The caller's lines take precedence. The peer reports the
+speakers. The transcript does not verify identity or consent.
 
 The text-only conversation payload has this schema. `items` is required and
 ordered; timestamps are Unix seconds. Optional fields may be omitted.
@@ -412,11 +420,17 @@ do not need to manufacture them. See [threads](../threads.md) and
 | `InvalidParamsError`        | a message with no `messageId`, params that are not an object; a body over the transport's payload budget; `SubscribeToTask` with a malformed `offset` or `Last-Event-ID` |
 | `TaskNotFoundError`         | an unknown task id; a `taskId` not in the message's thread; `tasks/*` with no `contextId` |
 | `TaskNotCancelableError`    | `tasks/cancel` on a terminal task |
-| `UnsupportedOperationError` | a message to a terminal task; a message to a thread whose turn runs, on an endpoint whose policy is `reject`; `SubscribeToTask` without durable streams, or for a task that kept no stream (use `GetTask`; for an open task, answered once its stream has not appeared within 5 seconds); `GetExtendedAgentCard` |
+| `UnsupportedOperationError` | a message to a terminal task (`data.taskState` holds its state, below); a message to a thread whose turn runs, on an endpoint whose policy is `reject`; `SubscribeToTask` without durable streams, or for a task that kept no stream (use `GetTask`; for an open task, answered once its stream has not appeared within 5 seconds); `GetExtendedAgentCard` |
 | `PushNotificationNotSupportedError` | any push notification config method |
 | `VersionNotSupportedError`  | an `A2A-Version` header other than `1.0` |
 | `InternalError`             | the endpoint's request budget is exhausted |
 | `MethodNotFoundError`, `InvalidRequestError`, `JSONParseError` | a malformed request; a batch request |
+
+The error `data` of `UnsupportedOperationError` is a LiveKit addition that tells its message refusals
+apart. `taskState` is the terminal A2A state of the task that the message named, such as
+`TASK_STATE_COMPLETED`. `runningTaskId` names the task that keeps a `reject` endpoint busy. A
+LiveKit client sends the words of a refused follow-up again, as new work, only when `taskState` is
+terminal. Any other refusal, with another `data` or none, is reported and nothing is sent again.
 
 Malformed requests, refused admission and failures before task creation return request/protocol
 errors. Do not manufacture a failed task for a Message-only exchange. An actual task can

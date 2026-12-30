@@ -3,6 +3,17 @@
 use super::*;
 use lk_agents_core::a2a::client::ClientError;
 
+/// Whether the peer refused a message because its task has ended: only the state in the error's
+/// data says so.
+fn refused_ended_task(error: &ClientError) -> bool {
+    matches!(error, ClientError::Rpc { code, data: Some(data), .. }
+        if *code == a2a::error_code::UNSUPPORTED_OPERATION
+            && data
+                .get("taskState")
+                .and_then(|state| serde_json::from_value::<a2a::TaskState>(state.clone()).ok())
+                .is_some_and(|state| state.is_terminal()))
+}
+
 impl Delegation {
     fn check_configuration(&self, existing: &dyn RemoteTaskDriver) -> Result<(), AgentClientError> {
         if !existing.same_configuration(self.driver.as_ref()) {
@@ -13,15 +24,74 @@ impl Delegation {
         Ok(())
     }
 
+    pub(super) async fn send_prepared(
+        &mut self,
+        arguments: Value,
+        structured: bool,
+    ) -> Result<Option<Owned<Reply>>, AgentClientError> {
+        let identity = self.interaction.0.lock().policy.snapshot();
+        let input = identity.input_request;
+        let mut context =
+            self.send_context(identity.pending_task_id.as_deref(), input.as_ref()).await?;
+        let message = self.interaction.message(
+            arguments,
+            structured,
+            self.client.offers_extension(),
+            &[],
+            self.request.shared.clone(),
+            context.default_context.take(),
+        )?;
+        // Only a refused continuation may restart. A matched answer belongs to its task.
+        let answers = input.is_some();
+        match self.send(message, None, input, context).await {
+            Ok(reply) => {
+                let driver = self.driver.clone();
+                self.claim_reply(reply, Some(driver.call_id())).await
+            }
+            Err(error) if !answers && refused_ended_task(&error) => {
+                Err(AgentClientError::TerminalFollowUp)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn send_context(
+        &mut self,
+        task: Option<&str>,
+        answer: Option<&lk_agents_abi::session::InputRequestRef>,
+    ) -> Result<lk_agents_abi::session::RemoteSendContext, AgentClientError> {
+        if let Some(owner) = &self.request.owner {
+            let id = self.interaction.0.lock().policy.snapshot().id;
+            return owner
+                .send_context(&id.remote_id, &id.endpoint, task, answer)
+                .await
+                .map_err(input_error);
+        }
+        let mut context = lk_agents_abi::session::RemoteSendContext::default();
+        if let Some(history) = &self.request.history {
+            context.transcript = lk_agents_core::delegation::remote::transcript::initial(history);
+        }
+        Ok(context)
+    }
+
     pub(super) async fn send(
         &mut self,
         message: Message,
         origin: Option<lk_agents_abi::session::ToolCallRef>,
         input_request: Option<lk_agents_abi::session::InputRequestRef>,
+        context: lk_agents_abi::session::RemoteSendContext,
     ) -> Result<Reply, ClientError> {
         let message = MessageInput::Message(Box::new(message));
-        let message = lk_agents_net::a2a_client::host::message_to_wire(message)
+        let mut message = lk_agents_net::a2a_client::host::message_to_wire(message)
             .map_err(|error| ClientError::InvalidInput(error.to_string()))?;
+        if self.request.history.is_some()
+            && self.client.offers_extension()
+            && !context.transcript.is_empty()
+        {
+            let part = CallerHistory::delegation_part(&context)
+                .map_err(|error| ClientError::Protocol(error.to_string()))?;
+            message.parts.push(part);
+        }
         let observer = self.observer_for_input(
             lk_agents_net::strings::shortuuid("request_"),
             origin,
@@ -73,13 +143,18 @@ impl Delegation {
     ) -> Result<Option<Arc<dyn RemoteTaskDriver>>, AgentClientError> {
         if let Some(owner) = &self.request.owner {
             let identity = self.interaction.0.lock().policy.snapshot().id;
+            let ours: Arc<dyn RemoteTaskDriver> = self.driver.clone();
             if let Some(existing) = owner
-                .remote_driver(&identity.remote_id, &identity.endpoint, task)
+                .remote_driver(
+                    &identity.remote_id,
+                    &identity.endpoint,
+                    task,
+                    Some(Arc::downgrade(&ours)),
+                )
                 .await
                 .map_err(input_error)?
             {
                 self.check_configuration(existing.as_ref())?;
-                let ours: Arc<dyn RemoteTaskDriver> = self.driver.clone();
                 if !Arc::ptr_eq(&existing, &ours) {
                     return Ok(Some(existing));
                 }
@@ -124,21 +199,26 @@ impl Delegation {
         }
         let answers = matches!(&command.message,
             driver::Message::Input(input) if input.input_request.is_some());
+        let follows_up = matches!(&command.message,
+            driver::Message::Input(input) if input.input_request.is_none());
         let sent = match command.message {
             driver::Message::Input(input) => {
-                self.send(
-                    message
-                        .expect("an ordinary task message was built before closing the old reply"),
-                    command.origin,
-                    input.input_request,
-                )
-                .await
+                let message = message.expect("the message was built before closing the old reply");
+                match self
+                    .send_context(message.task_id.as_deref(), input.input_request.as_ref())
+                    .await
+                {
+                    Ok(context) => {
+                        Ok(self.send(message, command.origin, input.input_request, context).await)
+                    }
+                    Err(error) => Err(error),
+                }
             }
             driver::Message::Resume { request_id, request, streaming, input_request } => {
                 let observer =
                     self.observer_for_input(request_id, command.origin, input_request)
                         .ok_or_else(|| protocol("a recovered send needs its native owner"))?;
-                self.client.resume_send(*request, streaming, &self.request.cx, observer).await
+                Ok(self.client.resume_send(*request, streaming, &self.request.cx, observer).await)
             }
             driver::Message::Reconcile => {
                 drop(response_claim);
@@ -152,13 +232,16 @@ impl Delegation {
                 unreachable!("task controls are handled before messages")
             }
         };
-        // the code of a message to an ended task; a busy partition's refusal names its running task
-        let refused = matches!(&sent, Err(ClientError::Rpc { code, data, .. })
-            if *code == a2a::error_code::UNSUPPORTED_OPERATION
-                && data.as_ref().is_none_or(|data| data.get("runningTaskId").is_none()));
+        let refused = matches!(&sent, Ok(Err(error)) if refused_ended_task(error));
         let sent = match sent {
-            Ok(reply) => self.claim_reply(reply, command.call_id.as_deref()).await,
-            Err(error) => Err(error.into()),
+            Ok(Ok(reply)) => self.claim_reply(reply, command.call_id.as_deref()).await,
+            Ok(Err(_)) if refused => Err(if follows_up {
+                AgentClientError::TerminalFollowUp
+            } else {
+                AgentClientError::InvalidInput(lk_agents_core::session::remote::TASK_ENDED.into())
+            }),
+            Ok(Err(error)) => Err(error.into()),
+            Err(error) => Err(error),
         };
         drop(response_claim);
         match sent {
@@ -171,7 +254,7 @@ impl Delegation {
                 command.done.resolve(Ok(()));
                 Ok(Some(settled(facts::FORWARDED)))
             }
-            Err(mut error) => {
+            Err(error) => {
                 if !self.commands.is_empty() {
                     // A failed input does not discard a different, already-admitted message.
                     command.done.resolve(Err(error));
@@ -187,12 +270,6 @@ impl Delegation {
                     && message_id.as_ref().is_some_and(|id| {
                         self.journal.as_ref().is_some_and(|read| read.observed_message(id))
                     });
-                if refused && matches!(event, Ok(RemoteEvent::Outcome { .. })) {
-                    // the peer refused a message to a task that has just ended
-                    error = AgentClientError::InvalidInput(
-                        lk_agents_core::session::remote::TASK_ENDED.into(),
-                    );
-                }
                 // An answer belongs to the task that asked. A follow-up keeps its own error.
                 let ended = answers && matches!(event, Ok(RemoteEvent::Outcome { .. }));
                 let error = if ended { AgentClientError::Ended(Box::new(error)) } else { error };
@@ -244,7 +321,7 @@ impl Delegation {
         let Some(owner) = &self.request.owner else { return Ok(None) };
         let identity = self.interaction.0.lock().policy.snapshot().id;
         let Some(driver) = owner
-            .remote_driver(&identity.remote_id, &identity.endpoint, &task)
+            .remote_driver(&identity.remote_id, &identity.endpoint, &task, None)
             .await
             .map_err(input_error)?
         else {

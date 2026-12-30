@@ -448,7 +448,8 @@ pub(crate) fn pair_for(
         arguments: running.call.arguments.clone(),
         created_at: wall,
         extra: running.call.extra.clone(),
-        group_id: None,
+        // its own: its id names the first call, and a format would move it back there
+        group_id: Some(id.to_owned()),
     };
     answer(&call, report, wall)
 }

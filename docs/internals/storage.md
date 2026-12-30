@@ -730,7 +730,9 @@ A task row is the A2A `Task`: `id` is `task_id`, `contextId` the thread id,
 deduplication. Tasks initiated without an incoming message leave it `NULL`.
 `internal` holds framework transport metadata, including the pending question
 (`ask`), `deadline`, `parent`, `answered` when a handler answered the turn `Working`, and
-`replies`, each reply to a follow-up under the `messageId` it answers. A cancel keeps only the replies.
+`replies`, each reply to a follow-up under the `messageId` it answers. For open delegated tasks,
+the private `caller_transcript` field retains bounded caller lines by ID across questions. The
+write that stores the task as ended clears it, and an ended task keeps only the replies.
 The task id is minted by the framework; with durable streams on, it is also the id of the
 task's stream, so the row keeps no reference to it. A row found `working` when a new run picks it up
 belonged to a worker that died, unless a handler answered it `Working`: no run holds that one.

@@ -12,7 +12,7 @@ doctest = false
 
 [dependencies]
 serde = { workspace = true }
-lk-agents-abi = { path = "../lk-agents-abi", features = ["serde"] }
+lk-agents-abi = { path = "../lk-agents-abi" }
 # The shared agent execution core: the tool outcome table, approval and AgentRun.
 lk-agents-core = { path = "../lk-agents-core" }
 # The spans the session machine owns (`Trace`, `ManualSpan`).
