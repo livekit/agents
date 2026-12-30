@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 from dataclasses import dataclass, field
+from enum import IntEnum
 from typing import ClassVar
 
 from livekit.protocol import agent
@@ -141,6 +142,12 @@ class StartJobRequest:
         )
 
 
+class ShutdownCause(IntEnum):
+    UNKNOWN = 0
+    TERMINATED = 1
+    WORKER_SHUTDOWN = 2
+
+
 @dataclass
 class ShutdownRequest:
     """sent by the main process to the subprocess to indicate that it should shut down
@@ -148,12 +155,15 @@ class ShutdownRequest:
 
     MSG_ID: ClassVar[int] = 5
     reason: str = ""
+    cause: ShutdownCause = ShutdownCause.UNKNOWN
 
     def write(self, b: io.BytesIO) -> None:
         channel.write_string(b, self.reason)
+        channel.write_int(b, int(self.cause))
 
     def read(self, b: io.BytesIO) -> None:
         self.reason = channel.read_string(b)
+        self.cause = ShutdownCause(channel.read_int(b))
 
 
 @dataclass

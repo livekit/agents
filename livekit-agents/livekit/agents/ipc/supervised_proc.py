@@ -310,7 +310,7 @@ class SupervisedProc(ABC):
             self._initialize_fut.set_exception(e)
             raise
 
-    async def aclose(self) -> None:
+    async def aclose(self, *, cause: proto.ShutdownCause = proto.ShutdownCause.UNKNOWN) -> None:
         """attempt to gracefully close the supervised process"""
         if self._start_atask is not None and not self._start_atask.done():
             # start() may have been cancelled mid-shield; wait so the started check can't race
@@ -326,7 +326,7 @@ class SupervisedProc(ABC):
 
         self._closing = True
         with contextlib.suppress(duplex_unix.DuplexClosed):
-            await channel.asend_message(self._pch, proto.ShutdownRequest())
+            await channel.asend_message(self._pch, proto.ShutdownRequest(cause=cause))
 
         try:
             await asyncio.wait_for(self._shutdown_ack_fut, timeout=self._opts.close_timeout)

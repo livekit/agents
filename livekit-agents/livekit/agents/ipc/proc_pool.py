@@ -16,6 +16,7 @@ from ..utils import aio
 from ..utils.hw.cpu import get_cpu_monitor
 from . import inference_executor, job_proc_executor, job_thread_executor
 from .job_executor import JobExecutor
+from .proto import ShutdownCause
 
 EventTypes = Literal[
     "process_created",
@@ -392,6 +393,8 @@ class ProcPool(utils.EventEmitter[EventTypes]):
                 await asyncio.sleep(0.1)
         except asyncio.CancelledError:
             await aio.cancel_and_wait(*self._spawn_tasks)
-            await asyncio.gather(*[proc.aclose() for proc in self._executors])
+            await asyncio.gather(
+                *[proc.aclose(cause=ShutdownCause.WORKER_SHUTDOWN) for proc in self._executors]
+            )
             await asyncio.gather(*self._close_tasks)
             await asyncio.gather(*self._monitor_tasks)

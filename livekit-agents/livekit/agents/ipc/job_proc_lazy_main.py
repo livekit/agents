@@ -51,6 +51,7 @@ from .proto import (
     InferenceResponse,
     InitializeRequest,
     JoinTiming,
+    ShutdownCause,
     ShutdownRequest,
     ShutdownRequestAck,
     ShuttingDown,
@@ -382,6 +383,12 @@ class _JobProc:
                         await self._client.send(ShuttingDown())
                         self._exit_proc_flag.set()
                         break  # exit immediately
+
+                    if (
+                        msg.cause == ShutdownCause.WORKER_SHUTDOWN
+                        and self._entrypoint_started_mono == 0.0
+                    ):
+                        self.failed = True
 
                     with contextlib.suppress(asyncio.InvalidStateError):
                         self._shutdown_fut.set_result(

@@ -1031,6 +1031,68 @@ async def test_thread_job_loop_is_closed_after_the_runner_exits():
     assert _job_loops[0].is_closed()
 
 
+def test_shutdown_request_cause_round_trip() -> None:
+    import io
+
+    for cause in ipc.proto.ShutdownCause:
+        msg = ipc.proto.ShutdownRequest(reason="test", cause=cause)
+        buf = io.BytesIO()
+        msg.write(buf)
+        buf.seek(0)
+        decoded = ipc.proto.ShutdownRequest()
+        decoded.read(buf)
+        assert decoded.reason == "test"
+        assert decoded.cause == cause
+
+
+@pytest.mark.parametrize(
+    ("cause", "entrypoint_started", "expected_failed"),
+    [
+        (ipc.proto.ShutdownCause.WORKER_SHUTDOWN, False, True),
+        (ipc.proto.ShutdownCause.TERMINATED, False, False),
+        (ipc.proto.ShutdownCause.WORKER_SHUTDOWN, True, False),
+        (ipc.proto.ShutdownCause.UNKNOWN, False, False),
+    ],
+)
+async def test_shutdown_before_entrypoint_sets_failed_only_for_worker_shutdown(
+    cause: ipc.proto.ShutdownCause,
+    entrypoint_started: bool,
+    expected_failed: bool,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from livekit.agents.ipc.job_proc_lazy_main import _JobProc
+
+    async def _noop_entry(_: JobContext) -> None:
+        return None
+
+    job_proc = _JobProc(
+        initialize_process_fnc=lambda _: None,
+        job_entrypoint_fnc=_noop_entry,
+        session_end_fnc=None,
+        session_end_timeout=1.0,
+        executor_type=job.JobExecutorType.THREAD,
+    )
+    job_proc._client = AsyncMock()
+    job_proc._client.send = AsyncMock()
+    # simulate a launched job waiting before (or after) the entrypoint has started
+    job_proc._job_task = asyncio.create_task(asyncio.sleep(10))
+    job_proc._entrypoint_started_mono = 1.0 if entrypoint_started else 0.0
+
+    cch = aio.Chan[ipc.channel.Message]()
+    entry_task = asyncio.create_task(job_proc.entrypoint(cch))
+    await asyncio.sleep(0)
+
+    cch.send_nowait(ipc.proto.ShutdownRequest(reason="shutdown", cause=cause))
+    await asyncio.wait_for(job_proc._shutdown_fut, timeout=1.0)
+
+    assert job_proc.failed is expected_failed
+
+    cch.close()
+    job_proc._exit_proc_flag.set()
+    await entry_task
+
+
 def test_log_queue_preserves_exception_text_and_later_records() -> None:
     class BrokenError(Exception):
         def __str__(self) -> str:

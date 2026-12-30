@@ -4,6 +4,7 @@ from enum import Enum
 from typing import Any, Protocol
 
 from ..job import RunningJobInfo
+from .proto import ShutdownCause
 
 
 class JobExecutor(Protocol):
@@ -31,7 +32,7 @@ class JobExecutor(Protocol):
 
     async def initialize(self) -> None: ...
 
-    async def aclose(self) -> None: ...
+    async def aclose(self, *, cause: ShutdownCause = ShutdownCause.UNKNOWN) -> None: ...
 
     async def launch_job(self, info: RunningJobInfo) -> None: ...
 
