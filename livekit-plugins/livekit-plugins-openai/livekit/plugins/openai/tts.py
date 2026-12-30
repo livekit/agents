@@ -496,9 +496,9 @@ class SynthesizeStream(tts.SynthesizeStream):
         except APIStatusError:
             raise
         except asyncio.TimeoutError as e:
-            raise APITimeoutError() from e
+            raise APITimeoutError(retryable=not self._started_audio) from e
         except Exception as e:
-            raise APIConnectionError() from e
+            raise APIConnectionError(retryable=not self._started_audio) from e
 
     async def _connect(self, stack: AsyncExitStack) -> AsyncRealtimeConnection:
         manager = self._client.realtime.connect(

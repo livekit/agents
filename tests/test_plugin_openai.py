@@ -593,9 +593,10 @@ async def test_tts_realtime_retries_only_transient_failures_before_audio(
 
 @pytest.mark.virtual_time
 @pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize("audio_first", [False, True])
 @pytest.mark.parametrize("failure", [ConnectionError, asyncio.TimeoutError])
-async def test_tts_realtime_partial_transport_retry(
-    streaming: bool, failure: type[Exception]
+async def test_tts_realtime_retries_transport_errors_only_before_audio(
+    streaming: bool, audio_first: bool, failure: type[Exception]
 ) -> None:
     async with TTS(api_key="test", model="gpt-realtime-2.1-mini") as tts:
         with patch.object(tts._client.realtime, "connect") as connect:
@@ -604,37 +605,39 @@ async def test_tts_realtime_partial_transport_retry(
             done = SimpleNamespace(
                 type="response.done", response=SimpleNamespace(status="completed", usage=None)
             )
-            played = asyncio.Event()
-            events = iter([delta, failure(), delta, done])
+            events = iter(
+                [delta, failure(), delta, done] if audio_first else [failure(), delta, done]
+            )
 
             async def recv() -> Any:
                 event = next(events)
                 if isinstance(event, Exception):
-                    await played.wait()
+                    # Let the emitter deliver any partial audio before the transport fails.
+                    await asyncio.sleep(0.1)
                     raise event
                 return event
 
             conn.recv.side_effect = recv
             opts = APIConnectOptions(max_retry=1)
-            if streaming:
-                async with tts.stream(conn_options=opts) as stream:
-                    stream.push_text("Test")
-                    stream.end_input()
-                    await stream.__anext__()
-                    played.set()
-                    with pytest.raises(
-                        APITimeoutError if failure is asyncio.TimeoutError else APIConnectionError
-                    ):
-                        async for _ in stream:
-                            pass
+
+            async def synthesize() -> None:
+                if streaming:
+                    async with tts.stream(conn_options=opts) as stream:
+                        stream.push_text("Test")
+                        stream.end_input()
+                        assert [frame async for frame in stream]
+                else:
+                    async with tts.synthesize("Test", conn_options=opts) as chunks:
+                        assert (await chunks.collect()).samples_per_channel > 0
+
+            if audio_first:
+                with pytest.raises(
+                    APITimeoutError if failure is asyncio.TimeoutError else APIConnectionError
+                ):
+                    await synthesize()
                 assert connect.call_count == 1
             else:
-                async with tts.synthesize("Test", conn_options=opts) as chunks:
-                    first = await chunks.__anext__()
-                    played.set()
-                    remaining = [frame async for frame in chunks]
-                assert remaining[-1].is_final
-                assert remaining[-1].request_id != first.request_id
+                await synthesize()
                 assert connect.call_count == 2
 
 
