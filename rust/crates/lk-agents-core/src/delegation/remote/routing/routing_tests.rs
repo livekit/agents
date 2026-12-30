@@ -260,6 +260,7 @@ fn a_forwarded_answer_is_recognized_once_while_the_same_turn_can_still_start_new
     );
     let forwarded = offered(&state);
     assert!(request(&state, REMOTE, ENDPOINT, json!({}), Some("flight"), &forwarded).is_err());
+    assert!(super::request(&state, REMOTE, ENDPOINT, json!({}), Some("flight"), &[]).is_err());
     state.chat_history.push(message("later", Role::User, "Another trip"));
     let next = super::request(&state, REMOTE, ENDPOINT, json!({}), Some("flight"), &[]).unwrap();
     assert_eq!(without_classifier(&next), CallRoute::New);
