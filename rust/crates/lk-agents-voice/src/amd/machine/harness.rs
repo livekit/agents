@@ -71,7 +71,6 @@ pub(super) struct Commit {
     pub text: String,
     pub speaking: bool,
     pub agent: String,
-    pub eot_delay: Option<Duration>,
     pub skip_reply: bool,
     /// The gate has not applied `Activated` yet, though the run may have activated.
     pub unbound: bool,
@@ -83,7 +82,6 @@ impl Commit {
             text: text.to_owned(),
             speaking: false,
             agent: AGENT.to_owned(),
-            eot_delay: None,
             skip_reply: false,
             unbound: false,
         }
@@ -205,7 +203,7 @@ impl H {
         self.observe(AmdObservation::TurnCommitted {
             turn,
             transcript: commit.text,
-            eot_delay: commit.eot_delay,
+            eot_delay: None,
             skip_reply: commit.skip_reply,
             bound,
             speaking: commit.speaking,

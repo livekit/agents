@@ -43,9 +43,12 @@ pub(super) async fn open(
         () = cancel.cancelled() => return,
         opened = open => opened,
     };
-    let Ok(Some(pair)) = opened else {
-        report(LegReport::SttFailed);
-        return;
+    let pair = match opened {
+        Ok(Some(pair)) => pair,
+        refused => {
+            report(LegReport::SttFailed(refused.err()));
+            return;
+        }
     };
     let (sink, source) = pair.split();
     let leg = OpeningLeg::new(
@@ -75,12 +78,12 @@ pub(super) async fn drain(
     cancel: CancellationToken,
     report: impl Fn(LegReport) -> bool,
 ) {
-    let failed = match leg.stt_source() {
-        None => true,
+    let ended = match leg.stt_source() {
+        None => Err(None),
         Some(source) => loop {
             let next = tokio::select! {
                 biased;
-                () = cancel.cancelled() => break false,
+                () = cancel.cancelled() => break Ok(()),
                 item = source.next() => item,
             };
             match next {
@@ -88,15 +91,18 @@ pub(super) async fn drain(
                     if let Some(text) = final_text(&event)
                         && !report(LegReport::AmdFinal(text))
                     {
-                        break false;
+                        break Ok(());
                     }
                 }
-                Ok(None) | Err(_) => break true,
+                Ok(None) => break Err(None),
+                Err(error) => break Err(Some(error)),
             }
         },
     };
-    if failed && !cancel.is_cancelled() {
-        report(LegReport::SttFailed);
+    if let Err(error) = ended
+        && !cancel.is_cancelled()
+    {
+        report(LegReport::SttFailed(error));
     }
     let closed = leg.close().await;
     if closed != lk_agents_abi::Closed::Clean {

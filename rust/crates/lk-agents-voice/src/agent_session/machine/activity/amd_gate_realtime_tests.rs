@@ -857,6 +857,35 @@ fn a_blocked_gated_turn_leaves_newer_audio_in_the_buffer() {
     assert!(!sent(&effects).iter().any(|c| matches!(c, RealtimeCommand::ClearAudio(_))));
 }
 
+// Catches: the STT's late final for a turn parked for AMD's decision dropping the guardrail's block,
+// so the model answers a blocked turn. Only a pipeline reply checks the corrected words again.
+#[test]
+fn a_corrected_transcript_keeps_a_parked_turns_block() {
+    use lk_agents_abi::voice::session_effects::GuardrailAction;
+    let mut driver = attached(CLIENT_SIDE, true);
+    driver.activity.hook_bound = Some(Duration::from_secs(5));
+    driver.activity.checks_user_turn = true;
+    driver.activity.last_final_segment = Some("segment".into());
+    let mut turn = info(1, "give me a refund", true);
+    turn.promoted = Some(crate::audio_recognition::Promoted {
+        utterance: crate::audio_recognition::Utterance {
+            stream: lk_agents_abi::resources::ResourceId(2),
+            n: 1,
+        },
+        span: 0..turn.new_transcript.len(),
+    });
+    let effects = end_of_turn(&mut driver, 100, turn);
+    let block = GuardrailAction { block: true, ..Default::default() };
+    let edits = vec![crate::agent::TurnEdit::Guardrail(Box::new(block))];
+    driver.on_hook_done(at(200), hooks(&effects)[0], HookOutcome::Turn(edits));
+    driver.handle(None, now(200));
+    let promoted = driver.activity.promoted.take().expect("committed on an interim");
+    driver.correct_user_words(at(300), promoted, "give me the refund");
+    driver.handle(None, now(300));
+    let effects = answer(&mut driver, 400, decide(1, ReplyDecision::allow()));
+    assert!(responses(&effects).is_empty(), "the turn stays blocked: {effects:?}");
+}
+
 // Catches: a gated turn superseded while its hook ran committing the session STT's words beside
 // the server's transcript, or an empty item whose id AMD's later `InsertUserItem` reuses. The
 // superseded turn keeps its words by the same rule as a denied or replied turn.

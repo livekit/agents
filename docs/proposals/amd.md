@@ -102,8 +102,6 @@ pub enum AmdObservation {
     TurnCommitted {
         turn: TurnId,
         transcript: String,
-        /// With no speech boundary since the previous commit, the silence starts at
-        /// `at` minus this delay.
         eot_delay: Option<Duration>,
         skip_reply: bool,
         /// The gate was active at commit. AMD gives an unbound turn row 1.
@@ -522,7 +520,7 @@ pub struct Amd {
     voicemail: VoicemailRecord,
     uncertain: u8,
     timeouts: u8,
-    speech: SpeechClock,                      // speaking, started_at, duration, ended_at
+    speech: SpeechClock,                      // speaking, started_at, duration
     agent_busy: bool,
     held: Option<TurnId>,                     // the turn whose reply waits for silence
 }
@@ -571,11 +569,13 @@ Python times `classify` alone, after the late-final wait.
   `Replied` prevents it. `TurnEnded { Replied }` does not release the reply: the gate
   sends `ReplyCreated`, then `TurnEnded { Replied }`, and only then enters the hold.
   A turn that asked for no reply (`skip_reply`), or that ended before its prediction,
-  is never held. This matches Python's `_reply_held_at` (`detector.py:1126`), which
-  is true from the prediction until the silence ends, whether or not a speech exists
-  yet. Counting from `ReplyCreated` instead would let the third inference timeout
-  complete AMD before the reply exists, and `Detach` would then replace its silence
-  and stage instructions.
+  is never held. As in Python's `_reply_held_at` (`detector.py:1126`), the hold starts
+  at the decision, whether or not a speech exists yet. Counting from `ReplyCreated`
+  instead would let the third inference timeout complete AMD before the reply exists,
+  and `Detach` would then replace its silence and stage instructions. Unlike Python, a
+  denied turn, or participant speech that commits no turn, holds nothing. Python stays
+  busy in a machine stage until the silence threshold passes even then, so its idle
+  deadline can be up to `machine_silence_threshold` later.
 - **Idle** (`_update_idle`). The run is busy while a request is pending, a reply is
   held, the participant speaks, or `AgentBusy` is set. During `wait`, the optional
   `wait_timeout` replaces the stage interval. It defaults to `None` (disabled).
@@ -589,14 +589,12 @@ Python times `classify` alone, after the late-final wait.
   voicemail message restarts it while the stage is `machine-vm` (`detector.py:1217`).
 - **Inference timeout limit** (`detector.py:1288`). Once `max_inference_timeouts` is
   reached and no request is pending, AMD completes with `inference_timeout` unless a
-  reply is held. A prediction checks this before the turn's decision, as Python's
-  `_record_prediction` runs `_update_idle` first. AMD counts the latest turn's reply as
-  held there only if it would wait for silence: the stage is a machine stage, the
-  category is not `wait`, `machine_silence_threshold` is not zero, and the participant
-  speaks or has been silent for less than the threshold. Otherwise `Detach.pending`
-  settles the turn with the "AMD completed" row, without stage instructions. AMD's
-  speech clock measures that silence as the gate does: from the latest speech end, or
-  from the commit minus `eot_delay` when no boundary came since the previous commit.
+  reply is held. The turn is decided first, so an allowed reply keeps its stage
+  instructions and AMD completes when its hold ends. This differs from Python on
+  purpose. Python completes first when the participant has already been silent for the
+  threshold, and that reply loses its stage instructions. The hold ends only after the
+  customer hook returns, so a slow hook delays this completion, at most until the overall
+  timeout.
 - **Voicemail** (spec §10.4). The reservation belongs to the turn that was allowed
   the message and is released when a newer turn commits. A newer `machine-vm` turn is
   not decided while an older attempt is in flight: the commit cancels that speech, but
