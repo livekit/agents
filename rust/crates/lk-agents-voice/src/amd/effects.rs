@@ -175,3 +175,15 @@ pub struct MenuRequest {
     pub turn_id: u64,
     pub transcript: String,
 }
+
+#[derive(serde::Serialize)]
+struct MenuInput<'a> {
+    transcript: &'a str,
+}
+
+impl MenuRequest {
+    /// The extraction's user message, as `extract_ivr_menu` encodes the transcript.
+    pub fn user_json(&self) -> String {
+        python_json(&MenuInput { transcript: &self.transcript })
+    }
+}

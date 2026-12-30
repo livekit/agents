@@ -168,6 +168,84 @@ impl<'a> AmdView<'a> {
                 _ => {}
             }
         }
+        out.extend(self.executor_attachments());
+        out
+    }
+
+    /// The runs AMD's executor attached (`Input::AmdEnter`), from the gate's attach, with the
+    /// first `Detach` and `Activated` the session took from each.
+    fn executor_attachments(&self) -> Vec<Attachment> {
+        use lk_agents_voice::amd::{AmdAnswer, Opening};
+        use lk_agents_voice::trace::GateStep;
+        let view = self.0.amd_run();
+        let mut out = Vec::new();
+        for (_, run) in view.entered() {
+            // The gate's window opens where it attached: a run it never attached gates nothing.
+            let attached = self.0.journal().iter().find_map(|(at, step)| {
+                matches!(step, Step::Gate(GateStep::Attached { run: r }) if *r == run)
+                    .then_some(*at)
+            });
+            let Some(attached) = attached else { continue };
+            let answers = view.answers(run);
+            let detach_asked = answers
+                .iter()
+                .find_map(|(at, a)| matches!(a, AmdAnswer::Detach { .. }).then_some(*at));
+            let activated = answers.iter().find_map(|(at, a)| match a {
+                AmdAnswer::Activated { opening, .. } => Some((
+                    *at,
+                    opening.as_ref().map(|o| match o {
+                        Opening::Text(_) => AmdOpening::Text,
+                        Opening::Instructions(_) => AmdOpening::Instructions,
+                    }),
+                )),
+                _ => None,
+            });
+            let detached = self.0.amd().iter().find_map(|(at, _, o)| match o {
+                AmdObservation::Detached { run: r } if *r == run => Some(*at),
+                _ => None,
+            });
+            out.push(Attachment { run: run.0, attached, detached, detach_asked, activated });
+        }
+        out
+    }
+
+    /// The answers AMD's executor sent, as the scripted answerer's verdicts would have said them:
+    /// a decision by what it asks of the reply, `Detach` by its category (`wait` when it denies
+    /// and keeps replies) and whether it forbids replies.
+    fn executor_answers(&self) -> Vec<Answer> {
+        use lk_agents_voice::amd::{AmdAnswer, DetachCancel};
+        let view = self.0.amd_run();
+        let mut out = Vec::new();
+        for (_, run) in view.entered() {
+            for (at, answer) in view.answers(run) {
+                match answer {
+                    AmdAnswer::ReplyDecided { turn, decision, .. } => {
+                        let staged = decision.instructions.is_some();
+                        let silence = decision.silence.is_some_and(|d| !d.is_zero());
+                        let verdict = match (decision.allow, staged, decision.dtmf, silence) {
+                            (false, ..) => AmdVerdict::Deny,
+                            (true, true, true, _) => AmdVerdict::Ivr,
+                            (true, false, true, _) => AmdVerdict::HeldIvr,
+                            (true, true, false, true) => AmdVerdict::Silence,
+                            (true, true, false, false) => AmdVerdict::Stage,
+                            (true, false, false, true) => AmdVerdict::Held,
+                            (true, false, false, false) => AmdVerdict::Allow,
+                        };
+                        out.push(Answer::Decide { at, run: run.0, turn: turn.0, verdict });
+                    }
+                    AmdAnswer::Detach { pending, cancel, .. } => {
+                        let forbid = cancel == DetachCancel::ForbidReplies;
+                        let category = if !pending.allow && !forbid {
+                            AmdVerdict::Wait
+                        } else {
+                            AmdVerdict::Allow
+                        };
+                        out.push(Answer::Detach { at, run: run.0, category, forbid });
+                    }
+                    AmdAnswer::Activated { .. } | AmdAnswer::InsertUserItem { .. } => {}
+                }
+            }
+        }
         out
     }
 
@@ -194,6 +272,8 @@ impl<'a> AmdView<'a> {
                 continue;
             }
             let Some(attachment) = self.attached_at(*at) else { continue };
+            // The gate's own commit, which the host hears after: AMD may answer in between.
+            let at = &self.gate_committed(attachment.run, done.turn.0, *at);
             let item_id = host.iter().find_map(|(_, e)| match e {
                 SessionEvent::ConversationItemAdded {
                     item,
@@ -217,6 +297,24 @@ impl<'a> AmdView<'a> {
             });
         }
         out
+    }
+
+    /// When the gate committed `turn` of `run`, which the host heard at `heard`: the session
+    /// reports AMD the commit in its own transition, so AMD may answer before the host hears it.
+    fn gate_committed(&self, run: u64, turn: u64, heard: Observed) -> Observed {
+        use lk_agents_voice::trace::GateStep;
+        (self.0.journal().iter())
+            .filter(|(at, _)| *at <= heard)
+            .rev()
+            .find_map(|(at, step)| match step {
+                Step::Gate(GateStep::Committed { run: r, turn: t })
+                    if r.0 == run && t.0 == turn =>
+                {
+                    Some(*at)
+                }
+                _ => None,
+            })
+            .unwrap_or(heard)
     }
 
     /// Whether the end of turn the host heard at `at` asked for a reply: the verdict journalled
@@ -263,6 +361,8 @@ impl<'a> AmdView<'a> {
                 _ => {}
             }
         }
+        out.extend(self.executor_answers());
+        out.sort_by_key(Answer::at);
         out
     }
 

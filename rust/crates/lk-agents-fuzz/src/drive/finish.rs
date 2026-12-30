@@ -190,6 +190,22 @@ impl Run {
             (0..self.outstanding(Input::ClaimUserTurn {}, Input::ReleaseUserTurn {}))
                 .map(|_| Input::ReleaseUserTurn {}),
         );
+        // A push-to-talk turn holds a claim of its own until it is ended or cancelled.
+        let turn_open = self
+            .record
+            .applied()
+            .iter()
+            .filter(|a| a.accepted)
+            .filter_map(|a| match a.input {
+                Input::StartUserTurn {} => Some(true),
+                Input::EndUserTurn { .. } | Input::CancelUserTurn {} => Some(false),
+                _ => None,
+            })
+            .next_back()
+            .unwrap_or(false);
+        if turn_open {
+            out.push(Input::CancelUserTurn {});
+        }
         // A turn left mid-decision parks forever. `ClearTurn` is the product's neutral release; a
         // synthetic final would invent caller words and a commit would ask for a reply.
         if self.turn_undecided() {

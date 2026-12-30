@@ -29,6 +29,7 @@ pub enum Step {
     Detector(DetectorStep),
     Room(RoomStep),
     Gate(GateStep),
+    Amd(AmdStep),
 }
 
 macro_rules! step_families {
@@ -55,6 +56,7 @@ step_families!(
     Detector(DetectorStep),
     Room(RoomStep),
     Gate(GateStep),
+    Amd(AmdStep),
 );
 
 #[derive(Debug, Clone, PartialEq, lk_agents_abi::Vocabulary)]
@@ -242,6 +244,8 @@ pub enum SpeechStep {
     /// The AMD gate's authorization hold changed.
     AuthorizationHeld(crate::agent_session::machine::activity::amd_gate::Hold),
 }
+
+pub use crate::amd::steps::AmdStep;
 
 /// The AMD reply gate's steps (`agent_session::machine::activity::amd_gate`), once per change.
 #[derive(Debug, Clone, PartialEq, lk_agents_abi::Vocabulary)]
@@ -1115,6 +1119,16 @@ impl Step {
                 | GateStep::Settled { .. }
                 | GateStep::Detached { .. } => None,
             },
+            Step::Amd(step) => match step {
+                AmdStep::ReplyBound { speech, .. } | AmdStep::VoicemailPlayed { speech, .. } => {
+                    Some(*speech)
+                }
+                AmdStep::TurnBound { .. }
+                | AmdStep::RequestIssued { .. }
+                | AmdStep::RequestCancelled { .. }
+                | AmdStep::Predicted { .. }
+                | AmdStep::Completed { .. } => None,
+            },
             Step::Close(_) | Step::Detector(_) | Step::Room(_) => None,
         }
     }
@@ -1151,6 +1165,7 @@ pub fn step_names() -> Vec<String> {
         Detector => detector_step_vocabulary::NAMES;
         Room => room_step_vocabulary::NAMES;
         Gate => gate_step_vocabulary::NAMES;
+        Amd => crate::amd::steps::amd_step_vocabulary::NAMES;
         Decided => crate::audio_recognition::observation::recognition_observation_vocabulary::NAMES;
     }
     assert_step_is_covered::<Names, &'static [&'static str]>();
