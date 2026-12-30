@@ -55,6 +55,7 @@ from .models import (
     CometAPIChatModels,
     DeepSeekChatModels,
     NebiusChatModels,
+    NVIDIAChatModels,
     OctoChatModels,
     OpenRouterProviderPreferences,
     OpenRouterWebPlugin,
@@ -934,6 +935,67 @@ class LLM(llm.LLM):
             safety_identifier=safety_identifier,
             prompt_cache_key=prompt_cache_key,
             top_p=top_p,
+        )
+
+    @staticmethod
+    def with_nvidia(
+        *,
+        model: str | NVIDIAChatModels = "nvidia/nemotron-3.5-lightning-30b-a3b",
+        api_key: str | None = None,
+        base_url: str = "https://integrate.api.nvidia.com/v1",
+        client: openai.AsyncClient | None = None,
+        user: NotGivenOr[str] = NOT_GIVEN,
+        temperature: NotGivenOr[float] = NOT_GIVEN,
+        parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
+        tool_choice: ToolChoice = "auto",
+        reasoning_effort: NotGivenOr[ReasoningEffort] = NOT_GIVEN,
+        top_p: NotGivenOr[float] = NOT_GIVEN,
+        max_completion_tokens: NotGivenOr[int] = NOT_GIVEN,
+        conversational_mode: NotGivenOr[bool] = NOT_GIVEN,
+        extra_body: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
+    ) -> LLM:
+        """
+        Create an NVIDIA LLM with thinking disabled by default. Set
+        ``conversational_mode=True`` for shorter, spoken-style Bolt E4B replies.
+        Use ``extra_body`` to set ``chat_template_kwargs.enable_thinking``.
+
+        ``NVIDIA_API_KEY`` is used for NVIDIA's HTTPS endpoint. For a custom endpoint
+        that requires authentication, pass ``api_key`` or a configured ``client``.
+        """
+
+        if client is not None:
+            api_key = None
+        elif not api_key:
+            endpoint = urlparse(base_url)
+            if endpoint.scheme == "https" and endpoint.hostname == "integrate.api.nvidia.com":
+                api_key = os.environ.get("NVIDIA_API_KEY")
+                if not api_key:
+                    raise ValueError(
+                        "NVIDIA API key is required. Pass api_key or set NVIDIA_API_KEY."
+                    )
+            else:
+                api_key = "not-needed"
+
+        extra_body = dict(extra_body) if is_given(extra_body) else {}
+        chat_template_kwargs = dict(extra_body.get("chat_template_kwargs", {}))
+        chat_template_kwargs.setdefault("enable_thinking", False)
+        if is_given(conversational_mode):
+            chat_template_kwargs["conversational_mode"] = conversational_mode
+        extra_body["chat_template_kwargs"] = chat_template_kwargs
+
+        return LLM(
+            model=model,
+            api_key=api_key if api_key is not None else NOT_GIVEN,
+            base_url=base_url,
+            client=client,
+            user=user,
+            temperature=temperature,
+            parallel_tool_calls=parallel_tool_calls,
+            tool_choice=tool_choice,
+            reasoning_effort=reasoning_effort,
+            top_p=top_p,
+            max_completion_tokens=max_completion_tokens,
+            extra_body=extra_body,
         )
 
     @staticmethod

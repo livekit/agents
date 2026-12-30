@@ -117,6 +117,15 @@ NebiusChatModels = Literal[
     "google/gemma-2-2b-it",
 ]
 
+NVIDIAChatModels = Literal[
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "nvidia/nemotron-3.5-bolt-e4b",
+    "nvidia/nemotron-3.5-bolt-74b-a9b-24gb",
+    "nvidia/nemotron-3-ultra-550b-a55b",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+]
+
 CerebrasChatModels = Literal[
     "gpt-oss-120b",
     "qwen-3.8-27b",
