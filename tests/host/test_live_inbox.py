@@ -1751,6 +1751,35 @@ async def test_a_live_turns_model_failure_fails_the_task_with_the_providers_erro
     assert [type(error) for error in raised] == [KeyError]
 
 
+async def test_a_failed_overtaken_turns_error_stays_out_of_the_log_message(
+    a2a_door: Door, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The provider's words may hold the person's: only the redacted attribute has them."""
+    pause = Hang()
+    llm = FakeLLM([[pause, APIStatusError("no room for Ann", status_code=400)], "Done."])
+    agent = Agent(name="desk", instructions="Help.", llm=llm)
+    joined: list[str] = []
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        async with agent.run_stream(ctx.message, context=ctx.store.bind()) as run:
+            joined.append(ctx.task_id)
+            return await run.result()
+
+    async with (
+        a2a_door(handler, inbox="live") as door,
+        streaming(door, send("Book for Ann.", "m-start")) as first,
+    ):
+        await until(pause.started.is_set, "the first turn did not start")
+        named = {"context_id": first.task["contextId"], "task_id": first.task["id"]}
+        async with streaming(door, send("For Bob.", "m-change", **named)) as change:  # type: ignore[arg-type]
+            await until(lambda: len(joined) == 2, "the change did not join the conversation")
+            pause.release()
+            await asyncio.wait_for(asyncio.gather(first.reader, change.reader), timeout=5)
+    [record] = [r for r in caplog.records if "a turn failed while" in r.getMessage()]
+    assert "Ann" not in record.getMessage()
+    assert "no room for Ann" in str(vars(record)["lk.pii.error"])
+
+
 async def test_every_waiter_of_a_failed_live_turn_raises_the_providers_error(
     a2a_door: Door,
 ) -> None:
