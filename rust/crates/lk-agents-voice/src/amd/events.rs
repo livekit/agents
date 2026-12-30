@@ -132,6 +132,8 @@ pub enum AmdReason {
     Timeout,
     /// The call stayed silent and inactive for the current stage's idle interval.
     IdleTimeout,
+    /// The call stayed silent and inactive after a wait prediction.
+    WaitTimeout,
     /// The caller closed AMD or its session before detection completed.
     Cancelled,
     /// The participant or audio track was unavailable during listening setup.
@@ -154,6 +156,7 @@ impl AmdReason {
             AmdReason::MaxUncertainTurns => "max_uncertain_turns",
             AmdReason::Timeout => "timeout",
             AmdReason::IdleTimeout => "idle_timeout",
+            AmdReason::WaitTimeout => "wait_timeout",
             AmdReason::Cancelled => "cancelled",
             AmdReason::ParticipantMissing => "participant_missing",
             AmdReason::ParticipantDisconnected => "participant_disconnected",

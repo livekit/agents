@@ -13,6 +13,7 @@ fn host_options() -> abi::AmdOptions {
         opening_instructions: None,
         idle_timeout: 10.0,
         voicemail_idle_timeout: 10.0,
+        wait_timeout: None,
         timeout: 60.0,
         inference_timeout: 2.0,
         machine_silence_threshold: 1.5,
@@ -36,6 +37,7 @@ fn invalid_options_raise_mains_messages() {
     type Change = fn(&mut abi::AmdOptions);
     let cases: Vec<(Change, &str)> = vec![
         (|o| o.timeout = 0.0, positive),
+        (|o| o.wait_timeout = Some(-1.0), "wait_timeout must be non-negative"),
         (|o| o.idle_timeout = -1.0, positive),
         (|o| o.voicemail_idle_timeout = f64::NAN, positive),
         (|o| o.max_uncertain_turns = 0, positive),

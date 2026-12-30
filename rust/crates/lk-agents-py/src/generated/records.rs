@@ -3319,6 +3319,7 @@ pub mod amd {
             "max_uncertain_turns" => Ok(::lk_agents_abi::voice::amd::AmdReason::MaxUncertainTurns),
             "timeout" => Ok(::lk_agents_abi::voice::amd::AmdReason::Timeout),
             "idle_timeout" => Ok(::lk_agents_abi::voice::amd::AmdReason::IdleTimeout),
+            "wait_timeout" => Ok(::lk_agents_abi::voice::amd::AmdReason::WaitTimeout),
             "cancelled" => Ok(::lk_agents_abi::voice::amd::AmdReason::Cancelled),
             "participant_missing" => Ok(::lk_agents_abi::voice::amd::AmdReason::ParticipantMissing),
             "participant_disconnected" => {
@@ -3326,7 +3327,7 @@ pub mod amd {
             }
             "agent_changed" => Ok(::lk_agents_abi::voice::amd::AmdReason::AgentChanged),
             other => Err(::pyo3::exceptions::PyValueError::new_err(format!(
-                "AMDReason: {other:?} is not one of 'prediction', 'reused', 'inference_timeout', 'inference_error', 'internal_error', 'finished', 'max_uncertain_turns', 'timeout', 'idle_timeout', 'cancelled', 'participant_missing', 'participant_disconnected', 'agent_changed'"
+                "AMDReason: {other:?} is not one of 'prediction', 'reused', 'inference_timeout', 'inference_error', 'internal_error', 'finished', 'max_uncertain_turns', 'timeout', 'idle_timeout', 'wait_timeout', 'cancelled', 'participant_missing', 'participant_disconnected', 'agent_changed'"
             ))),
         }
     }
@@ -3345,6 +3346,7 @@ pub mod amd {
             ::lk_agents_abi::voice::amd::AmdReason::MaxUncertainTurns => "max_uncertain_turns",
             ::lk_agents_abi::voice::amd::AmdReason::Timeout => "timeout",
             ::lk_agents_abi::voice::amd::AmdReason::IdleTimeout => "idle_timeout",
+            ::lk_agents_abi::voice::amd::AmdReason::WaitTimeout => "wait_timeout",
             ::lk_agents_abi::voice::amd::AmdReason::Cancelled => "cancelled",
             ::lk_agents_abi::voice::amd::AmdReason::ParticipantMissing => "participant_missing",
             ::lk_agents_abi::voice::amd::AmdReason::ParticipantDisconnected => {
@@ -3848,6 +3850,14 @@ pub mod amd {
                 "voicemail_idle_timeout",
                 |v| crate::py_values::number_from_py::<f64>(v, "AMDOptions.voicemail_idle_timeout"),
             )?,
+            wait_timeout: crate::py_values::attr_with(obj, "AMDOptions", "wait_timeout", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (crate::py_values::number_from_py::<f64>(v, "AMDOptions.wait_timeout"))
+                        .map(Some)
+                }
+            })?,
             timeout: crate::py_values::attr_with(obj, "AMDOptions", "timeout", |v| {
                 crate::py_values::number_from_py::<f64>(v, "AMDOptions.timeout")
             })?,

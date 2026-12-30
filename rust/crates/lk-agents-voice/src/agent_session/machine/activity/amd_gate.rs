@@ -25,7 +25,7 @@ use crate::amd::{
     AmdAnswer, AmdAttachRefused, AmdCommand, AmdObservation, AmdRunId, DetachCancel, Opening,
     ReplyDecision, SpeechObservation, ToolCallRecord, TurnEnd, UserSpeechObservation,
 };
-use crate::audio_recognition::{EndOfTurnInfo, TurnEdits, TurnId};
+use crate::audio_recognition::{EndOfTurnInfo, Phase, TurnEdits, TurnId};
 use crate::events::SessionEvent;
 use crate::generation::{ReplySource, TurnInstructionsScope};
 use crate::tool_executor::{ToolReply, Toolset};
@@ -74,6 +74,7 @@ pub(crate) struct Gate {
     boundary_since_commit: bool,
     /// The `AgentBusy` last reported; `None` before the first.
     busy: Option<bool>,
+    turn_commit_pending: bool,
 }
 
 struct Latest {
@@ -170,6 +171,7 @@ impl Gate {
             boundary: None,
             boundary_since_commit: false,
             busy: None,
+            turn_commit_pending: false,
         }
     }
 
@@ -883,6 +885,8 @@ impl VoiceDriver {
                 gate.boundary = Some(e.at);
                 gate.boundary_since_commit = true;
                 self.arm_silence(now);
+                // A zero wait timeout can fire between two observations.
+                self.report_turn_commit_pending();
                 UserSpeechObservation::Ended { at: e.at }
             }
             SessionEvent::UserInputTranscribed(t) if active && t.is_final => {
@@ -910,8 +914,23 @@ impl VoiceDriver {
         self.observe_amd(AmdObservation::UserSpeech(observation));
     }
 
+    /// A pending turn commit resets only the wait timeout.
+    fn report_turn_commit_pending(&mut self) {
+        let Some(gate) = self.activity.gate.as_mut() else { return };
+        let phase = self.activity.audio_recognition.phase();
+        // An immediate commit skips the countdown. Its callback follows speech end.
+        let pending = phase.is_running()
+            || matches!(phase, Phase::Committed { .. })
+            || self.timers.deadline(Timer::FinalTranscriptTimeout).is_some();
+        if gate.turn_commit_pending != pending {
+            gate.turn_commit_pending = pending;
+            self.observe_amd(AmdObservation::TurnCommitPending(pending));
+        }
+    }
+
     /// At the end of each step: `AgentBusy` when it changed (and once at attach).
     pub(crate) fn report_agent_busy(&mut self, now: Ts) {
+        self.report_turn_commit_pending();
         let Some(gate) = self.activity.gate.as_ref() else { return };
         let previous = gate.busy;
         let a = &self.activity;

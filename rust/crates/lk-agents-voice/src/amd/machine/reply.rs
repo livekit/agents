@@ -228,8 +228,7 @@ impl Amd {
             return self.finish(AmdReason::InferenceTimeout);
         }
         let busy = self.request.is_some()
-            // Hold music or an advertisement; the overall timeout still applies.
-            || self.category == Category::Wait
+            || (self.category == Category::Wait && (self.turn_commit_pending || self.late_final.is_some()))
             || self.held.is_some()
             || self.speech.speaking
             // Every queued or playing speech except the preemptive generation.
@@ -237,7 +236,10 @@ impl Amd {
         if busy {
             self.clear_idle();
         } else if self.idle_deadline.is_none() {
-            let timeout = if self.stage == Stage::MachineVm {
+            let timeout = if self.category == Category::Wait {
+                let Some(timeout) = self.options.wait_timeout else { return };
+                timeout
+            } else if self.stage == Stage::MachineVm {
                 self.options.voicemail_idle_timeout
             } else {
                 self.options.idle_timeout

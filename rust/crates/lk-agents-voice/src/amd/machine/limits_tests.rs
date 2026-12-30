@@ -109,6 +109,7 @@ fn test_completed_event_is_error_only_when_amd_stopped_without_detecting() {
         MaxUncertainTurns,
         InferenceTimeout,
         IdleTimeout,
+        WaitTimeout,
         Timeout,
         ParticipantMissing,
         ParticipantDisconnected,
@@ -648,6 +649,40 @@ fn test_untranscribed_speech_restarts_idle_timer() {
     let outcome = h.outcome();
     assert_eq!(outcome.reason, AmdReason::IdleTimeout);
     assert_eq!(outcome.last_prediction, None);
+}
+
+#[test]
+fn wait_timeout_starts_after_commit_and_restarts_after_empty_speech() {
+    let mut h = H::started(AmdOptions { wait_timeout: Some(ms(100)), ..AmdOptions::default() });
+    h.turn("Please hold.", Category::Wait);
+    h.advance(ms(50));
+    h.speech_started(h.now);
+    h.speech_ended(h.now);
+    h.observe(AmdObservation::TurnCommitPending(true));
+    h.advance(ms(500));
+    assert!(h.detaches().is_empty());
+    h.commit("");
+    h.observe(AmdObservation::TurnCommitPending(false));
+    h.advance(ms(99));
+    assert!(h.detaches().is_empty());
+    h.advance(ms(1));
+    let outcome = h.outcome();
+    assert_eq!(outcome.reason, AmdReason::WaitTimeout);
+    assert!(!outcome.is_error());
+}
+
+#[test]
+fn a_pending_turn_commit_does_not_pause_the_regular_idle_timeout() {
+    let mut h = H::started(AmdOptions {
+        idle_timeout: secs(1),
+        wait_timeout: Some(ms(50)),
+        ..AmdOptions::default()
+    });
+    h.turn("Please hold.", Category::Wait);
+    h.observe(AmdObservation::TurnCommitPending(true));
+    h.turn("Hello?", Category::Uncertain);
+    h.advance(secs(1));
+    assert_eq!(h.outcome().reason, AmdReason::IdleTimeout);
 }
 
 #[test]

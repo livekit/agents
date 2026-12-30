@@ -35,6 +35,8 @@ pub struct AmdOptions {
     pub idle_timeout: Duration,
     /// Silent, inactive time in `machine-vm`.
     pub voicemail_idle_timeout: Duration,
+    /// Idle interval after a wait prediction. None disables it, zero ends an idle wait immediately.
+    pub wait_timeout: Option<Duration>,
     /// Overall limit from the start of listening.
     pub timeout: Duration,
     /// Deadline for each classifier request.
@@ -59,6 +61,7 @@ impl Default for AmdOptions {
             wait_until_answered: true,
             idle_timeout: Duration::from_secs(10),
             voicemail_idle_timeout: Duration::from_secs(10),
+            wait_timeout: None,
             timeout: Duration::from_secs(60),
             inference_timeout: Duration::from_secs(2),
             machine_silence_threshold: Duration::from_millis(1500),
