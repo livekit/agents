@@ -456,14 +456,11 @@ class ChunkedStream(tts.ChunkedStream):
         payload = _build_tts_request(self._opts, text=self._input_text)
 
         try:
-            session = self._tts._ensure_session()
-            # a User-Agent the caller set on their session is kept after the plugin's
-            caller_agent = session.headers.get("User-Agent")
-            async with session.post(
+            async with self._tts._ensure_session().post(
                 self._opts.get_http_url("/v1/tts"),
                 headers={
                     "Authorization": f"Bearer {self._opts.api_key}",
-                    "User-Agent": f"{USER_AGENT} {caller_agent}" if caller_agent else USER_AGENT,
+                    "User-Agent": USER_AGENT,
                     "Content-Type": "application/msgpack",
                     "model": self._opts.model,
                 },

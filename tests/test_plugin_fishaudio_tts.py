@@ -513,7 +513,7 @@ async def test_other_error_events_are_retried(frame, then_closes, message):
 @pytest.mark.real_time
 @pytest.mark.parametrize("caller_agent", [None, "my-app/2.0"])
 async def test_http_request_names_the_plugin_in_the_user_agent(caller_agent):
-    """A User-Agent the caller set on their session follows the plugin's."""
+    """The plugin's User-Agent replaces one the caller set on their session."""
     from livekit.plugins.fishaudio import TTS, __version__
 
     received: list[str] = []
@@ -530,8 +530,7 @@ async def test_http_request_names_the_plugin_in_the_user_agent(caller_agent):
         with pytest.raises(APIStatusError):
             await tts.synthesize("hi", conn_options=APIConnectOptions(max_retry=0)).collect()
 
-    plugin_agent = f"livekit-plugins-fishaudio/{__version__}"
-    assert received == [f"{plugin_agent} {caller_agent}" if caller_agent else plugin_agent]
+    assert received == [f"livekit-plugins-fishaudio/{__version__}"]
 
 
 async def test_http_request_without_a_session_is_a_connection_error():
