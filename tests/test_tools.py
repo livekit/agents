@@ -2842,6 +2842,53 @@ class TestToolCallEvents:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("spoke_since", [False, True])
+    async def test_deferred_reply_names_the_calls_that_failed(self, spoke_since: bool):
+        """A failure announced only as "new results" makes the LLM report a success."""
+        import asyncio as _asyncio
+
+        from livekit.agents.voice.events import RunContext
+        from livekit.agents.voice.tool_executor import REPLY_INSTRUCTIONS_FAILED, _ToolExecutor
+
+        @function_tool
+        async def book(ctx: RunContext, fails: bool) -> str:
+            """b"""
+            await ctx.update("booking")
+            if fails:
+                raise RuntimeError("late failure")
+            return "booked"
+
+        async def instructions(*calls: tuple[str, bool]) -> str:
+            session = _make_reply_session(_make_fake_speech())
+            idle = _asyncio.Event()
+            activity = session.wait_for_idle.return_value
+
+            async def _wait_for_idle() -> Any:
+                await idle.wait()
+                return activity
+
+            session.wait_for_idle = _wait_for_idle
+            executor = _ToolExecutor()
+            for call_id, fails in calls:
+                run_ctx = _make_run_context_with_session(session, call_id=call_id, name="book")
+                await executor.execute(tool=book, run_ctx=run_ctx, raw_arguments={"fails": fails})
+            while executor.has_running_tasks:
+                await _asyncio.sleep(0)
+            if not spoke_since:
+                [update] = executor._pending_updates[-1:]
+                session.current_agent.chat_ctx.items.extend(update.items)
+            idle.set()
+            assert executor._reply_task is not None
+            await executor._reply_task
+            return session.generate_reply.call_args.kwargs["instructions"]
+
+        marker = "You may have already mentioned them"
+        failed = await instructions(("ok", False), ("bad", True))
+        assert (marker in failed) is spoke_since
+        assert failed.endswith(REPLY_INSTRUCTIONS_FAILED.format(call_ids=["bad_final"]))
+        assert "These calls failed" not in await instructions(("ok", False))
+
+    @pytest.mark.asyncio
     async def test_reply_spans_multiple_executions(self):
         import asyncio as _asyncio
 

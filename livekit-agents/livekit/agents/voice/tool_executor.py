@@ -81,6 +81,13 @@ If you already told the user everything in these results, reply with an empty re
 Otherwise, summarize only what you have not said yet, with a natural transition.
 Never repeat information you have already told the user."""
 
+# added to either template when calls failed: on its own, "new results arrived" makes the LLM
+# report a success that never happened.
+REPLY_INSTRUCTIONS_FAILED = """
+These calls failed (call_ids: {call_ids}): nothing they were asked to do or find is confirmed.
+Tell the user that it did not work, with any reason or option that the error gives.
+Never say or imply that it worked."""
+
 
 class UpdatePromptArgs(TypedDict):
     """Args for the ``update`` template."""
@@ -111,7 +118,8 @@ class AsyncToolOptions(TypedDict, total=False):
 
     Each field is either a ``str.format()`` template or a callable returning a string,
     with the args typed as ``UpdatePromptArgs`` / ``DuplicatePromptArgs`` /
-    ``ReplyPromptArgs``. Unmentioned keys keep their defaults.
+    ``ReplyPromptArgs``. Unmentioned keys keep their defaults. When a call failed, a line
+    that says so follows either reply template.
     """
 
     update_template: str | Callable[[UpdatePromptArgs], str]
@@ -693,9 +701,17 @@ class _ToolExecutor:
         )
 
         call_ids = [item.call_id for item in pending_items if item.type == "function_call_output"]
+        instructions = _render(template, {"call_ids": call_ids})
+        failed = [
+            item.call_id
+            for item in pending_items
+            if item.type == "function_call_output" and item.is_error
+        ]
+        if failed:
+            instructions += REPLY_INSTRUCTIONS_FAILED.format(call_ids=failed)
         tool_choice = _reply_tool_choice(u.tool_choice for u in updates)
         speech = session.generate_reply(
-            instructions=_render(template, {"call_ids": call_ids}),
+            instructions=instructions,
             tool_choice=tool_choice if tool_choice is not None else NOT_GIVEN,
             chat_ctx=chat_ctx,
         )
