@@ -148,7 +148,7 @@ def _merge_json_config(
     keywords: list[str] | None,
     keyword_boost: float | None,
 ) -> tuple[LanguageCode, dict[str, Any]]:
-    """Merge the deprecated option parameters into `extra_json_config`.
+    """Merge `language` and the deprecated option parameters into `extra_json_config`.
 
     A parameter that is set wins over the key it maps to, with a warning when the two
     disagree. Returns the language and the rest of the json_config, a deep copy, so later
@@ -177,7 +177,6 @@ def _merge_json_config(
     # the language always goes through LanguageCode, as the transcripts report it
     extra_language = config.pop("language", None)
     if is_given(language):
-        _deprecated("language", "language")
         resolved = LanguageCode(language)
         if extra_language is not None and LanguageCode(extra_language) != resolved:
             _conflict("language", "language")
@@ -283,8 +282,11 @@ class STT(stt.STT):
                 unknown or deprecated setup option: the lowest level to receive ("debug",
                 "info", "warning" or "error"). They are written to the
                 `livekit.plugins.gradium` logger at their own level. Off by default.
+            language: Language of the audio, or "any" to detect it; on the translating
+                models, the output language. Defaults to the one in `extra_json_config`,
+                else to "en". `stream(language=...)` overrides it for a single stream.
             extra_json_config: The model options of the setup message's `json_config`,
-                such as `{"language": "fr", "delay_in_frames": 16}`. `STTJsonConfig`
+                such as `{"temp": 0.3, "delay_in_frames": 16}`. `STTJsonConfig`
                 documents the known keys; any other key is sent as given, for options
                 newer than this plugin. The server validates the keys it knows and ignores
                 the others, so check the spelling. `language` defaults to
@@ -293,14 +295,12 @@ class STT(stt.STT):
                 `language` wins for both, with a warning. Raises `ValueError` if the
                 config is not JSON serializable.
             temperature: Deprecated, use `extra_json_config={"temp": ...}`.
-            language: Deprecated, use `extra_json_config={"language": ...}`, or
-                `stream(language=...)` for a single stream.
             keywords: Deprecated, use `extra_json_config={"keywords": {"words": [...]}}`.
             keyword_boost: Deprecated, use
                 `extra_json_config={"keywords": {"words": [...], "boost": ...}}`.
 
-            A deprecated parameter that is set takes precedence over the key it maps to in
-            `extra_json_config`, with a warning when the two disagree.
+            `language`, or a deprecated parameter, that is set takes precedence over the key
+            it maps to in `extra_json_config`, with a warning when the two disagree.
         """
         if preflight_trigger is not None and preflight_trigger not in get_args(PreflightTrigger):
             raise ValueError(

@@ -421,7 +421,6 @@ def _warned(caplog: pytest.LogCaptureFixture, word: str, parameter: str) -> bool
 
 
 _PRECEDENCE_CASES = [
-    ({"language": "de"}, {"language": "fr"}, {"language": "de"}),
     ({"temperature": 0.3}, {"temp": 0.7}, {"language": "en", "temp": 0.3}),
     (
         {"keywords": ["Acme"]},
@@ -451,16 +450,28 @@ async def test_deprecated_parameter_takes_precedence_over_extra_json_config(
     assert _warned(caplog, "overrides", name)
 
 
+async def test_language_parameter_takes_precedence_without_a_deprecation(caplog):
+    """`language` is common across STT providers, so it stays a regular parameter: it wins
+    over the json_config key, and only the conflict is logged."""
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.gradium"):
+        json_config = await _setup_json_config(language="de", extra_json_config={"language": "fr"})
+
+    assert json_config == {"language": "de"}
+    assert _warned(caplog, "overrides", "language")
+    assert not _warned(caplog, "deprecated", "language")
+
+
 async def test_agreeing_parameter_and_extra_json_config_log_no_conflict(caplog):
     """Setting the same value both ways, as during a migration, is not a conflict: only the
-    deprecation is logged."""
+    deprecation of `temperature` is logged."""
     with caplog.at_level(logging.WARNING, logger="livekit.plugins.gradium"):
         json_config = await _setup_json_config(
             language="fr", temperature=0.3, extra_json_config={"language": "fr", "temp": 0.3}
         )
 
     assert json_config == {"language": "fr", "temp": 0.3}
-    assert _warned(caplog, "deprecated", "language")
+    assert _warned(caplog, "deprecated", "temperature")
+    assert not _warned(caplog, "deprecated", "language")
     assert not _warned(caplog, "overrides", "language")
     assert not _warned(caplog, "overrides", "temperature")
 
