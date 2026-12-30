@@ -202,9 +202,10 @@ endpoint never picks a waiting task for it: only an explicit `taskId` continues 
 conversation then does with the message decides which waiting tasks end: one, several or none.
 With a routing model, its result tells which questions the message answers. With
 `routing_model=None`, the agent's model sees the open remote questions and forwards the answer
-with the remote task's ID, and a waiting child agent takes the message itself; the agent's own
-`InputRequired` or approval question then stays open until a message names its task. A handler
-that saves no conversation has no question to close: its waiting task ends only when a client
+with the remote task's ID, and a waiting child agent takes the message itself. The agent's own
+`InputRequired` question then stays open until a message names its task. A tool approval needs a
+routing model, in a call too: without one its question is asked again after every answer, and its
+task waits until a client cancels it. A handler that saves no conversation has no question to close: its waiting task ends only when a client
 names it or cancels it. Batching requests is distinct from merging business-task identities.
 
 Under every policy, a waiting task's question is a copy of the one that its
