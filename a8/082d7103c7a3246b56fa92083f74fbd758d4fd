@@ -1,0 +1,36 @@
+tests/test_plugin_openai.py
+  s_52d32042546a32::t_a1e8a0f5b5afc5 20-22,336,344-349,374-376,418-431,435-436,441-442,444-453,456-479,482-530,534,539,543-545
+  s_52d32042546a32::t_195492e049f813 417,432-434,437-440,443,454-455,531,542,549-559
+  s_52d32042546a32::t_c45f6a84d4bfd6 560-561
+livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/tts.py
+  s_52d32042546a32::t_14ff7fa3d7b3c5 25,34,36,44,49-50,95,111-115,126-136,138-140,182-194,204,206,217,286-287,290-296,298,413-431,433,435,437-441,452-458,462-468,472-479
+  s_52d32042546a32::t_7c1cb0dbee1123 40,432,434,436,459,469-471,483,485-574
+livekit-plugins/livekit-plugins-krisp/README.md
+  s_52d32042546a32::t_a1e8a0f5b5afc5 47
+livekit-plugins/livekit-plugins-reson8/livekit/plugins/reson8/stt.py
+  s_52d32042546a32::t_7c1cb0dbee1123 384
+livekit-plugins/livekit-plugins-openai/README.md
+  s_52d32042546a32::t_195492e049f813 18-36
+livekit-plugins/livekit-plugins-krisp/examples/krisp_agent_example.py
+  s_52d32042546a32::t_7c1cb0dbee1123 79
+examples/voice_agents/llamaindex-rag/retrieval.py
+  s_52d32042546a32::t_7c1cb0dbee1123 51
+livekit-plugins/livekit-plugins-reson8/README.md
+  s_52d32042546a32::t_a1e8a0f5b5afc5 36
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a8082d7103c7a3246b56fa92083f74fbd758d4fd",
+  "prompts": {},
+  "sessions": {
+    "s_52d32042546a32": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c775-be29-7730-9c3b-786b769e03dd",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
