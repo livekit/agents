@@ -3,11 +3,15 @@
 use super::*;
 use lk_agents_core::a2a::client::ClientError;
 
-/// Whether the peer refused a message because its task has ended.
+/// Whether the peer refused a message because its task has ended: only the state in the error's
+/// data says so.
 fn refused_ended_task(error: &ClientError) -> bool {
-    matches!(error, ClientError::Rpc { code, message, .. }
+    matches!(error, ClientError::Rpc { code, data: Some(data), .. }
         if *code == a2a::error_code::UNSUPPORTED_OPERATION
-            && message == lk_agents_abi::storage::TASK_TERMINAL)
+            && data
+                .get("taskState")
+                .and_then(|state| serde_json::from_value::<a2a::TaskState>(state.clone()).ok())
+                .is_some_and(|state| state.is_terminal()))
 }
 
 impl Delegation {

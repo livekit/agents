@@ -411,11 +411,17 @@ do not need to manufacture them. See [threads](../threads.md) and
 | `InvalidParamsError`        | a message with no `messageId`, params that are not an object; a body over the transport's payload budget; `SubscribeToTask` with a malformed `offset` or `Last-Event-ID` |
 | `TaskNotFoundError`         | an unknown task id; a `taskId` not in the message's thread; `tasks/*` with no `contextId` |
 | `TaskNotCancelableError`    | `tasks/cancel` on a terminal task |
-| `UnsupportedOperationError` | a message to a terminal task; a message to a thread whose turn runs, on an endpoint whose policy is `reject`; `SubscribeToTask` without durable streams, or for a task that kept no stream (use `GetTask`; for an open task, answered once its stream has not appeared within 5 seconds); `GetExtendedAgentCard` |
+| `UnsupportedOperationError` | a message to a terminal task (`data.taskState` holds its state, below); a message to a thread whose turn runs, on an endpoint whose policy is `reject`; `SubscribeToTask` without durable streams, or for a task that kept no stream (use `GetTask`; for an open task, answered once its stream has not appeared within 5 seconds); `GetExtendedAgentCard` |
 | `PushNotificationNotSupportedError` | any push notification config method |
 | `VersionNotSupportedError`  | an `A2A-Version` header other than `1.0` |
 | `InternalError`             | the endpoint's request budget is exhausted |
 | `MethodNotFoundError`, `InvalidRequestError`, `JSONParseError` | a malformed request; a batch request |
+
+The error `data` of `UnsupportedOperationError` is a LiveKit addition that tells its message refusals
+apart. `taskState` is the terminal A2A state of the task that the message named, such as
+`TASK_STATE_COMPLETED`. `runningTaskId` names the task that keeps a `reject` endpoint busy. A
+LiveKit client sends the words of a refused follow-up again, as new work, only when `taskState` is
+terminal. Any other refusal, with another `data` or none, is reported and nothing is sent again.
 
 Malformed requests, refused admission and failures before task creation return request/protocol
 errors. Do not manufacture a failed task for a Message-only exchange. An actual task can

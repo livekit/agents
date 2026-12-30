@@ -51,7 +51,7 @@ from tests.fakes import (
     until,
 )
 
-from .a2a_peer import Peer
+from .a2a_peer import TASK_ENDED, Peer
 
 
 @dataclass
@@ -1036,34 +1036,37 @@ async def test_a_call_that_running_work_covers_sends_nothing(peer: Peer) -> None
 
 
 @pytest.mark.parametrize(
-    ("error", "says_ended"),
+    ("error", "sent_again"),
     [
-        ({"code": -32004, "message": "the task is terminal"}, True),
+        (TASK_ENDED, True),
+        ({"code": -32004, "message": "the task is terminal"}, False),
         ({"code": -32004, "message": "busy", "data": {"runningTaskId": "other"}}, False),
         ({"code": -32602, "message": "invalid message"}, False),
     ],
 )
-async def test_only_a_follow_up_refused_because_its_task_ended_says_so(
-    peer: Peer, error: dict[str, Any], says_ended: bool
+async def test_only_a_follow_up_refused_with_an_ended_state_is_sent_again(
+    peer: Peer, error: dict[str, Any], sent_again: bool
 ) -> None:
-    """The refused follow-up is sent once, and the original call reads the task's result."""
+    """The words go out once more as new work, and the original call reads its task's result."""
     peer.hold = True
     peer.refuses = lambda message: error if "taskId" in message else None
     async with travel_desk(peer, "continue", "remote-task") as session:
         first = {"contextId": "remote-context"}
         [ended] = travel_task(first, "remote-task", "Booked for Friday", completed=True)
         peer.task_snapshot = ended["task"]
+        peer.new_task_id = "saturday"
         await session.generate_reply(user_input="Actually Saturday")
-        await until(lambda: len(call_outputs(session)) == 2, "the refused call never ended")
         await until(
             lambda: "Booked for Friday" in call_outputs(session)[0].output,
             "the result never arrived",
         )
-        refusal = call_outputs(session)[1]
-        assert refusal.is_error
-        said = "the task has ended; start new work without task_id" in refusal.output
-        assert said is says_ended
-        assert peer.methods == ["SendStreamingMessage", "SendStreamingMessage", "GetTask"]
+        await until(lambda: len(call_outputs(session)) == 2, "the refused call never went on")
+        assert call_outputs(session)[1].is_error is not sent_again
+        sent = ["SendStreamingMessage", "SendStreamingMessage", "GetTask"]
+        assert peer.methods == sent + ["SendStreamingMessage"] * sent_again
+        if sent_again:
+            assert "taskId" not in peer.messages[2]
+            assert peer.messages[2]["parts"][0] == peer.messages[1]["parts"][0]
 
 
 @pytest.mark.parametrize(

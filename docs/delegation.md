@@ -316,9 +316,10 @@ conversations; each ID retains its own default context.
 
 When a follow-up names a task already known to have finished, the framework starts
 new work with the original request and no task ID. If the peer rejects a continuation
-because the task ended, the framework makes one fresh request. This applies whether
-the tool supplied the ID or the router selected the task. A reserved answer,
-cancellation, busy peer or uncertain delivery cannot trigger this fallback.
+and its error names a terminal [`taskState`](protocol/a2a.md#errors), the framework makes
+one fresh request. This applies whether the tool supplied the ID or the router selected the
+task. A reserved answer, cancellation, uncertain delivery or any other refusal cannot trigger
+this fallback.
 
 ### Caller transcript
 
@@ -766,7 +767,8 @@ result; otherwise the call is sent. Routing never cancels or replaces a task. Th
 | --- | --- |
 | Its message went to an existing task | `Follow-up forwarded to the existing task.` |
 | It sent nothing, because running work already covers it | `This request is already tracked by the existing remote task; ...` |
-| Its message reached a task that had just ended | `the task has ended; start new work without task_id` |
+| The backend refused its message because the task had ended there | The same as for any new work |
+| It passed on the answer to a question of a task that has ended | `the task has ended; start new work without task_id` |
 
 **Example:** "Find a table Friday for six" becomes "Make it Saturday". Six remains the party
 size, and a Friday result cannot be presented as Saturday's booking. The same task receives
