@@ -1,7 +1,7 @@
 use crate::abi::{
     StreamInput, StreamOutput, SynthesizedAudio, Tts, TtsCapabilities, TtsSink, TtsSource,
 };
-use crate::headers::{Headers, gateway_headers};
+use crate::headers::{HEADER_AGENT_ID, Headers, gateway_headers};
 use crate::ids::{RequestKind, create_inference_request_id};
 use crate::telemetry;
 use futures_util::future::{Either, select};
@@ -115,22 +115,33 @@ pub struct TtsClient {
 }
 
 /// Registrations follow the job and attempt options across changes to the shared voice.
-/// Reuse also requires the full session.create frame to match.
+/// A room join can change the agent SID without changing the lease. Socket reuse
+/// requires both the SID and the full session.create frame to match.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Configuration {
     session: String,
+    agent_sid: Option<String>,
     frame: String,
 }
 
 impl Configuration {
     fn new(conn: &ApiConnectOptions, headers: &Headers, frame: &serde_json::Value) -> Self {
-        Self { session: session_key(conn, headers), frame: frame.to_string() }
+        Self {
+            session: session_key(conn, headers),
+            agent_sid: headers.get(HEADER_AGENT_ID).map(str::to_owned),
+            frame: frame.to_string(),
+        }
     }
 }
 
 fn session_key(conn: &ApiConnectOptions, headers: &Headers) -> String {
-    let identity: Vec<_> =
-        headers.iter().filter(|(name, _)| !name.eq_ignore_ascii_case("authorization")).collect();
+    let identity: Vec<_> = headers
+        .iter()
+        .filter(|(name, _)| {
+            !name.eq_ignore_ascii_case("authorization")
+                && !name.eq_ignore_ascii_case(HEADER_AGENT_ID)
+        })
+        .collect();
     serde_json::to_string(&(crate::extra::Connection::from(conn), identity))
         .expect("connection options and headers serialize")
 }

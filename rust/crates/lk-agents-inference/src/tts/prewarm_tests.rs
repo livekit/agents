@@ -139,6 +139,29 @@ async fn an_old_voice_finishing_during_prewarm_cannot_take_the_new_voices_slot()
 }
 
 #[tokio::test(start_paused = true)]
+async fn joining_the_room_replaces_the_prewarm_and_keeps_the_session_lease() {
+    let (voice, shared) = delayed_gateway();
+    let cx = crate::testkit::job_cx(lk_agents_net::job_identity::JobIdentity {
+        job_id: Some("AJ_1".into()),
+        room_sid: Some("RM_1".into()),
+        ..Default::default()
+    });
+    let _lease = voice.session_lease(&cx).unwrap();
+    voice.prewarm(&cx);
+    assert!(voice.tasks.wait_empty(&*voice.clock, None).await);
+
+    lk_agents_net::job_identity::agent_joined(cx.job().unwrap(), "PA_1".into());
+    for (text, reused) in [("One.", false), ("Two.", true)] {
+        let mut source = voice.synthesize(&cx, &chunk(text)).await.unwrap();
+        assert_eq!(source.next().await.unwrap().unwrap().connection.unwrap().reused, reused);
+        while source.next().await.unwrap().is_some() {}
+        assert!(voice.tasks.wait_empty(&*voice.clock, None).await);
+    }
+    assert_eq!(shared.connects.load(Ordering::SeqCst), 2);
+    assert_eq!(voice.connections.lock().idle.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn releasing_one_job_cancels_only_its_handshake() {
     let (voice, shared) = delayed_gateway();
     let job = |id: &str| {
