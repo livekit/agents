@@ -47,13 +47,8 @@ SAMPLE_RATE = 24000
 NUM_CHANNELS = 1
 
 REALTIME_MODEL = "gpt-realtime-2.1-mini"
-DEFAULT_MODEL = "gpt-4o-mini-tts"
+DEFAULT_SPEECH_MODEL = "gpt-4o-mini-tts"
 DEFAULT_VOICE = "ash"
-
-_REALTIME_HINT = (
-    f'Use openai.TTS(model="{REALTIME_MODEL}") to opt into Realtime. '
-    "Realtime may rephrase the input."
-)
 
 RESPONSE_FORMATS = Literal["mp3", "opus", "aac", "flac", "wav", "pcm"] | str
 
@@ -113,7 +108,8 @@ class TTS(tts.TTS):
         ``api_key`` must be set to your OpenAI API key, either using the argument or by setting the
         ``OPENAI_API_KEY`` environmental variable.
 
-        For hosted OpenAI, explicitly set ``model="gpt-realtime-2.1-mini"``. Realtime
+        Hosted OpenAI defaults to ``gpt-realtime-2.1-mini`` and logs a migration warning
+        if you omit ``model``. Selecting a retiring model raises ``ValueError``. Realtime
         may rephrase text. It uses Realtime voices and speeds (0.25 to 1.5) and
         returns 24 kHz PCM, resampled to ``sample_rate``. Streaming sends complete
         sentences over one WebSocket. Azure and custom endpoints keep the HTTP
@@ -139,9 +135,15 @@ class TTS(tts.TTS):
             host == "api.openai.com" or host.endswith(".api.openai.com")
         )
         if not is_given(model):
+            model = REALTIME_MODEL if self._is_hosted else DEFAULT_SPEECH_MODEL
             if self._is_hosted:
-                raise ValueError(f"Hosted OpenAI TTS requires an explicit model. {_REALTIME_HINT}")
-            model = DEFAULT_MODEL
+                logger.warning(
+                    "Hosted OpenAI TTS now defaults to %s. Realtime may rephrase text "
+                    "and supports different voices and speeds. "
+                    'Set model="%s" explicitly to silence this warning.',
+                    REALTIME_MODEL,
+                    REALTIME_MODEL,
+                )
         self._validate_model(model)
         super().__init__(
             capabilities=tts.TTSCapabilities(
@@ -191,11 +193,15 @@ class TTS(tts.TTS):
     def _validate_model(self, model: str) -> None:
         if self._is_hosted and model in {
             *AUDIO_STREAM_MODELS,
-            DEFAULT_MODEL,
+            DEFAULT_SPEECH_MODEL,
             "gpt-4o-mini-tts-2025-03-20",
             "gpt-4o-mini-tts-2025-12-15",
         }:
-            raise ValueError(f"OpenAI is retiring {model!r} on January 6, 2027. {_REALTIME_HINT}")
+            raise ValueError(
+                f"OpenAI is retiring {model!r} on January 6, 2027. "
+                f'Use openai.TTS(model="{REALTIME_MODEL}") instead. '
+                "Realtime may rephrase the input."
+            )
 
     def update_options(
         self,
@@ -219,7 +225,7 @@ class TTS(tts.TTS):
     @staticmethod
     def with_azure(
         *,
-        model: TTSModels | str = DEFAULT_MODEL,
+        model: TTSModels | str = DEFAULT_SPEECH_MODEL,
         voice: TTSVoices | str = DEFAULT_VOICE,
         speed: float = 1.0,
         sample_rate: int = SAMPLE_RATE,

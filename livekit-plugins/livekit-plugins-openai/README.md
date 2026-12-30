@@ -19,8 +19,9 @@ You'll need an API key from OpenAI. It can be set as an environment variable: `O
 ## Text to speech
 
 [OpenAI retires its Speech API models on January 6, 2027](https://developers.openai.com/api/docs/deprecations).
-On hosted OpenAI, omitting the model or selecting a retiring model raises
-`ValueError`. To opt into Realtime, set the model explicitly.
+On hosted OpenAI, `openai.TTS()` now uses `gpt-realtime-2.1-mini` and logs a
+migration warning. Selecting a retiring model raises `ValueError`.
+To use Realtime without the warning, set the model explicitly.
 
 ```python
 from livekit.plugins import openai

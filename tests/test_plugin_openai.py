@@ -411,17 +411,35 @@ async def test_tts_rejects_realtime_response_without_audio(status: str) -> None:
             await tts.aclose()
 
 
-async def test_tts_azure_keeps_speech_api_default() -> None:
+async def test_tts_azure_keeps_speech_api_default(caplog: pytest.LogCaptureFixture) -> None:
     async with TTS.with_azure(api_key="test", **AZURE) as tts:
         assert tts.model == "gpt-4o-mini-tts"
         assert not tts.capabilities.streaming
+        assert "now defaults to" not in caplog.text
+
+
+@pytest.mark.parametrize("host", ["api.openai.com", "eu.api.openai.com"])
+async def test_tts_hosted_warns_only_for_implicit_realtime(
+    host: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("OPENAI_BASE_URL", f"https://{host}/v1")
+    async with TTS(api_key="test") as tts:
+        assert tts.model == "gpt-realtime-2.1-mini"
+        assert tts.capabilities.streaming
+    assert "now defaults to gpt-realtime-2.1-mini" in caplog.text
+    assert "may rephrase" in caplog.text
+    assert "voices and speeds" in caplog.text
+
+    caplog.clear()
+    async with TTS(api_key="test", model="gpt-realtime-2.1-mini") as tts:
+        assert tts.capabilities.streaming
+    assert "now defaults to" not in caplog.text
 
 
 @pytest.mark.parametrize("host", ["api.openai.com", "eu.api.openai.com"])
 @pytest.mark.parametrize(
     "model",
     [
-        None,
         "tts-1",
         "tts-1-hd",
         "gpt-4o-mini-tts",
@@ -429,19 +447,13 @@ async def test_tts_azure_keeps_speech_api_default() -> None:
         "gpt-4o-mini-tts-2025-03-20",
     ],
 )
-def test_tts_hosted_requires_opt_in(
-    host: str, model: str | None, monkeypatch: pytest.MonkeyPatch
+def test_tts_hosted_rejects_retiring_model(
+    host: str, model: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("OPENAI_BASE_URL", f"https://{host}/v1")
     with pytest.raises(ValueError, match="gpt-realtime-2.1-mini") as exc:
-        if model is None:
-            TTS(api_key="test")
-        else:
-            TTS(api_key="test", model=model)
-    if model is None:
-        assert "requires an explicit model" in str(exc.value)
-    else:
-        assert f"retiring {model!r}" in str(exc.value)
+        TTS(api_key="test", model=model)
+    assert f"retiring {model!r}" in str(exc.value)
 
 
 async def test_tts_hosted_rejects_legacy_model_update() -> None:
@@ -532,7 +544,9 @@ async def test_tts_realtime_retries_transient_failure_only_before_audio(audio_fi
 
 
 @pytest.mark.parametrize("model", [None, "tts-1"])
-async def test_tts_custom_keeps_speech_api(model: str | None) -> None:
+async def test_tts_custom_keeps_speech_api(
+    model: str | None, caplog: pytest.LogCaptureFixture
+) -> None:
     def handler(request: httpx2.Request) -> httpx2.Response:
         assert request.url.path == "/v1/audio/speech"
         assert json.loads(request.content)["model"] == (model or "gpt-4o-mini-tts")
@@ -545,6 +559,7 @@ async def test_tts_custom_keeps_speech_api(model: str | None) -> None:
     ) as client:
         tts = TTS(client=client, model=model) if model else TTS(client=client)
         assert not tts.capabilities.streaming
+        assert "now defaults to" not in caplog.text
         with pytest.raises(NotImplementedError):
             tts.stream()
         assert (await _synthesize(tts))[: len(PCM)] == PCM
