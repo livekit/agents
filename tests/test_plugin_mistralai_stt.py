@@ -234,6 +234,9 @@ async def test_provider_progress_resets_retries_without_transcript(processing):
         _websocket = Websocket()
 
     stream = mistral_stt.SpeechStream.__new__(mistral_stt.SpeechStream)
+    stream._stt = SimpleNamespace(_turn_end_timeout=lambda: 10.0)
+    stream._opts = SimpleNamespace(turn_detection=None)
+    stream._activity = asyncio.Event()
     stream._on_provider_progress = None
     stream._num_retries = 2
     stream._pending_flushes = 0

@@ -47,16 +47,22 @@ server tells the plugin when the user starts and stops speaking and the plugin f
 transcript of each turn. It is enabled by default, and can be tuned with `turn_detection`.
 
 ```python
-from livekit.plugins import mistralai
+from livekit.plugins import mistralai, silero
 
 # server-side turn detection with the server defaults (the default model)
 stt = mistralai.STT(language="en")
 
 # tuned turn detection
 stt = mistralai.STT(
-    model="voxtral-mini-transcribe-realtime-3",
+    model="voxtral-mini-transcribe-realtime-3-1",
     turn_detection={"min_silence_ms": 400, "end_timeout_ms": 1500},
 )
+
+# without server-side turn detection (driven by AgentSession VAD or manual flush())
+stt = mistralai.STT(turn_detection=None)
+
+# with a user-supplied VAD run by the plugin (automatically disables server-side turn detection; no default VAD is bundled)
+stt = mistralai.STT(vad=silero.VAD.load())
 ```
 
 To let the voice pipeline decide when a turn ends instead of the server, pass `turn_detection=None`.

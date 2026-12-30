@@ -187,14 +187,15 @@ class STT(stt.STT):
         fields: dict[str, Any] = {}
         if self._opts.target_streaming_delay_ms is not None:
             fields["target_streaming_delay_ms"] = self._opts.target_streaming_delay_ms
-        if self._opts.language:
-            fields["language"] = str(self._opts.language)
-        if self._opts.context_bias:
-            fields["context_bias"] = self._opts.context_bias
-        if self._opts.diarize:
-            fields["diarize"] = True
-        if self._opts.turn_detection is not None:
-            fields["turn_detection"] = dict(self._opts.turn_detection)
+        if _V3_REALTIME_RE.search(self._opts.model) is not None:
+            if self._opts.language:
+                fields["language"] = str(self._opts.language)
+            if self._opts.context_bias:
+                fields["context_bias"] = self._opts.context_bias
+            if self._opts.diarize:
+                fields["diarize"] = True
+            if self._opts.turn_detection is not None:
+                fields["turn_detection"] = dict(self._opts.turn_detection)
         return fields
 
     def _turn_end_timeout(self) -> float:
@@ -288,6 +289,11 @@ class STT(stt.STT):
                 f"with a {'realtime' if self.capabilities.streaming else 'batch'} model, "
                 "create a new STT to use the other kind"
             )
+        if self.capabilities.streaming and not is_v3:
+            if resolved_diarize:
+                raise ValueError(f"diarization is not supported by {resolved_model}")
+            if new_turn_detection is not None:
+                raise ValueError(f"turn detection is not supported by {resolved_model}")
         if resolved_diarize and new_turn_detection is not None:
             raise ValueError("diarization and turn detection can't be used together")
         if self._vad is not None and new_turn_detection is not None:
@@ -342,6 +348,7 @@ class STT(stt.STT):
                 "turn detection is not enabled; use update_options(turn_detection=...) to enable it"
             )
 
+        previous_td = self._opts.turn_detection.copy()
         new_td = turn_detection.copy()
         self._opts.turn_detection = new_td
         self._update_seq += 1
@@ -353,7 +360,12 @@ class STT(stt.STT):
                 self._pool.invalidate()
             turn_end_timeout = self._turn_end_timeout()
             for stream in list(self._streams):
-                await stream._update_turn_detection(new_td, turn_end_timeout=turn_end_timeout)
+                await stream._update_turn_detection(
+                    new_td,
+                    turn_end_timeout=turn_end_timeout,
+                    previous_turn_detection=previous_td,
+                    seq=seq,
+                )
 
     async def _recognize_impl(
         self,
@@ -457,6 +469,7 @@ class SpeechStream(stt.RecognizeStream):
         self._reconnect_event = asyncio.Event()
         self._request_id = ""
         self._audio_duration = 0.0
+        self._reported_audio_duration = 0.0
         self._speaking = False
         self._audio_pending = False
         self._audio_ended = False
@@ -465,10 +478,11 @@ class SpeechStream(stt.RecognizeStream):
         self._flushed_with_flush_now = False
         self._silence_start: float | None = None
         self._turn_end_timeout = stt._turn_end_timeout()
-        self._retune_rollback: float | None = None
+        self._retune_rollback: tuple[float, TurnDetection, int] | None = None
         self._connection: RealtimeConnection | None = None
         self._activity = asyncio.Event()
         self._current_text = ""
+        self._speaker_id: str | None = None
         self._preflight_text = ""
         self._language = LanguageCode(language) if is_given(language) else None
         self._detected_language = LanguageCode(language) if is_given(language) else LanguageCode("")
@@ -555,7 +569,12 @@ class SpeechStream(stt.RecognizeStream):
                     )
 
     async def _update_turn_detection(
-        self, turn_detection: TurnDetection, *, turn_end_timeout: float
+        self,
+        turn_detection: TurnDetection,
+        *,
+        turn_end_timeout: float,
+        previous_turn_detection: TurnDetection,
+        seq: int,
     ) -> None:
         previous_timeout = self._turn_end_timeout
         self._turn_end_timeout = turn_end_timeout
@@ -563,7 +582,10 @@ class SpeechStream(stt.RecognizeStream):
         if self._connection is None:
             return
         if self._retune_rollback is None:
-            self._retune_rollback = previous_timeout
+            self._retune_rollback = (previous_timeout, previous_turn_detection, seq)
+        else:
+            prev_timeout, prev_td, _ = self._retune_rollback
+            self._retune_rollback = (prev_timeout, prev_td, seq)
         payload = {
             **_TURN_DETECTION_DEFAULTS,
             **{k: v for k, v in turn_detection.items() if v is not None},
@@ -576,12 +598,14 @@ class SpeechStream(stt.RecognizeStream):
         self._connection = connection
         self._request_id = connection.request_id
         self._current_text = ""
+        self._speaker_id = None
         self._preflight_text = ""
+        self._audio_duration = 0.0
+        self._reported_audio_duration = 0.0
         self._watchdog_flushing = False
         self._flushed_with_flush_now = False
         self._silence_start = None
-        if hasattr(self, "_stt"):
-            self._turn_end_timeout = self._stt._turn_end_timeout()
+        self._turn_end_timeout = self._stt._turn_end_timeout()
         self._retune_rollback = None
         self._activity.clear()
         watchdog = (
@@ -616,6 +640,7 @@ class SpeechStream(stt.RecognizeStream):
             self._connection = None
             if watchdog is not None:
                 await utils.aio.gracefully_cancel(watchdog)
+            self._emit_pending_audio_usage()
         if self._pending_flushes:
             raise APIConnectionError("Mistral STT closed before it answered every flush")
 
@@ -662,6 +687,8 @@ class SpeechStream(stt.RecognizeStream):
         if event_type in ("session.created", "session.updated"):
             if request_id := (event.get("session") or {}).get("request_id"):
                 self._request_id = request_id
+            if event_type == "session.updated":
+                self._retune_rollback = None
 
         elif event_type == "transcription.language":
             if language := event.get("audio_language"):
@@ -688,10 +715,12 @@ class SpeechStream(stt.RecognizeStream):
             error = event.get("error") or {}
             code = error.get("code")
             if code == _SESSION_FIELD_REJECTED_CODE and self._retune_rollback is not None:
-                self._turn_end_timeout = self._retune_rollback
+                prev_timeout, prev_td, seq = self._retune_rollback
+                self._turn_end_timeout = prev_timeout
+                if seq == self._stt._update_seq:
+                    self._opts.turn_detection = prev_td
                 self._retune_rollback = None
                 self._activity.set()
-                self._pool.remove(connection)
                 logger.warning(
                     "mid-session turn_detection update rejected by server; keeping previous thresholds"
                 )
@@ -710,6 +739,8 @@ class SpeechStream(stt.RecognizeStream):
 
     def _on_text(self, text: str, *, speaker_id: str | None = None) -> None:
         self._current_text += text
+        if speaker_id:
+            self._speaker_id = speaker_id
         self._event_ch.send_nowait(
             stt.SpeechEvent(
                 type=stt.SpeechEventType.INTERIM_TRANSCRIPT,
@@ -718,7 +749,7 @@ class SpeechStream(stt.RecognizeStream):
                     stt.SpeechData(
                         text=self._current_text,
                         language=self._detected_language,
-                        speaker_id=speaker_id,
+                        speaker_id=self._speaker_id,
                     )
                 ],
             )
@@ -726,7 +757,9 @@ class SpeechStream(stt.RecognizeStream):
 
     def _on_flush_done(self) -> None:
         text = self._current_text
+        speaker_id = self._speaker_id
         self._current_text = ""
+        self._speaker_id = None
         self._preflight_text = ""
         self._flushed_with_flush_now = True
         if text or not self._audio_ended:
@@ -738,11 +771,13 @@ class SpeechStream(stt.RecognizeStream):
                         stt.SpeechData(
                             text=text,
                             language=self._detected_language,
+                            speaker_id=speaker_id,
                         )
                     ],
                 )
             )
-        if getattr(self, "_watchdog_flushing", False):
+        self._emit_pending_audio_usage()
+        if self._watchdog_flushing:
             self._watchdog_flushing = False
             if self._speaking:
                 self._speaking = False
@@ -811,14 +846,36 @@ class SpeechStream(stt.RecognizeStream):
 
         self._emit_usage(event)
 
+    def _emit_pending_audio_usage(self) -> None:
+        if self._audio_duration <= 0:
+            return
+        duration = self._audio_duration
+        self._audio_duration = 0.0
+        self._reported_audio_duration += duration
+        self._event_ch.send_nowait(
+            stt.SpeechEvent(
+                type=stt.SpeechEventType.RECOGNITION_USAGE,
+                request_id=self._request_id,
+                recognition_usage=stt.RecognitionUsage(audio_duration=duration),
+            )
+        )
+
     def _emit_usage(self, event: dict[str, Any]) -> None:
         usage = event.get("usage") or {}
+        server_audio = float(usage.get("prompt_audio_seconds") or 0)
+        remaining_audio = (
+            max(0.0, server_audio - self._reported_audio_duration)
+            if self._reported_audio_duration > 0
+            else (server_audio or self._audio_duration)
+        )
+        self._audio_duration = 0.0
+        self._reported_audio_duration = 0.0
         self._event_ch.send_nowait(
             stt.SpeechEvent(
                 type=stt.SpeechEventType.RECOGNITION_USAGE,
                 request_id=self._request_id,
                 recognition_usage=stt.RecognitionUsage(
-                    audio_duration=usage.get("prompt_audio_seconds") or 0,
+                    audio_duration=remaining_audio,
                     input_tokens=usage.get("prompt_tokens") or 0,
                     output_tokens=usage.get("completion_tokens") or 0,
                 ),
