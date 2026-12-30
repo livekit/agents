@@ -617,6 +617,73 @@ fn a_delegated_message_is_offered_only_the_questions_of_its_own_task() {
     }
 }
 
+/// A child agent asks on task 42, then a turn of task 43 ends it.
+fn ended_by_another_task(asked: &Driver, waiting: SessionSnapshot) -> Session {
+    let input = SessionInput {
+        task_id: Some("task-43".into()),
+        delegated: true,
+        ..super::input(Some(waiting))
+    };
+    let session = Session::new(asked.config.clone(), input).unwrap();
+    let mut other =
+        Driver { session, config: asked.config.clone(), effects: Vec::new(), auto_release: true };
+    other.send(SessionEvent::Start(message("other", Role::User, "What are your hours?")));
+    other.accepted(json!({"reference":"nine"}));
+    assert_eq!(other.session.state.active_frame_id, other.session.state.root_frame_id);
+    other.session
+}
+
+fn asking_child() -> Driver {
+    let mut asked = Driver::new(config(false, ChatHistory::Fresh, false), None, "Book");
+    asked.auto_release = false;
+    asked.reply("", &[("book", json!({"nights":2}))]);
+    asked.prepare(json!({"nights":2}));
+    let invocation_id = asked.invocation();
+    asked.send(SessionEvent::InvocationReleased { invocation_id, delivered: Default::default() });
+    asked
+}
+
+/// The remote question outlives the child agent whose call asked it, and so does its task.
+#[test]
+fn a_remote_question_keeps_its_task_when_the_child_agent_that_asked_it_ends() {
+    let mut asked = asking_child();
+    let flight = question(&mut asked.session);
+    asked.reply("Which day?", &[]);
+    asked.present_text();
+    let mut waiting = asked.turn().state;
+    let presented = waiting.chat_history.last().unwrap().id.clone();
+    let child = waiting.frames.get_mut(&waiting.active_frame_id).unwrap();
+    child.input_requests.clear();
+    child.history.push(function_call("call").into());
+    let requirement = asked_by("call", Some(flight.clone()));
+    let stamp = std::time::UNIX_EPOCH;
+    super::super::continuation::retain_input(child, &requirement, Some("task-42"), stamp);
+    let presented =
+        SessionInputCommand::Presented { requests: vec![flight], message_id: presented };
+    crate::session::input::apply(&mut waiting, vec![presented]).unwrap();
+
+    let ended = ended_by_another_task(&asked, waiting);
+    let on = |task| ended.offered(task, true).len();
+    assert_eq!(["task-42", "task-43", "task-44"].map(on), [1, 0, 0]);
+    assert!(ended.state.ended_waits.is_empty(), "task-42 still waits on the remote question");
+}
+
+/// A question that no saved item can place is offered to a task without a question of its own.
+#[test]
+fn a_question_of_no_known_task_is_not_offered_to_a_task_that_has_its_own() {
+    let mut driver = Driver::new(config(false, ChatHistory::Fresh, false), None, "Find flights");
+    let (flight, name) = (question(&mut driver.session), local_question(&mut driver.session));
+    present(&mut driver, vec![flight, name.clone()]);
+    let state = &mut driver.session.state;
+    let root = state.frames.get_mut(&state.root_frame_id).unwrap();
+    root.history.clear();
+    let input = root.input_requests.get_mut("name").unwrap();
+    agent_run::execution::record(&mut input.source_message.extra, "task-42", None);
+    let offered = driver.session.offered("task-42", true);
+    assert_eq!(offered.into_iter().map(|asked| asked.reference).collect::<Vec<_>>(), [name]);
+    assert_eq!(driver.session.offered("task-43", true).len(), 1);
+}
+
 /// A turn without a message, as after a child agent, is offered only its own task's questions.
 #[test]
 fn a_delegated_turn_without_a_message_is_offered_only_the_questions_of_its_own_task() {
@@ -713,13 +780,7 @@ fn a_remote_question_can_be_answered_on_every_task_it_was_asked_on_and_on_no_oth
         super::super::continuation::retain_input(frame, &requirement, Some(task), stamp);
     }
     let on = |reference: &InputRequestRef, task| {
-        let candidate = crate::session::InputCandidate {
-            reference: reference.clone(),
-            question: "Which day?".into(),
-            presentation: message("heard", Role::Assistant, "Which day?"),
-            response: None,
-        };
-        crate::session::input::asked_on(state, &candidate, task)
+        crate::session::input::asked_by(state, reference, Some("heard")).contains(task)
     };
     assert_eq!(["task-42", "task-43", "task-44"].map(|task| on(&first, task)), [true, true, false]);
     assert_eq!(
@@ -823,14 +884,8 @@ fn a_question_asked_again_belongs_to_the_task_whose_answer_led_to_it() {
             let (agent_id, call_id) = (agent_id.clone(), id.clone());
             request.origin = Some(lk_agents_abi::session::ToolCallRef { agent_id, call_id });
         }
-        let candidate = crate::session::InputCandidate {
-            reference: reference.clone(),
-            question: "Which day?".into(),
-            presentation: message("heard", Role::Assistant, "Which day?"),
-            response: None,
-        };
-        ["task-42", "task-43"]
-            .map(|task| crate::session::input::asked_on(&session.state, &candidate, task))
+        let asked = crate::session::input::asked_by(&session.state, reference, Some("heard"));
+        ["task-42", "task-43"].map(|task| asked.contains(task))
     };
     assert_eq!(asked_on(session, &first), [true, true]);
 

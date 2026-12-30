@@ -2,7 +2,10 @@ use super::{
     ChildCallStatus, PendingChildCall, RoutingError, Session, SessionEffect, SessionFrame,
     TextSessionError, TextSessionTurn, transfer,
 };
+use crate::agent_run::execution;
+use crate::session::{InputCandidate, input};
 use lk_agents_abi::agent::run::{RunOutcome, RunResult};
+use lk_agents_abi::session::snapshot::SessionSnapshot;
 use lk_agents_abi::{ChatItem, FunctionCallOutput, Ts};
 use serde_json::Value;
 
@@ -344,6 +347,13 @@ impl Session {
             value => value.to_string(),
         };
         self.resolve_call(&pending, text, false, now, effects)?;
+        // a remote question outlives the child's records of the tasks that were asked it
+        let mut forwarded = input::candidates(&self.state);
+        forwarded.retain(|asked| asked.reference.remote().is_some());
+        let asked_by = |state: &SessionSnapshot, asked: &InputCandidate| {
+            input::asked_by(state, &asked.reference, Some(&asked.presentation.id))
+        };
+        let tasks: Vec<_> = forwarded.iter().map(|asked| asked_by(&self.state, asked)).collect();
         // Move, rather than alias, the two frames while transferring dialogue.
         let mut child = self.state.frames.remove(&active_id).expect("the active frame exists");
         child.completed = true;
@@ -354,6 +364,16 @@ impl Session {
         // completed child would grow a long-lived conversation without bound.
         self.state.active_frame_id = parent_call.frame_id;
         self.state.ancestors.pop();
+        for (asked, tasks) in forwarded.iter().zip(tasks) {
+            if let Some(task) = tasks.first()
+                && asked_by(&self.state, asked).is_disjoint(&tasks)
+                && let Some(said) = self.state.chat_history.iter_mut().find(|said| {
+                    said.id == asked.presentation.id && execution::recorded(&said.extra).is_none()
+                })
+            {
+                execution::record(&mut said.extra, task, None);
+            }
+        }
         for request in child.input_requests.values() {
             // a task keeps waiting while another of its questions is open
             if request.state == lk_agents_abi::session::InputRequestState::Open

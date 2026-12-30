@@ -452,14 +452,18 @@ pub fn execution_of(state: &SessionSnapshot, item_id: &str) -> Option<String> {
     frames.find_map(|f| execution::recorded_by(&f.history, item_id))
 }
 
-/// Whether a question was asked on `execution`. The session records that when it retains the
-/// question, and every task that was asked the same remote question can answer it: a call
-/// without a record counts when its saved reply asked it, not an earlier question that the
-/// peer repeats with the same message. A question no call can be told for belongs to the turn
-/// that presented it; an unknown source counts as asked.
-pub fn asked_on(state: &SessionSnapshot, candidate: &InputCandidate, execution: &str) -> bool {
+/// The executions a question was asked on; none when no saved item tells. The session records
+/// that when it retains the question, and every task that was asked the same remote question can
+/// answer it: a call without a record counts when its saved reply asked it, not an earlier
+/// question that the peer repeats with the same message. A question no call can be told for
+/// belongs to the turn that presented it, in the message `presented`.
+pub fn asked_by(
+    state: &SessionSnapshot,
+    question: &InputRequestRef,
+    presented: Option<&str>,
+) -> BTreeSet<String> {
     let items = || state.frames.values().flat_map(|frame| &frame.history);
-    let mut found: Vec<String> = match &candidate.reference {
+    let mut found: BTreeSet<String> = match question {
         InputRequestRef::Agent { agent_id, request_id } => state
             .frames
             .get(&lk_agents_abi::text_session::FrameId { value: agent_id.clone() })
@@ -467,7 +471,7 @@ pub fn asked_on(state: &SessionSnapshot, candidate: &InputCandidate, execution: 
             .and_then(|input| execution::recorded(&input.source_message.extra))
             .into_iter()
             .collect(),
-        question @ InputRequestRef::RemoteTask { .. } => items()
+        InputRequestRef::RemoteTask { .. } => items()
             .filter_map(|item| match item {
                 ChatItem::FunctionCall(call) => execution::asked(&call.extra, question),
                 _ => None,
@@ -475,7 +479,7 @@ pub fn asked_on(state: &SessionSnapshot, candidate: &InputCandidate, execution: 
             .collect(),
     };
     let recorded = !found.is_empty();
-    let calls: Vec<&str> = match &candidate.reference {
+    let calls: Vec<&str> = match question {
         InputRequestRef::Agent { .. } if recorded => Vec::new(),
         InputRequestRef::Agent { agent_id, request_id } => state
             .frames
@@ -526,16 +530,19 @@ pub fn asked_on(state: &SessionSnapshot, candidate: &InputCandidate, execution: 
         own.or_else(|| execution_of(state, id))
     }));
     if !recorded {
-        if found.is_empty() {
-            found.extend(execution_of(state, &candidate.presentation.id));
+        if found.is_empty()
+            && let Some(id) = presented
+        {
+            let said = state.chat_history.iter().find(|said| said.id == id);
+            let kept = said.and_then(|said| execution::recorded(&said.extra));
+            found.extend(kept.or_else(|| execution_of(state, id)));
         }
         log::warn!(
             target: lk_agents_abi::LOG_TARGET,
-            "no task is recorded for the question {:?}; taking it from the message order: {found:?}",
-            candidate.reference
+            "no task is recorded for the question {question:?}; taking it from the messages: {found:?}"
         );
     }
-    found.is_empty() || found.iter().any(|on| on == execution)
+    found
 }
 
 /// Recognition includes presented questions from inactive agents. Dispatch eligibility is
