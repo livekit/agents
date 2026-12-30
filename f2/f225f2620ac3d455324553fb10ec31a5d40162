@@ -1,0 +1,31 @@
+docs/proposals/amd.md
+  s_beb0ff417306a2::t_4d46b2d0292855 520-524
+rust/crates/lk-agents-voice/src/amd/machine/voicemail_tests.rs
+  s_beb0ff417306a2::t_aee82d79898eda 59-93,173,175,189-190,213,215
+rust/crates/lk-agents-voice/src/amd/machine/reply.rs
+  s_461a4871729dba::t_ef08714cc75c49 28-33,81,213-214
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f2f225f2620ac3d455324553fb10ec31a5d40162",
+  "prompts": {},
+  "sessions": {
+    "s_461a4871729dba": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3ed6e2e0-85c0-47f7-89a9-06d7a4492c8b",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    },
+    "s_beb0ff417306a2": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c6ba-8785-75f3-bc3d-4eb84b6dc2fc",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
