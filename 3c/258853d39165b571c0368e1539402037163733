@@ -1,0 +1,209 @@
+python/livekit-agents/livekit/agents/a2a.py
+  s_714d6830f65517::t_959dd6cef9e680 55-61,69,78,181-186,216,221
+rust/crates/lk-agents-abi/src/storage/journal.rs
+  s_714d6830f65517::t_959dd6cef9e680 67-68,72,75,78,82,87-88,98
+rust/crates/lk-agents-abi/Cargo.toml
+  s_714d6830f65517::t_959dd6cef9e680 39-40
+rust/crates/lk-agents-voice/src/generation/mod.rs
+  s_714d6830f65517::t_959dd6cef9e680 281,289-290,337-339,345
+rust/crates/lk-agents-runtime/src/voice/session/conversation.rs
+  s_714d6830f65517::t_959dd6cef9e680 92,100-102,197,201-209
+rust/crates/lk-agents-runtime/src/session/mod.rs
+  s_714d6830f65517::t_959dd6cef9e680 41,103,106-108,143,274,283,504,508-513,519,522-523,645,652-653,666
+tests/host/test_delegation.py
+  s_714d6830f65517::t_959dd6cef9e680 35,293,412-421,429,513
+rust/crates/lk-agents-voice/src/experts_tests.rs
+  s_714d6830f65517::t_959dd6cef9e680 194-195,201,203,206-207,303-330,461-463,474,658
+tests/host/test_voice_corrections.py
+  s_714d6830f65517::t_959dd6cef9e680 30,120,215,217
+rust/crates/lk-agents-py/src/py_protocol_tests.py
+  s_714d6830f65517::t_959dd6cef9e680 18-27,96
+rust/crates/lk-agents-voice/Cargo.toml
+  s_714d6830f65517::t_959dd6cef9e680 15
+rust/crates/lk-agents-voice/src/tool_executor.rs
+  s_714d6830f65517::t_959dd6cef9e680 449-450
+rust/crates/lk-agents-fuzz/src/text/remote_terminal_tests.rs
+  s_714d6830f65517::t_959dd6cef9e680 61
+rust/crates/lk-agents-py/src/generated/records.rs
+  s_714d6830f65517::t_959dd6cef9e680 21703
+docs/tools.md
+  s_714d6830f65517::t_959dd6cef9e680 266-268
+rust/crates/lk-agents-abi/src/storage/context.rs
+  s_714d6830f65517::t_959dd6cef9e680 7,16,24,35,44
+python/livekit-agents/livekit/agents/_generated/_core_a2a.pyi
+  s_714d6830f65517::t_959dd6cef9e680 172
+rust/crates/lk-agents-abi/src/llm/tool_executor.rs
+  s_714d6830f65517::t_959dd6cef9e680 42
+rust/crates/lk-agents-core/src/a2a/caller_history.rs
+  s_714d6830f65517::t_959dd6cef9e680 2,6,15-18,237-250,371-568
+  s_714d6830f65517::t_140d8e292f3fb0 569
+rust/crates/lk-agents-runtime/src/delegation/remote/driver_tests.rs
+  s_714d6830f65517::t_959dd6cef9e680 17
+rust/crates/lk-agents-runtime/src/voice/conversation.rs
+  s_714d6830f65517::t_959dd6cef9e680 359,367,369-378,381-393,438-447
+rust/crates/lk-agents-voice/src/experts.rs
+  s_714d6830f65517::t_959dd6cef9e680 24,54,56-60,62-65,86-97,137,143-145,268,324-361,455,460,593,597,599,602,607,830,1117-1121,1123-1124
+rust/crates/lk-agents-fuzz/src/text/remote_tests.rs
+  s_714d6830f65517::t_959dd6cef9e680 539,624,802,1083-1097
+tests/host/test_delegation_transcript.py
+  s_714d6830f65517::t_959dd6cef9e680 1-730
+rust/crates/lk-agents-fuzz/src/text/remote_cancel_tests.rs
+  s_714d6830f65517::t_959dd6cef9e680 72,180,687-688
+tests/host/test_remote_identity.py
+  s_714d6830f65517::t_959dd6cef9e680 16,231
+rust/crates/lk-agents-abi/src/storage/thread.rs
+  s_714d6830f65517::t_959dd6cef9e680 18,22,78,106,108,110,112,115,120,146,217-218,313,399-409,617-636
+  s_714d6830f65517::t_7ae1bde9a4bc04 637
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/reply_run.rs
+  s_714d6830f65517::t_959dd6cef9e680 15-16,22,33-35,77,82-84,89,794,798-799,801
+rust/crates/lk-agents-abi/src/voice/session.rs
+  s_714d6830f65517::t_959dd6cef9e680 546-547
+rust/crates/lk-agents-runtime/src/a2a/handler.rs
+  s_714d6830f65517::t_959dd6cef9e680 108,127-130,342,353,363
+rust/crates/lk-agents-runtime/src/agent_run/execution.rs
+  s_714d6830f65517::t_959dd6cef9e680 8,11-56,309-314
+rust/crates/lk-agents-abi/src/a2a/metadata.rs
+  s_714d6830f65517::t_959dd6cef9e680 36-38
+rust/crates/lk-agents-storage/src/thread/schema.rs
+  s_714d6830f65517::t_959dd6cef9e680 336,504,519-523,550-554
+tests/fakes.py
+  s_714d6830f65517::t_959dd6cef9e680 27,141-183,185-189
+rust/crates/lk-agents-core/src/agent_run/machine/coordinated.rs
+  s_714d6830f65517::t_959dd6cef9e680 46-56
+rust/crates/lk-agents-core/src/delegation/remote/routing/routing_tests.rs
+  s_714d6830f65517::t_959dd6cef9e680 272-274,378-591
+rust/crates/lk-agents-inference/src/llm/request.rs
+  s_714d6830f65517::t_959dd6cef9e680 93-97,100,102-112,116-117,213-270
+  s_714d6830f65517::t_51405d8847cc36 271
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/tools_tests.rs
+  s_714d6830f65517::t_959dd6cef9e680 3,6-7,9,212-238
+  s_714d6830f65517::t_7cccc0c0faa07c 239-240
+rust/crates/lk-agents-abi/src/a2a/client.rs
+  s_714d6830f65517::t_959dd6cef9e680 158-159
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/input.rs
+  s_714d6830f65517::t_959dd6cef9e680 8,24,28,80,88,204,206-207,225-267,272,296,337,343,352,356-358,361-364,366,370,409-414,425,429-430
+tests/host/test_realtime_delegation.py
+  s_714d6830f65517::t_959dd6cef9e680 126-138,160,305,351
+rust/crates/lk-agents-core/src/a2a/task/machine/turn.rs
+  s_714d6830f65517::t_959dd6cef9e680 47,81,229-234,257-258,268,312,316-321
+rust/crates/lk-agents-core/src/a2a/rpc.rs
+  s_714d6830f65517::t_959dd6cef9e680 30-33,436-439
+rust/crates/lk-agents-abi/src/voice/rtc/mod.rs
+  s_714d6830f65517::t_959dd6cef9e680 119-120,142-145,508-509
+tests/e2e/delegation/test_recovery.py
+  s_714d6830f65517::t_959dd6cef9e680 415,436-445
+rust/crates/lk-agents-storage/src/thread/run_tests.rs
+  s_714d6830f65517::t_959dd6cef9e680 498-525,681
+docs/internals/storage.md
+  s_714d6830f65517::t_959dd6cef9e680 728-729
+rust/crates/lk-agents-abi/src/voice/session_options.rs
+  s_714d6830f65517::t_959dd6cef9e680 23-24,46-47,60-61
+rust/crates/lk-agents-core/src/delegation/remote/transcript.rs
+  s_714d6830f65517::t_959dd6cef9e680 1-400
+tests/host/a2a_peer.py
+  s_714d6830f65517::t_959dd6cef9e680 52-53,129-136,153,156-159,198,221-230
+  s_714d6830f65517::t_c3c1d34153273c 231
+rust/crates/lk-agents-runtime/src/text_session/runner.rs
+  s_714d6830f65517::t_959dd6cef9e680 107,115-117,221,225-233
+rust/crates/lk-agents-abi/src/a2a/remote.rs
+  s_714d6830f65517::t_959dd6cef9e680 43-47,227
+rust/crates/lk-agents-abi/src/llm/chat_context/mod.rs
+  s_714d6830f65517::t_959dd6cef9e680 26,84,95-96,99,142,175,186-187,196,207,309,401,439,492,513,528,537-538
+rust/crates/lk-agents-abi/src/session/mod.rs
+  s_714d6830f65517::t_959dd6cef9e680 19-27,76,101-102,179,185,255,259-261,357
+rust/crates/lk-agents-abi/src/session/snapshot.rs
+  s_714d6830f65517::t_959dd6cef9e680 9-12,18,26-27,35,50,56,77
+rust/crates/lk-agents-core/src/session/remote.rs
+  s_714d6830f65517::t_959dd6cef9e680 176,183-188,193
+rust/crates/lk-agents-core/src/a2a/mod.rs
+  s_714d6830f65517::t_959dd6cef9e680 148-152
+rust/crates/lk-agents-core/src/a2a/task/machine/mod.rs
+  s_714d6830f65517::t_959dd6cef9e680 185-186
+rust/crates/lk-agents-runtime/src/delegation/remote/driver.rs
+  s_714d6830f65517::t_959dd6cef9e680 17,78,85-91,128-131
+rust/crates/lk-agents-worker/Cargo.toml
+  s_714d6830f65517::t_959dd6cef9e680 15
+docs/protocol/a2a.md
+  s_714d6830f65517::t_959dd6cef9e680 225,307-309,339-350
+rust/crates/lk-agents-abi/src/worker/job.rs
+  s_714d6830f65517::t_959dd6cef9e680 15,79,97,100
+docs/delegation.md
+  s_714d6830f65517::t_959dd6cef9e680 282-283,291-297,307,316-370,400,402-404,412-440,1033-1035
+tests/e2e/test_tool_delivery.py
+  s_714d6830f65517::t_959dd6cef9e680 9,41,52,54-62,125,128
+rust/crates/lk-agents-core/src/delegation/remote/routing/mod.rs
+  s_714d6830f65517::t_959dd6cef9e680 146,149,176-196
+rust/crates/lk-agents-runtime/src/delegation/remote/mod.rs
+  s_714d6830f65517::t_959dd6cef9e680 148,279-280,320,322,327-329,331,466,472-478,639-647,902
+rust/crates/lk-agents-inference/src/llm/gateway/request_tests.rs
+  s_714d6830f65517::t_959dd6cef9e680 229-264
+python/livekit-agents/livekit/agents/_generated/a2a_metadata.py
+  s_714d6830f65517::t_959dd6cef9e680 28-29
+rust/crates/lk-agents-abi/src/storage/rows.rs
+  s_714d6830f65517::t_959dd6cef9e680 6-7,33,37,41,46-57,60-61,63,66,68-71
+rust/crates/lk-agents-abi/src/voice/events.rs
+  s_714d6830f65517::t_959dd6cef9e680 401
+rust/crates/lk-agents-abi/src/a2a/options.rs
+  s_714d6830f65517::t_959dd6cef9e680 35-36
+rust/crates/lk-agents-core/Cargo.toml
+  s_714d6830f65517::t_959dd6cef9e680 18,39
+rust/crates/lk-agents-fuzz/tests/regressions/session/input_routing.rs
+  s_714d6830f65517::t_959dd6cef9e680 572-574
+rust/crates/lk-agents-runtime/src/a2a/mod.rs
+  s_714d6830f65517::t_959dd6cef9e680 639
+rust/crates/lk-agents-runtime/src/delegation/remote/configuration.rs
+  s_714d6830f65517::t_959dd6cef9e680 13,43
+rust/crates/lk-agents-runtime/src/delegation/remote/exchange.rs
+  s_714d6830f65517::t_959dd6cef9e680 15-53,59,62-70,80-89,120,122-127,174-183,276
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/experts.rs
+  s_714d6830f65517::t_959dd6cef9e680 5,7,10-11,14-17,37-61,180-191,402-403,406,411,419-420,423-427,430-432,439-595,598-614,642-643,645-648
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/speech.rs
+  s_714d6830f65517::t_959dd6cef9e680 8,13,41-42,78,101,398,401,470,521,540-543
+rust/crates/lk-agents-core/src/a2a/task/machine/machine_tests.rs
+  s_714d6830f65517::t_959dd6cef9e680 37-42,49,130-146
+  s_714d6830f65517::t_a3944718574b11 147
+rust/crates/lk-agents-core/src/session/machine/input.rs
+  s_714d6830f65517::t_959dd6cef9e680 92
+rust/crates/lk-agents-core/src/session/machine/mod.rs
+  s_714d6830f65517::t_959dd6cef9e680 140-151
+rust/crates/lk-agents-core/src/a2a/caller_history_tests.rs
+  s_714d6830f65517::t_959dd6cef9e680 218-477
+rust/crates/lk-agents-storage/Cargo.toml
+  s_714d6830f65517::t_959dd6cef9e680 20
+rust/crates/lk-agents-abi/src/a2a/turn.rs
+  s_714d6830f65517::t_959dd6cef9e680 36,102-107
+rust/crates/lk-agents-runtime/src/text_session/mod.rs
+  s_714d6830f65517::t_959dd6cef9e680 264,355-361
+rust/crates/lk-agents-inference/src/llm/gateway/request.rs
+  s_714d6830f65517::t_959dd6cef9e680 73
+tests/e2e/delegation/policy.py
+  s_714d6830f65517::t_959dd6cef9e680 22-29,81-82,91-99,128,148-149,232-238
+tests/host/test_delegation_tasks.py
+  s_714d6830f65517::t_959dd6cef9e680 46,48-49,260,270,280,336-340,403-404,471-472,1011,1042-1687,2220,2224,2235-2248,2380,2390,2418-2420,2429-2431,2509,2517-2518,2552-2554,2620,2629,2631-2632,2664,2693,2726,2776,2819,2868,3167,3401,3430,3469-3470,3472
+rust/crates/lk-agents-fuzz/src/fakes/remote_tool.rs
+  s_714d6830f65517::t_959dd6cef9e680 257
+rust/crates/lk-agents-core/src/session/input.rs
+  s_714d6830f65517::t_959dd6cef9e680 120-121,228,242
+rust/crates/lk-agents-py/src/generated/a2a.rs
+  s_714d6830f65517::t_959dd6cef9e680 745,757-765,767-768
+rust/crates/lk-agents-core/src/delegation/remote/mod.rs
+  s_714d6830f65517::t_959dd6cef9e680 8
+rust/crates/lk-agents-fuzz/src/text/remote_child_tests.rs
+  s_714d6830f65517::t_959dd6cef9e680 243
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3c258853d39165b571c0368e1539402037163733",
+  "prompts": {},
+  "sessions": {
+    "s_714d6830f65517": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27531-a5e7-7230-98a6-d52d6648f949",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
