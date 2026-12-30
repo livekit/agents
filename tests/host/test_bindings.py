@@ -11,6 +11,7 @@ import sys
 import threading
 import weakref
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -359,6 +360,51 @@ async def test_a_raw_tool_is_strict_only_when_it_says_so(
     assert sent["book"].get("strict", False) is bool(strict)
     assert strict or sent["book"]["parameters"] == parameters
     assert sent["look_up"]["strict"] is True
+
+
+@dataclass
+class _Booking:
+    nights: int
+
+
+class _ForwardingLLM(llm.LLM):
+    """An application's own LLM that hands each request to another one."""
+
+    def __init__(self, inner: llm.LLM) -> None:
+        super().__init__()
+        self._inner = inner
+
+    def chat(self, **kwargs: Any) -> llm.LLMStream:
+        return self._inner.chat(**kwargs)
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_the_output_tool_is_strict_through_a_python_llm(
+    gateway: tuple[str, list[web.Request]], wrapped: bool
+) -> None:
+    """The core's own `final_result` reaches a Python LLM as a raw tool, and stays strict."""
+    base_url, received = gateway
+    model = inference.LLM("openai/gpt-4.1-mini", base_url=base_url, api_key="k", api_secret="s")
+    agent = Agent(
+        instructions="Book.",
+        llm=_ForwardingLLM(model) if wrapped else model,
+        output_type=_Booking,
+    )
+
+    await agent.run("hi")
+    await model.aclose()
+
+    [final] = [t["function"] for t in (await received[0].json())["tools"]]
+    assert final["name"] == "final_result" and final["strict"] is True
+    assert final["parameters"]["additionalProperties"] is False
+
+
+def test_a_raw_schemas_strict_is_a_boolean() -> None:
+    parameters: dict[str, Any] = {"type": "object", "properties": {}}
+    with pytest.raises(ValueError, match="strict must be a boolean"):
+        function_tool(raw_schema={"name": "book", "parameters": parameters, "strict": "false"})(
+            lambda: None
+        )
 
 
 # -- native media objects Python owns

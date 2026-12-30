@@ -133,6 +133,10 @@ pub struct RawFunctionDescription {
     pub description: Option<String>,
     #[host(annotation = "dict[str, object]")]
     pub parameters: Value,
+    /// Whether the model must follow `parameters` exactly. Some plugins send them as written, so
+    /// they must be in the provider's strict form.
+    #[host(default = None)]
+    pub strict: Option<bool>,
 }
 
 pub type DuplicateKey = (String, Option<String>);

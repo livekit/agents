@@ -197,6 +197,7 @@ impl ChatRequestView for ChatRequest {
                 name: tool.name.clone(),
                 description: Some(tool.description.clone()),
                 parameters: tool.json_schema.clone(),
+                strict: None,
             })
             .collect()
     }

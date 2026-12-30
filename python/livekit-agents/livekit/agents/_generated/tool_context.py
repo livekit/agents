@@ -4,13 +4,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias
+from typing import Final, Literal, NotRequired, TypeAlias
 
 from typing_extensions import TypedDict
-
-if TYPE_CHECKING:
-    from typing import NotRequired
-
 
 # Record declarations:
 
@@ -54,6 +50,10 @@ class RawFunctionDescription(TypedDict):
     name: str
     description: NotRequired[str | None]
     parameters: dict[str, object]
+    strict: NotRequired[bool]
+    """Whether the model must follow `parameters` exactly. Some plugins send them as written, so
+    they must be in the provider's strict form.
+    """
 
 
 RawFunctionDescription.__module__ = "livekit.agents.llm.tool_context"

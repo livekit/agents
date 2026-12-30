@@ -26209,6 +26209,7 @@ pub mod tool_context {
             name,
             description,
             parameters,
+            strict,
         } = value;
         let dict = ::pyo3::types::PyDict::new(py);
         dict.set_item("name", ::pyo3::IntoPyObjectExt::into_bound_py_any(name, py)?)?;
@@ -26220,6 +26221,9 @@ pub mod tool_context {
             },
         )?;
         dict.set_item("parameters", crate::py_values::value_to_py(py, &parameters)?)?;
+        if let Some(x) = strict {
+            dict.set_item("strict", ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?)?;
+        }
         Ok(dict.into_any())
     }
 }

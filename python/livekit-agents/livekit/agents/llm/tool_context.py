@@ -308,6 +308,9 @@ def function_tool(
         if "parameters" not in raw_schema:
             raise ValueError("raw function description must contain a parameters key")
 
+        if not isinstance(raw_schema.get("strict"), bool | None):
+            raise ValueError("raw function strict must be a boolean")
+
         schema = {**raw_schema}
         if on_duplicate == "confirm":
             schema["parameters"] = _core.inject_confirm_duplicate(schema["parameters"])

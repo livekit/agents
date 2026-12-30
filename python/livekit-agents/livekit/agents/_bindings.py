@@ -622,7 +622,12 @@ def tool_specs(tools: Sequence[Tool | Toolset]) -> list[ToolSpec]:
         elif llm.is_function_tool(tool) or llm.is_raw_function_tool(tool):
             name, description, parameters = tool_schema(tool)
             ignore_on_enter = ToolFlag.IGNORE_ON_ENTER in tool.info.flags
-            non_strict = llm.is_raw_function_tool(tool) and not tool.info.raw_schema.get("strict")
+            # a tool the core made comes back as a raw tool; the core still makes it strict
+            non_strict = (
+                llm.is_raw_function_tool(tool)
+                and tool._func is not _refuse_native_tool_call
+                and not tool.info.raw_schema.get("strict")
+            )
             provider_tool = None
         else:
             continue
