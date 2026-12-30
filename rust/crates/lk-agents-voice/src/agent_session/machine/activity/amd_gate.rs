@@ -28,7 +28,7 @@ use crate::amd::{
 use crate::audio_recognition::{EndOfTurnInfo, TurnEdits, TurnId};
 use crate::events::SessionEvent;
 use crate::generation::{ReplySource, TurnInstructionsScope};
-use crate::tool_executor::Toolset;
+use crate::tool_executor::{ToolReply, Toolset};
 use crate::trace::{AnswerDrop, GateStep, InterruptCause, OpeningDrop, SpeechStep};
 use lk_agents_abi::voice::events::AgentState;
 use lk_agents_abi::{ChatItem, ToolSpec, Ts};
@@ -271,6 +271,11 @@ impl VoiceDriver {
         self.activity.gate = Some(Gate::new(run, dtmf_tool));
         self.record_trace(GateStep::Attached { run });
         self.record_trace(SpeechStep::AuthorizationHeld(Hold::Entry));
+        // AMD owns replies while it runs: updates still owed one from before keep their outputs
+        // on the record, with no reply.
+        let tools = &mut self.activity.tools;
+        tools.pending.clear();
+        tools.reply.take_if(|r| matches!(r, ToolReply::Rendering { .. }));
         // Interruptions are forced on over every layer, the host's `override_options` included,
         // and the layers decide again at detach.
         let mut options = AgentSessionOptions::default();
@@ -341,8 +346,14 @@ impl VoiceDriver {
         gate.active = true;
         self.record_trace(GateStep::Activated { run });
         self.route_session_audio();
+        let speaking = self.session.states.user_speaking();
+        if speaking {
+            // Speech already under way counts from here.
+            let started = UserSpeechObservation::Started { at: now };
+            self.observe_amd(AmdObservation::UserSpeech(started));
+        }
         let Some(opening) = opening else { return };
-        if self.session.states.user_speaking() {
+        if speaking {
             return self.record_trace(GateStep::OpeningDropped { why: OpeningDrop::UserSpeaking });
         }
         let realtime = self.activity.realtime().is_some();
@@ -474,8 +485,9 @@ impl VoiceDriver {
         self.amd_detach(now, ReplyDecision::deny(), DetachCancel::Keep);
     }
 
-    /// `_cancel_pending_speeches`: the preemptive generation, every queued or held speech, and
-    /// the current one unless it plays or is paused.
+    /// The preemptive generation, every queued or held speech, and the current one unless it
+    /// plays or is paused, as `_cancel_pending_speeches` does. Unlike it, also a speech whose
+    /// tools run: their results land with no follow-up.
     fn cancel_unplayed_speeches(&mut self, now: Ts) {
         self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
         let paused = self.activity.paused_speech.paused_handle();
@@ -487,7 +499,7 @@ impl VoiceDriver {
                 !handle.done()
                     && !handle.interrupted()
                     && match s.status(*id) {
-                        Some(Status::Queued) => true,
+                        Some(Status::Queued | Status::Working) => true,
                         Some(Status::Current) => !speaking && paused != Some(*id),
                         _ => false,
                     }

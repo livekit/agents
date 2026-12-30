@@ -78,6 +78,28 @@ fn an_opening_is_dropped_while_the_participant_speaks() {
     }
 }
 
+/// Speech already under way at activation reaches AMD as started then, so its idle timer waits
+/// for it. Python: `detector.py` `_start_listening`.
+#[test]
+fn speech_under_way_at_activation_is_reported_as_started() {
+    for speaking in [false, true] {
+        let mut g = Gate::new();
+        g.advance_to(100);
+        if speaking {
+            g.vad_start(100);
+        }
+        g.attach(RUN);
+        g.advance_to(400);
+        g.activate(None);
+        let heard: Vec<_> = (g.observed(RUN).into_iter())
+            .filter(|o| matches!(o, AmdObservation::UserSpeech(_)))
+            .cloned()
+            .collect();
+        let started = AmdObservation::UserSpeech(UserSpeechObservation::Started { at: ts(400) });
+        assert_eq!(heard, if speaking { vec![started] } else { vec![] }, "speaking={speaking}");
+    }
+}
+
 /// Start of speech before the opening's first playout cancels it; after it, it does not.
 #[test]
 fn speech_before_the_openings_first_frame_cancels_it() {
@@ -379,13 +401,15 @@ fn a_staged_reply_leaves_an_agents_question_for_the_next_reply() {
     g.commit(1, "you have reached the screener");
     g.decide(1, staged());
     let screened = g.only_reply_to("you have reached the screener");
-    assert!(g.request_texts(screened).iter().any(|t| t == STAGE));
+    let asks = |text: &String| text.contains("ask them in this reply");
+    assert!(g.request_texts(screened).iter().any(|t| t.contains(STAGE)));
+    assert!(!g.request_texts(screened).iter().any(asks));
     assert!(g.d.session.experts.presenting_speeches().all(|speech| speech != screened));
 
     g.commit(2, "go ahead");
     g.decide(2, allow());
     let next = g.only_reply_to("go ahead");
-    assert!(g.request_texts(next).iter().any(|t| t.contains("Which day?")));
+    assert!(g.request_texts(next).iter().any(|t| asks(t) && t.contains("Which day?")));
     assert!(g.d.session.experts.presenting_speeches().any(|speech| speech == next));
 }
 

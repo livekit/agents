@@ -284,7 +284,8 @@ instant for both sides. AMD starts its overall deadline and speech clock when it
 opening, the session creates it with the hold bypass only if the participant is not
 speaking; otherwise it drops it (spec §10.6). Start of speech before the opening's
 first playout cancels it. Both are local facts, so a late `Activated` cannot let a
-stale opening play. The opening is the only speech that
+stale opening play. Speech already under way is reported to AMD as started at
+activation, as in Python, so the idle timer waits for it. The opening is the only speech that
 bypasses the hold, and it is created through an internal origin, since `say()` and
 `generate_reply()` are refused while the gate is attached.
 
@@ -296,8 +297,10 @@ bypasses the hold, and it is created through an internal origin, since `say()` a
    handles), cancel every speech with no playout yet, including an authorized reply
    still generating, an unplayed opening and the preemptive generation. Keep a speech
    that is playing or paused, as `_cancel_pending_speeches` does: a voicemail message
-   keeps playing when the box hangs up. Otherwise keep the preemptive generation;
-   adoption decides whether it still matches (spec §12.3 cancels it).
+   keeps playing when the box hangs up. Unlike Python, also cancel a speech whose
+   tools still run: their results land with no follow-up. Otherwise keep the
+   preemptive generation; adoption decides whether it still matches (spec §12.3
+   cancels it).
 2. Restore interruption settings and clear the rules of
    [Session rules while attached](#session-rules-while-attached).
 3. Settle turns: `pending` replaces any decision the session has not applied yet,
@@ -464,8 +467,8 @@ until `Activated`.
   attached, so a host `override_options` entered during AMD does not turn interruptions
   off. At detach the remaining layers decide again.
 - **Deferred tool replies.** A tool update that arrives while a run is attached keeps
-  its output on the record and owes no reply, before or after detach. A reply whose
-  instructions were rendering when the run attached is not scheduled.
+  its output on the record and owes no reply, before or after detach. Attaching also
+  drops the replies already owed and one whose instructions are still rendering.
 
 ## The AMD side
 
@@ -595,8 +598,11 @@ Python times `classify` alone, after the late-final wait.
   speech clock measures that silence as the gate does: from the latest speech end, or
   from the commit minus `eot_delay` when no boundary came since the previous commit.
 - **Voicemail** (spec §10.4). The reservation belongs to the turn that was allowed
-  the message and is released when a newer turn commits. A reply is denied while an
-  attempt is in flight. The message counts as played only if its speech finished not
+  the message and is released when a newer turn commits. A newer `machine-vm` turn is
+  not decided while an older attempt is in flight: the commit cancels that speech, but
+  its `Done` can arrive after the newer turn's prediction. The turn is decided at that
+  `Done`, denied if the message played and allowed if it was cut. Python awaits the
+  interrupted speech instead. The message counts as played only if its speech finished not
   interrupted and not failed, no assistant item was interrupted (a TTS failure
   partway), playout advanced, and the run was still active. An interrupted attempt
   can be retried. After a played message, `ivr_instructions` gain the "already

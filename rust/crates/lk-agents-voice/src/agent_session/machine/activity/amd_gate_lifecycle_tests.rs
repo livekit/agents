@@ -141,24 +141,50 @@ fn a_tool_update_under_amd_never_gets_its_deferred_reply() {
     assert!(g.d.activity.tools.pending.is_empty());
 }
 
-/// A deferred reply whose instructions were rendering when AMD attached is not scheduled when
-/// they come back under AMD.
+/// A deferred reply whose instructions were rendering when AMD attached is not scheduled, whether
+/// they come back under AMD or after it.
 #[test]
-fn a_deferred_reply_rendered_before_attach_is_dropped_under_amd() {
+fn a_deferred_reply_rendering_at_attach_is_dropped() {
+    for detached in [false, true] {
+        let mut g = Gate::new();
+        g.tool_progress("the order shipped");
+        let [crate::tool_executor::Rendering::ToolReply { render }] = g.tool_renders()[..] else {
+            panic!("the deferred reply renders: {:?}", g.tool_renders());
+        };
+        g.attach(RUN);
+        g.activate(None);
+        let from = g.out.len();
+        if detached {
+            g.detach(allow(), DetachCancel::Keep);
+        }
+        g.d.tool_reply_rendered(ts(g.at), render, Some("Say the order shipped.".into()));
+        g.step(None);
+        if !detached {
+            g.detach(allow(), DetachCancel::Keep);
+        }
+        g.advance_to(1_000);
+        assert!(g.generations_since(from).is_empty(), "detached={detached}: no reply");
+    }
+}
+
+/// An update waiting for the floor when AMD attached keeps its output on the record and never gets
+/// its deferred reply.
+#[test]
+fn an_update_owed_a_reply_before_attach_never_gets_it() {
     let mut g = Gate::new();
+    g.send(Command::Speech(crate::agent_session::SpeechCommand::Say {
+        text: crate::agent_session::SayText::Text("One moment.".into()),
+        allow_interruptions: None,
+        add_to_chat_ctx: true,
+        call: None,
+    }));
     g.tool_progress("the order shipped");
-    let [crate::tool_executor::Rendering::ToolReply { render }] = g.tool_renders()[..] else {
-        panic!("the deferred reply renders: {:?}", g.tool_renders());
-    };
+    assert_eq!(g.d.activity.tools.pending.len(), 1, "it waits for the floor");
     g.attach(RUN);
-    g.activate(None);
-    let from = g.out.len();
-    g.d.tool_reply_rendered(ts(g.at), render, Some("Say the order shipped.".into()));
-    g.step(None);
-    assert!(g.generations_since(from).is_empty(), "no reply under AMD");
-    g.detach(allow(), DetachCancel::Keep);
-    g.advance_to(1_000);
-    assert!(g.generations_since(from).is_empty(), "nor after it");
+    assert!(g.d.activity.tools.pending.is_empty());
+    assert!(
+        g.d.session.chat_ctx.items().any(|item| matches!(item, ChatItem::FunctionCallOutput(_)))
+    );
 }
 
 /// A draining close releases the gate locally: a reply held for silence plays during the drain,

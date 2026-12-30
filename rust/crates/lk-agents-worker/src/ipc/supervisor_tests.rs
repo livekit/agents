@@ -975,3 +975,50 @@ async fn a_runners_token_request_is_answered_for_its_job() {
         ToChild::JobToken { request_id: 7, result: issued }
     );
 }
+
+/// Records the threads its runner's job resolved.
+#[derive(Default)]
+struct ThreadHost(Mutex<Vec<(String, ResolvedThread)>>);
+
+impl SupervisorCallbacks for Arc<ThreadHost> {
+    fn resolved_thread(&self, job_id: &str, thread: ResolvedThread) {
+        self.0.lock().push((job_id.to_owned(), thread));
+    }
+}
+
+// A runner reports a thread before it has a job, and again while its job starts. Catches a thread
+// reported without a job, and one lost because the runner has not accepted the job yet.
+#[tokio::test(start_paused = true)]
+async fn a_runners_resolved_thread_reaches_the_host() {
+    let host = Arc::new(FakeHost::default());
+    let threads = Arc::new(ThreadHost::default());
+    let (parent, child) = memory(&crate::test_rt());
+    let sup = RunnerSupervisor::new(
+        Arc::new(executor(parent, &host)),
+        threads.clone(),
+        opts(),
+        blocking_io(),
+        &crate::test_rt(),
+    );
+    let init = waits(&sup).await;
+    assert_eq!(recv(&child).await, ToChild::Hello(hello()));
+    write(&child, &ToParent::Ready { error: None }).await.unwrap();
+    init.await.unwrap().unwrap();
+
+    let thread = ResolvedThread { thread_id: "AT_1".into(), channel: Some("voice".into()) };
+    write(&child, &ToParent::ResolvedThread(thread.clone())).await.unwrap();
+    // The refusal answers the later message, so the thread was handled before it.
+    write(&child, &ToParent::CreateJobToken { request_id: 1, claims: "{}".into() }).await.unwrap();
+    assert!(matches!(recv_skipping_pings(&child).await, ToChild::JobToken { request_id: 1, .. }));
+    assert!(threads.0.lock().is_empty(), "reported without a job");
+
+    let starting = sup.clone();
+    let started = tokio::spawn(async move { starting.start_job(job()).await });
+    let ToChild::StartJob { request_id, .. } = recv_skipping_pings(&child).await else {
+        panic!("no start-job request")
+    };
+    write(&child, &ToParent::ResolvedThread(thread.clone())).await.unwrap();
+    write(&child, &ToParent::JobAccepted { request_id, error: None }).await.unwrap();
+    started.await.unwrap().unwrap();
+    assert_eq!(*threads.0.lock(), [("AJ_123".to_owned(), thread)]);
+}
