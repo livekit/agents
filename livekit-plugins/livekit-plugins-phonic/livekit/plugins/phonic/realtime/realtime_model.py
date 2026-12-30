@@ -180,6 +180,14 @@ def to_phonic_tool_definitions(
     ]
 
 
+# Old names of Phonic models. Phonic still accepts them, but documents only the new names.
+_RENAMED_MODELS: dict[str, str] = {
+    "phonic_v0_5": "phonic-0.5",
+    "phonic_v1": "phonic-1",
+    "phonic_v1_1": "phonic-1.1",
+}
+
+
 @functools.cache
 def _warn_phonic_model_deprecated() -> None:
     logger.warning(
@@ -191,11 +199,13 @@ def _warn_phonic_model_deprecated() -> None:
 def _resolve_model(
     model: NotGivenOr[ConfigOptionsModel], phonic_model: NotGivenOr[PhonicModel]
 ) -> NotGivenOr[ConfigOptionsModel]:
-    """Fold the deprecated ``phonic_model`` into ``model``. Phonic takes the same names in both."""
-    if not is_given(phonic_model):
-        return model
-    _warn_phonic_model_deprecated()
-    return model if is_given(model) else phonic_model
+    """Fold the deprecated ``phonic_model`` into ``model`` and map old model names to the new ones.
+
+    Any other name is passed through, so new Phonic models work without a plugin release."""
+    if is_given(phonic_model):
+        _warn_phonic_model_deprecated()
+    requested = model if is_given(model) else phonic_model
+    return _RENAMED_MODELS.get(requested, requested) if is_given(requested) else NOT_GIVEN
 
 
 @dataclass
@@ -522,7 +532,7 @@ class RealtimeModel(llm.RealtimeModel):
 
     @property
     def model(self) -> str:
-        return "phonic"
+        return self._opts.model if is_given(self._opts.model) else "phonic"
 
     @property
     def provider(self) -> str:

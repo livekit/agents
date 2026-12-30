@@ -41,15 +41,22 @@ async def test_external_id_is_omitted_when_not_given() -> None:
     [
         ({}, None),
         ({"model": "phonic-1"}, "phonic-1"),
-        ({"phonic_model": "phonic_v1"}, "phonic_v1"),
+        ({"phonic_model": "phonic_v0_5"}, "phonic-0.5"),
+        ({"phonic_model": "phonic_v1"}, "phonic-1"),
+        ({"phonic_model": "phonic_v1_1"}, "phonic-1.1"),
+        ({"model": "phonic_v1"}, "phonic-1"),
+        ({"model": "phonic-latest"}, "phonic-latest"),
+        ({"model": "some-future-model"}, "some-future-model"),
         ({"model": "phonic-1.1", "phonic_model": "phonic_v1"}, "phonic-1.1"),
     ],
 )
 async def test_model_is_sent_as_model(options: dict, expected: str | None) -> None:
-    session = RealtimeModel(api_key="test", **options).session()
+    model = RealtimeModel(api_key="test", **options)
+    session = model.session()
     try:
         config = session._build_config_options(system_prompt="", tools_payload=[])
         assert config.get("model") == expected
+        assert model.model == (expected or "phonic")
         assert "phonic_model" not in config
     finally:
         await session.aclose()
@@ -68,7 +75,8 @@ async def test_updated_model_is_sent_as_model_in_reset(option: str) -> None:
         await session._options_reset_task
 
         config = session._socket.send_reset.call_args.args[0].config
-        assert config.model == "phonic_v1_1"
+        assert config.model == "phonic-1.1"
+        assert model.model == "phonic-1.1"
         assert config.phonic_model is None
     finally:
         session._socket = None
