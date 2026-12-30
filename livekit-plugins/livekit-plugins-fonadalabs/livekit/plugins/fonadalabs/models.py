@@ -50,8 +50,8 @@ TTSFlashLanguages = Literal[
 # ---------------------------------------------------------------------------
 
 STTModels = Literal["komet_v4", "komet_latest", "kapture_v3_1"]
-"""``komet_v4`` = Komet v4, the current FonadaLabs ASR model (default);
-``komet_latest`` = always the newest Komet model, chosen by the server;
+"""``komet_latest`` = always the newest Komet model, chosen by the server (default);
+``komet_v4`` = Komet v4, pinned;
 ``kapture_v3_1`` = Kapture 3.1, the previous model."""
 
 KOMET_V4_LANGUAGES: dict[str, str] = {

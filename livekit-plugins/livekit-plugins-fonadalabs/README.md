@@ -3,7 +3,7 @@
 A LiveKit Agents plugin for the FonadaLabs voice AI APIs:
 
 - **TTS** — Klone V3 Flash (streaming)
-- **STT / ASR** — Komet v4 (default), Komet latest and Kapture 3.1
+- **STT / ASR** — Komet latest (default), Komet v4 and Kapture 3.1
 
 More information is available in the docs for the [STT](https://docs.livekit.io/agents/integrations/stt/fonadalabs/) and [TTS](https://docs.livekit.io/agents/integrations/tts/fonadalabs/) integrations.
 
@@ -81,8 +81,8 @@ Streamed text is split into sentences: the first sentence is sent on its own so 
 
 | Model | Endpoint | Languages |
 |---|---|---|
-| `komet_v4` — Komet v4 (default) | `POST https://api.fonada.ai/v1/speech-to-text` | 11 + `auto` |
-| `komet_latest` — always the newest Komet model (chosen by the server) | `POST https://api.fonada.ai/v1/speech-to-text` | 11 + `auto` |
+| `komet_latest` — always the newest Komet model, chosen by the server (default) | `POST https://api.fonada.ai/v1/speech-to-text` | 11 + `auto` |
+| `komet_v4` — Komet v4 | `POST https://api.fonada.ai/v1/speech-to-text` | 11 + `auto` |
 | `kapture_v3_1` — Kapture 3.1 | `POST https://api.fonada.ai/v1/speech-to-text` | 11 + `auto` |
 
 Recognition is VAD-buffered: LiveKit collects each utterance (using Silero VAD) and the plugin transcribes it with a single request.
@@ -91,7 +91,7 @@ Recognition is VAD-buffered: LiveKit collects each utterance (using Silero VAD) 
 
 | Argument | Description |
 |---|---|
-| `model` | `"komet_v4"` (default), `"komet_latest"` or `"kapture_v3_1"`. Pin `komet_v4` for stable results; `komet_latest` picks up new models without a code change |
+| `model` | `"komet_latest"` (default), `"komet_v4"` or `"kapture_v3_1"`. `komet_latest` picks up new models without a code change; pin `komet_v4` for fixed results |
 | `language` | ISO code, display name or tag (`"hi"` / `"Hindi"` / `"hi-IN"`), or `"auto"` to detect the spoken language |
 | `mode` | `"native"` (default): every word in the language's own script. `"codemix"`: English words stay in Latin script (every language except English, plus `auto`, on Komet; Hindi, Tamil, Telugu and `auto` only on Kapture 3.1) |
 | `hotwords` | Names or terms to favour when spoken, up to 500. Write them in the script they should appear in |

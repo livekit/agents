@@ -5,7 +5,7 @@ with the complete segment, which is sent as a WAV file to:
 
     POST https://api.fonada.ai/v1/speech-to-text
     Authorization: Bearer <api_key>
-    multipart: file=<wav>, model=<komet_v4|kapture_v3_1>, language=<code|auto>,
+    multipart: file=<wav>, model=<komet_latest|komet_v4|kapture_v3_1>, language=<code|auto>,
                mode=<native|codemix>
 
 Docs: https://fonadalabs.ai/docs/speech-to-text/komet-v4
@@ -64,9 +64,9 @@ class STT(stt.STT):
 
     Args:
         api_key:      FonadaLabs API key (or ``FONADALABS_API_KEY`` env var).
-        model:        ``"komet_v4"`` (Komet v4, default), ``"komet_latest"`` (always the
-                      newest Komet model, chosen by the server) or ``"kapture_v3_1"``
-                      (Kapture 3.1).
+        model:        ``"komet_latest"`` (default: always the newest Komet model, chosen
+                      by the server), ``"komet_v4"`` (pinned to Komet v4) or
+                      ``"kapture_v3_1"`` (Kapture 3.1).
         language:     Language code, display name or tag — ``"hi"``, ``"Tamil"``,
                       ``"hi-IN"``, ... — or ``"auto"`` to detect it.
                       See :data:`~.models.KOMET_V4_LANGUAGES`.
@@ -87,7 +87,7 @@ class STT(stt.STT):
         self,
         *,
         api_key: NotGivenOr[str] = NOT_GIVEN,
-        model: STTModels | str = "komet_v4",
+        model: STTModels | str = "komet_latest",
         language: STTLanguages | str = "hi",
         mode: STTModes | str = "native",
         hotwords: NotGivenOr[list[str]] = NOT_GIVEN,
