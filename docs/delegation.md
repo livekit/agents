@@ -790,8 +790,9 @@ With a routing model, a change, a correction or an added detail continues the ru
 the backend receives it as one more message. On a `queue` backend the running turn ends first,
 its effects kept, and only the outcome of the turn with the change is sent. A repeat, or a
 question about how the work is going, sends nothing while a running call brings the task's
-result; otherwise the call is sent. A repeat of submitted, working or ended work is never new
-work, because it could act twice. Nor is a call judged to answer the task. A repeat of a task that
+result; otherwise the call is sent. A call judged a repeat of submitted, working or ended work is
+never new work, because it could act twice. A call that names a task already known to have ended is
+not judged: it is new work, even when it repeats. Nor is a call judged to answer the task new work. A repeat of a task that
 waits for an answer goes to that task like a change. A call judged to continue an ended task is
 new work, so a repeat sent as a change can still act twice when its task has ended.
 Routing never cancels or replaces a task. The call reads:
