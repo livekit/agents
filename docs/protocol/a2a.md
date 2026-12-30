@@ -197,23 +197,26 @@ fabricate a tool invocation. Question wording follows the
   described below.
 - Multiple waiting tasks retain separate input-request identities and destinations.
 
-Under the `queue`, `batch` and `reject` request policies, a direct message without `taskId` is
-still taken as the answer to the newest waiting question: that task completes with
-`livekit/mergedInto` naming the message's own task. Remove that substitution in the new
-lifecycle; it is not the identity model for durable work. Legacy merged records remain
-readable. Batching requests is also distinct from merging business-task identities.
+Under every request policy, a message without `taskId` is new work with its own task, and the
+endpoint never picks a waiting task for it: only an explicit `taskId` continues one. What the
+conversation then does with the message decides which waiting tasks end: one, several or none.
+With a routing model, its result tells which questions the message answers. With
+`routing_model=None`, the agent's model sees the open remote questions and forwards the answer
+with the remote task's ID, and a waiting child agent takes the message itself; the agent's own
+`InputRequired` or approval question then stays open until a message names its task. A handler
+that saves no conversation has no question to close: its waiting task ends only when a client
+names it or cancels it. Batching requests is distinct from merging business-task identities.
 
-Under the same policies, a delegated message without `taskId` is new
-work with its own task, and every waiting task keeps waiting: a delegating caller names the
-task it answers. Under every policy, a waiting task's question is a copy of the one that its
+Under every policy, a waiting task's question is a copy of the one that its
 remote task, child agent or own tool asked: when no original is open any more, the waiting task
 completes,
 also when the turn that closed the last one then fails or is canceled. `livekit/mergedInto` names
 the task that answered it or ended the child agent; an answer given in a call, or a question that
 closed without an answer, names none. Without a routing model nothing records that a message was
 an answer, so the task completes without `livekit/mergedInto`. Under every policy, a desk's saved conversation offers a
-delegated message only the pending questions of the task it names. On `batch`, delegated
-messages share a turn only when they name the same task, or when none names a task.
+delegated message only the pending questions of the task it names. On `batch`,
+messages share a turn only when they name the same task, or when none names a task; a delegated
+message shares none with a direct one.
 
 Native noncompleted `RunResult` outcomes take precedence over application output. A final
 completed result becomes an artifact only when an actual task owns it; otherwise it becomes

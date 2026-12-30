@@ -165,7 +165,7 @@ fn batch_preserves_the_callers_continuation_target() {
         Operation::ReadWorking
     ));
     let pending = step(&mut m, Completion::Tasks(Vec::new()));
-    assert_eq!(pending, Operation::ReadPending(Some("waiting".into())));
+    assert_eq!(pending, Operation::ReadPending("waiting".into()));
 }
 
 /// A2A_SEED=310 (worker_lost_only_when_it_died, Task): a turn that lost the database abandoned
@@ -176,7 +176,7 @@ fn storage_failure_in_the_turn_fails_the_receipt_before_releasing_the_lane() {
     let mut m = machine(Policy::Queue);
     m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
     m.pending = Some(4);
-    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(None));
+    assert!(matches!(step(&mut m, Completion::Done), Operation::Handle(_)));
     let pickup = operation(at(
         &mut m,
         Duration::ZERO,
@@ -268,7 +268,7 @@ fn recovery_fails_exactly_the_orphans_and_never_an_ended_task() {
             if failed.iter().map(|f| f.0.as_str()).eq(["dead"])),
         "{fail:?}"
     );
-    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(None));
+    assert!(matches!(step(&mut m, Completion::Done), Operation::Handle(_)));
     // the lease ran out: the receipt fails lease-timeout, unless a client already ended it
     let mut m = machine(Policy::Queue);
     m.phase = Phase::Run { path: Path::Main, step: RunStep::Open };
@@ -603,54 +603,36 @@ fn a_refused_commit_of_an_unwritten_receipt_answers_the_error() {
     );
 }
 
-/// A2A_SEED=68 88 130 (one_question_pending, Partition): a reply naming a question that a turn ahead
-/// already merged found no pending question and asked its own beside the newer one still waiting.
-/// Task correlation uses the waiting row, while the owner still classifies the human input.
+/// A message without a task id is new work, and the waiting question is not read.
 #[test]
-fn a_reply_to_a_merged_question_answers_the_one_waiting_now() {
-    let mut m = continuing(Policy::Queue, Some("merged"));
-    m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
-    m.pending = Some(1);
-    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(Some("merged".into())));
-    assert_eq!(step(&mut m, Completion::Task(None)), Operation::ReadPending(None));
-    let Operation::Stage(staged) = step(&mut m, Completion::Task(Some(question()))) else {
-        panic!("the waiting question is settled before the handler")
-    };
-    let waiting = staged.transitions.iter().find(|t| t.task_id == "waiting").expect("settled");
-    assert_eq!(waiting.status, TaskState::Completed);
-    assert!(staged.edits.is_empty(), "transport admission cannot rewrite a tool result");
-    let Operation::Handle(_) = step(&mut m, Completion::Done) else {
-        panic!("the handler receives the whole message")
-    };
+fn an_unaddressed_message_leaves_the_waiting_task_waiting() {
+    for channel in [crate::a2a::A2A_CHANNEL, crate::a2a::DELEGATION_CHANNEL] {
+        let mut m = machine(Policy::Queue);
+        m.message.channel = channel.into();
+        m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
+        m.pending = Some(1);
+        let Operation::Handle(handle) = step(&mut m, Completion::Done) else {
+            panic!("the message opens its own handler")
+        };
+        assert_eq!(handle.task_id, "receipt", "{channel}");
+    }
 }
 
-/// A delegating caller routes its own messages: one without a task id is new work, and the
-/// waiting question is not read.
+/// A message naming a task that stopped waiting runs under its own task and answers no other
+/// question.
 #[test]
-fn a_delegating_callers_unaddressed_message_leaves_the_waiting_task_waiting() {
-    let mut m = machine(Policy::Queue);
-    m.message.channel = crate::a2a::DELEGATION_CHANNEL.into();
-    m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
-    m.pending = Some(1);
-    let Operation::Handle(handle) = step(&mut m, Completion::Done) else {
-        panic!("the message opens its own handler")
-    };
-    assert_eq!(handle.task_id, "receipt");
-}
-
-/// A delegating caller's message naming a task that stopped waiting runs under its own task and
-/// answers no other question.
-#[test]
-fn a_delegating_callers_message_naming_an_ended_task_answers_no_other_question() {
-    let mut m = continuing(Policy::Queue, Some("ended"));
-    m.message.channel = crate::a2a::DELEGATION_CHANNEL.into();
-    m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
-    m.pending = Some(1);
-    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(Some("ended".into())));
-    let Operation::Handle(handle) = step(&mut m, Completion::Task(None)) else {
-        panic!("the message opens its own handler")
-    };
-    assert_eq!(handle.task_id, "receipt");
+fn a_message_naming_an_ended_task_answers_no_other_question() {
+    for channel in [crate::a2a::A2A_CHANNEL, crate::a2a::DELEGATION_CHANNEL] {
+        let mut m = continuing(Policy::Queue, Some("ended"));
+        m.message.channel = channel.into();
+        m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
+        m.pending = Some(1);
+        assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending("ended".into()));
+        let Operation::Handle(handle) = step(&mut m, Completion::Task(None)) else {
+            panic!("the message opens its own handler")
+        };
+        assert_eq!(handle.task_id, "receipt", "{channel}");
+    }
 }
 
 /// A2A_SEED=181 350 616 (commit_is_what_the_run_staged, Concurrent): overlapping concurrent turns
@@ -733,41 +715,39 @@ fn a_receipt_answered_working_is_answered() {
     assert_eq!(answer.task.as_ref().map(|t| t.status), Some(TaskState::Working));
 }
 
-/// A delegating caller's answer naming a task and its next request without one drain as two
-/// turns: the first continues the named task.
+/// An answer naming a task and the next request without one drain as two turns: the first
+/// continues the named task.
 #[test]
-fn a_delegating_callers_answer_drains_apart_from_its_next_request() {
+fn an_answer_drains_apart_from_the_next_request() {
     use lk_agents_abi::storage::thread::RoutedInbox;
-    let mut m = machine(Policy::Batch);
-    m.phase = Phase::Inbox;
-    m.pending = Some(1);
-    let row = |id: i64, target: Option<&str>| {
-        let mut message = m.message.to_a2a();
-        message.task_id = target.map(str::to_owned);
-        message.metadata = Some(
-            [(
-                lk_agents_abi::a2a::metadata::KIND_KEY.to_owned(),
-                crate::a2a::DELEGATION_CHANNEL.into(),
-            )]
-            .into(),
-        );
-        let row = InboxRow {
-            id,
-            partition_key: "partition_key".into(),
-            task_id: format!("task-{id}"),
-            message_id: format!("message-{id}"),
-            message,
-            received_at_ms: 0,
+    for kind in [None, Some(crate::a2a::DELEGATION_CHANNEL)] {
+        let mut m = machine(Policy::Batch);
+        m.phase = Phase::Inbox;
+        m.pending = Some(1);
+        let row = |id: i64, target: Option<&str>| {
+            let mut message = m.message.to_a2a();
+            message.task_id = target.map(str::to_owned);
+            message.metadata = kind.map(|kind| {
+                [(lk_agents_abi::a2a::metadata::KIND_KEY.to_owned(), kind.into())].into()
+            });
+            let row = InboxRow {
+                id,
+                partition_key: "partition_key".into(),
+                task_id: format!("task-{id}"),
+                message_id: format!("message-{id}"),
+                message,
+                received_at_ms: 0,
+            };
+            RoutedInbox { row, endpoint: None }
         };
-        RoutedInbox { row, endpoint: None }
-    };
-    let rows = vec![row(1, Some("asked")), row(2, None)];
-    assert!(matches!(step(&mut m, Completion::Inbox(rows)), Operation::Open { .. }));
-    let mut op = step(&mut m, opened(false, false));
-    while let Operation::Pickup(_) = op {
-        op = step(&mut m, Completion::Picked(Some(TaskState::Submitted)));
+        let rows = vec![row(1, Some("asked")), row(2, None)];
+        assert!(matches!(step(&mut m, Completion::Inbox(rows)), Operation::Open { .. }));
+        let mut op = step(&mut m, opened(false, false));
+        while let Operation::Pickup(_) = op {
+            op = step(&mut m, Completion::Picked(Some(TaskState::Submitted)));
+        }
+        assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending("asked".into()));
     }
-    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(Some("asked".into())));
 }
 
 #[test]

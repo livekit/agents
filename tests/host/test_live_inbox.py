@@ -263,11 +263,12 @@ async def test_only_an_explicit_task_id_continues_a_task_on_a_live_endpoint(
         assert MERGED_INTO not in json.dumps(task)
 
 
+@pytest.mark.parametrize("kind", ["delegation", None])
 @pytest.mark.parametrize("inbox", ["queue", "batch"])
-async def test_a_delegated_request_leaves_a_waiting_task_waiting(
-    a2a_door: Door, inbox: str
+async def test_a_new_request_leaves_a_waiting_task_waiting(
+    a2a_door: Door, inbox: str, kind: str | None
 ) -> None:
-    """Two desks ask for a card in one conversation, and each task ends with its own answer."""
+    """Two requests ask for a card in one conversation, and each task ends with its own answer."""
     requests: dict[str, str] = {}
 
     async def payments(ctx: A2ASessionContext) -> str | InputRequired:
@@ -278,10 +279,10 @@ async def test_a_delegated_request_leaves_a_waiting_task_waiting(
         return f"{requests[ctx.task_id]}: paid with {text}"
 
     async with a2a_door(payments, inbox=inbox) as door:
-        body = send("Flight", "m-flight", kind="delegation")
+        body = send("Flight", "m-flight", kind=kind)
         flight = (await door.post("/v1", json=body)).json()["result"]["task"]
         thread = flight["contextId"]
-        body = send("Hotel", "m-hotel", context_id=thread, kind="delegation")
+        body = send("Hotel", "m-hotel", context_id=thread, kind=kind)
         hotel = (await door.post("/v1", json=body)).json()["result"]["task"]
         assert hotel["id"] != flight["id"]
         for task in (flight, hotel):
@@ -289,9 +290,7 @@ async def test_a_delegated_request_leaves_a_waiting_task_waiting(
             assert saved["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"  # type: ignore[index]
 
         for task, card in ((flight, "Visa"), (hotel, "Amex")):
-            answer = send(
-                card, f"m-{card}", context_id=thread, task_id=task["id"], kind="delegation"
-            )
+            answer = send(card, f"m-{card}", context_id=thread, task_id=task["id"], kind=kind)
             assert "result" in (await door.post("/v1", json=answer)).json()
             # a batch request returns its own receipt, so the result is read from the task
             saved = await get_task(door, task["id"], thread)
@@ -769,25 +768,161 @@ async def test_a_task_waits_until_the_last_question_it_forwarded_closes(
     assert states == ["TASK_STATE_INPUT_REQUIRED", "TASK_STATE_COMPLETED"]
 
 
+def yes_to_days(
+    *days: str, routing: Hang | None = None
+) -> tuple[Agent, list[str], DelegationOptions]:
+    """A desk with a read-back for each booking, and a routing model that takes a yes as the
+    answer to the questions of the days it names."""
+
+    def named(text: str) -> list[str]:
+        return [day for day in days if day in text]
+
+    def reply(chat_ctx: ChatContext) -> Reply:
+        if chat_ctx.items[-1].type == "function_call_output":
+            return outputs(chat_ctx)[-1]
+        said = last_said(chat_ctx)
+        calls = [tool_call("book", day=day) for day in named(said)]
+        return calls or "Behind the hotel."
+
+    def route(chat_ctx: ChatContext) -> Reply:
+        prompt = json.loads(chat_ctx.items[-1].text_content or "")  # type: ignore[union-attr]
+        said, asked = prompt["latest_message"], prompt["candidates"]
+        yes = named(said) if said.startswith("Yes") else []
+        picked = [n for n, c in enumerate(asked) if any(day in c["question"] for day in yes)]
+        verdict = tool_call("route_input_response", candidates=picked, unclear=False)
+        return [routing, verdict] if routing is not None and yes else verdict
+
+    agent, booked = booking_desk(reply)
+    return agent, booked, DelegationOptions(routing_model=FakeLLM(route))
+
+
+async def waiting_days(door: httpx.AsyncClient, *days: str) -> list[dict[str, Any]]:
+    """A task for each day, all in one conversation, waiting for a yes."""
+    tasks: list[dict[str, Any]] = []
+    for day in days:
+        thread = tasks[0]["contextId"] if tasks else None
+        body = send(f"Book {day}", f"m-{day}", context_id=thread)
+        tasks.append((await door.post("/v1", json=body)).json()["result"]["task"])
+        assert tasks[-1]["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+    return tasks
+
+
+@pytest.mark.parametrize(
+    ("said", "answered"),
+    [
+        ("Yes, friday", ["friday"]),
+        ("Where can I park?", []),
+        ("Yes, friday and monday", ["friday", "monday"]),
+    ],
+)
 @pytest.mark.parametrize("inbox", ["queue", "batch"])
-async def test_a_direct_message_without_a_task_id_answers_the_waiting_question(
+async def test_a_direct_message_completes_the_tasks_whose_questions_it_answers(
+    a2a_door: Door, inbox: str, said: str, answered: list[str]
+) -> None:
+    agent, booked, routed = yes_to_days("friday", "monday")
+    async with a2a_door(handler_for(agent, routed), inbox=inbox) as door:
+        tasks = await waiting_days(door, "friday", "monday")
+        thread = tasks[0]["contextId"]
+        body = send(said, "m-said", context_id=thread)
+        own = (await door.post("/v1", json=body)).json()["result"]["task"]
+        assert own["status"]["state"] == "TASK_STATE_COMPLETED"
+        for task, day in zip(tasks, ("friday", "monday"), strict=True):
+            saved: Any = await get_task(door, task["id"], thread)
+            ended = (saved["status"]["state"], saved.get("metadata", {}).get(MERGED_INTO))
+            waiting = ("TASK_STATE_INPUT_REQUIRED", None)
+            assert ended == (("TASK_STATE_COMPLETED", own["id"]) if day in answered else waiting)
+    assert booked == answered
+
+
+@pytest.mark.parametrize("ending", ["fails", "is canceled"])
+@pytest.mark.parametrize("inbox", ["queue", "batch"])
+async def test_a_direct_message_that_answers_nothing_and_does_not_complete_ends_no_waiting_task(
+    a2a_door: Door, inbox: str, ending: str
+) -> None:
+    gate = Hang()
+
+    def reply(chat_ctx: ChatContext) -> Reply:
+        if last_said(chat_ctx) == "Book friday":
+            return tool_call("book", day="friday")
+        return ValueError("no model") if ending == "fails" else [gate, "Behind the hotel."]
+
+    agent, _ = booking_desk(reply)
+    async with a2a_door(handler_for(agent), inbox=inbox) as door:
+        [friday] = await waiting_days(door, "friday")
+        thread = friday["contextId"]
+        async with streaming(door, send("Where can I park?", "m-park", context_id=thread)) as park:
+            if ending == "is canceled":
+                await asyncio.wait_for(gate.started.wait(), timeout=5)
+                params = {"id": park.task["id"], "contextId": thread}
+                cancel = {"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": params}
+                await door.post("/v1", json=cancel)
+                gate.release()
+            await asyncio.wait_for(park.reader, timeout=5)
+        own: Any = await get_task(door, str(park.task["id"]), thread)
+        saved: Any = await get_task(door, friday["id"], thread)
+    ended = {"fails": "TASK_STATE_FAILED", "is canceled": "TASK_STATE_CANCELED"}[ending]
+    assert [own["status"]["state"], saved["status"]["state"]] == [
+        ended,
+        "TASK_STATE_INPUT_REQUIRED",
+    ]
+
+
+@pytest.mark.parametrize("inbox", ["queue", "batch"])
+async def test_a_task_canceled_while_its_answer_is_routed_stays_canceled(
     a2a_door: Door, inbox: str
 ) -> None:
-    """The waiting task ends pointing at the direct message's own task."""
+    routing = Hang()
+    agent, _, routed = yes_to_days("friday", "monday", routing=routing)
+    async with a2a_door(handler_for(agent, routed), inbox=inbox) as door:
+        friday, monday = await waiting_days(door, "friday", "monday")
+        thread = friday["contextId"]
+        async with streaming(door, send("Yes, friday", "m-yes", context_id=thread)) as yes:
+            await asyncio.wait_for(routing.started.wait(), timeout=5)
+            params = {"id": friday["id"], "contextId": thread}
+            cancel = {"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": params}
+            await door.post("/v1", json=cancel)
+            routing.release()
+            await asyncio.wait_for(yes.reader, timeout=5)
+        saved: list[Any] = [await get_task(door, task["id"], thread) for task in (friday, monday)]
+    states = [task["status"]["state"] for task in saved]
+    assert states == ["TASK_STATE_CANCELED", "TASK_STATE_INPUT_REQUIRED"]
+    assert MERGED_INTO not in json.dumps(saved)
 
-    async def payments(ctx: A2ASessionContext) -> str | InputRequired:
-        text = ctx.message.text_content
-        return InputRequired("Which card?") if text == "Flight" else f"Paid with {text}"
 
-    async with a2a_door(payments, inbox=inbox) as door:
-        asked = (await door.post("/v1", json=send("Flight", "m-ask"))).json()["result"]["task"]
-        thread = asked["contextId"]
-        reply = send("Visa", "m-reply", context_id=thread)
-        paid = (await door.post("/v1", json=reply)).json()["result"]["task"]
-        assert paid["artifacts"][0]["parts"][0]["text"] == "Paid with Visa"
-        saved = await get_task(door, asked["id"], thread)
-        assert saved["status"]["state"] == "TASK_STATE_COMPLETED"  # type: ignore[index]
-        assert saved["metadata"][MERGED_INTO] == paid["id"]  # type: ignore[index]
+@pytest.mark.parametrize("inbox", ["queue", "batch"])
+async def test_without_a_routing_model_the_agents_own_call_answers_and_ends_the_waiting_task(
+    a2a_door: Door, peer: Peer, inbox: str
+) -> None:
+    """The desk's model sees the open questions and names the remote task it answers."""
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any]]:
+        text = message["parts"][0]["text"]
+        if (day := message.get("taskId")) is not None:
+            return travel_task(message, day, f"Booked {day}.", completed=True)
+        day = text.split()[-1]
+        return travel_task(message, day, f"Book {day}?")
+
+    def reply(chat_ctx: ChatContext) -> Reply:
+        said = last_said(chat_ctx)
+        if chat_ctx.items[-1].type == "function_call_output":
+            return outputs(chat_ctx)[-1]
+        if said == "Where can I park?":
+            return "Behind the hotel."
+        known = {"task_id": said.split()[-1]} if said.startswith("Yes") else {}
+        return tool_call("travel", request=said, **known)
+
+    peer.events = events
+    tools = [RemoteAgent(peer.url, name="travel").as_tool()]
+    desk = Agent(name="desk", instructions="Help.", llm=FakeLLM(reply), tools=tools)
+    async with a2a_door(handler_for(desk), inbox=inbox) as door:
+        tasks = await waiting_days(door, "friday", "monday")
+        thread, states = tasks[0]["contextId"], []
+        for said in ("Where can I park?", "Yes, friday"):
+            await door.post("/v1", json=send(said, f"m-{said}", context_id=thread))
+            saved: list[Any] = [await get_task(door, task["id"], thread) for task in tasks]
+            states.append([task["status"]["state"] for task in saved])
+    waiting = "TASK_STATE_INPUT_REQUIRED"
+    assert states == [[waiting, waiting], ["TASK_STATE_COMPLETED", waiting]]
 
 
 async def test_a_per_channel_map_runs_delegation_live_and_batches_direct_messages(

@@ -241,11 +241,11 @@ async fn a_subscription_settling_a_terminal_task_begins_at_once() {
     store.close().await;
 }
 
-/// A delegated request without a `taskId` leaves the waiting task's stream at its question, for the
-/// answer that names the task; a direct one takes the question, and only the stored status says so.
+/// A request without a `taskId` leaves the waiting task's stream at its question, for the answer
+/// that names the task.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_delegated_request_leaves_a_waiting_tasks_stream_at_its_question() {
-    use lk_agents_abi::a2a::metadata::{KIND_KEY, MERGED_INTO_KEY};
+async fn a_new_request_leaves_a_waiting_tasks_stream_at_its_question() {
+    use lk_agents_abi::a2a::metadata::KIND_KEY;
     for (policy, delegated) in [
         (Policy::Queue, true),
         (Policy::Batch, true),
@@ -261,25 +261,18 @@ async fn a_delegated_request_leaves_a_waiting_tasks_stream_at_its_question() {
         let metadata = if delegated { json!({KIND_KEY: "delegation"}) } else { json!({}) };
         let asked = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}], "metadata": metadata}})).await;
         let task = asked[0].1["task"].clone();
-        let other = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "other", "contextId": task["contextId"], "role": "ROLE_USER", "parts": [{"text": "Bob"}], "metadata": metadata}})).await;
+        frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "other", "contextId": task["contextId"], "role": "ROLE_USER", "parts": [{"text": "Bob"}], "metadata": metadata}})).await;
         let now = json!({"id": task["id"], "contextId": task["contextId"]});
         let replay = json!({"id": task["id"], "contextId": task["contextId"], "offset": "-1"});
         let replayed = frames(&door, "SubscribeToTask", replay).await;
         // Nothing of the other request reached this task's stream.
         assert_eq!(replayed[..asked.len()], asked[..], "{policy:?}");
-        if delegated {
-            assert_eq!(replayed.len(), asked.len(), "{policy:?}");
-            let answer = json!({"message": {"messageId": "answer", "contextId": task["contextId"], "taskId": task["id"], "role": "ROLE_USER", "parts": [{"text": "Ada"}], "metadata": metadata}});
-            frames(&door, "SendStreamingMessage", answer).await;
-            let answered = &frames(&door, "SubscribeToTask", now).await[0].1["task"];
-            assert_eq!(answered["status"]["state"], "TASK_STATE_COMPLETED", "{policy:?}");
-            assert_eq!(answered["artifacts"][0]["parts"][0]["text"], "Hello Ada", "{policy:?}");
-        } else {
-            let (cursor, last) = &replayed[asked.len()];
-            assert_eq!((cursor, state(last)), (&None, Some("TASK_STATE_COMPLETED")), "{policy:?}");
-            let merged = &last["statusUpdate"]["metadata"][MERGED_INTO_KEY];
-            assert_eq!(merged, &other[0].1["task"]["id"], "{policy:?}");
-        }
+        assert_eq!(replayed.len(), asked.len(), "{policy:?}");
+        let answer = json!({"message": {"messageId": "answer", "contextId": task["contextId"], "taskId": task["id"], "role": "ROLE_USER", "parts": [{"text": "Ada"}], "metadata": metadata}});
+        frames(&door, "SendStreamingMessage", answer).await;
+        let answered = &frames(&door, "SubscribeToTask", now).await[0].1["task"];
+        assert_eq!(answered["status"]["state"], "TASK_STATE_COMPLETED", "{policy:?}");
+        assert_eq!(answered["artifacts"][0]["parts"][0]["text"], "Hello Ada", "{policy:?}");
         door.aclose().await;
         store.close().await;
     }

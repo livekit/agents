@@ -375,7 +375,7 @@ impl SessionRun {
         let waits = input::waits(&saved);
         for (task_id, closed_by) in input::ended_waits(&self.waits, &waits, &saved) {
             let written = self.run.tasks().writes().iter().any(|write| write.task_id == task_id);
-            if written || self.run.tasks().pending_ask(Some(&task_id)).await?.is_none() {
+            if written || self.run.tasks().pending_ask(&task_id).await?.is_none() {
                 continue;
             }
             let mut patch = TaskPatch::default();

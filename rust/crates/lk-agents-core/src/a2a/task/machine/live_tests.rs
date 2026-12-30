@@ -25,9 +25,8 @@ fn admit(machine: &mut TaskMachine, task: &str) -> String {
         Path::Main,
         Duration::ZERO,
     );
-    let Some(Operation::Handle(handle)) = machine
-        .turn_step(Step::Pending { fallback: false }, Completion::Task(None), Duration::ZERO)
-        .unwrap()
+    let Some(Operation::Handle(handle)) =
+        machine.turn_step(Step::Pending, Completion::Task(None), Duration::ZERO).unwrap()
     else {
         panic!("a source opens its own handler")
     };
@@ -187,7 +186,7 @@ fn an_explicit_task_id_still_reads_the_question_it_continues() {
         Duration::ZERO,
     );
 
-    assert_eq!(first, Operation::ReadPending(Some("task_asked".into())));
+    assert_eq!(first, Operation::ReadPending("task_asked".into()));
 }
 
 #[test]

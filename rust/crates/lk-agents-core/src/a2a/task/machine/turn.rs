@@ -18,11 +18,8 @@ use crate::a2a::{
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Step {
-    /// Reading the pending question; `fallback` while a named task that stopped waiting gives way
-    /// to the partition's newest question.
-    Pending {
-        fallback: bool,
-    },
+    /// Reading the question of the task the message names.
+    Pending,
     Prepare,
     Handle,
     Next,
@@ -54,11 +51,10 @@ pub(super) struct Turning {
 }
 
 impl TaskMachine {
-    /// Starts the turn over `batch`. A `concurrent` run answers no pending question: it holds no
-    /// lease to claim one and may only append to the history. Under `live`, and for a delegating
-    /// caller, which routes its own messages and names every task it answers, only an explicit
-    /// `taskId` continues a task: an unaddressed message is new work with its own task, and a
-    /// waiting question stays pending.
+    /// Starts the turn over `batch`. Only an explicit `taskId` continues a task: an unaddressed
+    /// message is new work with its own task, and a waiting question stays pending. A
+    /// `concurrent` run answers no pending question: it holds no lease to claim one and may only
+    /// append to the history.
     pub(super) fn start_turn(
         &mut self,
         batch: Vec<Message>,
@@ -72,8 +68,6 @@ impl TaskMachine {
         let after_history = self.history_end + 2.0 * crate::a2a::outcome::ITEM_ORDER_STEP;
         let at = if self.history_end >= wall { after_history } else { wall };
         let named = batch.last().and_then(|m| m.task_id.clone());
-        let delegated = batch.iter().all(|m| crate::a2a::caller_routes(&m.channel));
-        let named_only = self.policy == Policy::Live || delegated;
         let answer_task = task_ids.last().cloned().unwrap_or_default();
         self.turn = Some(Turning {
             batch,
@@ -88,11 +82,13 @@ impl TaskMachine {
             stop: None,
             output: None,
         });
-        if self.policy == Policy::Concurrent || (named_only && named.is_none()) {
-            return self.prepare(None);
+        match named {
+            Some(named) if self.policy != Policy::Concurrent => {
+                self.phase = Phase::Turn(Step::Pending);
+                Operation::ReadPending(named)
+            }
+            _ => self.prepare(None),
         }
-        self.phase = Phase::Turn(Step::Pending { fallback: !named_only && named.is_some() });
-        Operation::ReadPending(named)
     }
 
     fn turning(&mut self) -> &mut Turning {
@@ -111,12 +107,7 @@ impl TaskMachine {
             {
                 return self.managed_turn(*report, now);
             }
-            // the named question was answered meanwhile: the message answers the one waiting now
-            (Step::Pending { fallback: true }, Completion::Task(None)) => {
-                self.phase = Phase::Turn(Step::Pending { fallback: false });
-                Operation::ReadPending(None)
-            }
-            (Step::Pending { .. }, Completion::Task(pending)) => self.prepare(pending.as_ref()),
+            (Step::Pending, Completion::Task(pending)) => self.prepare(pending.as_ref()),
             (Step::Prepare, Completion::Done) => self.open_handler(),
             (Step::Handle, Completion::Done) => {
                 self.phase = Phase::Turn(Step::Next);
@@ -224,10 +215,7 @@ impl TaskMachine {
         let answer = answer_pending(pending, last, &received);
         turn.answer_task = answer.answer_task.clone();
         turn.continued = answer.continued;
-        if let Some(internal) = pending
-            .filter(|task| task.task_id == turn.answer_task)
-            .and_then(|task| task.internal.as_ref())
-        {
+        if let Some(internal) = pending.and_then(|task| task.internal.as_ref()) {
             turn.caller_transcript.clone_from(&internal.caller_transcript);
         }
         turn.staged = Stage { transitions: answer.transitions, ..Stage::default() };

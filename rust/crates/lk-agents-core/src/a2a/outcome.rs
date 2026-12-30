@@ -64,7 +64,7 @@ impl HistoryEdit {
     }
 }
 
-/// Which task a message answers once a pending question was settled.
+/// Which task a message answers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingAnswer {
     /// The task that carries the reply.
@@ -77,8 +77,8 @@ pub struct PendingAnswer {
 /// Correlate an incoming message with transport tasks. The conversation owner recognizes a
 /// human response; transport admission never turns arbitrary input into a tool result.
 /// Continuing the waiting task (`taskId`) makes it the answer, working again with the message
-/// appended to its history, and merges the row the message came in under into it; otherwise the
-/// waiting task completes merged into this one.
+/// appended to its history, and merges the row the message came in under into it; a message that
+/// names no waiting task answers under its own.
 pub fn answer_pending(
     pending: Option<&TaskRow>,
     last: &Message,
@@ -93,34 +93,26 @@ pub fn answer_pending(
     let Some(ask) = pending.internal.as_ref().and_then(|internal| internal.ask.as_ref()) else {
         return out;
     };
-    if last.task_id.as_deref() == Some(pending.task_id.as_str()) {
-        out.answer_task = pending.task_id.clone();
-        out.continued = Some(ask.clone());
-        out.transitions.push(TaskTransition {
-            task_id: received_task.to_owned(),
-            status: TaskState::Completed,
-            patch: TaskPatch {
-                message_id: Some(last.message_id.clone()),
-                history: Some(vec![last.to_a2a()]),
-                metadata: Some(merged_into(&pending.task_id)),
-                ..TaskPatch::default()
-            },
-        });
-        // the continued task keeps its own message and history; the reply is appended
-        let mut history = pending.data.history.clone();
-        history.push(last.to_a2a());
-        out.transitions.push(TaskTransition {
-            task_id: pending.task_id.clone(),
-            status: TaskState::Working,
-            patch: TaskPatch { history: Some(history), ..TaskPatch::default() },
-        });
-    } else {
-        out.transitions.push(TaskTransition {
-            task_id: pending.task_id.clone(),
-            status: TaskState::Completed,
-            patch: TaskPatch { metadata: Some(merged_into(received_task)), ..TaskPatch::default() },
-        });
-    }
+    out.answer_task = pending.task_id.clone();
+    out.continued = Some(ask.clone());
+    out.transitions.push(TaskTransition {
+        task_id: received_task.to_owned(),
+        status: TaskState::Completed,
+        patch: TaskPatch {
+            message_id: Some(last.message_id.clone()),
+            history: Some(vec![last.to_a2a()]),
+            metadata: Some(merged_into(&pending.task_id)),
+            ..TaskPatch::default()
+        },
+    });
+    // the continued task keeps its own message and history; the reply is appended
+    let mut history = pending.data.history.clone();
+    history.push(last.to_a2a());
+    out.transitions.push(TaskTransition {
+        task_id: pending.task_id.clone(),
+        status: TaskState::Working,
+        patch: TaskPatch { history: Some(history), ..TaskPatch::default() },
+    });
     out
 }
 
