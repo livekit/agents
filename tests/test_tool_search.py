@@ -6,6 +6,7 @@ from livekit.agents.beta.toolsets.tool_search import (
     SearchItem,
     SearchStrategy,
     ToolSearchToolset,
+    _bm25_tokens,
     _get_tool_params,
 )
 from livekit.agents.llm import Tool, ToolContext, Toolset, function_tool
@@ -258,6 +259,56 @@ class TestBM25Specific:
         results = strategy.search(query, items, 1)
         assert len(results) == 1
         assert results[0].name == expected
+
+    def test_cjk_text_tokenizes_per_character(self):
+        """CJK (Chinese/Japanese) is written without spaces and is a word
+        character, so without splitting it becomes one token nothing matches.
+        Each CJK character must be its own token (issue #9640)."""
+        strategy = BM25SearchStrategy()
+        items = _make_items()
+        strategy.build_index(items)
+
+        # Tokens of a mixed description must separate ASCII from CJK and
+        # split CJK runs into single characters.
+        tokens = _bm25_tokens("列出GitHub仓库里的议题")
+        assert "github" in tokens
+        assert all(
+            len(t) == 1
+            for t in tokens
+            if t and all("\u4e00" <= t <= "\u9fff" or "\u3040" <= t <= "\u30ff" for t in t)
+        )
+
+        # A CJK query now finds the CJK-described tool.
+        cjk = [
+            SearchItem(
+                name="get_forecast",
+                description="查询指定城市的天气预报",
+                parameters={},
+                source=calculator,
+            ),
+            SearchItem(
+                name="send_message",
+                description="给联系人发送一条消息",
+                parameters={},
+                source=calculator,
+            ),
+            SearchItem(
+                name="list_issues",
+                description="列出GitHub仓库里的议题",
+                parameters={},
+                source=calculator,
+            ),
+        ]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(cjk)
+        for query, expected in [
+            ("天气预报", "get_forecast"),
+            ("天气 预报", "get_forecast"),
+            ("发送消息", "send_message"),
+            ("GitHub", "list_issues"),
+        ]:
+            results = strategy.search(query, cjk, 1)
+            assert results and results[0].name == expected
 
     def test_cleanup_clears_state(self):
         strategy = BM25SearchStrategy()
