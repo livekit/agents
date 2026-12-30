@@ -461,6 +461,7 @@ async def test_tts_hosted_warns_only_for_implicit_realtime(
     assert "now defaults to gpt-realtime-2.1-mini" in caplog.text
     assert "may rephrase" in caplog.text
     assert "voices and speeds" in caplog.text
+    assert "without sentence timestamps even when use_tts_aligned_transcript=True" in caplog.text
 
     caplog.clear()
     async with TTS(api_key="test", model="gpt-realtime-2.1-mini") as tts:

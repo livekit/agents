@@ -141,6 +141,8 @@ class TTS(tts.TTS):
                 logger.warning(
                     "Hosted OpenAI TTS now defaults to %s. Realtime may rephrase text "
                     "and supports different voices and speeds. "
+                    "The transcription node receives text without sentence timestamps "
+                    "even when use_tts_aligned_transcript=True. "
                     'Set model="%s" explicitly to silence this warning.',
                     REALTIME_MODEL,
                     REALTIME_MODEL,
