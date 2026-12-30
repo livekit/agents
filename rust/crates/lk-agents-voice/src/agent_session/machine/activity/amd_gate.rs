@@ -25,7 +25,7 @@ use crate::amd::{
     AmdAnswer, AmdAttachRefused, AmdCommand, AmdObservation, AmdRunId, DetachCancel, Opening,
     ReplyDecision, SpeechObservation, ToolCallRecord, TurnEnd, UserSpeechObservation,
 };
-use crate::audio_recognition::{EndOfTurnInfo, TurnEdits, TurnId};
+use crate::audio_recognition::{EndOfTurnInfo, Phase, TurnEdits, TurnId};
 use crate::events::SessionEvent;
 use crate::generation::{ReplySource, TurnInstructionsScope};
 use crate::tool_executor::{ToolReply, Toolset};
@@ -917,7 +917,11 @@ impl VoiceDriver {
     /// A pending turn commit resets only the wait timeout.
     fn report_turn_commit_pending(&mut self) {
         let Some(gate) = self.activity.gate.as_mut() else { return };
-        let pending = self.activity.audio_recognition.phase().is_running();
+        let phase = self.activity.audio_recognition.phase();
+        // An immediate commit skips the countdown. Its callback follows speech end.
+        let pending = phase.is_running()
+            || matches!(phase, Phase::Committed { .. })
+            || self.timers.deadline(Timer::FinalTranscriptTimeout).is_some();
         if gate.turn_commit_pending != pending {
             gate.turn_commit_pending = pending;
             self.observe_amd(AmdObservation::TurnCommitPending(pending));

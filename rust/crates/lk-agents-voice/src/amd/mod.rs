@@ -67,7 +67,7 @@ pub enum AmdObservation {
     /// thinking, a pending false interruption, or a turn waiting on its hook or decision. Sent at
     /// attach, then on change.
     AgentBusy { busy: bool, at: Ts },
-    /// Whether the session is deciding when to commit the turn or waiting out its delay.
+    /// The session is waiting for final text, deciding the turn, or delivering its commit.
     TurnCommitPending(bool),
     /// The session entered or left `Hold::Silence` for a turn.
     SilenceHold { turn: TurnId, held: bool, at: Ts },

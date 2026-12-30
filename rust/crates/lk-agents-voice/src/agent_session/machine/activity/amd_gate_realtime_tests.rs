@@ -435,6 +435,78 @@ fn amd_sees_the_pending_commit_before_speech_end_can_expire_a_zero_wait() {
     );
 }
 
+#[test]
+fn an_immediate_commit_reaches_amd_before_the_wait_timer_can_restart() {
+    use lk_agents_abi::{VadEvent, VadEventType};
+
+    let mut driver = attached(CLIENT_SIDE, false);
+    let start = VadEvent::new(VadEventType::StartOfSpeech, 0, 0.1, 0.0, 0.0);
+    driver.handle(Some(VoiceEvent::Vad(start)), now(100));
+    // The VAD already observed more silence than the session requires.
+    let end = VadEvent::new(VadEventType::EndOfSpeech, 0, 1.0, 0.3, 0.6);
+    let effects = driver.handle(Some(VoiceEvent::Vad(end)), now(1000));
+    let mut events = observations(&effects).into_iter().filter(|o| {
+        matches!(
+            o,
+            AmdObservation::TurnCommitPending(_)
+                | AmdObservation::TurnCommitted { .. }
+                | AmdObservation::UserSpeech(UserSpeechObservation::Ended { .. })
+        )
+    });
+    assert!(matches!(events.next(), Some(AmdObservation::TurnCommitPending(true))));
+    assert!(matches!(
+        events.next(),
+        Some(AmdObservation::UserSpeech(UserSpeechObservation::Ended { .. }))
+    ));
+    assert!(matches!(events.next(), Some(AmdObservation::TurnCommitted { .. })));
+    assert!(matches!(events.next(), Some(AmdObservation::TurnCommitPending(false))));
+}
+
+#[test]
+fn only_an_owed_session_final_keeps_an_empty_turn_pending() {
+    use crate::audio::Tagged;
+    use lk_agents_abi::{
+        SpeechEvent, SpeechEventType, VadEvent, VadEventType, resources::ResourceId,
+        stt::events::SpeechData,
+    };
+
+    for (owed, arrives) in [(false, false), (true, false), (true, true)] {
+        let mut driver = attached(CLIENT_SIDE, true);
+        driver.input.live_stt = Some(ResourceId(2));
+        let start = VadEvent::new(VadEventType::StartOfSpeech, 0, 0.1, 0.0, 0.0);
+        driver.handle(Some(VoiceEvent::Vad(start)), now(100));
+        let stt = |mut item: SpeechEvent| {
+            item.utterance = Some(1);
+            VoiceEvent::Stt(Tagged { stream: ResourceId(2), item }, None)
+        };
+        let mut effects = Vec::new();
+        if owed {
+            let pending = SpeechEvent::new(SpeechEventType::EndOfSpeechPending);
+            effects.extend(driver.handle(Some(stt(pending)), now(350)));
+        }
+        let end = VadEvent::new(VadEventType::EndOfSpeech, 0, 0.4, 0.3, 0.0);
+        effects.extend(driver.handle(Some(VoiceEvent::Vad(end)), now(400)));
+        assert_eq!(
+            observations(&effects).contains(&&AmdObservation::TurnCommitPending(true)),
+            owed
+        );
+        assert!(!observations(&effects).contains(&&AmdObservation::TurnCommitPending(false)));
+        if arrives {
+            let mut final_text = SpeechEvent::new(SpeechEventType::FinalTranscript);
+            final_text.alternatives.push(SpeechData::new("en", "Hello"));
+            effects.extend(driver.handle(Some(stt(final_text)), now(600)));
+        }
+        effects.extend(run_until(&mut driver, 600, 800, 100));
+        assert!(!observations(&effects).contains(&&AmdObservation::TurnCommitPending(false)));
+        effects.extend(run_until(&mut driver, 900, 3000, 100));
+        assert_eq!(committed(&effects).len(), usize::from(arrives));
+        assert_eq!(
+            observations(&effects).contains(&&AmdObservation::TurnCommitPending(false)),
+            owed
+        );
+    }
+}
+
 // Catches: the realtime `commit_user_turn` path (no session STT) skipping the gate, as it does
 // without AMD: it forces `skip_reply` and asks the server at once (spec §5.3, proposal
 // "Realtime").
