@@ -4,6 +4,7 @@ use serde_json::{Map, Value};
 use lk_agents_abi::a2a::metadata::{INTERRUPTED_KEY, MERGED_INTO_KEY, REASON_KEY};
 use lk_agents_abi::livekit_protocol::agent::ChatRole;
 use lk_agents_abi::livekit_protocol::agent::chat_context::chat_item;
+use lk_agents_abi::llm::tool_executor::INTERNAL_ERROR_OUTPUT;
 use lk_agents_abi::storage::journal::JournalEvent;
 use lk_agents_abi::storage::thread::TaskData;
 use lk_agents_abi::storage::thread::{
@@ -203,7 +204,12 @@ pub fn settle(s: Settle<'_>) -> Result<Settlement, StorageError> {
         false => TaskPatch::default(),
     };
     if let Some(err) = &out.error {
-        return Ok(settled.failed(answer, err, base, s.ids.status_message));
+        // only `Failed(error)` is written for the caller; the run keeps what was raised
+        let told = match out.status {
+            Some(TaskState::Failed) => err,
+            _ => INTERNAL_ERROR_OUTPUT,
+        };
+        return Ok(settled.failed(answer, err, told, base, s.ids.status_message));
     }
     if settled.interrupted {
         return Ok(settled.canceled_by_handler(answer, base));
@@ -315,10 +321,11 @@ impl Settlement {
         mut self,
         answer: String,
         err: &str,
+        told: &str,
         base: TaskPatch,
         status_message: String,
     ) -> Self {
-        let status_message = Some(agent_text(&answer, err, status_message));
+        let status_message = Some(agent_text(&answer, told, status_message));
         self.transitions.push(TaskTransition {
             task_id: answer,
             status: TaskState::Failed,
@@ -645,10 +652,20 @@ mod tests {
         assert_eq!(done.transitions[0].patch.metadata, Some(merged_into("AST_2")));
         assert_eq!(done.outcome, RunOutcome::Completed);
 
-        let raised = HandlerOutput { error: Some("boom".into()), ..HandlerOutput::default() };
-        let failed = settled(raised, None, false);
-        assert_eq!(failed.transitions.last().unwrap().status, TaskState::Failed);
-        assert_eq!(failed.outcome, RunOutcome::Failed);
+        // the caller reads what `Failed(error)` says, never what a handler raised
+        for (status, told) in
+            [(None, INTERNAL_ERROR_OUTPUT), (Some(TaskState::Failed), "no table at 7")]
+        {
+            let error = Some("no table at 7".into());
+            let failed =
+                settled(HandlerOutput { error, status, ..HandlerOutput::default() }, None, false);
+            let answer = failed.transitions.last().unwrap();
+            assert_eq!(answer.status, TaskState::Failed);
+            let message = answer.patch.status_message.as_ref().expect("its text");
+            assert_eq!(message.parts[0], a2a::Part::text(told));
+            assert_eq!(failed.outcome, RunOutcome::Failed);
+            assert_eq!(failed.reason.as_deref(), Some("no table at 7"));
+        }
 
         let asked =
             HandlerOutput { input_required: Some("when?".into()), ..HandlerOutput::default() };

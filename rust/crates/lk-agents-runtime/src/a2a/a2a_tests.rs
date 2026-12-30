@@ -461,7 +461,7 @@ async fn a_failed_storage_run_preserves_its_original_task(backend: Backend) {
     placeholder_id(&mut sm, "messageId", "msg_");
     assert_eq!(
         sm,
-        json!({"messageId": "msg_X", "role": "ROLE_AGENT", "parts": [{"text": "RuntimeError: boom"}],
+        json!({"messageId": "msg_X", "role": "ROLE_AGENT", "parts": [{"text": "An internal error occurred"}],
             "taskId": r.task.task_id})
     );
     assert_eq!(r.output, None);

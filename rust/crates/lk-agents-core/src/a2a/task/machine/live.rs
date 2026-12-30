@@ -174,6 +174,9 @@ impl TaskMachine {
             accepted.scope_writes = output.scope_writes;
             accepted.app_writes = output.app_writes;
             accepted.error = output.error;
+            if accepted.error.is_some() {
+                accepted.status = output.status;
+            }
             accepted.interrupted |= output.interrupted;
             return self.settle_turn(false, now);
         }

@@ -19,6 +19,7 @@ from livekit.agents import (
     Agent,
     Completed,
     DelegationOptions,
+    Failed,
     InputRequired,
     ModelRetry,
     ModelSettings,
@@ -508,6 +509,30 @@ async def test_a_generator_handler_yielding_a_non_str_fails_the_task(
         events = await stream_turn(door, "hours?")
 
     assert final_status(events)["state"] == "TASK_STATE_FAILED"
+
+
+@pytest.mark.parametrize("inbox", ["queue", "live"])
+@pytest.mark.parametrize("raises", [True, False])
+async def test_a_caller_reads_a_returned_failure_but_never_a_raised_one(
+    a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]],
+    inbox: str,
+    raises: bool,
+) -> None:
+    """The caller read a provider's billing error, which the handler had raised."""
+    agent = Agent(name="desk", instructions="Help.", llm=FakeLLM(["Looking."]))
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        await agent.run(ctx.message, context=ctx.store.bind())
+        if raises:
+            raise ValueError("no credits remaining")
+        return Failed("No table at 7.")
+
+    async with a2a_door(handler, inbox=inbox) as door:
+        status = final_status(await stream_turn(door, "a table?"))
+
+    assert status["state"] == "TASK_STATE_FAILED"
+    told = "An internal error occurred" if raises else "No table at 7."
+    assert status["message"]["parts"] == [{"text": told}]  # type: ignore[index]
 
 
 # -- a call's hooks, nodes and speech callbacks

@@ -47,6 +47,8 @@ Called once per turn with the agent's partition already loaded; a batched burst
 is one call. The return value is the answer, or the handler is an async generator
 that streams it (below); the framework commits the partition and delivers it. A handler
 that raises fails its existing task; a taskless failure is a request error, not a fabricated task.
+The exception is logged, and the caller reads "An internal error occurred". To give the caller a
+reason, return `Failed(error)`.
 
 The following existing streaming handler uses task artifact chunks. Under hybrid A2A it
 requires task ownership before forwarding chunks, or buffers text into a final Message.

@@ -276,7 +276,8 @@ pub struct HandlerOutput {
     /// What the handler put on the task's terminal row, under short keys.
     #[serde(default)]
     pub metadata: Map<String, Value>,
-    /// The handler raised: `"<TypeName>: <text>"`; the task fails with it.
+    /// The handler raised, `"<TypeName>: <text>"`, or returned `Failed(error)`. The task fails.
+    /// Its caller reads the text only when `status` is `Failed`.
     #[serde(default)]
     pub error: Option<String>,
     /// The calls' starts, progress and ends the handler recorded, in order, for the journal.
