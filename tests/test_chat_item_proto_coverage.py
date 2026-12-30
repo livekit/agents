@@ -143,6 +143,13 @@ def test_map_values_are_stringified() -> None:
     assert dict(msg.extra) == {k: str(v) for k, v in extra.items()}
 
 
+def test_replayed_video_reads_never_reach_the_wire() -> None:
+    # their frames are data URLs, megabytes a read; they are kept only for the provider
+    extra = {"openai": {"phase": "final_answer", "video_items": [{"output": "frames"}]}}
+    msg = encode_chat_item(ChatMessage(role="assistant", content=["hi"], extra=extra)).message
+    assert dict(msg.extra) == {"openai": str({"phase": "final_answer"})}
+
+
 def test_function_call_extra_never_reaches_the_wire() -> None:
     # livekit-protocol 1.1.28 added FunctionCall.extra; agents 1.7.0-1.8.8 filled it from the
     # SDK's nested extra and every session report with a tool call failed to encode

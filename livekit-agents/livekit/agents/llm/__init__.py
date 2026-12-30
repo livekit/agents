@@ -13,6 +13,7 @@ from .chat_context import (
     FunctionCallOutput,
     ImageContent,
     MetricsReport,
+    VideoContent,
 )
 from .decision_fallback_adapter import (
     DecisionAvailabilityChangedEvent,
@@ -116,6 +117,7 @@ __all__ = [
     "AudioContent",
     "CacheBreakpoint",
     "ImageContent",
+    "VideoContent",
     "AgentConfigUpdate",
     "AgentHandoff",
     "MetricsReport",

@@ -28,6 +28,7 @@ from .._exceptions import APIConnectionError, APIStatusError, APITimeoutError
 from ..llm import ToolChoice, utils as llm_utils
 from ..llm._responses_engine import (
     _WS_HEARTBEAT,
+    _WS_MAX_MSG_SIZE,
     ResponsesLLMStream,
     ResponsesWebsocket,
 )
@@ -567,7 +568,10 @@ class _GatewayResponsesWebsocket(ResponsesWebsocket):
         try:
             return await asyncio.wait_for(
                 self._ensure_http_session().ws_connect(
-                    self._base_url, headers=headers, heartbeat=_WS_HEARTBEAT
+                    self._base_url,
+                    headers=headers,
+                    heartbeat=_WS_HEARTBEAT,
+                    max_msg_size=_WS_MAX_MSG_SIZE,
                 ),
                 timeout,
             )

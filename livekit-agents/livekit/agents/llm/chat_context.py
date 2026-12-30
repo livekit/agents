@@ -14,14 +14,24 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import os
 import textwrap
 import time
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias, overload
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    TypeAdapter,
+    field_serializer,
+    field_validator,
+)
 from typing_extensions import TypedDict
 
 from livekit import rtc
@@ -246,6 +256,54 @@ class AudioContent(BaseModel):
     type: Literal["audio_content"] = Field(default="audio_content")
     frame: list[rtc.AudioFrame]
     transcript: str | None = None
+    _cache: dict[Any, Any] = PrivateAttr(default_factory=dict)
+
+
+class VideoContent(BaseModel):
+    """A video file, given as a local path or as its encoded bytes.
+
+    Only the OpenAI Responses API reads it, on models with video understanding (GPT-6.3
+    Astra), and only in user messages of a request that carries the ``openai.tools.VideoRead``
+    tool. The plugin uploads it to the Files API the first time it is sent. Otherwise, and in
+    every other provider format, it is dropped.
+
+    Example::
+
+        chat_ctx.add_message(
+            role="user", content=[VideoContent(video="clip.mp4"), "What happens here?"]
+        )
+    """
+
+    id: str = Field(default_factory=lambda: utils.shortuuid("vid_"))
+    """
+    Unique identifier for the video. Use a new id when replacing the video: a provider that
+    uploads it keeps the upload under this id.
+    """
+
+    type: Literal["video_content"] = Field(default="video_content")
+
+    video: str | bytes
+    """A path to a local video file, or the encoded video (e.g. MP4) as bytes"""
+
+    mime_type: str | None = None
+    """The video's MIME type, e.g. ``video/mp4``. Guessed from the path when not given"""
+
+    @field_validator("video", mode="before")
+    @classmethod
+    def _parse_video(cls, value: Any) -> Any:
+        if isinstance(value, os.PathLike):
+            return os.fspath(value)
+        if isinstance(value, str) and value.startswith("data:"):
+            # bytes serialized by _serialize_video
+            return base64.b64decode(value.split(",", 1)[1])
+        return value
+
+    @field_serializer("video", when_used="json")
+    def _serialize_video(self, value: str | bytes) -> str:
+        if isinstance(value, str):
+            return value
+        b64 = base64.b64encode(value).decode("ascii")
+        return f"data:{self.mime_type or 'application/octet-stream'};base64,{b64}"
 
 
 class CacheBreakpoint(BaseModel):
@@ -401,7 +459,33 @@ def _fingerprint_default(value: Any) -> Any:
         ]
     if isinstance(value, AudioContent):
         return ["audio", value.transcript]
+    if isinstance(value, VideoContent):
+        # inline bytes are not hashed, like inline images
+        source = value.video if isinstance(value.video, str) else id(value.video)
+        return ["video", value.id, source, value.mime_type]
     return str(value)
+
+
+def _replay_media(extra: dict[str, Any]) -> list[dict[str, Any]]:
+    """The hosted video reads an assistant message keeps for replay (see below)."""
+    openai_extra = extra.get("openai")
+    if not isinstance(openai_extra, dict):
+        return []
+    return list(openai_extra.get("video_items") or [])
+
+
+def _without_replay_media(extra: dict[str, Any]) -> dict[str, Any]:
+    """``extra`` without the hosted video reads an assistant message keeps for replay.
+
+    Their frames and audio are data URLs, megabytes a read: they are sent back to the
+    provider, but kept out of every serialized form (transcripts, session reports,
+    telemetry and session events).
+    """
+    openai_extra = extra.get("openai")
+    if not isinstance(openai_extra, dict) or "video_items" not in openai_extra:
+        return extra
+    openai_extra = {k: v for k, v in openai_extra.items() if k != "video_items"}
+    return {**extra, "openai": openai_extra}
 
 
 class ChatMessage(_ChatItemBase):
@@ -415,6 +499,10 @@ class ChatMessage(_ChatItemBase):
     metrics: MetricsReport = Field(default_factory=lambda: MetricsReport())
     created_at: float = Field(default_factory=time.time)
     hash: bytes | None = Field(default=None, deprecated="hash is deprecated")
+
+    @field_serializer("extra")
+    def _serialize_extra(self, extra: dict[str, Any]) -> dict[str, Any]:
+        return _without_replay_media(extra)
 
     @property
     def text_content(self) -> str | None:
@@ -450,7 +538,7 @@ class ChatMessage(_ChatItemBase):
         return (self.role, self.interrupted, self.content)
 
 
-ChatContent: TypeAlias = ImageContent | AudioContent | CacheBreakpoint | str
+ChatContent: TypeAlias = ImageContent | AudioContent | VideoContent | CacheBreakpoint | str
 
 
 class FunctionCall(_ChatItemBase):
@@ -775,6 +863,7 @@ class ChatContext:
         *,
         exclude_image: bool = True,
         exclude_audio: bool = True,
+        exclude_video: bool = True,
         exclude_timestamp: bool = True,
         exclude_function_call: bool = False,
         exclude_metrics: bool = False,
@@ -798,6 +887,8 @@ class ChatContext:
                     item.content = [c for c in item.content if not isinstance(c, ImageContent)]
                 if exclude_audio:
                     item.content = [c for c in item.content if not isinstance(c, AudioContent)]
+                if exclude_video:
+                    item.content = [c for c in item.content if not isinstance(c, VideoContent)]
                 # only strip the <expr/> dialect, and only in assistant messages
                 if strip_markup and item.role == "assistant":
                     from ..tts._provider_format import strip_expr_markup
@@ -829,10 +920,21 @@ class ChatContext:
     @overload
     def to_provider_format(
         self,
-        format: Literal["openai", "openai.responses"],
+        format: Literal["openai"],
         *,
         inject_dummy_user_message: bool = True,
         prompt_cache_breakpoints: bool = False,
+    ) -> tuple[list[dict], Literal[None]]: ...
+
+    @overload
+    def to_provider_format(
+        self,
+        format: Literal["openai.responses"],
+        *,
+        inject_dummy_user_message: bool = True,
+        prompt_cache_breakpoints: bool = False,
+        audio_input: bool = False,
+        video_files: Mapping[str, str] | None = None,
     ) -> tuple[list[dict], Literal[None]]: ...
 
     @overload
