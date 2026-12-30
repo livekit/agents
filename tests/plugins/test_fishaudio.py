@@ -37,3 +37,10 @@ def test_normalize_loudness_with_speed_and_volume() -> None:
     prosody = _build_tts_request(opts, text="hi")["prosody"]
 
     assert prosody == {"speed": 1.2, "volume": -3.0, "normalize_loudness": True}
+
+
+def test_s3_pro_is_the_default_model() -> None:
+    """https://github.com/livekit/agents/pull/8822"""
+    from livekit.plugins.fishaudio import TTS
+
+    assert TTS(api_key="test-key").model == "s3-pro"
