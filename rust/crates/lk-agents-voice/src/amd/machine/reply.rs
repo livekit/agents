@@ -228,7 +228,7 @@ impl Amd {
             return self.finish(AmdReason::InferenceTimeout);
         }
         let busy = self.request.is_some()
-            || (self.category == Category::Wait && (self.endpointing || self.late_final.is_some()))
+            || (self.category == Category::Wait && (self.turn_commit_pending || self.late_final.is_some()))
             || self.held.is_some()
             || self.speech.speaking
             // Every queued or playing speech except the preemptive generation.

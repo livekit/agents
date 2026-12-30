@@ -74,7 +74,7 @@ pub(crate) struct Gate {
     boundary_since_commit: bool,
     /// The `AgentBusy` last reported; `None` before the first.
     busy: Option<bool>,
-    endpointing: bool,
+    turn_commit_pending: bool,
 }
 
 struct Latest {
@@ -171,7 +171,7 @@ impl Gate {
             boundary: None,
             boundary_since_commit: false,
             busy: None,
-            endpointing: false,
+            turn_commit_pending: false,
         }
     }
 
@@ -886,7 +886,7 @@ impl VoiceDriver {
                 gate.boundary_since_commit = true;
                 self.arm_silence(now);
                 // A zero wait timeout can fire between two observations.
-                self.report_endpointing();
+                self.report_turn_commit_pending();
                 UserSpeechObservation::Ended { at: e.at }
             }
             SessionEvent::UserInputTranscribed(t) if active && t.is_final => {
@@ -914,19 +914,19 @@ impl VoiceDriver {
         self.observe_amd(AmdObservation::UserSpeech(observation));
     }
 
-    /// Report endpointing separately because it pauses only the wait timeout.
-    fn report_endpointing(&mut self) {
+    /// A pending turn commit resets only the wait timeout.
+    fn report_turn_commit_pending(&mut self) {
         let Some(gate) = self.activity.gate.as_mut() else { return };
-        let endpointing = self.activity.audio_recognition.phase().is_running();
-        if gate.endpointing != endpointing {
-            gate.endpointing = endpointing;
-            self.observe_amd(AmdObservation::Endpointing(endpointing));
+        let pending = self.activity.audio_recognition.phase().is_running();
+        if gate.turn_commit_pending != pending {
+            gate.turn_commit_pending = pending;
+            self.observe_amd(AmdObservation::TurnCommitPending(pending));
         }
     }
 
     /// At the end of each step: `AgentBusy` when it changed (and once at attach).
     pub(crate) fn report_agent_busy(&mut self, now: Ts) {
-        self.report_endpointing();
+        self.report_turn_commit_pending();
         let Some(gate) = self.activity.gate.as_ref() else { return };
         let previous = gate.busy;
         let a = &self.activity;

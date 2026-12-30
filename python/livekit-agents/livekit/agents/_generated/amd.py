@@ -216,7 +216,8 @@ class AMDOptions:
     """Silent, inactive time in voicemail, in seconds."""
     wait_timeout: float | None = None
     """Seconds of inactivity after a wait prediction. None disables the timer. Zero
-    completes as soon as endpointing, late transcript collection and other activity end.
+    ends detection as soon as the session is idle. A pending turn commit or
+    late final transcript keeps the timer from starting.
     """
     timeout: float = 60.0
     """Hard limit from the start of listening, in seconds."""
@@ -270,7 +271,8 @@ class AMDOptionsKwargs(TypedDict, total=False):
     """Silent, inactive time in voicemail, in seconds."""
     wait_timeout: float | None
     """Seconds of inactivity after a wait prediction. None disables the timer. Zero
-    completes as soon as endpointing, late transcript collection and other activity end.
+    ends detection as soon as the session is idle. A pending turn commit or
+    late final transcript keeps the timer from starting.
     """
     timeout: float
     """Hard limit from the start of listening, in seconds."""

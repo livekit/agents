@@ -310,7 +310,8 @@ pub struct AmdOptions {
     #[host(default = 10.0)]
     pub voicemail_idle_timeout: f64,
     /// Seconds of inactivity after a wait prediction. None disables the timer. Zero
-    /// completes as soon as endpointing, late transcript collection and other activity end.
+    /// ends detection as soon as the session is idle. A pending turn commit or
+    /// late final transcript keeps the timer from starting.
     #[host(default = None)]
     pub wait_timeout: Option<f64>,
     /// Hard limit from the start of listening, in seconds.

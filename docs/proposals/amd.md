@@ -124,7 +124,7 @@ pub enum AmdObservation {
     /// playback, thinking, a pending false interruption, a running user-turn task or
     /// a parked turn (Python's `_is_agent_busy`). Sent at attach, then on change.
     AgentBusy { busy: bool, at: Ts },
-    Endpointing(bool),
+    TurnCommitPending(bool),
     /// The session entered or left `Hold::Silence` for a turn. `held: false` ends the
     /// reply's hold for AMD's inference-timeout and idle rules.
     SilenceHold { turn: TurnId, held: bool, at: Ts },
@@ -579,7 +579,7 @@ Python times `classify` alone, after the late-final wait.
 - **Idle** (`_update_idle`). The run is busy while a request is pending, a reply is
   held, the participant speaks, or `AgentBusy` is set. During `wait`, the optional
   `wait_timeout` replaces the stage interval. It defaults to `None` (disabled).
-  Active endpointing and collection of a late AMD final also reset this timer.
+  A pending turn commit or a pending final transcript also resets this timer.
   If the turn ends without text, the full interval starts again. Zero completes
   as soon as the wait is idle. Expiry returns `wait_timeout` without a reply.
   The overall deadline still applies.
