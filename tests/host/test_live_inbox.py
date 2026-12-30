@@ -670,6 +670,67 @@ async def test_the_open_question_of_a_shared_remote_task_belongs_to_the_task_tha
     assert saved["artifacts"][0]["parts"][0]["text"] == "Seat paid."  # type: ignore[index]
 
 
+@pytest.mark.parametrize("answer", ["typed", "spoken"])
+async def test_a_call_keeps_the_remote_question_of_a_child_agent_that_ended(
+    a2a_door: Door, thread_storage: Storage, peer: Peer, answer: str
+) -> None:
+    """The task that waits on the question can still answer it after the call, and ends when the
+    call answers it."""
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any]]:
+        paid = message["parts"][0]["text"] == "Visa"
+        return travel_task(message, "flight", "Paid." if paid else "Which card?", completed=paid)
+
+    def pick(chat_ctx: ChatContext) -> Reply:
+        if last_said(chat_ctx) == "Parking?":
+            return tool_call("final_result", day="any")
+        return "Which card?" if outputs(chat_ctx) else tool_call("travel", request="Book")
+
+    def reply(chat_ctx: ChatContext) -> Reply:
+        said = last_said(chat_ctx)
+        if chat_ctx.items[-1].type == "function_call_output" or said == "Hours?":
+            return "Done."
+        return tool_call("travel", request=said) if said == "Visa" else tool_call("trip")
+
+    peer.events = events
+    router = Router()
+    travel = RemoteAgent(peer.url, name="travel").as_tool()
+    child = Agent(
+        name="trip", instructions="Ask.", output_type=Day, llm=FakeLLM(pick), tools=[travel]
+    )
+    desk = Agent(
+        name="desk", instructions="Help.", llm=FakeLLM(reply), tools=[child.as_tool(), travel]
+    )
+    handler = handler_for(desk, router.options())
+    async with a2a_door(handler, inbox="live", partition_key="desk") as door:
+        body = send("Book", "m-book", kind="delegation")
+        asked = (await door.post("/v1", json=body)).json()["result"]["task"]
+        thread = asked["contextId"]
+        await door.post(
+            "/v1", json=send("Parking?", "m-park", context_id=thread, kind="delegation")
+        )
+        stores = _core._core_ContextStores(thread_storage.threads)
+        store = ContextStore(
+            activation=await stores.bound(thread, "desk"),
+            thread=Thread(thread_storage, thread, partition_key="desk"),
+        )
+        async with VoiceSession(
+            context=store.bind(), vad=None, delegation=router.options()
+        ) as call:
+            await call.start(desk)
+            await call.generate_reply(user_input="Visa" if answer == "spoken" else "Hours?")
+            await call.wait_for_idle()
+        store._close()
+        if answer == "typed":
+            router.offered.clear()
+            visa = send("Visa", "m-visa", context_id=thread, task_id=asked["id"], kind="delegation")
+            await door.post("/v1", json=visa)
+        saved = await get_task(door, asked["id"], thread)
+
+    assert router.offered[-1] == ("Visa", ["Which card?"])
+    assert saved["status"]["state"] == "TASK_STATE_COMPLETED"  # type: ignore[index]
+
+
 @asynccontextmanager
 async def waiting_booking(
     a2a_door: Door, storage: Storage, peer: Peer, *trips: str

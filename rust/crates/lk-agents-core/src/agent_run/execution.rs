@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 pub(crate) const EXECUTION_KEY: &str = "lk.execution";
 /// On the message that presented remote questions, or the latest reply when none did: every
 /// execution each one was asked on.
-const ASKED_BY_KEY: &str = "lk.asked_by";
+pub(crate) const ASKED_BY_KEY: &str = "lk.asked_by";
 
 #[derive(Serialize, Deserialize)]
 struct Execution {

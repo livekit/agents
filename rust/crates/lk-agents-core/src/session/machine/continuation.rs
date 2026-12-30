@@ -193,8 +193,8 @@ impl Session {
 
     /// Retain input occurrences independently of whether this result ends the human turn.
     /// A recovery observation cannot consume the human input that arrived before it. The asking
-    /// `execution` is recorded with each question; a recovered call, which has none here, asks on
-    /// the one its place in the history tells.
+    /// `execution` is recorded with each question; for a recovered call, which has none here, its
+    /// place in the history is the best guess.
     pub(super) fn retain_settled_inputs(
         &mut self,
         result: &RunResult,
