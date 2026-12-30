@@ -3,11 +3,13 @@ use super::{
     TextSessionError, TextSessionTurn, transfer,
 };
 use crate::agent_run::execution;
-use crate::session::{InputCandidate, input};
+use crate::session::input;
 use lk_agents_abi::agent::run::{RunOutcome, RunResult};
-use lk_agents_abi::session::snapshot::SessionSnapshot;
+use lk_agents_abi::delegation::remote::RemoteTaskRef;
+use lk_agents_abi::session::{InputRequestRef, InputRequestState};
 use lk_agents_abi::{ChatItem, FunctionCallOutput, Ts};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 // A parent is invoked only after every child call in its checkpoint has a result.
 
@@ -347,13 +349,46 @@ impl Session {
             value => value.to_string(),
         };
         self.resolve_call(&pending, text, false, now, effects)?;
+        // every question of the child ends with it, also one that another task's message answered
+        let open = |state| matches!(state, InputRequestState::Open | InputRequestState::Responding);
+        let (mut ended, mut waiting) = (BTreeSet::new(), BTreeSet::new());
+        for (frame_id, frame) in &self.state.frames {
+            for (request_id, request) in &frame.input_requests {
+                let question = InputRequestRef::Agent {
+                    agent_id: frame_id.value.clone(),
+                    request_id: request_id.clone(),
+                };
+                let presented = request.presented_message_id.as_deref();
+                if *frame_id == active_id {
+                    ended.extend(input::asked_by(&self.state, &question, presented));
+                } else if open(request.state) {
+                    waiting.extend(input::asked_by(&self.state, &question, presented));
+                }
+            }
+        }
         // a remote question outlives the child's records of the tasks that were asked it
-        let mut forwarded = input::candidates(&self.state);
-        forwarded.retain(|asked| asked.reference.remote().is_some());
-        let asked_by = |state: &SessionSnapshot, asked: &InputCandidate| {
-            input::asked_by(state, &asked.reference, Some(&asked.presentation.id))
-        };
-        let tasks: Vec<_> = forwarded.iter().map(|asked| asked_by(&self.state, asked)).collect();
+        let mut forwarded = Vec::new();
+        for (remote_id, remote) in &self.state.remote_agents {
+            for (task_id, task) in &remote.tasks {
+                for (request_id, request) in &task.input_requests {
+                    if !open(request.state) {
+                        continue;
+                    }
+                    let question = InputRequestRef::RemoteTask {
+                        remote_id: remote_id.clone(),
+                        task: RemoteTaskRef {
+                            context_id: task.task.context_id.clone(),
+                            task_id: task_id.clone(),
+                        },
+                        request_id: request_id.clone(),
+                    };
+                    let presented = request.presented_message_id.clone();
+                    let tasks = input::asked_by(&self.state, &question, presented.as_deref());
+                    waiting.extend(tasks.iter().cloned());
+                    forwarded.push((question, presented, tasks));
+                }
+            }
+        }
         // Move, rather than alias, the two frames while transferring dialogue.
         let mut child = self.state.frames.remove(&active_id).expect("the active frame exists");
         child.completed = true;
@@ -364,27 +399,22 @@ impl Session {
         // completed child would grow a long-lived conversation without bound.
         self.state.active_frame_id = parent_call.frame_id;
         self.state.ancestors.pop();
-        for (asked, tasks) in forwarded.iter().zip(tasks) {
+        for (question, presented, tasks) in forwarded {
             if let Some(task) = tasks.first()
-                && asked_by(&self.state, asked).is_disjoint(&tasks)
-                && let Some(said) = self.state.chat_history.iter_mut().find(|said| {
-                    said.id == asked.presentation.id && execution::recorded(&said.extra).is_none()
-                })
+                && let Some(id) = presented.as_deref()
+                && input::asked_by(&self.state, &question, Some(id)).is_disjoint(&tasks)
+                && let Some(said) = self
+                    .state
+                    .chat_history
+                    .iter_mut()
+                    .find(|said| said.id == id && execution::recorded(&said.extra).is_none())
             {
                 execution::record(&mut said.extra, task, None);
             }
         }
-        for request in child.input_requests.values() {
-            // a task keeps waiting while another of its questions is open
-            if request.state == lk_agents_abi::session::InputRequestState::Open
-                && let Some(task) =
-                    crate::agent_run::execution::recorded(&request.source_message.extra)
-                && task != self.state.execution_id
-                && self.offered(&task, true).is_empty()
-            {
-                self.state.ended_waits.insert(task);
-            }
-        }
+        // a task keeps waiting while another of its questions is open
+        ended.retain(|task| *task != self.state.execution_id && !waiting.contains(task));
+        self.state.ended_waits.extend(ended);
         Ok(())
     }
 

@@ -684,6 +684,35 @@ fn a_question_of_no_known_task_is_not_offered_to_a_task_that_has_its_own() {
     assert_eq!(driver.session.offered("task-43", true).len(), 1);
 }
 
+/// The waiting task's question went with the child, also when another message answered it or
+/// it was saved before questions recorded their task.
+#[test]
+fn a_child_agent_that_ends_ends_every_wait_on_its_questions() {
+    let mut asked = asking_child();
+    asked.reply("Which day?", &[]);
+    asked.present_text();
+    let waiting = asked.turn().state;
+    for case in ["open", "answered", "unrecorded"] {
+        let mut state = waiting.clone();
+        let child = state.frames.get_mut(&state.active_frame_id).unwrap();
+        for input in child.input_requests.values_mut() {
+            match case {
+                "answered" => {
+                    input.state = InputRequestState::Responded;
+                    input.response_message = Some(message("day", Role::User, "Friday"));
+                }
+                "unrecorded" => input.source_message.extra.clear(),
+                _ => {}
+            }
+        }
+        if case == "answered" {
+            state.chat_history.push(message("day", Role::User, "Friday"));
+        }
+        let ended = ended_by_another_task(&asked, state);
+        assert_eq!(ended.state.ended_waits, ["task-42".to_owned()].into(), "{case}");
+    }
+}
+
 /// A turn without a message, as after a child agent, is offered only its own task's questions.
 #[test]
 fn a_delegated_turn_without_a_message_is_offered_only_the_questions_of_its_own_task() {
