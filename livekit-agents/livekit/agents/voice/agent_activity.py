@@ -912,16 +912,17 @@ class AgentActivity(RecognitionHooks):
                     extra={"server_turn_detection_enabled": self._rt_turn_detection_enabled},
                 )
 
+            was_audio_activity_disabled = self._turn_detection in ("manual", "realtime_llm")
             turn_detection = self._validate_turn_detection(turn_detection)
 
             if self._turn_detection == "manual" or turn_detection == "manual":
                 self._cancel_false_interruption_timer()
 
             self._turn_detection = turn_detection
-            self._default_interruption_by_audio_activity_enabled = self._turn_detection not in (
-                "manual",
-                "realtime_llm",
-            )
+            audio_activity_disabled = self._turn_detection in ("manual", "realtime_llm")
+            self._default_interruption_by_audio_activity_enabled = not audio_activity_disabled
+            if was_audio_activity_disabled != audio_activity_disabled:
+                self.interruption_by_audio_activity_enabled = not audio_activity_disabled
 
         if self._audio_recognition:
             self._audio_recognition._update_options(

@@ -2958,6 +2958,33 @@ async def test_runtime_endpointing_opts_survive_handoff() -> None:
         await session.aclose()
 
 
+@pytest.mark.parametrize(
+    ("initial", "updated", "expected"),
+    [
+        ("manual", "vad", True),
+        ("vad", "manual", False),
+    ],
+)
+async def test_runtime_turn_detection_updates_audio_activity_interruption(
+    initial: str, updated: str, expected: bool
+) -> None:
+    session = create_session(FakeActions(), turn_handling={"turn_detection": initial})
+    audio_output = session.output.audio
+    await session.start(Agent(instructions="test"), record=False)
+    try:
+        activity = session._activity
+        assert activity is not None
+        assert activity._on_enter_task is not None
+        await activity._on_enter_task
+        assert activity.interruption_by_audio_activity_enabled is (initial == "vad")
+        session.update_options(turn_detection=updated)
+        assert activity.interruption_by_audio_activity_enabled is expected
+    finally:
+        await session.aclose()
+        if audio_output is not None and hasattr(audio_output, "_synchronizer"):
+            await audio_output._synchronizer.aclose()
+
+
 async def test_session_close_during_a_handoff_runs_on_exit_once() -> None:
     exit_started = asyncio.Event()
     release_exit = asyncio.Event()
