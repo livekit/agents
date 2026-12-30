@@ -342,6 +342,74 @@ async def test_target_language_alone_sets_the_output_language(stream_language, e
     assert stt._opts.json_config == {"target_language": "fr"}
 
 
+@pytest.mark.parametrize(
+    ("ctor", "expected", "warning"),
+    [
+        pytest.param(
+            {"language": "de", "extra_json_config": {"target_language": "fr"}},
+            "de",
+            "overrides",
+            id="parameter-over-target",
+        ),
+        pytest.param(
+            {"extra_json_config": {"language": "de", "target_language": "fr"}},
+            "de",
+            "conflicting",
+            id="conflict-within-extra",
+        ),
+        pytest.param(
+            {"language": "de", "extra_json_config": {"target_language": "de"}},
+            "de",
+            None,
+            id="parameter-agrees",
+        ),
+        pytest.param(
+            {"extra_json_config": {"language": "fr", "target_language": "fr"}},
+            "fr",
+            None,
+            id="extra-agrees",
+        ),
+    ],
+)
+async def test_language_and_target_language_never_disagree(caplog, ctor, expected, warning):
+    """The two are aliases on a translating model: `language` wins for both keys, in the
+    setup and in the transcripts, with a warning when `target_language` asked for another."""
+    from livekit.plugins.gradium import STT
+
+    session = _FakeSession()
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.gradium"):
+        stt = STT(
+            api_key="test-key",
+            model_name="stt-translate",
+            http_session=session,
+            **ctor,
+        )
+    stream = stt.stream()
+    collector = _EventCollector(stream)
+    try:
+        session.ws.incoming.put_nowait(_text("hallo", 0.5))
+        session.ws.incoming.put_nowait(_step(0.95))
+        session.ws.incoming.put_nowait(FLUSHED)
+        events = await collector.wait_for(5)
+    finally:
+        await stream.aclose()
+
+    setup = session.ws.sent_of("setup")[0]["json_config"]
+    assert setup == {"language": expected, "target_language": expected}
+    final = next(ev for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT)
+    assert final.alternatives[0].language == expected
+
+    conflicts = [
+        r.message
+        for r in caplog.records
+        if getattr(r, "json_config_key", None) == "target_language"
+    ]
+    if warning is None:
+        assert conflicts == []
+    else:
+        assert len(conflicts) == 1 and warning in conflicts[0]
+
+
 def _warned(caplog: pytest.LogCaptureFixture, word: str, parameter: str) -> bool:
     """Whether a warning whose message contains `word` was logged about `parameter`."""
     return any(

@@ -97,7 +97,8 @@ class STTJsonConfig(TypedDict, total=False):
     # overrides it for one stream. The transcripts report it as their language.
     language: str
     # Output language of the translating models, an alias of `language` for them; ignored by
-    # the others. `STT.stream(language=...)` overrides it too when it is set.
+    # the others. `language` wins when the two disagree, with a warning, and
+    # `STT.stream(language=...)` overrides both.
     target_language: str
     # Sampling temperature, from 0.0 (greedy) to 1.5.
     temp: float
@@ -189,6 +190,21 @@ def _merge_json_config(
         # `target_language`, so it only replaces a default that was a guess anyway.
         resolved = LanguageCode(config.get("target_language") or "en")
 
+    # `language` wins for both aliases, as in `STT.stream(language=...)`: it is the one the
+    # other models use, so they keep their behavior.
+    target_language = config.get("target_language")
+    if target_language:
+        if LanguageCode(target_language).language != resolved.language:
+            if is_given(language):
+                _conflict("language", "target_language")
+            else:
+                logger.warning(
+                    "conflicting languages in Gradium STT extra_json_config, "
+                    "`language` overrides `target_language`",
+                    extra={"json_config_key": "target_language"},
+                )
+        config["target_language"] = resolved.language
+
     if temperature is not None:
         _deprecated("temperature", "temp")
         _override(config, "temp", temperature, "temperature", "temp")
@@ -273,8 +289,9 @@ class STT(stt.STT):
                 newer than this plugin. The server validates the keys it knows and ignores
                 the others, so check the spelling. `language` defaults to
                 `target_language` when that is set, as the two name the output language of
-                the translating models, else to "en". Raises
-                `ValueError` if the config is not JSON serializable.
+                the translating models, else to "en"; when both are set and disagree,
+                `language` wins for both, with a warning. Raises `ValueError` if the
+                config is not JSON serializable.
             temperature: Deprecated, use `extra_json_config={"temp": ...}`.
             language: Deprecated, use `extra_json_config={"language": ...}`, or
                 `stream(language=...)` for a single stream.
