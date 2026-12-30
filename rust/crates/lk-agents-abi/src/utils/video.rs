@@ -103,7 +103,6 @@ impl std::fmt::Debug for dyn RtcVideoFrame {
 }
 
 /// A host frame cannot be persisted: durable media is supplied first.
-#[cfg(feature = "serde")]
 pub mod live_frame {
     use std::sync::Arc;
 

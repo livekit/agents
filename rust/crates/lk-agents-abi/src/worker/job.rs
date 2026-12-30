@@ -12,7 +12,7 @@ pub type Job = livekit_protocol::Job;
 /// The process's one job as the worker hands it over: what it runs, and the span it continues.
 #[derive(Debug, Clone, PartialEq)]
 #[crate::host(record(module = "worker_ipc", emit, extract))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct StartJob {
     pub info: RunningJobInfo,
     #[host(default = None)]
@@ -76,7 +76,7 @@ pub trait SessionJob: Send + Sync {
     extract,
     emit
 ))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct AcceptArguments {
     pub name: String,
     pub identity: String,
@@ -94,10 +94,10 @@ pub struct AcceptArguments {
     extract,
     emit
 ))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct RunningJobInfo {
     pub accept_arguments: AcceptArguments,
-    #[cfg_attr(feature = "serde", serde(with = "proto_bytes"))]
+    #[serde(with = "proto_bytes")]
     pub job: Job,
     pub url: String,
     pub token: String,
@@ -165,7 +165,6 @@ pub struct ResolvedThread {
 }
 
 /// The job as its protobuf bytes on the job process channel.
-#[cfg(feature = "serde")]
 mod proto_bytes {
     use serde::{Deserialize as _, Deserializer, Serializer};
 

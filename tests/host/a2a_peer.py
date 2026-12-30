@@ -49,6 +49,8 @@ class Peer:
         leaves the task working. A later ``GetTask`` reads the task's state."""
         self.lose_follow_ups: Literal["refused", "dropped"] | None = None
         """How a message for a known task fails: an error reply, or a closed connection."""
+        self.follow_up_error: str | None = None
+        """An unsupported-operation error for a follow-up to a known task."""
         self.read_gate: asyncio.Event | None = None
         """An optional boundary holding each reply to a ``GetTask`` of ``task_snapshot``."""
         self._task_states: dict[str, Json] = {}
@@ -124,6 +126,14 @@ class Peer:
                 await self._until(self.read_gate)
             await self._respond(writer, "application/json", _envelope(rpc, self.task_snapshot))
             return
+        if (
+            rpc["method"] == "SubscribeToTask"
+            and self.task_snapshot is not None
+            and params["id"] == self.task_snapshot["id"]
+            and self.task_snapshot["status"]["state"] == "TASK_STATE_WORKING"
+        ):
+            await self._hold(writer, rpc, [{"task": self.task_snapshot}])
+            return
         if rpc["method"] not in ("SendStreamingMessage", "SendMessage"):
             await self._respond(
                 writer,
@@ -140,10 +150,13 @@ class Peer:
         message = params["message"]
         self.messages.append(message)
         self.received.set()
-        if "taskId" in message and self.lose_follow_ups is not None:
+        if "taskId" in message and (self.lose_follow_ups or self.follow_up_error):
             if self.lose_follow_ups == "dropped":
                 raise ConnectionError
-            error = {"code": -32603, "message": "The expert is unavailable"}
+            if self.follow_up_error:
+                error = {"code": -32004, "message": self.follow_up_error}
+            else:
+                error = {"code": -32603, "message": "The expert is unavailable"}
             body = json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "error": error}).encode()
             await self._respond(writer, "application/json", body)
             return
@@ -182,15 +195,7 @@ class Peer:
             _status(task, "WORKING", "Checking"),
         ]
         if self.hold:
-            writer.write(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-            )
-            for event in events:
-                data = b"data: " + _envelope(rpc, event) + b"\n\n"
-                writer.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
-            await writer.drain()
-            await self._release.wait()
+            await self._hold(writer, rpc, events)
             return
         if self.auth_required:
             events.append(_status(task, "AUTH_REQUIRED", "Sign in to continue."))
@@ -212,6 +217,17 @@ class Peer:
             events.append(_status(task, "COMPLETED", ""))
         stream = b"".join(b"data: " + _envelope(rpc, event) + b"\n\n" for event in events)
         await self._respond(writer, "text/event-stream", stream)
+
+    async def _hold(self, writer: asyncio.StreamWriter, rpc: Json, events: list[Json]) -> None:
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+            b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        )
+        for event in events:
+            data = b"data: " + _envelope(rpc, event) + b"\n\n"
+            writer.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+        await writer.drain()
+        await self._release.wait()
 
     async def _until(self, gate: asyncio.Event) -> None:
         """Waits for ``gate``; closing the peer releases every held stream."""
