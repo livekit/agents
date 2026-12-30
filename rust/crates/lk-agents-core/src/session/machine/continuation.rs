@@ -5,7 +5,7 @@ use super::{
 use crate::agent_run::execution;
 use crate::session::input;
 use lk_agents_abi::agent::run::{RunOutcome, RunResult};
-use lk_agents_abi::{ChatItem, FunctionCallOutput, Ts};
+use lk_agents_abi::{ChatItem, ChatMessage, FunctionCallOutput, Role, Ts};
 use serde_json::Value;
 
 // A parent is invoked only after every child call in its checkpoint has a result.
@@ -369,10 +369,13 @@ impl Session {
         for (question, tasks) in waits {
             let Some((remote_id, task, request_id)) = question.remote() else { continue };
             let saved = &self.state.remote_agents[remote_id].tasks[&task.task_id];
-            let presented = saved.input_requests[request_id].presented_message_id.as_ref();
-            if let Some(id) = presented
-                && let Some(said) = self.state.chat_history.iter_mut().find(|said| said.id == *id)
-            {
+            let presented = &saved.input_requests[request_id].presented_message_id;
+            // a question that was not presented yet is still owed: the latest reply keeps its tasks
+            let keeps = |said: &&mut ChatMessage| match presented {
+                Some(id) => said.id == *id,
+                None => said.role == Role::Assistant,
+            };
+            if let Some(said) = self.state.chat_history.iter_mut().rev().find(keeps) {
                 execution::keep(&mut said.extra, question, tasks);
             }
         }
