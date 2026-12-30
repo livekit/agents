@@ -28,7 +28,7 @@ use crate::amd::{
 use crate::audio_recognition::{EndOfTurnInfo, TurnEdits, TurnId};
 use crate::events::SessionEvent;
 use crate::generation::{ReplySource, TurnInstructionsScope};
-use crate::tool_executor::Toolset;
+use crate::tool_executor::{ToolReply, Toolset};
 use crate::trace::{AnswerDrop, GateStep, InterruptCause, OpeningDrop, SpeechStep};
 use lk_agents_abi::voice::events::AgentState;
 use lk_agents_abi::{ChatItem, ToolSpec, Ts};
@@ -254,6 +254,11 @@ impl VoiceDriver {
         self.activity.gate = Some(Gate::new(run, dtmf_tool));
         self.record_trace(GateStep::Attached { run });
         self.record_trace(SpeechStep::AuthorizationHeld(Hold::Entry));
+        // AMD owns replies while it runs: updates still owed one from before keep their outputs
+        // on the record, with no reply.
+        let tools = &mut self.activity.tools;
+        tools.pending.clear();
+        tools.reply.take_if(|r| matches!(r, ToolReply::Rendering { .. }));
         // Interruptions are forced on over every layer, the host's `override_options` included,
         // and the layers decide again at detach.
         let mut options = AgentSessionOptions::default();

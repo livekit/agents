@@ -396,8 +396,8 @@ until `Activated`.
   attached, so a host `override_options` entered during AMD does not turn interruptions
   off. At detach the remaining layers decide again.
 - **Deferred tool replies.** A tool update that arrives while a run is attached keeps
-  its output on the record and owes no reply, before or after detach. A reply whose
-  instructions were rendering when the run attached is not scheduled.
+  its output on the record and owes no reply, before or after detach. Attaching also
+  drops the replies already owed and one whose instructions are still rendering.
 
 ## The AMD side
 
