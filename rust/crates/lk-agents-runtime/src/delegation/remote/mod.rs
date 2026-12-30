@@ -339,6 +339,7 @@ impl RemoteInteraction {
             driver,
             commands,
             response_claim: None,
+            unconfirmed: Vec::new(),
         };
         // The process's task: a dropped `run` leaves it to the host, which stops it in the same
         // turn (`cancelled()`), and `settled()` waits for its cleanup.
@@ -364,6 +365,8 @@ struct Delegation {
     driver: Arc<driver::Driver>,
     commands: tokio::sync::mpsc::Receiver<driver::Command>,
     response_claim: Option<Arc<RemoteResponseClaim>>,
+    /// The message and call IDs of the changes sent since the last one the peer confirmed.
+    unconfirmed: Vec<(String, String)>,
 }
 
 enum Prepared {
@@ -481,6 +484,9 @@ impl Delegation {
             return match sent {
                 Err(AgentClientError::TerminalFollowUp) => {
                     Ok(Some(Prepared::Message { arguments: routing.proposed, structured }))
+                }
+                Err(AgentClientError::Unconfirmed) => {
+                    Ok(Some(Prepared::Settled(facts::UNCONFIRMED)))
                 }
                 result => result.map(|()| Some(Prepared::Settled(facts::FORWARDED))),
             };
@@ -726,6 +732,9 @@ impl Delegation {
                     Next::Stop => return Ok(cancelled()),
                 }
             };
+            if matches!(event, RemoteEvent::Outcome { .. }) && !self.unconfirmed.is_empty() {
+                self.credit_taken_change().await;
+            }
             self.progress(&mut event).await?;
             match event {
                 RemoteEvent::Pending | RemoteEvent::Progress { .. } | RemoteEvent::Exact { .. } => {

@@ -21,6 +21,11 @@ pub const TRACKED: &str = "This request is already tracked by the existing remot
 /// The output of a call whose message an existing task received.
 pub const FORWARDED: &str = "Follow-up forwarded to the existing task.";
 
+/// The output of a call whose message an existing task may have received: the peer never said.
+pub const UNCONFIRMED: &str = "The follow-up was sent to the existing task, but it is not \
+     confirmed that the task received it. Do not send it again, and do not say that it was \
+     passed on or applied. The task's result arrives separately and shows what it did.";
+
 /// A one-line description of the work: its request text, else its business arguments.
 pub fn request_summary(arguments: &Value) -> String {
     let text = match arguments.get("request") {

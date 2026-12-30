@@ -426,7 +426,9 @@ Until the task ends, its first call keeps the running fact or the open question.
 written when the steps that made the first and the newest call are recorded, so a slow local tool
 in either step holds it back. If one of them never is, as when the session closes first, the other
 call takes the outcome. An answer that a voice session forwards by itself has no call, so the
-outcome stays on the newest call before it. When a desk attaches a message that names no task to a running task,
+outcome stays on the newest call before it. If the reply to a message is lost and the task does not
+show the message yet, its call reads that the message is not confirmed. When the task ends, the
+session reads it once: the call gets the outcome if the task's history has the message. When a desk attaches a message that names no task to a running task,
 an outcome that arrives at the same moment can stay on the earlier call. When a message names a
 task that was merged into another, the outcome is the output of the other task's newest call,
 which can be older than that message. The application's
