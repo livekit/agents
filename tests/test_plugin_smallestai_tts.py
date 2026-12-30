@@ -283,6 +283,38 @@ async def test_auto_mode_fallback_never_splits_a_word() -> None:
         await provider.aclose()
 
 
+async def test_auto_mode_fallback_checks_boundaries_inside_a_multiword_delta() -> None:
+    """Regression: a single delta isn't always one word - upstream text processing (e.g.
+    a markdown filter that defers a split comma to the next chunk) can hand over several
+    words at once with no whitespace at either edge. Checking only a delta's own edges
+    misses the safe boundaries inside it, so a long multiword delta like this would never
+    trigger the fallback and the reply would go silent until it fully finishes."""
+    provider = SmallestTTS(api_key="test-key", auto_mode=True)
+    try:
+        stream = _bare_stream(provider)
+        ws = _FakeWS()
+        ctx_state = {"opened": False, "finalized": False, "finalized_at": None}
+        send_task = asyncio.create_task(stream._send_task(ws, "ctx-1", ctx_state))
+        try:
+            delta = (
+                "The new schedule gives everyone more time to review the proposal and "
+                "share feedback with the team before we decide how to proceed"
+            )
+            assert not delta[:1].isspace() and not delta[-1:].isspace()
+            assert len(delta) > smallestai_tts._DEFAULT_TOKENIZER_FALLBACK_CHARS
+            stream._input_ch.send_nowait(delta)
+            for _ in range(20):
+                await asyncio.sleep(0)
+                if ws.sent:
+                    break
+            assert ws.sent, "expected an early fragment before the delta's own input ends"
+        finally:
+            stream._input_ch.close()
+            await asyncio.wait_for(send_task, timeout=1.0)
+    finally:
+        await provider.aclose()
+
+
 async def test_auto_mode_fallback_does_not_flush_an_already_confirmed_remainder() -> None:
     """Regression: `push_text` can synchronously confirm and queue a sentence (once a
     second one starts) before the fallback's threshold check runs. Counting pushed

@@ -64,6 +64,21 @@ _CONTINUATIONS_IDLE_TIMEOUT = 0.6
 _DEFAULT_TOKENIZER_FALLBACK_CHARS = 120
 
 
+def _last_word_boundary(text: str) -> int:
+    """Index just past the last whitespace run in `text`, or 0 if there is none.
+
+    A single incoming delta isn't always one word: upstream text processing (e.g. a
+    markdown filter splitting on punctuation) can hand over several words at once with
+    no whitespace at either edge. Scanning from the end rather than checking just the
+    delta's own edges finds a safe cut inside it too; everything after the cut is one
+    trailing word fragment, since by construction it has no whitespace left to find.
+    """
+    for i in range(len(text) - 1, -1, -1):
+        if text[i].isspace():
+            return i + 1
+    return 0
+
+
 @dataclass
 class _TTSOptions:
     model: TTSModels | str
@@ -557,14 +572,18 @@ class SynthesizeStream(tts.SynthesizeStream):
                     if isinstance(data, self._FlushSentinel):
                         break
                     if self._opts.tokenizer_is_default:
-                        # Only check right at a word boundary - either edge of `data`,
-                        # since real text deltas can carry their leading or trailing
-                        # space - so a forced release here never cuts a word in half.
-                        if data[:1].isspace():
+                        # A delta isn't always one word - split at its last internal
+                        # boundary (if any) so a forced release only ever happens
+                        # right there, holding back the trailing word fragment for
+                        # the next delta to complete.
+                        cut = _last_word_boundary(data)
+                        if cut:
+                            sent_stream.push_text(data[:cut])
                             _flush_if_due()
-                        sent_stream.push_text(data)
-                        if data[-1:].isspace():
-                            _flush_if_due()
+                            if cut < len(data):
+                                sent_stream.push_text(data[cut:])
+                        else:
+                            sent_stream.push_text(data)
                     else:
                         sent_stream.push_text(data)
                 sent_stream.end_input()
