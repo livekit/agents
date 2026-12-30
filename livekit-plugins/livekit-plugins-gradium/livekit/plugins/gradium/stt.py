@@ -57,6 +57,32 @@ SUPPORTED_SAMPLE_RATE = 24000
 
 PreflightTrigger: TypeAlias = Literal["vad_trip"]
 
+# How much processed audio to accumulate before reporting it as usage
+_USAGE_REPORT_INTERVAL_S = 5.0
+
+
+class _UsageMeter:
+    """Audio the server has processed on one connection, and how much was reported."""
+
+    def __init__(self) -> None:
+        self._processed_s = 0.0
+        self._reported_s = 0.0
+
+    def advance(self, processed_s: float) -> float:
+        """Record the server's processed total; return what is due for a report, if any."""
+        self._processed_s = max(self._processed_s, processed_s)
+        due = self._processed_s - self._reported_s
+        if due < _USAGE_REPORT_INTERVAL_S:
+            return 0.0
+        self._reported_s = self._processed_s
+        return due
+
+    def remainder(self) -> float:
+        """Return the processed audio not reported yet, for the end of the session."""
+        due = self._processed_s - self._reported_s
+        self._reported_s = self._processed_s
+        return due
+
 
 def _api_error(msg_data: dict[str, Any]) -> APIStatusError:
     """Build the error for a `{"type": "error"}` frame.
@@ -324,6 +350,17 @@ class SpeechStream(stt.SpeechStream):
             self._opts.buffer_size_seconds = buffer_size_seconds
 
         self._reconnect_event.set()
+
+    def _report_usage(self, audio_duration: float) -> None:
+        # the stream may already be closed when the session ends with it
+        if audio_duration <= 0 or self._event_ch.closed:
+            return
+        self._event_ch.send_nowait(
+            stt.SpeechEvent(
+                type=stt.SpeechEventType.RECOGNITION_USAGE,
+                recognition_usage=stt.RecognitionUsage(audio_duration=audio_duration),
+            )
+        )
 
     async def _run(self) -> None:
         """
@@ -606,6 +643,7 @@ class SpeechStream(stt.SpeechStream):
                         self._event_ch.send_nowait(event)
 
                     elif type_ == "step":
+                        self._report_usage(usage.advance(data.get("total_duration_s", 0.0)))
                         if not speaking:
                             start_threshold = self._opts.vad_start_threshold
                             vad_bucket = self._opts.vad_bucket
@@ -702,12 +740,16 @@ class SpeechStream(stt.SpeechStream):
                 self._input_ch.restart_provider_clock()
                 manual_flushes.clear()
                 drain_started.clear()
-                reconnect = await self._run_connection_tasks(
-                    asyncio.create_task(send_task(ws)),
-                    asyncio.create_task(recv_task(ws)),
-                    reconnect=self._reconnect_event,
-                    drain_started=drain_started,
-                )
+                usage = _UsageMeter()
+                try:
+                    reconnect = await self._run_connection_tasks(
+                        asyncio.create_task(send_task(ws)),
+                        asyncio.create_task(recv_task(ws)),
+                        reconnect=self._reconnect_event,
+                        drain_started=drain_started,
+                    )
+                finally:
+                    self._report_usage(usage.remainder())
                 if not reconnect:
                     break
                 self._reconnect_event.clear()
