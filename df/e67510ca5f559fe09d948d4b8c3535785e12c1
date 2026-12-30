@@ -1,0 +1,19 @@
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/recognition.rs
+  s_efbe5c6d9f0103::t_23eadbec006aec 7,872-923,1169-1175
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "dfe67510ca5f559fe09d948d4b8c3535785e12c1",
+  "prompts": {},
+  "sessions": {
+    "s_efbe5c6d9f0103": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7fb4fced-b47e-4c78-9425-8e2feea0ac74",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
