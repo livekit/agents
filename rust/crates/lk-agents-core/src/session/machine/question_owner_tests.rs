@@ -120,6 +120,22 @@ fn a_remote_question_keeps_every_task_when_a_child_agent_that_asked_it_ends() {
     assert!(ended.state.ended_waits.is_empty(), "every task still waits on its remote question");
 }
 
+/// A remote question that no message presented is still owed to the tasks it was asked on.
+#[test]
+fn a_remote_question_not_presented_yet_keeps_its_tasks_when_its_child_agent_ends() {
+    let mut asked = asking_child();
+    let flight = question(&mut asked.session);
+    let calls = [(&flight, "task-42", true), (&flight, "task-44", true)];
+    let mut waiting = waiting_on_remote(&mut asked, &calls);
+    let remote = waiting.remote_agents.get_mut("flights").unwrap();
+    for input in remote.tasks.values_mut().flat_map(|task| task.input_requests.values_mut()) {
+        input.presented_message_id = None;
+    }
+    let ended = ended_by_another_task(&asked, waiting);
+    let tasks = crate::session::input::asked_by(&ended.state, &flight, None);
+    assert_eq!(tasks, ["task-42".to_owned(), "task-44".to_owned()].into());
+}
+
 /// The task's second child agent ends too, while the remote question of the first is still open.
 #[test]
 fn a_task_keeps_waiting_on_a_shared_remote_question_when_its_next_child_agent_ends() {

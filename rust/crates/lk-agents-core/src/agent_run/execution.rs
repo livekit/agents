@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 // Conversational identity travels with saved history, independently of invocation ids.
 
 pub(crate) const EXECUTION_KEY: &str = "lk.execution";
-/// On the message that presented remote questions: every execution each one was asked on.
+/// On the message that presented remote questions, or the latest reply when none did: every
+/// execution each one was asked on.
 const ASKED_BY_KEY: &str = "lk.asked_by";
 
 #[derive(Serialize, Deserialize)]
@@ -53,7 +54,7 @@ fn presented(extra: &Extra) -> Vec<AskedBy> {
     saved.and_then(|saved| serde_json::from_value(saved).ok()).unwrap_or_default()
 }
 
-/// The executions a message keeps for a remote question it presented.
+/// The executions a message keeps for a remote question.
 pub fn kept(extra: &Extra, question: &InputRequestRef) -> BTreeSet<String> {
     let mut saved = presented(extra).into_iter();
     saved
@@ -62,7 +63,7 @@ pub fn kept(extra: &Extra, question: &InputRequestRef) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
-/// Keeps every execution of a remote question on the message that presented it.
+/// Keeps every execution of a remote question on a message.
 pub fn keep(extra: &mut Extra, question: InputRequestRef, executions: BTreeSet<String>) {
     let mut saved = presented(extra);
     saved.retain(|asked| asked.question != question);

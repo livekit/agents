@@ -7,7 +7,7 @@ use crate::session::input;
 use lk_agents_abi::agent::run::{RunOutcome, RunResult};
 use lk_agents_abi::delegation::remote::RemoteTaskRef;
 use lk_agents_abi::session::{InputRequestRef, InputRequestState};
-use lk_agents_abi::{ChatItem, FunctionCallOutput, Ts};
+use lk_agents_abi::{ChatItem, ChatMessage, FunctionCallOutput, Role, Ts};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -400,9 +400,13 @@ impl Session {
         self.state.active_frame_id = parent_call.frame_id;
         self.state.ancestors.pop();
         for (question, presented, tasks) in forwarded {
+            // a question that was not presented yet is still owed: the latest reply keeps its tasks
+            let keeps = |said: &&mut ChatMessage| match &presented {
+                Some(id) => said.id == *id,
+                None => said.role == Role::Assistant,
+            };
             if !tasks.is_empty()
-                && let Some(id) = presented
-                && let Some(said) = self.state.chat_history.iter_mut().find(|said| said.id == id)
+                && let Some(said) = self.state.chat_history.iter_mut().rev().find(keeps)
             {
                 execution::keep(&mut said.extra, question, tasks);
             }
