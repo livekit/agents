@@ -41,6 +41,11 @@ _SSE = (
 )
 
 
+def test_responses_default_model_is_current() -> None:
+    llm = responses.LLM(api_key="k", use_websocket=False)
+    assert llm.model == "gpt-6-luna"
+
+
 def _chat_ctx() -> ChatContext:
     ctx = ChatContext()
     ctx.add_message(role="system", content=[STATIC, CacheBreakpoint(), DYNAMIC])
