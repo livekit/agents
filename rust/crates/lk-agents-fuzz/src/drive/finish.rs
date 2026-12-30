@@ -40,7 +40,21 @@ impl Run {
         for (kind, make) in each {
             let live = self.record.live().of(kind).into_iter();
             let hung = |nth: &u32| kind == Kind::Hook && self.hung_hooks.contains(nth);
-            out.extend(live.filter(|nth| !hung(nth)).map(make));
+            for nth in live.filter(|nth| !hung(nth)) {
+                // Ending a question with silence makes the session offer it again.
+                // Give an unanswered prompt words before ending the model stream.
+                if kind == Kind::Chat
+                    && let Some(Detail::Chat { question: Some(text), .. }) =
+                        self.record.resource(kind, nth).map(|r| r.detail())
+                    && !self.record.applied().iter().any(|a| {
+                        a.accepted
+                            && matches!(&a.input, Input::LlmText { chat, .. } if chat.nth == nth)
+                    })
+                {
+                    out.push(Input::LlmText { chat: Ref::new(nth), text: AgentText(text.clone()) });
+                }
+                out.push(make(nth));
+            }
         }
         // A synthesis the case held is let through. One it never held waits on the driver to end
         // its input, which a release cannot do (seed 7788: behind a speech held for the person).
@@ -293,6 +307,13 @@ impl Run {
         let avatar = now + self.avatar_due_in().map_or(0, |d| d.as_millis() as u64);
         // The store answers a commit or an acquire after its own latency.
         let storage = self.storage_due().map_or(now, |at| at.as_nanos() / 1_000_000);
+        // A lease acquire can be between attempts. No database response is due
+        // during backoff, but the next attempt still needs the clock (seed 2078).
+        let storage = if storage == now && self.registry.storage_in_flight() {
+            now + RELEASE_CAP_MS
+        } else {
+            storage
+        };
         // A realtime server ends a response it was told to cancel on its own clock (seed 3649).
         let realtime = self
             .controls
@@ -329,6 +350,7 @@ impl Run {
             || self.registry.voice_due_in().is_some()
             || self.avatar_due_in().is_some()
             || self.storage_due().is_some()
+            || self.registry.storage_in_flight()
     }
 
     /// The storage answer the fake still owes on its own clock, past now.

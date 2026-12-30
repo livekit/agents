@@ -138,6 +138,7 @@ impl Authored {
                 speech: Some(speech),
                 tools: vec![],
                 input_candidates: None,
+                question: None,
             },
         )
     }

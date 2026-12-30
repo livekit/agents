@@ -260,6 +260,14 @@ impl Run {
                 };
                 let progress = progress.as_ref().map(|AgentText(m)| m.as_str());
                 let outcome = crate::fakes::tools::update_outcome(progress, *end);
+                if progress.is_none()
+                    && self.tool_detached(tool.nth)
+                    && let Some(Control::Running(sender)) =
+                        self.controls.remove(&Slot { kind: Kind::Tool, nth: tool.nth })
+                {
+                    sender.send(fakes::tools::Body::Answer(outcome)).ok()?;
+                    return Some(Pending::default());
+                }
                 api.tool_update(invocation_id.clone(), *operation, call_id.clone(), outcome.into())
                     .ok()?;
             }
