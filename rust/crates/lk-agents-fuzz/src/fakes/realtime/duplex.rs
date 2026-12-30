@@ -77,6 +77,7 @@ fn capabilities() -> RealtimeCapabilities {
         supports_say: false,
         auto_turn_reply_generation: true,
         supports_overlapping_speech: true,
+        supports_silent_tool_replies: false,
     }
 }
 

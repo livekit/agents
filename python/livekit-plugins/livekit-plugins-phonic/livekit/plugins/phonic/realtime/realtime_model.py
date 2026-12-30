@@ -297,6 +297,7 @@ class RealtimeModel(llm.RealtimeModel):
                 turn_detection=True,
                 user_transcription=True,
                 auto_tool_reply_generation=True,
+                supports_silent_tool_replies=True,
                 audio_output=True,
                 manual_function_calls=False,
                 mutable_chat_context=True,
