@@ -269,6 +269,9 @@ fn a_forwarded_answer_is_recognized_once_while_the_same_turn_can_still_start_new
     );
     assert!(super::request(&state, REMOTE, ENDPOINT, json!({}), Some("flight"), &[]).is_err());
     state.chat_history.push(message("later", Role::User, "Another trip"));
+    let next = super::request(&state, REMOTE, ENDPOINT, json!({}), Some("flight"), &[]).unwrap();
+    assert_eq!(without_classifier(&next), CallRoute::New);
+    assert!(next.candidates.is_empty());
     assert!(
         routing(&state, "Find another flight").candidates.is_empty(),
         "forwarded-response offers do not leak into later human turns"
@@ -411,4 +414,218 @@ fn a_skip_of_a_task_that_waits_for_input_continues_it() {
     let request = routing(&state, "Saturday");
     let task = request.candidates[0].task.clone();
     assert_eq!(skip(&request).unwrap(), CallRoute::Continue(task));
+}
+
+#[test]
+fn transcript_tracks_accepted_versions_per_task_and_retries_undelivered_lines() {
+    use crate::a2a::caller_history::{CallerHistory, HistorySharing};
+    use crate::delegation::remote::transcript;
+    use lk_agents_abi::ChatItem;
+    use lk_agents_abi::delegation::remote::RemoteFailure;
+    let mut state = SessionSnapshot::new("session".into(), "execution".into(), "desk".into());
+    let words = |state: &SessionSnapshot, task: &str| {
+        transcript::context(state, REMOTE, state.remote_agents.get(REMOTE), Some(task), None)
+            .transcript
+            .into_iter()
+            .map(|item| item.as_message().unwrap().raw_text_content().unwrap())
+            .collect::<Vec<_>>()
+    };
+    state.chat_history.extend([
+        message("old", Role::User, "Private topic"),
+        message("desk", Role::Assistant, "Where from?"),
+        message("city", Role::User, "From New"),
+        message("airport", Role::User, "Either airport"),
+    ]);
+    let prepare = |id: &str, lines: &[ChatMessage]| {
+        let mut input = send(id, "Find flights", None);
+        let RemoteInput::Prepare { request: A2ARequest::Send(request), .. } = &mut input else {
+            unreachable!()
+        };
+        if id != "start" {
+            request.message.task_id = Some("flight".into());
+            request.message.context_id = Some("trip".into());
+        }
+        let items: Vec<_> = lines.iter().cloned().map(ChatItem::Message).collect();
+        let history =
+            CallerHistory::from_chat_items(&items, None, &HistorySharing::default()).unwrap();
+        request.message.parts.push(history.to_part().unwrap());
+        input
+    };
+    let start = prepare("start", &state.chat_history[2..]);
+    apply(&mut state, start);
+    apply(&mut state, RemoteInput::DispatchStarted { request_id: "start".into() });
+    observe(&mut state, question("question", "Where to?"));
+    assert!(words(&state, "flight").is_empty());
+    state.chat_history[2] = message("city", Role::User, "From New York");
+    state.chat_history.push(message("destination", Role::User, "West Coast"));
+    assert_eq!(words(&state, "flight"), ["From New York", "West Coast"]);
+    let changed = [state.chat_history[2].clone(), state.chat_history[4].clone()];
+    let attempt = prepare("attempt", &changed);
+    apply(&mut state, attempt);
+    apply(&mut state, RemoteInput::DispatchStarted { request_id: "attempt".into() });
+    apply(
+        &mut state,
+        RemoteInput::Error {
+            request_id: "attempt".into(),
+            error: RemoteFailure::Protocol { message: "no acknowledgement".into() },
+        },
+    );
+    assert_eq!(words(&state, "flight"), ["From New York", "West Coast"]);
+    apply(&mut state, prepare("retry", &changed));
+    apply(&mut state, RemoteInput::DispatchStarted { request_id: "retry".into() });
+    apply(
+        &mut state,
+        RemoteInput::Response {
+            request_id: "retry".into(),
+            response: Box::new(A2AResponse::Stream(
+                serde_json::from_value(question("dates", "Which day?")).unwrap(),
+            )),
+        },
+    );
+    assert!(words(&state, "flight").is_empty());
+    let recent = ["Private topic", "Where from?", "From New York", "Either airport", "West Coast"];
+    assert_eq!(words(&state, "hotel"), recent, "new work gets lines that another task has");
+}
+
+#[test]
+fn a_matched_answer_and_its_question_go_even_when_older_lines_fill_the_window() {
+    use crate::a2a::caller_history::{CallerHistory, HistorySharing, MAX_MESSAGES};
+    use crate::delegation::remote::transcript;
+    use lk_agents_abi::ChatItem;
+
+    let mut state = SessionSnapshot::new("session".into(), "execution".into(), "desk".into());
+    let first = message("city", Role::User, "From New York");
+    let history = CallerHistory::from_chat_items(
+        &[ChatItem::Message(first.clone())],
+        None,
+        &HistorySharing::default(),
+    )
+    .unwrap();
+    state.chat_history.push(first);
+    let mut start = send("start", "Find flights", None);
+    let RemoteInput::Prepare { request: A2ARequest::Send(request), .. } = &mut start else {
+        unreachable!()
+    };
+    request.message.parts.push(history.to_part().unwrap());
+    apply(&mut state, start);
+    apply(&mut state, RemoteInput::DispatchStarted { request_id: "start".into() });
+    let reference = observe(&mut state, question("confirm", "Book it?")).unwrap();
+    for i in 1..=MAX_MESSAGES {
+        state.chat_history.push(message(&i.to_string(), Role::User, "Earlier detail"));
+    }
+    state.chat_history.extend([
+        message("question", Role::Assistant, "Book the May 19 return?"),
+        message("answer", Role::User, "Yes"),
+        message("later", Role::Assistant, "Another topic"),
+    ]);
+    crate::session::input::apply(
+        &mut state,
+        vec![
+            SessionInputCommand::Presented {
+                requests: vec![reference.clone()],
+                message_id: "question".into(),
+            },
+            SessionInputCommand::Respond {
+                requests: vec![reference.clone()],
+                message_id: "answer".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let context = transcript::context(
+        &state,
+        REMOTE,
+        state.remote_agents.get(REMOTE),
+        Some("flight"),
+        Some(&reference),
+    );
+    let mut sent: Vec<_> = (1..MAX_MESSAGES - 1).map(|i| i.to_string()).collect();
+    sent.extend(["question".into(), "answer".into()]);
+    assert_eq!(context.transcript.iter().map(ChatItem::id).collect::<Vec<_>>(), sent);
+
+    let mut answer = send("reply", "Yes", Some(reference));
+    let RemoteInput::Prepare { request: A2ARequest::Send(request), .. } = &mut answer else {
+        unreachable!()
+    };
+    request.message.parts.push(CallerHistory::delegation_part(&context).unwrap());
+    let mut incoming = crate::a2a::Message::from_a2a(&request.message, 0., None).unwrap();
+    incoming.channel = crate::a2a::DELEGATION_CHANNEL.into();
+    let mut saved = Vec::new();
+    let notes = crate::a2a::caller_history::model_context(&[incoming], &mut saved);
+    assert!(notes[0].1.contains(r#"{"frontend":"Book the May 19 return?"},{"caller":"Yes"}]"#));
+    // They go again after the older lines, so the task never saves them out of order.
+    assert_eq!(saved.last().unwrap().id, (MAX_MESSAGES - 2).to_string());
+
+    apply(&mut state, answer);
+    apply(&mut state, RemoteInput::DispatchStarted { request_id: "reply".into() });
+    apply(
+        &mut state,
+        RemoteInput::Response {
+            request_id: "reply".into(),
+            response: Box::new(A2AResponse::Stream(
+                serde_json::from_value(question("next", "Anything else?")).unwrap(),
+            )),
+        },
+    );
+    let next =
+        transcript::context(&state, REMOTE, state.remote_agents.get(REMOTE), Some("flight"), None);
+    let (a, b) = ((MAX_MESSAGES - 1).to_string(), MAX_MESSAGES.to_string());
+    assert_eq!(
+        next.transcript.iter().map(ChatItem::id).collect::<Vec<_>>(),
+        [&a, &b, "question", "answer", "later"]
+    );
+}
+
+#[test]
+fn transcript_ends_with_the_matched_answer_and_skips_another_tasks_answer() {
+    use crate::delegation::remote::transcript;
+    let (mut state, reference) = reserved();
+    state.chat_history.insert(0, message("city", Role::User, "From New York"));
+    state.chat_history.push(message("later", Role::User, "New topic"));
+    let context = |task, answer| {
+        transcript::context(&state, REMOTE, state.remote_agents.get(REMOTE), task, answer)
+            .transcript
+            .into_iter()
+            .map(|item| item.as_message().unwrap().id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(context(Some("flight"), Some(&reference)), ["city", "presentation", "human"]);
+    assert_eq!(context(Some("hotel"), None), ["city", "later"]);
+}
+
+#[test]
+fn a_frontend_line_is_resent_when_only_its_interruption_status_changes() {
+    use crate::a2a::caller_history::{CallerHistory, HistorySharing};
+    use crate::delegation::remote::transcript;
+    use lk_agents_abi::ChatItem;
+
+    let mut conversation =
+        SessionSnapshot::new("session".into(), "execution".into(), "desk".into());
+    let mut frontend = message("question", Role::Assistant, "Is Friday okay?");
+    frontend.interrupted = true;
+    let original = CallerHistory::from_chat_items(
+        &[ChatItem::Message(frontend.clone())],
+        None,
+        &HistorySharing::default(),
+    )
+    .unwrap();
+    let mut start = send("start", "Find flights", None);
+    let RemoteInput::Prepare { request: A2ARequest::Send(request), .. } = &mut start else {
+        unreachable!()
+    };
+    request.message.parts.push(original.to_part().unwrap());
+    apply(&mut conversation, start);
+    apply(&mut conversation, RemoteInput::DispatchStarted { request_id: "start".into() });
+    observe(&mut conversation, question("remote", "Which date?"));
+
+    frontend.interrupted = false;
+    conversation.chat_history.push(frontend.clone());
+    let updated = transcript::context(
+        &conversation,
+        REMOTE,
+        conversation.remote_agents.get(REMOTE),
+        Some("flight"),
+        None,
+    );
+    assert_eq!(updated.transcript, [ChatItem::Message(frontend)]);
 }

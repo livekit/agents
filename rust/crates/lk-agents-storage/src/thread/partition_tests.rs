@@ -296,6 +296,51 @@ async fn a_question_or_failure_written_while_a_follow_up_waits_stays_working() {
     }
 }
 
+/// The stored status decides when the caller's lines go, not the status that a turn wrote.
+#[tokio::test(start_paused = true)]
+async fn a_superseded_completion_keeps_the_caller_transcript_until_the_task_ends() {
+    let db = database();
+    let thread = handle(&db).await;
+    let partition = thread.partition(PARTITION_KEY);
+    let owner = Holder::new("request");
+    let lines = vec![lk_agents_abi::storage::CallerLine {
+        id: "u1".into(),
+        text: "From Newark".into(),
+        from_frontend: false,
+        interrupted: false,
+    }];
+    let done = || TaskPatch {
+        artifacts: Some(Vec::new()),
+        caller_transcript: Some(lines.clone()),
+        ..Default::default()
+    };
+    let mut run = partition.open(RunOptions::new("first", "book"), &owner).await.unwrap();
+    let mut receipt = crate::thread::tests::submitted("change");
+    receipt.data.history.push(
+        serde_json::from_value(serde_json::json!({
+            "messageId": "m_change", "role": "ROLE_USER", "taskId": "book",
+            "parts": [{"text": "Actually Saturday"}]
+        }))
+        .unwrap(),
+    );
+    assert!(partition.submit(&receipt).await.unwrap());
+    run.tasks().write("book", TaskState::Completed, done()).await.unwrap();
+    run.commit(CommitOptions::default()).await.unwrap();
+    let row = partition.task("book").await.unwrap().unwrap();
+    assert_eq!(row.status, TaskState::Working);
+    assert_eq!(row.internal.unwrap().caller_transcript, lines);
+
+    let mut run = partition.open(RunOptions::new("next", "change"), &owner).await.unwrap();
+    run.tasks().write("change", TaskState::Completed, TaskPatch::default()).await.unwrap();
+    run.commit(CommitOptions::default()).await.unwrap();
+    let mut run = partition.open(RunOptions::new("last", "book"), &owner).await.unwrap();
+    run.tasks().write("book", TaskState::Completed, done()).await.unwrap();
+    run.commit(CommitOptions::default()).await.unwrap();
+    let row = partition.task("book").await.unwrap().unwrap();
+    assert_eq!(row.status, TaskState::Completed);
+    assert!(row.internal.is_none_or(|internal| internal.caller_transcript.is_empty()));
+}
+
 /// The exact wording of a question or a held-back answer never describes the outcome after it.
 #[tokio::test(start_paused = true)]
 async fn exact_wording_goes_with_the_outcome_it_belongs_to() {

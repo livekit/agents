@@ -672,6 +672,7 @@ impl Turn {
                 policy,
                 call.managed.clone(),
                 call.spawner.clone(),
+                handle.caller_transcript,
             ),
         );
         call.handler_id = Some(id);

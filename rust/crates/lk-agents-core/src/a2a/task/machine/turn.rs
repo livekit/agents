@@ -60,6 +60,7 @@ pub(super) struct Turning {
     pub(super) answer_task: String,
     /// The question of the task the message continues.
     continued: Option<Ask>,
+    caller_transcript: Vec<lk_agents_abi::storage::CallerLine>,
     /// The pending question's settlement, staged before the handler runs.
     staged: Stage,
     pub(super) user_message: Option<ItemRow>,
@@ -95,6 +96,7 @@ impl TaskMachine {
             at,
             answer_task,
             continued: None,
+            caller_transcript: Vec::new(),
             staged: Stage::default(),
             user_message: None,
             stop: None,
@@ -273,6 +275,12 @@ impl TaskMachine {
         let answer = answer_pending(pending, last, &received);
         turn.answer_task = answer.answer_task.clone();
         turn.continued = answer.continued;
+        if let Some(internal) = pending
+            .filter(|task| task.task_id == turn.answer_task)
+            .and_then(|task| task.internal.as_ref())
+        {
+            turn.caller_transcript.clone_from(&internal.caller_transcript);
+        }
         turn.staged = Stage { transitions: answer.transitions, ..Stage::default() };
         let unaddressed = turn.waiting.as_ref().is_some_and(|message| message.task_id.is_none());
         if unaddressed && self.policy != Policy::Live {
@@ -306,6 +314,13 @@ impl TaskMachine {
         let batch: Vec<_> = turn.waiting.iter().chain(&turn.batch).cloned().collect();
         let message = batch_to_chat_message(&batch, turn.at, id);
         turn.user_message = Some(message.clone());
+        let mut spoken = batch.clone();
+        if turn.waiting.is_some() {
+            // the message taken along made the task, so its lines are the task's own
+            spoken[0].task_id = Some(turn.answer_task.clone());
+        }
+        let caller_transcript =
+            crate::a2a::caller_history::model_context(&spoken, &mut turn.caller_transcript);
         let saved = live.then(|| (message.id.clone(), turn.clone()));
         let handle = Handle {
             endpoint,
@@ -315,6 +330,7 @@ impl TaskMachine {
             recent_tasks: TASKS_IN_CONTEXT,
             message,
             batch,
+            caller_transcript,
             task_id: turn.answer_task.clone(),
             policy: self.policy,
         };
@@ -388,6 +404,12 @@ impl TaskMachine {
                         .collect();
                 }
             }
+        }
+        if !settled.interrupted
+            && let Some(answer) =
+                settled.transitions.iter_mut().find(|t| t.task_id == turn.answer_task)
+        {
+            answer.patch.caller_transcript = Some(std::mem::take(&mut turn.caller_transcript));
         }
         // A live continuation answers with the task it continues, even when this request
         // drained its own message: the receipt only points there.

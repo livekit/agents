@@ -34,13 +34,23 @@ fn opened(closed: bool, picked_up: bool) -> Completion {
 /// Drives `m`, its orphans just recovered, through a turn whose pending question is `pending` and
 /// whose handler answers `output` at once: the operation after the settlement.
 fn turn(m: &mut TaskMachine, pending: Option<TaskRow>, output: HandlerOutput) -> Operation {
+    settlement(m, pending, output);
+    step(m, Completion::Done)
+}
+
+/// [`turn`], up to the settlement itself.
+fn settlement(m: &mut TaskMachine, pending: Option<TaskRow>, output: HandlerOutput) -> Stage {
     m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
     m.pending = Some(1);
     let mut op = step(m, Completion::Done);
     loop {
         op = match op {
-            Operation::ReadPending(_) => step(m, Completion::Task(pending.clone())),
-            Operation::Stage(staged) if staged.end.is_some() => return step(m, Completion::Done),
+            Operation::ReadPending(named) => {
+                let read =
+                    |row: &TaskRow| named.is_some() || row.status == TaskState::InputRequired;
+                step(m, Completion::Task(pending.clone().filter(read)))
+            }
+            Operation::Stage(staged) if staged.end.is_some() => return *staged,
             Operation::Stage(_) | Operation::Handle(_) => step(m, Completion::Done),
             Operation::Next(_) => {
                 step(m, Completion::Event(HandlerEvent::Output(Box::new(output.clone()))))
@@ -119,6 +129,44 @@ fn concurrent_handler_waits_for_a_conditional_task_claim() {
     ));
     assert!(matches!(step(&mut m, opened(false, false)), Operation::CloseRun));
     assert!(matches!(step(&mut m, Completion::Done), Operation::ReadTask(_)));
+}
+
+/// The database can keep a task open though its turn completed it, for a follow-up that waits.
+#[test]
+fn a_completed_answer_still_hands_over_the_callers_lines() {
+    let lines = vec![lk_agents_abi::storage::CallerLine {
+        id: "u1".into(),
+        text: "Do not charge the card".into(),
+        from_frontend: false,
+        interrupted: false,
+    }];
+    let mut pending = question();
+    pending.internal.as_mut().unwrap().caller_transcript = lines.clone();
+    let mut m = continuing(Policy::Queue, Some("waiting"));
+    let settled = settlement(&mut m, Some(pending), answered("Friday"));
+    let answer = settled.transitions.iter().find(|t| t.task_id == "waiting").unwrap();
+    assert_eq!(answer.status, TaskState::Completed);
+    assert_eq!(answer.patch.caller_transcript, Some(lines));
+}
+
+/// A correction whose turn comes first takes the task's own message along, with its lines.
+#[test]
+fn a_message_taken_along_keeps_its_callers_lines() {
+    use crate::a2a::caller_history::{CallerHistory, HistorySharing};
+    use lk_agents_abi::{ChatMessage, Role, a2a::metadata::KIND_KEY};
+    let said = ChatMessage::text("u1", Role::User, "From Newark", std::time::UNIX_EPOCH);
+    let said = [lk_agents_abi::ChatItem::Message(said)];
+    let history = CallerHistory::from_chat_items(&said, None, &HistorySharing::default()).unwrap();
+    let mut first = machine(Policy::Queue).message.to_a2a();
+    first.parts.push(history.to_part().unwrap());
+    first.metadata = Some([(KIND_KEY.to_owned(), "delegation".into())].into());
+    let mut waiting = TaskRow { task_id: "waiting".into(), ..row(TaskState::Submitted) };
+    waiting.data.history = vec![first];
+    let mut m = continuing(Policy::Queue, Some("waiting"));
+    let settled = settlement(&mut m, Some(waiting), answered("Friday"));
+    let answer = settled.transitions.iter().find(|t| t.task_id == "waiting").unwrap();
+    let kept = answer.patch.caller_transcript.as_ref().unwrap();
+    assert_eq!(kept.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(), ["From Newark"]);
 }
 
 #[test]

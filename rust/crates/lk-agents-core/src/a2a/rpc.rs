@@ -433,10 +433,12 @@ pub fn follow_up(
 ) -> Result<Option<String>, DoorFrame> {
     match row {
         None => Err(task_not_found(id, task)),
-        Some(row) if row.terminal() => Err(wire::frame(
-            failure(id, rpc_error(error_code::UNSUPPORTED_OPERATION, TASK_TERMINAL)),
-            None,
-        )),
+        Some(row) if row.terminal() => {
+            let mut rpc = rpc_error(error_code::UNSUPPORTED_OPERATION, TASK_TERMINAL);
+            // tells an ended task apart from every other use of this code
+            rpc.data = Some(serde_json::json!({ "taskState": wire::status(row.status) }));
+            Err(wire::frame(failure(id, rpc), None))
+        }
         Some(row) => Ok((row.partition_key == partition_key
             && row.status == TaskState::InputRequired
             && row.internal.as_ref().is_some_and(|internal| internal.ask.is_some()))
@@ -704,7 +706,9 @@ mod tests {
         );
         let done = row(TaskState::Completed);
         let refused = follow_up(id(), &task, Some(&done), "desk").unwrap_err();
-        assert_eq!(code(refused), json!(error_code::UNSUPPORTED_OPERATION));
+        let error = &serde_json::from_str::<Value>(&refused.json).unwrap()["error"];
+        assert_eq!(error["code"], json!(error_code::UNSUPPORTED_OPERATION));
+        assert_eq!(error["data"], json!({"taskState": "TASK_STATE_COMPLETED"}));
         let raced = storage_failure(id(), &StorageError::Invalid(TASK_TERMINAL.into()));
         assert_eq!(code(raced), json!(error_code::UNSUPPORTED_OPERATION));
         assert_eq!(

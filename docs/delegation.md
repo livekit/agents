@@ -279,8 +279,8 @@ The remote tool has an optional `task_id` argument:
 {"request": "Why do you need the date?", "task_id": "booking-42"}
 ```
 
-The task must be known on that configured remote and nonterminal. Its saved state supplies
-`contextId`. Selecting a task can clarify or correct work; it does not by itself answer the
+The task must be known on that configured remote. An open task supplies its saved
+`contextId`. Selecting a task can clarify or correct work. It cannot by itself answer the
 task's question. Input-occurrence IDs remain framework correlation and do not appear in the
 model's arguments.
 
@@ -289,13 +289,13 @@ response recognition. It can forward a captured response, continue known work, s
 or, for a call that running work already covers, send nothing. One human turn can answer a
 flight question and start an independent hotel search.
 
-When a voice session automatically forwards an answer to a live task, the task gets
-the caller's entire message, including any additional request. For this reply a
-pipeline frontend omits that remote's delegation tool and tells the model that
-forwarding is underway. Realtime providers use session-wide tools and can propose
-a call before routing finishes. The session acknowledges a call to the same remote
-without sending it again. Other remotes remain available. The restriction expires
-on the next turn. Text sessions still route each proposed call.
+When a voice session automatically forwards an answer to a live task, the task
+gets the caller's entire message, including any additional request. For this
+reply a pipeline frontend tells the model that forwarding is underway. The
+remote's delegation tool stays in the list, and the session acknowledges a call
+to it without sending it again. Realtime providers can propose such a call before
+routing finishes. Other remotes remain available. The restriction expires on the
+next turn. Text sessions still route each proposed call.
 
 A final transcript that corrects the answer before it is sent changes the words the task gets.
 
@@ -305,7 +305,7 @@ waits for an answer, and its own call stays open. A task that ended first report
 instead. The session never sends the answer again by itself.
 
 `DelegationOptions(routing_model=None)` explicitly disables automatic routing. An explicit
-`task_id` then continues known work; omitting it starts new work. Unknown, foreign and terminal
+`task_id` then continues open work. Omitting it starts new work. Unknown and foreign
 IDs return tool feedback before dispatch. A card schema cannot declare a business field named
 `task_id`; the framework strips that reserved argument before sending business data.
 
@@ -313,6 +313,62 @@ New work reuses that remote's saved default A2A context for this conversation, w
 inheriting a task ID. A response or clarification keeps the selected task's own context.
 Configure distinct stable remote IDs when the application needs independent remote
 conversations; each ID retains its own default context.
+
+When a follow-up names a task already known to have finished, the framework starts
+new work with the original request and no task ID. If the peer rejects a continuation
+and its error names a terminal [`taskState`](protocol/a2a.md#errors), the framework makes
+one fresh request. This applies whether the tool supplied the ID or the router selected the
+task. A reserved answer, cancellation, uncertain delivery or any other refusal cannot trigger
+this fallback.
+
+### Caller transcript
+
+By default, `RemoteAgent` sends recent caller and frontend dialogue to peers that
+advertise the LiveKit extension. Set `RemoteAgent(target, share_transcript=False)`
+to disable this per remote.
+Other A2A peers receive the usual business payload.
+
+- New work gets the last five caller turns with the frontend's replies. Each text
+  input counts as a turn, even if the frontend stays silent. Consecutive speech
+  recognition fragments count as one voice turn.
+- Follow-ups send the task's unsent dialogue in order, oldest first. Each
+  acknowledged version is tracked by message ID, text and frontend interruption
+  status. Revised lines go again. If a send fails or the window fills, the remaining
+  lines stay eligible for the next follow-up while they remain in session history.
+- A matched answer stays the exact message text. It is also the last line of the
+  transcript, where the backend reads that the caller said it. The answer and the
+  frontend question it answers take priority if they fit as a whole. If a full window
+  puts them ahead of older dialogue, the backend shows them with this answer only,
+  and the next follow-up sends them again after the deferred lines.
+  The framework excludes questions presented only for other tasks and answers
+  reserved for them.
+- Each send includes at most 16 messages and 4,096 characters across both
+  speakers. The framework never truncates a line. A frontend reply longer than
+  the entire limit separates speech turns but uses no space. The framework excludes
+  instructions, tool calls, tool results and media. Dialogue can still include unrelated details.
+  Disable sharing for peers that should receive only the request or answer.
+
+The [conversation data part](protocol/a2a.md#conversation-data-part) is available as
+`ctx.caller_history` for the last message in the batch. When the handler runs
+`ctx.message` with its bound session, the model sees a separate user message
+before each request. It labels transcript lines as `caller` or `frontend`, marks a
+frontend line that the caller cut off, and tells the model to give the caller's words
+priority over the frontend's interpretation.
+Only the caller's own lines about the action can supply approval or set limits.
+The backend still decides whether the caller approved the action and asks for
+clarification if needed.
+
+Incoming lines take priority over older context. If a peer
+exceeds the limit, a discarded correction removes only the old version of that
+line. Unrelated lines remain eligible within the same limits.
+An open task keeps the most recent lines privately under the same limits. Closing
+the task clears that copy. Stored chat messages and public task history omit the
+transcript.
+
+In later turns the model sees each delegated message as a request from the frontend,
+which cannot supply approval, even if it repeats the caller's words.
+The text that handlers and tools receive stays unchanged. If the backend delegates
+again, it excludes delegated messages from the dialogue it shares.
 
 ### Single-question fast path
 
@@ -343,15 +399,46 @@ request) so "the export" maps to an ID:
 | --- | --- |
 | A voice call's output while the task runs | `Remote task <id> is running ("<request>"). ... pass task_id "<id>"; never say the ID to the person.` |
 | Before the peer assigned an ID | The request was sent, but has no task ID yet, so it cannot be continued or cancelled by ID. |
-| A voice call's output while its task waits for an answer | The same question output a text run records |
+| A realtime call's output while its task waits for an answer | The same question output a text run records |
 | A text run's question output | `waiting for the person's answer to: <question>`, then `Asked by remote task <id>: ... pass task_id "<id>"` |
-| Questions asked together in a call | Each question's JSON carries its `task_id`; the prompt says IDs are for tool calls only |
+| Questions asked in a call | Each question's JSON carries its `task_id`; the prompt says IDs are never spoken |
+| The end of each pipeline voice request while a task is open | The task's request and status, its open question, and its `task_id` once it has asked one; see below |
+| The end of a pipeline voice request after the last task ended | That task's request, status (`ended` or `failed`) and result; see below |
 | The remote tool's `task_id` and `cancel_<tool name>`'s `task_id` | Described as the ID exactly as the remote tool's results gave it |
 
 IDs are for tool calls only. Presentation prompts that carry them tell the model never to say
 them; verbatim questions, exact output and spoken results never include them. A finished
 task's result replaces its running fact when it arrives, not when it is spoken: ended work
 cannot be targeted.
+
+A pipeline voice call never rewrites the call's output while the task runs. The current status
+of each open task goes in the last message of the request instead, and is not saved in the
+history. The start of the request then stays the same from one turn to the next, so a
+provider's prompt cache keeps its hits. For the same reason, a tool whose message the session
+already forwarded stays in the tool list; a call to it is acknowledged and not sent again. A
+realtime model reads its own copy of the history, so its calls' outputs still carry the open
+question.
+
+The status shows only what the reply's context shows, so text that an application hides from a
+reply stays hidden. Each open task has a `can_send` flag. When the reply asks a task's question,
+the question carries the flag and the task is omitted from the status list. The flag is true
+when the model can still send relevant details from the person's message to that remote task.
+Local tasks, unavailable tools and messages already handled by session routing get `false`.
+Once a call targets a task, only that task's flag changes, even if another task uses the same
+tool. The next reply starts with a fresh decision for the new message.
+
+While no task has the person's last words and one can still take them, the request ends with
+that fact. It asks for a short sentence that tells the person to wait, and a call with those
+words, in one reply: a call without words leaves the person in silence. A question that arrives
+while the person speaks is asked in the reply to them. That request ends the same way, so words
+that give something new are sent first.
+
+When no delegation is open, the status repeats the result of the task that ended last if the
+model can call its tool in the reply to the person. The original output can be far back in the
+history. The status says only that this task ended and did not receive the person's later words.
+An unrelated function tool can still be running. While any delegation is open, even one omitted
+from the status because the reply asks its question, no ended task is shown. A verbatim result
+is shown only once the session has started to say it.
 
 Beside the remote tool, `.as_tool()` offers a sibling `cancel_<tool name>` tool for the person's
 "stop that" requests:
@@ -680,7 +767,8 @@ result; otherwise the call is sent. Routing never cancels or replaces a task. Th
 | --- | --- |
 | Its message went to an existing task | `Follow-up forwarded to the existing task.` |
 | It sent nothing, because running work already covers it | `This request is already tracked by the existing remote task; ...` |
-| Its message reached a task that had just ended | `the task has ended; start new work without task_id` |
+| The backend refused its message because the task had ended there | The same as for any new work |
+| It passed on the answer to a question of a task that has ended | `the task has ended; start new work without task_id` |
 
 **Example:** "Find a table Friday for six" becomes "Make it Saturday". Six remains the party
 size, and a Friday result cannot be presented as Saturday's booking. The same task receives
@@ -954,8 +1042,9 @@ a nonrefundable deposit. The earlier "yes" does not approve the changed operatio
 
 #### A11. A task ID is unknown, terminal or belongs elsewhere
 
-Validation rejects the call before dispatch. Saved references grant no authority; access
-requires the configured remote, conversation and current credentials. Distinct remote
+Validation rejects unknown and foreign IDs before dispatch. An explicit follow-up to
+finished work starts a new task as described above. Saved references grant no authority.
+Access requires the configured remote, conversation and current credentials. Distinct remote
 identities at one URL remain separate.
 
 **Example:** The frontend calls the restaurant tool with a task ID belonging to the taxi

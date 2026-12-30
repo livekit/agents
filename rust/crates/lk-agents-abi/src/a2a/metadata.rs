@@ -33,6 +33,9 @@ pub const PROGRESS_KEY: &str = "https://livekit.io/a2a/ext/agents/v1/progress";
 pub const KIND_DELEGATION: &str = "delegation";
 #[crate::host(constant)]
 pub const KIND_CHAT_CTX: &str = "chat_ctx";
+/// The frontend line included for this answer outside the normal transcript window.
+#[crate::host(constant(name = "ANSWER_CONTEXT_ID"))]
+pub const ANSWER_CONTEXT_ID_KEY: &str = "https://livekit.io/a2a/ext/agents/v1/answerContextId";
 #[crate::host(constant)]
 pub const ANSWER_ARTIFACT_NAME: &str = "answer";
 
