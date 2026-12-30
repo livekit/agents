@@ -924,14 +924,17 @@ class AgentActivity(RecognitionHooks):
             if was_audio_activity_disabled != audio_activity_disabled:
                 restoring_audio_activity = not audio_activity_disabled
                 audio_recognition = self._audio_recognition
-                adaptive_playout = (
+                if (
                     restoring_audio_activity
                     and self._session.agent_state == "speaking"
                     and audio_recognition is not None
                     and audio_recognition._adaptive_interruption_active
-                )
-                if adaptive_playout:
-                    if audio_recognition._backchannel_boundary_active:
+                ):
+                    vad_owns_overlap = (
+                        audio_recognition._backchannel_boundary_active
+                        or audio_recognition._overlap_vad_fallback_active
+                    )
+                    if vad_owns_overlap:
                         self._interruption_by_audio_activity_enabled = True
                         self._disable_vad_interruption_soon()
                     else:
