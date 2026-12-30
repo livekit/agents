@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from functools import cache
 from typing import Any
 
@@ -537,5 +538,127 @@ def _get_hyphenator() -> Hyphenator:
     return Hyphenator(PATTERNS, EXCEPTIONS)
 
 
+# a Devanagari letter is one spoken syllable together with its vowel signs and
+# anusvara/visarga/nukta ("जानकारी" is four syllables). The English patterns don't know
+# them and left a Hindi word whole, so it paced as a single syllable when transcripts
+# were synchronized with audio
+_DEVANAGARI_BLOCK_START = "\u0900"
+_DEVANAGARI_BLOCK_END = "\u097f"
+_DEVANAGARI_VIRAMA = "\u094d"
+_DEVANAGARI_AVAGRAHA = "\u093d"
+# independent vowels are syllables of their own and are never left out
+_DEVANAGARI_INDEPENDENT_VOWELS = frozenset(
+    "\u0904\u0905\u0906\u0907\u0908\u0909\u090a\u090b\u090c\u090d\u090e\u090f"
+    "\u0910\u0911\u0912\u0913\u0914\u0960\u0961\u0972\u0973\u0974\u0975\u0976\u0977"
+)
+# marks after a consonant that keep a vowel: the vowel signs replace its inherent "a",
+# the anusvara/candrabindu and the visarga keep (or add) one
+_DEVANAGARI_VOWEL_ENDINGS = frozenset(
+    "\u0900\u0901\u0902\u0903\u093a\u093b\u093e\u093f\u0940\u0941\u0942\u0943\u0944"
+    "\u0945\u0946\u0947\u0948\u0949\u094a\u094b\u094c\u094e\u094f\u0951\u0952\u0953"
+    "\u0954\u0955\u0956\u0957\u0962\u0963"
+)
+
+
+def _is_devanagari(ch: str) -> bool:
+    return _DEVANAGARI_BLOCK_START <= ch <= _DEVANAGARI_BLOCK_END
+
+
+def _is_devanagari_letter(ch: str) -> bool:
+    # category Lo: the avagraha, which marks elision ("सोऽहम"), is not a syllable
+    return _is_devanagari(ch) and ch != _DEVANAGARI_AVAGRAHA and unicodedata.category(ch) == "Lo"
+
+
+def _is_devanagari_mark(ch: str) -> bool:
+    return _is_devanagari(ch) and unicodedata.category(ch) in ("Mn", "Mc")
+
+
+def _cluster_syllables(cluster: str, *, word_final: bool) -> int:
+    """Count the spoken syllables of a Devanagari cluster.
+
+    A consonant has its inherent "a" vowel unless a virama follows it, and every
+    independent vowel is a syllable. Hindi leaves out the inherent "a" of a bare
+    word-final consonant ("कल" is "kal", one syllable) unless a conjunct precedes it
+    ("कार्य" is "kaa-rya", "क्ष" is "ksha").
+    """
+    letters = [i for i, ch in enumerate(cluster) if _is_devanagari_letter(ch)]
+    count = 0
+    for n, start in enumerate(letters):
+        end = letters[n + 1] if n + 1 < len(letters) else len(cluster)
+        if _DEVANAGARI_VIRAMA in cluster[start + 1 : end]:
+            continue  # joined to the next consonant, no vowel of its own
+        count += 1
+
+    if not word_final or not letters:
+        return count
+
+    # the word's last letter: a bare consonant after a single consonant loses its
+    # inherent vowel, unless a virama joins it to a conjunct ("र्" + "य")
+    start = letters[-1]
+    if any(ch in _DEVANAGARI_VOWEL_ENDINGS for ch in cluster[start + 1 :]):
+        return count  # a vowel sign, anusvara or visarga keeps the vowel
+    if cluster[start] in _DEVANAGARI_INDEPENDENT_VOWELS:
+        return count
+    if len(letters) > 1 and _DEVANAGARI_VIRAMA in cluster[letters[-2] + 1 : start]:
+        return count  # the consonant is part of a conjunct
+    return count - 1
+
+
 def hyphenate_word(word: str) -> list[str]:
-    return _get_hyphenator().hyphenate_word(word)
+    if not any(_is_devanagari_letter(ch) for ch in word):
+        return _get_hyphenator().hyphenate_word(word)
+
+    # a Devanagari cluster is a letter with its combining marks; a virama joins the
+    # next letter into the same cluster ("क्ष" is one syllable). A run without
+    # Devanagari letters is hyphenated as usual, and a piece without letters or digits
+    # (punctuation) is not a syllable: it stays on the piece next to it
+    pieces: list[tuple[str, int]] = []
+    pos, n = 0, len(word)
+    clusters: list[int] = []
+    while pos < n:
+        if _is_devanagari_letter(word[pos]):
+            start = pos
+            pos += 1
+            while pos < n:
+                if word[pos] == _DEVANAGARI_VIRAMA:
+                    pos += 1
+                    if pos < n and _is_devanagari_letter(word[pos]):
+                        pos += 1
+                        continue
+                    break
+                if _is_devanagari_mark(word[pos]):
+                    pos += 1
+                    continue
+                break
+            clusters.append(len(pieces))
+            pieces.append((word[start:pos], 1))
+        else:
+            start = pos
+            while pos < n and not _is_devanagari_letter(word[pos]):
+                pos += 1
+            for piece in _get_hyphenator().hyphenate_word(word[start:pos]):
+                # the avagraha is alphanumeric but is not a syllable of its own
+                pieces.append(
+                    (
+                        piece,
+                        int(any(c.isalnum() and c != _DEVANAGARI_AVAGRAHA for c in piece)),
+                    )
+                )
+
+    for k, index in enumerate(clusters):
+        cluster, _ = pieces[index]
+        pieces[index] = (cluster, _cluster_syllables(cluster, word_final=k == len(clusters) - 1))
+
+    result: list[str] = []
+    prefix = ""
+    for text, count in pieces:
+        if count:
+            result.append(prefix + text)
+            prefix = ""
+        elif result:
+            result[-1] += text
+        else:
+            prefix += text
+    if prefix:
+        result.append(prefix)
+    return result

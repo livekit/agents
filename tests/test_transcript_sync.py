@@ -434,3 +434,30 @@ async def test_failed_synthesis_does_not_forward_the_generated_text(
     ]
     assert not any("doing well" in text for text in agent_texts)
     assert not [r for r in caplog.records if "no aligned transcript" in r.message]
+
+
+async def test_devanagari_reply_is_paced_by_its_spoken_syllables(segment) -> None:
+    """A Hindi reply is paced by its spoken syllables, not one syllable per word.
+
+    The English hyphenator has no Devanagari rules, so every word counted as one
+    syllable: the whole reply was forwarded within about a second, well before the
+    caller had heard it.
+    """
+    impl, collector = segment
+    # 11 spoken syllables: आ-प-की जा-न-का-री सु-र-क्षि-त है
+    reply = "आपकी जानकारी सुरक्षित है"
+    impl.push_text(reply)
+    impl.end_text_input()
+    start = time.time()
+    impl.on_playback_started(start)
+
+    # at 3.83 syllables/s, 4 syllables are spoken in the first second:
+    # the whole reply cannot have been released by then
+    await asyncio.sleep(1.0)
+    assert collector.text != reply
+
+    await impl._main_atask
+    await impl._capture_atask
+    assert collector.text == reply
+    # 11 syllables are paced over about 2.9 s, not the 0.26 s each of four words
+    assert time.time() - start >= 2.5

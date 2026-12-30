@@ -914,3 +914,69 @@ def test_basic_sent_retain_format_preserves_line_start_initials(text: str) -> No
         "Preferred provider",
         "J. Smith will handle your request.",
     ]
+
+
+@pytest.mark.parametrize(
+    ("word", "syllables"),
+    [
+        # a Devanagari letter with its vowel signs is one spoken syllable
+        ("जानकारी", 4),
+        ("परेशानी", 4),
+        ("कृपया", 3),
+        ("है", 1),
+        ("हैं", 1),
+        ("क्या", 1),
+        ("क्यों", 1),
+        # a virama joins the next letter into the same syllable
+        ("क्ष", 1),
+        ("श्री", 1),
+        ("सुरक्षित", 3),
+        ("कार्य", 2),
+        # Hindi leaves out the inherent "a" of a word-final consonant
+        ("कल", 1),
+        ("कर", 1),
+        ("घर", 1),
+        ("राम", 1),
+        ("कमल", 2),
+        ("किताब", 2),
+        ("दस्तावेज़", 3),
+    ],
+)
+def test_hyphenate_devanagari_word_by_syllable(word: str, syllables: int):
+    # the English hyphenator patterns have no Devanagari rules and left a Hindi word
+    # whole, so every word paced as a single syllable
+    pieces = basic.hyphenate_word(word)
+    assert len(pieces) == syllables
+    assert "".join(pieces) == word
+
+
+@pytest.mark.parametrize(
+    ("word", "syllables"),
+    [
+        # punctuation is not a syllable and stays on the syllable next to it
+        ("है,", 1),
+        ("क्या?", 1),
+        ("दस्तावेज़।", 3),
+        # a Latin run inside a Devanagari word is hyphenated as usual
+        ("हिंदीEnglish", 4),
+        ("Englishहिंदी", 4),
+        ("कार्ड123", 3),
+        # the avagraha marks elision and is not a syllable
+        ("सोऽहम", 2),
+    ],
+)
+def test_hyphenate_devanagari_word_keeps_punctuation_and_latin(word: str, syllables: int):
+    pieces = basic.hyphenate_word(word)
+    assert len(pieces) == syllables
+    assert "".join(pieces) == word
+
+
+def test_devanagari_sentence_counts_spoken_syllables():
+    # a Hindi reply is paced by the syllables its words are spoken with, not one
+    # syllable per word: this sentence has 12 words and 28 syllables
+    text = "आपकी जानकारी सुरक्षित है, कृपया अपने दस्तावेज़ कल तक जमा कर दीजिए।"
+    words = tokenize.basic.WordTokenizer(
+        retain_format=True, ignore_punctuation=False, split_character=True
+    ).tokenize(text)
+    assert len(words) == 12
+    assert sum(len(basic.hyphenate_word(w)) for w in words) == 28
