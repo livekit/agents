@@ -845,6 +845,34 @@ async def test_tool_call_of_a_discarded_response_does_not_hold_later_replies(
     assert response_ids == ["resp_2"]
 
 
+@pytest.mark.virtual_time
+async def test_reply_to_tool_results_is_not_discarded_for_an_ignored_generate_reply(
+    open_session: Any,
+) -> None:
+    # the server ignores a response.create while it waits for tool results, then passes its
+    # metadata onto the reply it continues with
+    session = open_session()
+    _queued(session)
+    generations: list[llm.GenerationCreatedEvent] = []
+    session.on("generation_created", generations.append)
+    call_id = "call_0532b63ae73d4a468bb2527320e72d0b"
+    _tool_call_response(session, call_id)
+
+    reply = session.generate_reply(instructions="Read out the checklist.")
+    client_event_id = _queued(session)[0]["response"]["metadata"]["client_event_id"]
+    await asyncio.sleep(10.5)
+    with pytest.raises(llm.RealtimeError, match="timed out"):
+        reply.result()
+    await _send_tool_result(session, call_id)
+    continuation = _reply_events("resp_2", "item_reply")
+    continuation[0]["response"]["metadata"] = {"client_event_id": client_event_id}
+    for event in continuation[:3]:
+        _server_event(session, event)
+
+    assert [generation.response_id for generation in generations] == ["resp_1", "resp_2"]
+    assert _queued(session) == []
+
+
 async def test_user_item_the_client_sent_does_not_release_the_tool_reply(
     open_session: Any,
 ) -> None:

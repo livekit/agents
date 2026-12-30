@@ -394,10 +394,16 @@ class FishRealtimeSession(RealtimeSession):
                     )
 
     def _handle_response_created(self, event: ResponseCreatedEvent) -> None:
+        awaiting_continuation = self._awaiting_continuation
         self._awaiting_continuation = False
         response_id = event.response.id
         skips_tool_wait = self._skips_tool_wait.get(response_id) if response_id else None
         if skips_tool_wait is None:
+            metadata = event.response.metadata
+            if awaiting_continuation and isinstance(metadata, dict):
+                # the first response created after the tool results went out is the server's
+                # reply to them, not a response to the request whose metadata it carries over
+                self._discarded_event_ids.discard(metadata.get("client_event_id") or "")
             # it answers the user, who spoke while the tool ran, or the client asked for it:
             # either way it does not wait for the tool results
             skips_tool_wait = self._user_turn_after_tool_call or self._answers_generate_reply(event)
