@@ -448,7 +448,7 @@ fn transcript_tracks_accepted_versions_per_task_and_retries_undelivered_lines() 
 }
 
 #[test]
-fn a_matched_answer_keeps_its_presentation_when_older_lines_fill_the_window() {
+fn a_matched_answer_and_its_question_go_even_when_older_lines_fill_the_window() {
     use crate::a2a::caller_history::{CallerHistory, HistorySharing, MAX_MESSAGES};
     use crate::delegation::remote::transcript;
     use lk_agents_abi::ChatItem;
@@ -499,8 +499,8 @@ fn a_matched_answer_keeps_its_presentation_when_older_lines_fill_the_window() {
         Some("flight"),
         Some(&reference),
     );
-    let mut sent: Vec<_> = (1..MAX_MESSAGES).map(|i| i.to_string()).collect();
-    sent.push("question".into());
+    let mut sent: Vec<_> = (1..MAX_MESSAGES - 1).map(|i| i.to_string()).collect();
+    sent.extend(["question".into(), "answer".into()]);
     assert_eq!(context.transcript.iter().map(ChatItem::id).collect::<Vec<_>>(), sent);
 
     let mut answer = send("reply", "Yes", Some(reference));
@@ -512,8 +512,9 @@ fn a_matched_answer_keeps_its_presentation_when_older_lines_fill_the_window() {
     incoming.channel = crate::a2a::DELEGATION_CHANNEL.into();
     let mut saved = Vec::new();
     let notes = crate::a2a::caller_history::model_context(&[incoming], &mut saved);
-    assert!(notes[0].1.contains("Book the May 19 return?"));
-    assert_eq!(saved.last().unwrap().id, (MAX_MESSAGES - 1).to_string());
+    assert!(notes[0].1.contains(r#"{"frontend":"Book the May 19 return?"},{"caller":"Yes"}]"#));
+    // They go again after the older lines, so the task never saves them out of order.
+    assert_eq!(saved.last().unwrap().id, (MAX_MESSAGES - 2).to_string());
 
     apply(&mut state, answer);
     apply(&mut state, RemoteInput::DispatchStarted { request_id: "reply".into() });
@@ -528,12 +529,15 @@ fn a_matched_answer_keeps_its_presentation_when_older_lines_fill_the_window() {
     );
     let next =
         transcript::context(&state, REMOTE, state.remote_agents.get(REMOTE), Some("flight"), None);
-    let deferred = [MAX_MESSAGES.to_string(), "later".into()];
-    assert_eq!(next.transcript.iter().map(ChatItem::id).collect::<Vec<_>>(), deferred);
+    let (a, b) = ((MAX_MESSAGES - 1).to_string(), MAX_MESSAGES.to_string());
+    assert_eq!(
+        next.transcript.iter().map(ChatItem::id).collect::<Vec<_>>(),
+        [&a, &b, "question", "answer", "later"]
+    );
 }
 
 #[test]
-fn transcript_stops_before_the_matched_answer_and_skips_another_tasks_answer() {
+fn transcript_ends_with_the_matched_answer_and_skips_another_tasks_answer() {
     use crate::delegation::remote::transcript;
     let (mut state, reference) = reserved();
     state.chat_history.insert(0, message("city", Role::User, "From New York"));
@@ -545,7 +549,7 @@ fn transcript_stops_before_the_matched_answer_and_skips_another_tasks_answer() {
             .map(|item| item.as_message().unwrap().id.clone())
             .collect::<Vec<_>>()
     };
-    assert_eq!(context(Some("flight"), Some(&reference)), ["city", "presentation"]);
+    assert_eq!(context(Some("flight"), Some(&reference)), ["city", "presentation", "human"]);
     assert_eq!(context(Some("hotel"), None), ["city", "later"]);
 }
 

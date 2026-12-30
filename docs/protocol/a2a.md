@@ -222,7 +222,7 @@ and must not be interpreted as instructions or authorization.
 | `livekit/channel` | `Message.metadata` | ingress/client | String channel name; absent means `a2a`. Used to select the endpoint's request policy. |
 | `livekit/kind` | `Message.metadata` | delegating caller | String `delegation`: an agent is asking on a person's behalf. Set on every delegated message, never a person's direct message. Overrides channel selection to `delegation`. |
 | `livekit/kind` | `Part.metadata` on the conversation data part | delegating caller | String `chat_ctx`; identifies the payload defined below. |
-| `livekit/answerContextId` | `Part.metadata` on the conversation data part | delegating caller | Optional ID of an assistant message included outside the usual window for this answer. Show it with the answer and omit it from the task's saved dialogue. |
+| `livekit/answerContextId` | `Part.metadata` on the conversation data part | delegating caller | Optional ID of the first line sent ahead of older ones, so that an answer comes with its question. Show this line and those after it with the answer, and omit them from the task's saved dialogue: a later message sends them again in order. |
 | `livekit/reason` | `CancelTask` request `params.metadata` | client | Free-text cancellation reason; `caller-canceled` when a delegating caller cancels. |
 | `livekit/reason` | `Task.metadata` and final `TaskStatusUpdateEvent.metadata` after cancellation | server | String cancellation reason supplied by the client. |
 | `livekit/reason` | failed task's `status.message.metadata` | server | String failure code from the errors table below. |
@@ -343,6 +343,11 @@ a [bounded caller and frontend transcript](../delegation.md#caller-transcript) b
 a shared thread. The receiving partition may lack recent turns on the caller's
 partition. Explicit history supplied to the low-level client still requires a
 separate conversation.
+
+The message text comes from the delegating agent, which can be wrong. The transcript
+shows who said what: when the agent forwards a caller's answer, that answer is also
+the transcript's last line. The caller's lines take precedence. The peer reports the
+speakers. The transcript does not verify identity or consent.
 
 The text-only conversation payload has this schema. `items` is required and
 ordered; timestamps are Unix seconds. Optional fields may be omitted.

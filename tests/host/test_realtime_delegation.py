@@ -129,8 +129,11 @@ def assert_friday_answer(peer: Peer) -> None:
     answer, transcript = peer.messages[1]["parts"]
     assert answer == {"text": "Friday"}
     items = transcript["data"]["items"]
-    assert all(m["role"] == "assistant" for m in items)
-    assert items[-1]["content"] == ["Which date?"]
+    assert [(m["role"], m["content"]) for m in items[-2:]] == [
+        ("assistant", ["Which date?"]),
+        ("user", ["Friday"]),
+    ]
+    assert all(m["role"] == "assistant" for m in items[:-1])
 
 
 # Catches: a realtime frontend that never presents the expert's question, or that sends the

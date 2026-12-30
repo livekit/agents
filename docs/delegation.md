@@ -333,10 +333,11 @@ Other A2A peers receive the usual business payload.
   acknowledged version is tracked by message ID, text and frontend interruption
   status. Revised lines go again. If a send fails or the window fills, the remaining
   lines stay eligible for the next follow-up while they remain in session history.
-- A matched answer stays the exact message text. The transcript stops before that
-  answer. The frontend question it answers takes priority if it fits as a whole.
-  If the question arrives ahead of older dialogue, the backend shows it with this
-  answer only. The deferred lines remain eligible for the next follow-up.
+- A matched answer stays the exact message text. It is also the last line of the
+  transcript, where the backend reads that the caller said it. The answer and the
+  frontend question it answers take priority if they fit as a whole. If a full window
+  puts them ahead of older dialogue, the backend shows them with this answer only,
+  and the next follow-up sends them again after the deferred lines.
   The framework excludes questions presented only for other tasks and answers
   reserved for them.
 - Each send includes at most 16 messages and 4,096 characters across both
@@ -348,14 +349,24 @@ Other A2A peers receive the usual business payload.
 The [conversation data part](protocol/a2a.md#conversation-data-part) is available as
 `ctx.caller_history` for the last message in the batch. When the handler runs
 `ctx.message` with its bound session, the model sees a separate user message
-before each request. This message labels lines as `caller` or `frontend` and marks
-them as context only. It also marks a frontend line that the caller cut off, and says
-that they did not get the rest. Incoming lines take priority over older context. If a peer
+before each request. It labels transcript lines as `caller` or `frontend`, marks a
+frontend line that the caller cut off, and tells the model to give the caller's words
+priority over the frontend's interpretation.
+Only the caller's own lines about the action can supply approval or set limits.
+The backend still decides whether the caller approved the action and asks for
+clarification if needed.
+
+Incoming lines take priority over older context. If a peer
 exceeds the limit, a discarded correction removes only the old version of that
 line. Unrelated lines remain eligible within the same limits.
 An open task keeps the most recent lines privately under the same limits. Closing
 the task clears that copy. Stored chat messages and public task history omit the
 transcript.
+
+In later turns the model sees each delegated message as a request from the frontend,
+which cannot supply approval, even if it repeats the caller's words.
+The text that handlers and tools receive stays unchanged. If the backend delegates
+again, it excludes delegated messages from the dialogue it shares.
 
 ### Single-question fast path
 

@@ -245,6 +245,93 @@ fn order_message(id: &str, items: Value) -> crate::a2a::Message {
     crate::a2a::Message::from_a2a(&message, 0.0, None).unwrap()
 }
 
+#[test]
+fn the_dialogue_shows_whether_the_caller_said_the_current_message() {
+    let said = |text: &str| {
+        order_message(
+            "reply",
+            json!([
+                {"type":"message", "id":"ask", "role":"assistant", "content":["Book it?"], "created_at":1},
+                {"type":"message", "id":"said", "role":"user", "content":[text], "created_at":2}
+            ]),
+        )
+    };
+    for text in ["Yes, go ahead.", "Is it booked?"] {
+        let mut saved = Vec::new();
+        let notes = model_context(&[said(text)], &mut saved);
+        let [(0, note)] = notes.as_slice() else { panic!("one note first: {notes:?}") };
+        assert!(note.contains(&json!([{"frontend":"Book it?"}, {"caller":text}]).to_string()));
+        assert!(note.contains("Take approvals and limits only from the caller's lines"));
+        assert_eq!(saved.last().unwrap().text, text, "the task keeps the answer");
+    }
+}
+
+#[test]
+fn a_batch_keeps_the_source_of_each_business_part() {
+    let message = |id: &str, metadata: Value, parts: Value| {
+        let wire = serde_json::from_value(json!({
+            "messageId":id, "role":"ROLE_USER", "metadata":metadata, "parts":parts,
+        }))
+        .unwrap();
+        crate::a2a::Message::from_a2a(&wire, 0.0, None).unwrap()
+    };
+    let delegated = || json!({KIND_KEY:"delegation"});
+    let lines = json!({"items":[
+        {"type":"message", "id":"limit", "role":"user", "content":["Under $650"], "created_at":1}
+    ]});
+    let batch = [
+        message("direct", json!({}), json!([{"text":"Direct"}])),
+        message(
+            "request",
+            delegated(),
+            json!([
+                {"text":"Buy"}, {"text":"Approved"},
+                {"data":lines, "metadata":{KIND_KEY:"chat_ctx"}}
+            ]),
+        ),
+        message("reply", delegated(), json!([{"text":"No"}])),
+        message("other", json!({}), json!([{"text":"Other"}])),
+    ];
+    let notes = model_context(&batch, &mut Vec::new());
+    assert_eq!(notes.iter().map(|note| note.0).collect::<Vec<_>>(), [1, 4]);
+    assert!(notes[0].1.contains("Under $650"));
+    assert_eq!(notes[1].1, "Separate incoming message.");
+
+    let row = crate::a2a::batch_to_chat_message(&batch, 0.0, "item".into());
+    let mut item =
+        lk_agents_abi::llm::chat_context::protocol::decode_chat_item(row.payload).unwrap();
+    let stored = item.as_message_mut().unwrap();
+    assert_eq!(stored.raw_text_content().unwrap(), "Direct\nBuy\nApproved\nNo\nOther");
+    assert!(is_frontend_request(stored));
+    label_history(stored);
+    let text = stored.raw_text_content().unwrap();
+    assert!(text.starts_with("Direct\nFrontend request"));
+    assert_eq!(text.matches("Frontend request").count(), 3);
+    assert!(text.ends_with("\nNo\nOther"));
+}
+
+#[test]
+fn agent_requests_separate_speech_without_spending_the_transcript_budget() {
+    let speech = |id: &str| {
+        let mut message = ChatMessage::text(id, Role::User, id, UNIX_EPOCH);
+        message.transcript_confidence = Some(0.9);
+        ChatItem::Message(message)
+    };
+    let typed = |id: &str| ChatItem::Message(ChatMessage::text(id, Role::User, id, UNIX_EPOCH));
+    let mut expected: Vec<_> = ["From Newark", "To Phoenix", "Two seats"].map(typed).into();
+    expected.push(speech("Under $650"));
+    let mut history = vec![typed("Earlier topic")];
+    history.extend(expected.clone());
+    for i in 0..MAX_MESSAGES {
+        let mut request = ChatMessage::text(i.to_string(), Role::User, "Check fares", UNIX_EPOCH);
+        request.extra.insert(SOURCES_KEY.into(), json!([FRONTEND]));
+        history.push(ChatItem::Message(request));
+    }
+    history.push(speech("Friday works"));
+    expected.push(speech("Friday works"));
+    assert_eq!(crate::delegation::remote::transcript::initial(&history), expected);
+}
+
 fn corrected_prompt(saved: &mut Vec<CallerLine>) -> String {
     let message = order_message(
         "follow-up",

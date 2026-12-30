@@ -21,7 +21,7 @@ pub trait SessionCheckpoint: Send + Sync {
 pub struct RemoteSendContext {
     pub default_context: Option<String>,
     pub transcript: Vec<crate::ChatItem>,
-    /// A presentation included for this answer outside the ordinary dialogue window.
+    /// The first line sent ahead of older lines, so that the answer comes with its question.
     pub answer_context_id: Option<String>,
 }
 
