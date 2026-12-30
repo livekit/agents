@@ -412,7 +412,7 @@ request) so "the export" maps to an ID:
 | A text run's question output | `waiting for the person's answer to: <question>`, then `Asked by remote task <id>: ... pass task_id "<id>"` |
 | Questions asked in a call | Each question's JSON carries its `task_id`; the prompt says IDs are never spoken |
 | The end of each pipeline voice request while a task is open | The task's request and status, its open question, and its `task_id` once it has asked one; see below |
-| The end of a pipeline voice request after the last task ended | That task's request, status (`ended` or `failed`) and result; see below |
+| The end of a pipeline voice request after the last task ended | That task's request, the last update it took if its result is on a later call, status (`ended` or `failed`) and result; see below |
 | The remote tool's `task_id` and `cancel_<tool name>`'s `task_id` | Described as the ID exactly as the remote tool's results gave it |
 
 IDs are for tool calls only. Presentation prompts that carry them tell the model never to say
@@ -462,7 +462,9 @@ while the person speaks is asked in the reply to them. That request ends the sam
 that give something new are sent first.
 
 When no delegation is open, the status repeats the result of the task that ended last if the
-model can call its tool in the reply to the person. The original output can be far back in the
+model can call its tool in the reply to the person. When the result is the output of a later
+call, that call's request is shown as `last_update` beside the task's first request, so the
+result does not read as the answer to the first one. The original output can be far back in the
 history. The status says only that this task ended and did not receive the person's later words.
 An unrelated function tool can still be running. While any delegation is open, even one omitted
 from the status because the reply asks its question, no ended task is shown. A verbatim result
