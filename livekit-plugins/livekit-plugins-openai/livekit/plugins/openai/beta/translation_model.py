@@ -314,6 +314,7 @@ class RealtimeTranslationSession(TranslationModelSession[TranslationEvents]):
         self._output_language = self._opts.target_language
         # an event whose send failed, sent first on the next connection so no speech is lost
         self._unsent_event: dict[str, Any] | None = None
+        self._num_retries = 0
 
         self._input_segmenter = _TranscriptSegmenter(
             self._opts.transcript_segment_timeout,
@@ -447,7 +448,6 @@ class RealtimeTranslationSession(TranslationModelSession[TranslationEvents]):
 
     @utils.log_exceptions(logger=logger)
     async def _main_task(self) -> None:
-        num_retries = 0
         max_retries = self._opts.conn_options.max_retry
         reconnecting = False
         try:
@@ -473,7 +473,6 @@ class RealtimeTranslationSession(TranslationModelSession[TranslationEvents]):
                         self._output_segmenter.flush()
                         self._output_language = self._opts.target_language
                         logger.debug("reconnected to OpenAI Realtime translation")
-                    num_retries = 0
                     # a failed first handshake leaves the startup update queued, with nothing
                     # to replay
                     reconnecting = True
@@ -483,27 +482,29 @@ class RealtimeTranslationSession(TranslationModelSession[TranslationEvents]):
                     if max_retries == 0 or not e.retryable:
                         self._emit_error(e, recoverable=False)
                         raise
-                    elif num_retries == max_retries:
+                    elif self._num_retries == max_retries:
                         self._emit_error(e, recoverable=False)
                         raise APIConnectionError(
                             f"OpenAI Realtime translation connection failed after "
-                            f"{num_retries} attempts",
+                            f"{self._num_retries} attempts",
                         ) from e
                     else:
                         self._emit_error(e, recoverable=True)
 
-                        retry_interval = self._opts.conn_options._interval_for_retry(num_retries)
+                        retry_interval = self._opts.conn_options._interval_for_retry(
+                            self._num_retries
+                        )
                         logger.warning(
                             "OpenAI Realtime translation connection failed, retrying",
                             exc_info=e,
                             extra={
-                                "attempt": num_retries,
+                                "attempt": self._num_retries,
                                 "max_retries": max_retries,
                                 "retry_interval_s": retry_interval,
                             },
                         )
                         await asyncio.sleep(retry_interval)
-                    num_retries += 1
+                    self._num_retries += 1
 
                 except Exception as e:
                     self._emit_error(e, recoverable=False)
@@ -589,6 +590,10 @@ class RealtimeTranslationSession(TranslationModelSession[TranslationEvents]):
                     continue
 
                 event = json.loads(msg.data)
+                # session.created only confirms the handshake, so reset on what comes after it: a
+                # session the server then refuses still runs out of retries
+                if event["type"] not in ("error", "session.created"):
+                    self._num_retries = 0
                 self.emit("openai_server_event_received", event)
 
                 if lk_oai_debug:
