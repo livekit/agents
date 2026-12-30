@@ -1031,10 +1031,7 @@ impl Session {
             return;
         }
         record_delivered(frame, message.clone());
-        match self.state.chat_history.iter_mut().find(|item| item.id == message.id) {
-            Some(delivered) => *delivered = message,
-            None => self.state.chat_history.push(message),
-        }
+        crate::session::history::save(&mut self.state.chat_history, message);
     }
 
     /// The latest snapshot of the turn's usage: every local invocation it ran, once.

@@ -14,11 +14,19 @@ import httpx
 import pytest
 from pydantic import BaseModel
 
-from livekit.agents import Agent, APIStatusError, DelegationOptions, InputRequired, RunContext
+from livekit.agents import (
+    Agent,
+    APIStatusError,
+    DelegationOptions,
+    InputRequired,
+    RunContext,
+    VoiceSession,
+    _core,
+)
 from livekit.agents._generated.a2a_metadata import KIND, MERGED_INTO
 from livekit.agents.a2a import A2ASessionContext, RemoteAgent
 from livekit.agents.llm import ChatContext, FunctionTool
-from livekit.agents.storage import ContextStore
+from livekit.agents.storage import ContextStore, Storage, Thread
 from tests.fakes import FakeLLM, Hang, Reply, tool_call, until
 
 from .a2a_door import message_send
@@ -659,6 +667,64 @@ async def test_the_open_question_of_a_shared_remote_task_belongs_to_the_task_tha
 
     assert router.offered == [("Yes, the seat", ["Pay 40 for the seat?"])]
     assert saved["artifacts"][0]["parts"][0]["text"] == "Seat paid."  # type: ignore[index]
+
+
+async def test_a_call_keeps_the_remote_question_of_a_child_agent_that_ended(
+    a2a_door: Door, thread_storage: Storage, peer: Peer
+) -> None:
+    """The task that waits on the question can still answer it after the call."""
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any]]:
+        paid = message["parts"][0]["text"] == "Visa"
+        return travel_task(message, "flight", "Paid." if paid else "Which card?", completed=paid)
+
+    def pick(chat_ctx: ChatContext) -> Reply:
+        if last_said(chat_ctx) == "Parking?":
+            return tool_call("final_result", day="any")
+        return "Which card?" if outputs(chat_ctx) else tool_call("travel", request="Book")
+
+    def reply(chat_ctx: ChatContext) -> Reply:
+        said = last_said(chat_ctx)
+        if chat_ctx.items[-1].type == "function_call_output" or said == "Hours?":
+            return "Done."
+        return tool_call("travel", request=said) if said == "Visa" else tool_call("trip")
+
+    peer.events = events
+    router = Router()
+    travel = RemoteAgent(peer.url, name="travel").as_tool()
+    child = Agent(
+        name="trip", instructions="Ask.", output_type=Day, llm=FakeLLM(pick), tools=[travel]
+    )
+    desk = Agent(
+        name="desk", instructions="Help.", llm=FakeLLM(reply), tools=[child.as_tool(), travel]
+    )
+    handler = handler_for(desk, router.options())
+    async with a2a_door(handler, inbox="live", partition_key="desk") as door:
+        body = send("Book", "m-book", kind="delegation")
+        asked = (await door.post("/v1", json=body)).json()["result"]["task"]
+        thread = asked["contextId"]
+        await door.post(
+            "/v1", json=send("Parking?", "m-park", context_id=thread, kind="delegation")
+        )
+        stores = _core._core_ContextStores(thread_storage.threads)
+        store = ContextStore(
+            activation=await stores.bound(thread, "desk"),
+            thread=Thread(thread_storage, thread, partition_key="desk"),
+        )
+        async with VoiceSession(
+            context=store.bind(), vad=None, delegation=router.options()
+        ) as call:
+            await call.start(desk)
+            await call.generate_reply(user_input="Hours?")
+            await call.wait_for_idle()
+        store._close()
+        router.offered.clear()
+        visa = send("Visa", "m-visa", context_id=thread, task_id=asked["id"], kind="delegation")
+        await door.post("/v1", json=visa)
+        saved = await get_task(door, asked["id"], thread)
+
+    assert router.offered == [("Visa", ["Which card?"])]
+    assert saved["status"]["state"] == "TASK_STATE_COMPLETED"  # type: ignore[index]
 
 
 @pytest.mark.parametrize("inbox", ["queue", "batch"])

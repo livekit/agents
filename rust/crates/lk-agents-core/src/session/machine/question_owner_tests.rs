@@ -129,6 +129,22 @@ fn a_remote_question_not_presented_yet_keeps_its_tasks_when_its_child_agent_ends
     assert_eq!(tasks, ["task-42".to_owned(), "task-44".to_owned()].into());
 }
 
+/// A call saves its own copy of the message that keeps the tasks of an ended child's question.
+#[test]
+fn a_call_keeps_the_tasks_of_a_remote_question_whose_child_agent_ended() {
+    let mut asked = asking_child();
+    let flight = question(&mut asked.session);
+    let waiting = waiting_on_remote(&mut asked, &[(&flight, "task-42", true)]);
+    let ended = ended_by_another_task(&asked, waiting).state;
+    let mut heard = ended.chat_history.clone();
+    heard.iter_mut().for_each(|message| message.extra.clear());
+    let desk = ended.frames[&ended.root_frame_id].agent_name.clone();
+    let heard = heard.into_iter().map(ChatItem::Message).collect();
+    let called = crate::session::history::voice(Some(ended), "call".into(), desk, heard).unwrap();
+    let tasks = crate::session::input::asked_by(&called, &flight);
+    assert_eq!(tasks, ["task-42".to_owned()].into());
+}
+
 /// The task's second child agent ends too, while the remote question of the first is still open.
 #[test]
 fn a_task_keeps_waiting_on_a_shared_remote_question_when_its_next_child_agent_ends() {
