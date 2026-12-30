@@ -303,9 +303,9 @@ impl Run {
             // `KeytermDetectionOptions(llm=...)`: the detection LLM the host resolved.
             keyterm_llm: setup
                 .keyterm_detection
-                .map(|_| fakes::FakeLlm::new(registry.clone()) as Arc<Llm>),
+                .map(|_| fakes::FakeLlm::outside_speech(registry.clone()) as Arc<Llm>),
             delegation: setup.input_routing.then(|| lk_agents_abi::delegation::DelegationOptions {
-                routing_model: Some(fakes::FakeLlm::new(registry.clone()) as Arc<Llm>),
+                routing_model: Some(fakes::FakeLlm::outside_speech(registry.clone()) as Arc<Llm>),
             }),
             session_id: Some("AS_fuzz".into()),
             id_seed: Some(0x5eed),

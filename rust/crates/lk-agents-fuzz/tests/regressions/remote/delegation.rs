@@ -94,6 +94,23 @@ fn a_reply_whose_acknowledgement_was_lost_reaches_the_peer_once() {
     });
 }
 
+// Catches: a retry of the remote call router's own request counted against the speeches' retries,
+// so a correct run failed `provider_reports_each_failure_once`.
+#[test]
+fn a_retried_call_router_is_no_speechs_retry() {
+    simulate(async {
+        let script = PeerScript { asks: 1, ..PeerScript::default() };
+        let mut run = Run::start(&frontend(script, true), 0, Default::default()).await;
+        let mut call = Call::new();
+        delegate(&mut run, &mut call, "Book a table for two", 3_000).await;
+        call.fails = Some(lk_agents_core::delegation::remote::routing::TOOL);
+        delegate(&mut run, &mut call, "Friday", 6_000).await;
+        let failures = call.hang_up(&mut run).await;
+        assert!(call.fails.is_none(), "the call router was never asked");
+        assert!(failures.is_empty(), "{failures:?}");
+    });
+}
+
 /// The conversation's store, slow to open one checkpoint.
 struct SlowStore {
     store: SessionBinding,

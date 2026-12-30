@@ -47,6 +47,7 @@ impl Rule for SpeechIsHeard {
             waited_on_a_voice_fed_after_its_open,
             waited_on_its_storage_receipt,
             waited_on_a_voice_open_never_answered,
+            waited_on_a_tool_never_answered,
             waited_on_its_voices_read_never_answered,
             waited_on_an_output_holding_its_frame,
         ],
@@ -311,15 +312,16 @@ fn last_quiet(journal: &[&(Observed, Step)]) -> Option<u64> {
 /// What a still-silent speech waits on at `deadline`, if anything holds.
 fn waits_on(r: &Recording, speech: u64, made: u64, deadline: u64) -> Option<&'static str> {
     let before = |a: &Observed| a.at_ms <= deadline;
-    // A model or voice open, or a node, that never answered once the speech was made: an
-    // unanswered request with no stream to show for it (seed 43's hung voice open).
+    // A model or voice open, a node or a tool's body that never answered once the speech was made:
+    // an unanswered request with no stream to show for it (seed 43's hung voice open), or a tool
+    // the case answered whose body still never returns.
     let hung_open = r.faults().iter().any(|(at, site, fault)| {
         *fault == Fault::Hang
             && (made..=deadline).contains(&at.at_ms)
-            && matches!(site, Site::ChatOpen | Site::TtsOpen | Site::Node)
+            && matches!(site, Site::ChatOpen | Site::TtsOpen | Site::Node | Site::ToolBody)
     });
     if hung_open {
-        return Some("a provider open never answered");
+        return Some("a provider open or a tool never answered");
     }
     // The audio output holding one of its frames: the speech waits on that output until it is cut.
     let output_held = r.faults().iter().any(|(at, site, fault)| {
@@ -670,6 +672,11 @@ fn waited_on_its_storage_receipt() -> Recording {
 /// A `say` whose voice's open never answered (an injected hang): it waits on that request.
 fn waited_on_a_voice_open_never_answered() -> Recording {
     silent_say_with_a_hang(Site::TtsOpen)
+}
+
+/// The same, the hang in a tool's body, whose answer never reaches the speech.
+fn waited_on_a_tool_never_answered() -> Recording {
+    silent_say_with_a_hang(Site::ToolBody)
 }
 
 /// The same, the hang in the audio output's capture: the speech waits on that output.
