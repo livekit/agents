@@ -674,7 +674,7 @@ impl<'a> Problem<'a> {
             secs += self.pauses[m].start - resumes - (self.silence[m] - self.silence[m0]);
             (i0, resumes, m0) = (i1, self.pauses[m].end, m + 1);
         }
-        (secs > 1.0).then(|| weight / secs)
+        if secs > 1.0 { Some(weight / secs) } else { None }
     }
 }
 
