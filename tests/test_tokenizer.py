@@ -940,6 +940,16 @@ def test_basic_sent_retain_format_preserves_line_start_initials(text: str) -> No
         ("कमल", 2),
         ("किताब", 2),
         ("दस्तावेज़", 3),
+        # a word-final conjunct ending in an obstruent loses the vowel ("arth"), one
+        # ending in a sonorant keeps it ("kaa-rya", "mit-ra")
+        ("अर्थ", 1),
+        ("मार्च", 1),
+        ("कार्ड", 1),
+        ("राष्ट्र", 2),
+        ("मित्र", 2),
+        ("सत्य", 2),
+        # a final virama already left the consonant without a vowel
+        ("वाक्", 1),
     ],
 )
 def test_hyphenate_devanagari_word_by_syllable(word: str, syllables: int):
@@ -960,9 +970,12 @@ def test_hyphenate_devanagari_word_by_syllable(word: str, syllables: int):
         # a Latin run inside a Devanagari word is hyphenated as usual
         ("हिंदीEnglish", 4),
         ("Englishहिंदी", 4),
-        ("कार्ड123", 3),
+        ("कार्ड123", 2),
         # the avagraha marks elision and is not a syllable
         ("सोऽहम", 2),
+        # a hyphen separates words, so each part ends its own word
+        ("गीत-संगीत", 3),
+        ("कल-कल", 2),
     ],
 )
 def test_hyphenate_devanagari_word_keeps_punctuation_and_latin(word: str, syllables: int):

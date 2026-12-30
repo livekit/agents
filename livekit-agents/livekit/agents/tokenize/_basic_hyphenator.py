@@ -573,13 +573,21 @@ def _is_devanagari_mark(ch: str) -> bool:
     return _is_devanagari(ch) and unicodedata.category(ch) in ("Mn", "Mc")
 
 
+# a word-final conjunct usually keeps its vowel when it ends in a sonorant ("कार्य" is
+# "kaa-rya", "मित्र" is "mit-ra", "यज्ञ" is "yaj-na"), and one ending in an obstruent
+# usually doesn't ("अर्थ" is "arth", "मार्च" is "maarch"). Nasal endings are mixed ("यज्ञ"
+# keeps the vowel, "कर्म" is "karm"): they are counted with the vowel, which paces a
+# reply slightly behind the voice instead of ahead
+_DEVANAGARI_FINAL_SONORANTS = frozenset("यरलवङञणनम")
+
+
 def _cluster_syllables(cluster: str, *, word_final: bool) -> int:
     """Count the spoken syllables of a Devanagari cluster.
 
     A consonant has its inherent "a" vowel unless a virama follows it, and every
     independent vowel is a syllable. Hindi leaves out the inherent "a" of a bare
-    word-final consonant ("कल" is "kal", one syllable) unless a conjunct precedes it
-    ("कार्य" is "kaa-rya", "क्ष" is "ksha").
+    word-final consonant ("कल" is "kal", one syllable), and of a word-final conjunct
+    that ends in an obstruent ("अर्थ" is one syllable).
     """
     letters = [i for i, ch in enumerate(cluster) if _is_devanagari_letter(ch)]
     count = 0
@@ -592,22 +600,25 @@ def _cluster_syllables(cluster: str, *, word_final: bool) -> int:
     if not word_final or not letters:
         return count
 
-    # the word's last letter: a bare consonant after a single consonant loses its
-    # inherent vowel, unless a virama joins it to a conjunct ("र्" + "य")
+    # the word's last letter
     start = letters[-1]
+    if _DEVANAGARI_VIRAMA in cluster[start + 1 :]:
+        return count  # the virama already left it without a vowel ("वाक्")
     if any(ch in _DEVANAGARI_VOWEL_ENDINGS for ch in cluster[start + 1 :]):
         return count  # a vowel sign, anusvara or visarga keeps the vowel
     if cluster[start] in _DEVANAGARI_INDEPENDENT_VOWELS:
         return count
-    if len(letters) > 1 and _DEVANAGARI_VIRAMA in cluster[letters[-2] + 1 : start]:
-        return count  # the consonant is part of a conjunct
+    if (
+        len(letters) > 1
+        and _DEVANAGARI_VIRAMA in cluster[letters[-2] + 1 : start]
+        and cluster[start] in _DEVANAGARI_FINAL_SONORANTS
+    ):
+        return count  # the consonant ends a conjunct with a pronounced vowel
     return count - 1
 
 
-def hyphenate_word(word: str) -> list[str]:
-    if not any(_is_devanagari_letter(ch) for ch in word):
-        return _get_hyphenator().hyphenate_word(word)
-
+def _devanagari_pieces(word: str) -> list[tuple[str, int]]:
+    """Split one word into (text, spoken syllable count) pieces."""
     # a Devanagari cluster is a letter with its combining marks; a virama joins the
     # next letter into the same cluster ("क्ष" is one syllable). A run without
     # Devanagari letters is hyphenated as usual, and a piece without letters or digits
@@ -648,6 +659,21 @@ def hyphenate_word(word: str) -> list[str]:
     for k, index in enumerate(clusters):
         cluster, _ = pieces[index]
         pieces[index] = (cluster, _cluster_syllables(cluster, word_final=k == len(clusters) - 1))
+    return pieces
+
+
+def hyphenate_word(word: str) -> list[str]:
+    if not any(_is_devanagari_letter(ch) for ch in word):
+        return _get_hyphenator().hyphenate_word(word)
+
+    # a hyphen separates the words of a compound ("गीत-संगीत"), so each part ends its
+    # own word for the final-vowel rule
+    pieces: list[tuple[str, int]] = []
+    for i, part in enumerate(word.split("-")):
+        if i:
+            pieces.append(("-", 0))
+        if part:
+            pieces.extend(_devanagari_pieces(part))
 
     result: list[str] = []
     prefix = ""
