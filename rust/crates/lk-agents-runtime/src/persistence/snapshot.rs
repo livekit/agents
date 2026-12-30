@@ -329,6 +329,28 @@ pub(crate) fn routing_budget(state: &Value) -> Value {
     routing
 }
 
+/// Closes in `state` the answered questions whose every asking task was canceled, and returns them.
+async fn withdraw_canceled(
+    partition: &Partition,
+    state: &mut Value,
+    mut answered: Waits,
+) -> Result<Waits, StorageError> {
+    let mut asking = BTreeSet::new();
+    for task_id in answered.values().flatten() {
+        if partition.checkpoint(task_id).await? != Some(TaskState::Canceled) {
+            asking.insert(task_id.clone());
+        }
+    }
+    answered.retain(|_, tasks| tasks.is_disjoint(&asking));
+    if !answered.is_empty()
+        && let Some(mut saved) = conversation(state)
+    {
+        input::withdraw(&mut saved, answered.keys());
+        *state = snapshot_value(*saved)?;
+    }
+    Ok(answered)
+}
+
 /// A run whose state is the session's routing snapshot: hydrated as it opens, packed as it
 /// writes, its referenced content written once.
 pub struct SessionRun {
@@ -341,9 +363,15 @@ pub struct SessionRun {
 impl SessionRun {
     /// A failed read drops `run`, which ends and releases it.
     pub async fn new(run: Run) -> Result<Self, StorageError> {
-        let state = hydrate(run.partition(), run.state().cloned(), run.history()).await?;
-        let saved = state.as_ref().and_then(conversation);
-        let waits = saved.map(|saved| input::waits(&saved)).unwrap_or_default();
+        let mut state = hydrate(run.partition(), run.state().cloned(), run.history()).await?;
+        let mut waits = Waits::new();
+        if let Some(state) = &mut state
+            && let Some(saved) = conversation(state)
+        {
+            waits = input::waits(&saved);
+            // the run that saved an answer can end before it checks the task that asked
+            withdraw_canceled(run.partition(), state, input::held(&saved)).await?;
+        }
         Ok(Self { run, state, waits })
     }
 
@@ -407,22 +435,8 @@ impl SessionRun {
         let packed = self.stage(&state, &rows)?;
         self.run.checkpoint(packed, history).await?;
         // that write completed the task unless a cancel came first: its row tells which one won
-        let mut canceled = Waits::new();
-        for (question, tasks) in answered {
-            let mut asked = false;
-            for task_id in &tasks {
-                let status = self.run.partition().checkpoint(task_id).await?;
-                asked |= status != Some(TaskState::Canceled);
-            }
-            if !asked {
-                canceled.insert(question, tasks);
-            }
-        }
-        if !canceled.is_empty()
-            && let Some(mut saved) = conversation(&state)
-        {
-            input::withdraw(&mut saved, canceled.keys());
-            state = snapshot_value(*saved)?;
+        let canceled = withdraw_canceled(self.run.partition(), &mut state, answered).await?;
+        if !canceled.is_empty() {
             let packed = self.stage(&state, &rows)?;
             let history = self.run.history().iter().map(|row| row.payload.clone()).collect();
             self.run.checkpoint(packed, history).await?;

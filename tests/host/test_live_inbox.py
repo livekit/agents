@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from collections.abc import AsyncIterator, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, closing
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -993,6 +995,32 @@ async def test_only_a_yes_to_the_new_question_books_after_a_waiting_task_is_canc
             said = send("Yes, friday", f"m-{state}", context_id=friday["contextId"])
             answer = (await door.post("/v1", json=said)).json()["result"]["task"]
             assert (answer["status"]["state"], booked) == (f"TASK_STATE_{state}", days)
+
+
+@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
+async def test_a_yes_saved_before_its_canceled_task_is_read_books_nothing_later(
+    a2a_door: Door, tmp_path: Path, inbox: str
+) -> None:
+    """The save of the yes lands, then the task's row cannot be read and the turn fails."""
+    agent, booked, routed = yes_to_days("friday")
+    async with a2a_door(handler_for(agent, routed), inbox=inbox) as door:
+        [friday] = await waiting_days(door, "friday")
+        await cancel(door, friday)
+        thread = friday["contextId"]
+        mark = f"UPDATE tasks SET status = '%s' WHERE task_id = '{friday['id']}'"
+        path = tmp_path / "storage" / "threads" / f"{thread}.sqlite"
+        with closing(sqlite3.connect(path, isolation_level=None)) as db:
+            db.execute(
+                "CREATE TRIGGER unreadable AFTER UPDATE OF state ON partitions "
+                "WHEN json(NEW.state) LIKE '%\"responding\"%' "
+                f"BEGIN {mark % 'unreadable'}; END"
+            )
+            await door.post("/v1", json=send("Yes, friday", "m-yes", context_id=thread))
+            db.execute("DROP TRIGGER unreadable")
+            assert db.execute(mark % "canceled" + " AND status = 'unreadable'").rowcount == 1
+        said = send("What about friday?", "m-about", context_id=thread)
+        asked = (await door.post("/v1", json=said)).json()["result"]["task"]
+    assert (asked["status"]["state"], booked) == ("TASK_STATE_INPUT_REQUIRED", [])
 
 
 async def test_a_call_is_told_that_the_task_behind_a_yes_was_canceled(

@@ -472,7 +472,7 @@ pub fn asked_by(state: &SessionSnapshot, question: &InputRequestRef) -> BTreeSet
     }
 }
 
-/// The executions that asked each question which is still open.
+/// Questions, each with the executions that asked it.
 pub type Waits = BTreeMap<InputRequestRef, BTreeSet<String>>;
 
 /// The open questions of a conversation that some execution asked.
@@ -546,6 +546,24 @@ pub fn answered(before: &Waits, state: &SessionSnapshot) -> Waits {
             && matches!(occurrence(state, question), Some((InputRequestState::Responded, _)))
     });
     answered
+}
+
+/// The local questions whose answer no agent was given yet, each with the executions that asked it.
+pub fn held(state: &SessionSnapshot) -> Waits {
+    let mut held = Waits::new();
+    for (agent_id, frame) in &state.frames {
+        for (request_id, input) in &frame.input_requests {
+            let question = InputRequestRef::Agent {
+                agent_id: agent_id.value.clone(),
+                request_id: request_id.clone(),
+            };
+            let tasks = asked_by(state, &question);
+            if input.state == InputRequestState::Responding && !tasks.is_empty() {
+                held.insert(question, tasks);
+            }
+        }
+    }
+    held
 }
 
 /// Closes local questions whatever answer they hold: no agent is given it any more.

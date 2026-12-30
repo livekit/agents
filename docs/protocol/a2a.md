@@ -217,7 +217,8 @@ the task that answered it or ended the child agent; an answer given outside the 
 call, or a question that closed without an answer, names none. A question that no message showed closes when the same call
 asks again. When a waiting task is canceled, the question of its own tool or child agent takes no
 answer any more: the next message that answers it approves nothing, and the agent has to ask again.
-A cancel that comes after the answer was saved is refused. The question of a remote task stays open,
+A cancel that comes after the answer was saved is refused when that answer completed the task;
+otherwise the task is canceled and the approved tool can still run. The question of a remote task stays open,
 since the remote agent owns it. Without a routing model nothing records that a message was
 an answer, so the task completes without `livekit/mergedInto`. Under every policy, a desk's saved conversation offers a
 delegated message only the pending questions of the task it names. On `batch`,
