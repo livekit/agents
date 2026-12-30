@@ -343,6 +343,7 @@ impl RemoteInteraction {
             commands,
             response_claim: None,
             ended_task: None,
+            followed: Vec::new(),
             repeats: false,
             answers: false,
             routed: None,
@@ -374,6 +375,8 @@ struct Delegation {
     response_claim: Option<Arc<RemoteResponseClaim>>,
     /// The ID this call named, when that task has ended and the call became new work.
     ended_task: Option<String>,
+    /// The tasks this call's work was found in after its own, each merged into the next.
+    followed: Vec<String>,
     /// The routing model found that existing work covers this call: it never starts new work.
     repeats: bool,
     /// This call carries the answer to a task's question: it never starts new work.
@@ -684,8 +687,8 @@ impl Delegation {
                     return Err(protocol("a new delegation needs prepared business input"));
                 };
                 let driver = self.driver.clone();
-                let mut followed = None;
-                let sent = loop {
+                let mut asked = None;
+                let sent = 'sent: loop {
                     match self.send_prepared(arguments.clone(), structured).await? {
                         Ok(reply) => break self.claim_reply(reply, Some(driver.call_id())).await,
                         Err(error) => {
@@ -705,15 +708,23 @@ impl Delegation {
                                 self.driver.configuration.clone(),
                             );
                             if self.repeats {
-                                let mut ended = ended?;
-                                match ended {
-                                    RemoteEvent::Outcome { .. } => {
-                                        self.progress(&mut ended).await?;
-                                        return Ok(ended);
+                                let mut event = ended?;
+                                // nobody watches the open task that has its work now
+                                while let RemoteEvent::Follow { task_id, thread_id } = event {
+                                    match self.follow(task_id, thread_id, reply).await? {
+                                        Some(next) => event = next,
+                                        None => break 'sent Ok(reply.take()),
                                     }
-                                    // its work is still open, here or in the task it was merged into, and nobody watches it
-                                    RemoteEvent::Follow { .. } => {
-                                        followed = Some(ended);
+                                }
+                                let open =
+                                    self.journal.as_ref().and_then(|read| read.observed_input());
+                                match event {
+                                    RemoteEvent::Outcome { .. } => {
+                                        self.progress(&mut event).await?;
+                                        return Ok(event);
+                                    }
+                                    RemoteEvent::InputRequired { .. } if open.is_some() => {
+                                        asked = Some(event);
                                         break Ok(None);
                                     }
                                     _ => return Ok(settled(facts::TRACKED)),
@@ -752,10 +763,10 @@ impl Delegation {
                         accepted = false;
                     }
                 }
-                if reply.is_none() && accepted && followed.is_none() {
+                if reply.is_none() && accepted && asked.is_none() {
                     return Ok(settled(facts::FORWARDED));
                 }
-                followed
+                asked
             }
         };
         if self.request.live && accepted {
@@ -824,31 +835,7 @@ impl Delegation {
                 RemoteEvent::Pending | RemoteEvent::Progress { .. } | RemoteEvent::Exact { .. } => {
                 }
                 RemoteEvent::Follow { task_id, thread_id } => {
-                    if let Some(done) = reply.take() {
-                        close_observation(done).await?;
-                    }
-                    if let Some(driver) = self
-                        .driver_elsewhere(&lk_agents_abi::delegation::remote::RemoteTaskRef {
-                            task_id: task_id.clone(),
-                            context_id: thread_id.clone(),
-                        })
-                        .await?
-                    {
-                        driver.reconcile().await;
-                        return Ok(settled(facts::TRACKED));
-                    }
-                    let task =
-                        lk_agents_core::a2a::rpc::TaskRef { id: task_id, context_id: thread_id };
-                    let observer = self.observer();
-                    let followed = self
-                        .client
-                        .subscribe_observed(task, None, &self.request.cx, observer)
-                        .await
-                        .map_err(AgentClientError::from)?;
-                    *reply = self.claim_reply(followed, None).await?;
-                    if reply.is_none() {
-                        return Ok(settled(facts::TRACKED));
-                    }
+                    initial = self.follow(task_id, thread_id, reply).await?;
                 }
                 RemoteEvent::InputRequired { question, verbatim_full, input_request, .. }
                     if self.request.live =>

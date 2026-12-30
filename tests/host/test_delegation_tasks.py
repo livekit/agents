@@ -10,7 +10,8 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from typing import Any, Literal
+from datetime import timedelta
+from typing import Any, Literal, cast
 
 import httpx
 import pytest
@@ -54,6 +55,7 @@ from tests.fakes import (
     until,
 )
 
+from .a2a_door import message_send
 from .a2a_peer import TASK_ENDED, Peer
 
 
@@ -990,9 +992,9 @@ async def test_a_working_task_corrections_call_is_the_only_result_owner(
 
 @contextlib.asynccontextmanager
 async def travel_desk(
-    peer: Peer,
+    peer: Peer | RemoteAgent,
     action: str,
-    task_id: str,
+    task_id: str | None,
     judging: Hang | None = None,
     store: ContextStore | None = None,
 ) -> AsyncIterator[VoiceSession]:
@@ -1010,6 +1012,7 @@ async def travel_desk(
         verdict = call_route(routing_input(history), action, task_id)
         return [judging, verdict] if judging else verdict
 
+    remote = RemoteAgent(peer.url, name="travel") if isinstance(peer, Peer) else peer
     async with VoiceSession(
         context=(store or ContextStore()).bind(),
         vad=None,
@@ -1019,12 +1022,12 @@ async def travel_desk(
             Agent(
                 name="desk",
                 instructions="Help with travel.",
-                tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+                tools=[remote.as_tool()],
                 llm=FakeLLM(frontend),
             )
         )
         await session.generate_reply(user_input="Book Friday")
-        await until(lambda: len(call_outputs(session)) == 1, "the task never started")
+        await until(lambda: call_outputs(session), "the task never started")
         yield session
 
 
@@ -1376,27 +1379,105 @@ async def test_a_repeat_after_a_call_back_reads_how_its_unseen_work_ended(peer: 
         assert len(peer.messages) == 2, "a repeat must not become new work"
 
 
-async def test_a_repeat_after_a_call_back_follows_the_task_its_work_was_merged_into(
-    peer: Peer,
+@pytest.fixture(params=["0", "1"], ids=["read-only", "durable-streams"])
+def task_streams(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> bool:
+    """Whether a caller can subscribe to a task of the served desk."""
+    monkeypatch.setenv("LIVEKIT_AGENT_DURABLE_STREAMS", request.param)
+    return bool(request.param == "1")
+
+
+@pytest.mark.parametrize("other", ["ended", "asks", "merged", "works"])
+async def test_a_repeat_after_a_call_back_reads_the_task_its_work_was_merged_into(
+    task_streams: bool, a2a_door: Any, other: str
 ) -> None:
+    """The task asks, unseen, and another caller's request takes that question over."""
+    turns: list[Any] = []
+    closed, taken, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    store = ContextStore()
+
+    @function_tool
+    async def reserve() -> str:
+        """Reserve it."""
+        taken.set()
+        await release.wait()
+        return "reserved"
+
+    model = FakeLLM([tool_call("reserve"), "Booked for Friday"])
+    clerk = Agent(name="clerk", instructions="Book.", tools=[reserve], llm=model)
+
+    async def book(ctx: Any) -> Any:
+        turns.append(ctx)
+        if len(turns) == 1:
+            await closed.wait()
+        elif other == "works":
+            return await clerk.run(ctx.message, context=ctx.store.bind())
+        asks = len(turns) == 1 or other == "asks" or (other == "merged" and len(turns) == 2)
+        return InputRequired("Which hotel?") if asks else "Booked for Friday"
+
+    async def take_over(words: str) -> None:
+        await door.post("/v1", json=message_send(words, words, context_id=turns[0].thread.id))
+        taken.set()
+
+    async with a2a_door(book, inbox="queue") as door:
+        remote = RemoteAgent(str(door.base_url).rstrip("/"), name="travel", token="t")
+        async with travel_desk(remote, "new", None, store=store) as session:
+            first = call_outputs(session)[0].output.split()[2]
+        closed.set()
+        taking = asyncio.ensure_future(take_over("Any hotel"))
+        await until(taken.is_set, "no request took the question over")
+        if other == "merged":
+            await take_over("The Ritz")
+        sent = len(turns)
+        async with travel_desk(remote, "skip", first, store=store) as session:
+            await session.generate_reply(user_input="Is it booked?")
+            if task_streams:
+                release.set()
+            if other == "asks":
+                desk = cast(FakeLLM, session.current_agent.llm)
+                await until(lambda: to_ask(desk.requests[-1]), "the question was not asked")
+            else:
+                unwatched = other == "works" and not task_streams
+                output = "will not arrive by itself" if unwatched else "Booked for Friday"
+                await until(lambda: output in call_outputs(session)[-1].output, "no result")
+            assert not call_outputs(session)[-1].is_error
+            assert len(turns) == sent, "a repeat must not become new work"
+        release.set()
+        await taking
+
+
+async def test_a_call_whose_task_is_merged_as_it_ends_gets_the_other_tasks_result(
+    task_streams: bool, a2a_door: Any
+) -> None:
+    async def book(ctx: Any) -> str:
+        return f"Booked: {ctx.message.text_content}"
+
+    async with a2a_door(book, inbox="batch", debounce=timedelta(seconds=0.5)) as door:
+        url, store = str(door.base_url).rstrip("/"), ContextStore()
+        remote = RemoteAgent(url, name="travel", token="t")
+        async with travel_desk(remote, "new", None, store=store) as session:
+            [saved] = (await store.load_session()).remote_agents[url].tasks.values()
+            also = message_send("A hotel", context_id=saved.task.context_id)
+            await door.post("/v1", json=also)
+            await until(
+                lambda: call_outputs(session)[0].output == "Booked: Book Friday\nA hotel",
+                "the shared result never arrived",
+            )
+
+
+async def test_tasks_merged_into_each_other_end_the_call(peer: Peer) -> None:
+    """A faulty backend must not keep the call reading."""
     peer.hold = True
     store = ContextStore()
     async with travel_desk(peer, "skip", "remote-task", store=store):
         pass
     peer.refuses = lambda message: TASK_ENDED if "taskId" in message else None
-    first = {"contextId": "remote-context"}
-    [merged] = travel_task(first, "remote-task", "", completed=True)
-    peer.task_states["remote-task"] = {**merged["task"], "metadata": {MERGED_INTO: "other"}}
-    [done] = travel_task(first, "other", "Booked for Friday", completed=True)
-    peer.task_snapshot = {**done["task"], "status": {"state": "TASK_STATE_WORKING"}}
-    peer.subscription = [done]
+    for task_id, into in (("remote-task", "other"), ("other", "remote-task")):
+        [ended] = travel_task({"contextId": "remote-context"}, task_id, "", completed=True)
+        peer.task_states[task_id] = {**ended["task"], "metadata": {MERGED_INTO: into}}
     async with travel_desk(peer, "skip", "remote-task", store=store) as session:
         await session.generate_reply(user_input="Is it booked?")
-        await until(
-            lambda: call_outputs(session)[-1].output == "Booked for Friday",
-            "nobody watched the other task",
-        )
-        assert len(peer.messages) == 2, "a repeat must not become new work"
+        await until(lambda: call_outputs(session)[-1].is_error, "the call never ended")
+        assert peer.methods.count("GetTask") == 3
 
 
 @contextlib.asynccontextmanager

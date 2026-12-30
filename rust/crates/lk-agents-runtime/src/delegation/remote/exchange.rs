@@ -2,6 +2,7 @@
 
 use super::*;
 use lk_agents_core::a2a::client::ClientError;
+use lk_agents_core::delegation::remote::ObservationLoss;
 
 /// How long an outcome waits for the read that shows which change the task took last.
 const LAST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -400,14 +401,55 @@ impl Delegation {
         reply: &mut Option<Owned<Reply>>,
         error: AgentClientError,
     ) -> Result<Option<RemoteEvent>, AgentClientError> {
-        use lk_agents_core::delegation::remote::ObservationLoss;
         if let Some(lost) = reply.take() {
             close_observation(lost).await?;
         }
         let streaming = self.client.offers_streaming();
         let max_retry = self.request.conn_options.max_retry;
-        let mut loss = self.interaction.0.lock().policy.observation_lost(streaming, max_retry);
-        if let ObservationLoss::Resubscribe(task) = loss {
+        let loss = self.interaction.0.lock().policy.observation_lost(streaming, max_retry);
+        self.observe(loss, reply, Err(error)).await
+    }
+
+    /// Goes on with the open task that has this call's work. `None` continues with its stream.
+    pub(super) async fn follow(
+        &mut self,
+        task_id: String,
+        context_id: String,
+        reply: &mut Option<Owned<Reply>>,
+    ) -> Result<Option<RemoteEvent>, AgentClientError> {
+        if let Some(done) = reply.take() {
+            close_observation(done).await?;
+        }
+        if self.followed.last() != Some(&task_id) {
+            if self.followed.contains(&task_id) {
+                return Err(protocol("the remote tasks were merged into each other"));
+            }
+            self.followed.push(task_id.clone());
+        }
+        let task = lk_agents_abi::delegation::remote::RemoteTaskRef { task_id, context_id };
+        if let Some(driver) = self.driver_elsewhere(&task).await? {
+            driver.reconcile().await;
+            return Ok(Some(settled(facts::TRACKED)));
+        }
+        let task =
+            lk_agents_core::a2a::rpc::TaskRef { id: task.task_id, context_id: task.context_id };
+        let next = if self.client.offers_streaming() {
+            ObservationLoss::Resubscribe(task)
+        } else {
+            ObservationLoss::Snapshot(task)
+        };
+        self.observe(next, reply, Ok(settled(facts::UNWATCHED))).await
+    }
+
+    /// Follows a known task on a fresh stream, or reads it once when the peer cannot stream it.
+    /// `unwatched` is what the call ends with when the task still works after that read.
+    async fn observe(
+        &mut self,
+        mut next: ObservationLoss,
+        reply: &mut Option<Owned<Reply>>,
+        unwatched: Result<RemoteEvent, AgentClientError>,
+    ) -> Result<Option<RemoteEvent>, AgentClientError> {
+        if let ObservationLoss::Resubscribe(task) = next {
             let observer = self.observer();
             match self
                 .client
@@ -418,13 +460,19 @@ impl Delegation {
                     *reply = self.claim_reply(followed, None).await?;
                     return Ok(reply.is_none().then(|| settled(facts::TRACKED)));
                 }
-                Err(failure) => loss = ObservationLoss::resubscribe_failed(task, &failure),
+                Err(failure) => match ObservationLoss::resubscribe_failed(task, &failure) {
+                    ObservationLoss::Unknown => return unwatched.and(Err(failure.into())),
+                    read => next = read,
+                },
             }
         }
-        let ObservationLoss::Snapshot(task) = loss else { return Err(error) };
+        let ObservationLoss::Snapshot(task) = next else { return unwatched.map(Some) };
         let observer = self.observer();
         let task = self.client.get_task(task, &self.request.cx, observer).await?;
-        self.interaction.reconciled_lost(a2a::StreamResponse::Task(task))?.ok_or(error).map(Some)
+        match self.interaction.reconciled_lost(a2a::StreamResponse::Task(task))? {
+            None => unwatched.map(Some),
+            event => Ok(event),
+        }
     }
 
     /// Reads and saves how a task ended unseen, when the peer refused a message for that reason.

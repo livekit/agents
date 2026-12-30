@@ -26,6 +26,10 @@ pub const UNCONFIRMED: &str = "It is not confirmed that the existing task receiv
      follow-up. Do not send it again while the task runs, and do not say that it was passed on \
      or applied. If the task's result does not show it, say so and offer to send it.";
 
+/// The output of a call whose work still runs in a task that this session cannot watch.
+pub const UNWATCHED: &str = "The remote agent is still working on this, but its result will not \
+     arrive by itself. Say so, and check again when the person asks.";
+
 /// A one-line description of the work: its request text, else its business arguments.
 pub fn request_summary(arguments: &Value) -> String {
     let text = match arguments.get("request") {
