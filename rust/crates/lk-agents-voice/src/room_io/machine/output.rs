@@ -114,6 +114,8 @@ struct Ledger {
     /// A frame of this segment reached the source (`playback_started` reported); not while paused.
     started: bool,
     run_offset: Duration,
+    /// End of the last periodic report while the source plays continuously.
+    reported_until: Option<Ts>,
     /// When the source runs dry if nothing more is captured.
     dry_at: Option<Ts>,
     /// What this segment has played: the closed runs' durations. A cut source reports nothing, so
@@ -134,13 +136,17 @@ struct Run {
     duration: Duration,
 }
 
+enum RunBoundary {
+    Tick,
+    End,
+}
+
 impl Ledger {
-    /// Close the open run at `playhead` and open the next at `resumes_at` (past a cut's discard).
     fn report_run(
         &mut self,
         playhead: Duration,
         ended_at: Ts,
-        resumes_at: Option<Duration>,
+        boundary: RunBoundary,
     ) -> Option<Run> {
         // A run cannot outlast the audio the source actually held, however late we noticed.
         let ended_at = match self.dry_at {
@@ -150,12 +156,23 @@ impl Ledger {
         let duration = playhead.saturating_sub(self.run_offset);
         self.played += duration;
         let run = (!duration.is_zero()).then(|| Run {
-            started_at: ended_at.saturating_sub(duration),
+            started_at: self.reported_until.unwrap_or_else(|| ended_at.saturating_sub(duration)),
             offset: self.run_offset.saturating_sub(self.refed),
             duration,
         });
-        self.run_offset = resumes_at.unwrap_or(playhead).max(self.run_offset);
-        self.dry_at = None;
+        match boundary {
+            RunBoundary::Tick => {
+                // A timer tick only observes playback. Scheduling jitter cannot split the audio.
+                if let Some(run) = &run {
+                    self.reported_until = Some(run.started_at.saturating_add(run.duration));
+                }
+            }
+            RunBoundary::End => {
+                self.reported_until = None;
+                self.dry_at = None;
+            }
+        };
+        self.run_offset = playhead.max(self.run_offset);
         run
     }
 }
@@ -363,14 +380,11 @@ impl Playback {
         &mut self,
         info: PlaybackInfo,
         now: Ts,
-        preserve_dry: bool,
+        periodic: bool,
     ) -> Option<PlaybackReport> {
-        let dry = self.ledger.dry_at;
         let at = self.window_position(info);
-        let run = self.ledger.report_run(at, now, None);
-        if preserve_dry {
-            self.ledger.dry_at = dry;
-        }
+        let boundary = if periodic { RunBoundary::Tick } else { RunBoundary::End };
+        let run = self.ledger.report_run(at, now, boundary);
         self.report(run)
     }
 
@@ -387,7 +401,8 @@ impl Playback {
             ClearedAudio::Parked => before + discarded,
             ClearedAudio::Dropped => after,
         };
-        let run = self.ledger.report_run(before, now, Some(resumes_at));
+        let run = self.ledger.report_run(before, now, RunBoundary::End);
+        self.ledger.run_offset = self.ledger.run_offset.max(resumes_at);
         if audio == ClearedAudio::Parked {
             self.ledger.refed += discarded;
         }
@@ -442,7 +457,7 @@ impl Playback {
             return Some(Vec::new());
         }
         let interrupted = self.phase == Phase::Cutting;
-        let run = self.ledger.report_run(self.ledger.window_base, now, None);
+        let run = self.ledger.report_run(self.ledger.window_base, now, RunBoundary::End);
         let mut reports = self.report(run).into_iter().collect::<Vec<_>>();
         let ledger = std::mem::take(&mut self.ledger);
         self.handed.clear();
@@ -538,7 +553,7 @@ impl Playback {
             .unwrap_or(self.ledger.played)
             .max(self.ledger.played);
         let at = self.ledger.run_offset + played.saturating_sub(self.ledger.played);
-        let run = self.ledger.report_run(at, now, None);
+        let run = self.ledger.report_run(at, now, RunBoundary::End);
         let mut reports = self.report(run).into_iter().collect::<Vec<_>>();
         self.ledger = Ledger::default();
         if captured && let Some(segment) = self.segment.take() {
@@ -713,5 +728,71 @@ impl Publication {
             PublicationPhase::Closed { sid, .. } => sid.take(),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lk_agents_media::recorder::{PcmFrame, PcmRecordingEncoder, Recorder, SegmentPlacer};
+
+    #[test]
+    fn a_pause_after_a_tick_preserves_the_gap_even_without_new_audio() {
+        let mut playback = Playback::new(48_000, 1, 1000);
+        let frame = AudioFrame::new(vec![0; 4800], 48_000, 1, 2400);
+        playback.capture(Some(PlaybackSegment { attachment: 1, segment: 1 }), &frame);
+        playback.submitted(Ts::ZERO);
+        let at = |ms| Ts::ZERO.saturating_add(Duration::from_millis(ms));
+        let info = |ms| PlaybackInfo { played: Duration::from_millis(ms), ..Default::default() };
+        playback.progressed(info(20), at(20), true);
+        playback.pause();
+        playback.cleared(info(20), info(20), at(21), ClearedAudio::Parked);
+        playback.resume();
+        let Some(PlaybackReport::Progressed { progress, .. }) =
+            playback.progressed(info(40), at(80), true)
+        else {
+            panic!("missing playback progress");
+        };
+        assert_eq!(progress.started_at, at(60));
+    }
+
+    #[test]
+    fn progress_tick_jitter_keeps_recorded_samples_contiguous_until_the_source_drains() {
+        let rate = 48_000;
+        let samples: Vec<i16> = (1..=3840).collect();
+        let frame = AudioFrame::new(lk_agents_media::pcm_bytes(&samples), rate, 1, 3840);
+        let mut playback = Playback::new(rate, 1, 1000);
+        playback.capture(Some(PlaybackSegment { attachment: 1, segment: 1 }), &frame);
+        playback.submitted(Ts::ZERO);
+        playback.source_queued(Ts::ZERO, Duration::from_millis(60));
+
+        let mut placer = SegmentPlacer::new();
+        placer.capture_frame(0.0, &PcmFrame::from_audio_frame(&frame));
+        let mut recorder = Recorder::new(PcmRecordingEncoder::default(), rate, 0.0);
+        // The second tick arrives 2 ms late. The queue drains at 60 ms and resumes at 70 ms.
+        for (played, now, periodic) in
+            [(20, 20, true), (40, 42, true), (60, 60, false), (80, 90, true)]
+        {
+            let info = PlaybackInfo { played: Duration::from_millis(played), ..Default::default() };
+            let at = Ts::ZERO.saturating_add(Duration::from_millis(now));
+            let Some(PlaybackReport::Progressed { progress, .. }) =
+                playback.progressed(info, at, periodic)
+            else {
+                panic!("missing playback progress");
+            };
+            let placed = placer
+                .on_playback_progressed(
+                    progress.started_at.as_secs_f64(),
+                    progress.offset.as_secs_f64(),
+                    progress.duration.as_secs_f64(),
+                )
+                .expect("played audio");
+            recorder.on_output_placed(&placed);
+        }
+        recorder.flush_until(0.09).expect("recorded");
+        let agent: Vec<_> = recorder.encoder().pcm.iter().skip(1).step_by(2).copied().collect();
+        let expected = [&samples[..2880], &[0; 480], &samples[2880..]].concat();
+        assert_eq!(agent.len(), expected.len());
+        assert_eq!(agent.iter().zip(expected).position(|(a, b)| *a != b), None);
     }
 }
