@@ -102,6 +102,13 @@ pub fn parse(arguments: &str, request: &CallRoutingRequest) -> Result<CallRoute,
         {
             Ok(CallRoute::Continue(candidate.task.clone()))
         }
+        // Without a held answer the call's own words are the message to that task.
+        (Action::Respond, Some(candidate), _)
+            if candidate.responses.is_empty()
+                && request.selected_task.as_ref().is_none_or(|task| task == &candidate.task) =>
+        {
+            Ok(CallRoute::Continue(candidate.task.clone()))
+        }
         (Action::Respond, Some(candidate), Some(index))
             if request.selected_task.as_ref().is_none_or(|task| task == &candidate.task) =>
         {

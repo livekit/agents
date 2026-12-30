@@ -53,3 +53,31 @@ async fn same_sid_microphone_replacement_retires_the_old_reader() {
     assert_eq!(heard.data.as_ref(), &[3; 960], "queued old audio crossed track replacement");
     io.clone().aclose().await;
 }
+
+/// The next link the room input announces, as `(identity, sip)`.
+async fn next_link(events: &mut tokio::sync::mpsc::Receiver<RoomIoEvent>) -> (String, bool) {
+    while let Some(event) = events.recv().await {
+        if let RoomIoEvent::ParticipantLinked { participant, sip, .. } = event {
+            return (participant.identity.to_string(), sip.is_some());
+        }
+    }
+    panic!("the room closed before a link");
+}
+
+/// A link says SIP only for a linked SIP participant: another SIP participant in the room, such as
+/// a transfer destination, does not make the session a phone call.
+#[tokio::test(start_paused = true)]
+async fn a_link_is_sip_only_when_the_linked_participant_is() {
+    let (room, clock) = fake_room("linked-kind");
+    let config = RoomIoConfig { participant_identity: Some("person".into()), ..microphone_only() };
+    let io = room_io(room.clone(), clock, config);
+    let (mut events, _) = io.events().unwrap();
+    room.add_participant("sip-caller", ParticipantKind::Sip).publish_microphone("sip-mic");
+    room.add_participant("person", ParticipantKind::Standard).publish_microphone("mic");
+    io.clone().start(lk_agents_abi::telemetry::Cx::NONE);
+    assert_eq!(within_a_second(next_link(&mut events)).await.unwrap(), ("person".into(), false));
+
+    io.set_participant(Some("sip-caller".into())).await.unwrap();
+    assert_eq!(within_a_second(next_link(&mut events)).await.unwrap(), ("sip-caller".into(), true));
+    io.clone().aclose().await;
+}
