@@ -718,6 +718,7 @@ class FakeRealtime(llm.RealtimeModel):
         *,
         dies: Literal["at_open", "at_reply"] | None = None,
         append_only: bool = False,
+        audio_output: bool = True,
     ) -> None:
         super().__init__(
             capabilities=llm.RealtimeCapabilities(
@@ -725,7 +726,7 @@ class FakeRealtime(llm.RealtimeModel):
                 turn_detection=False,
                 user_transcription=False,
                 auto_tool_reply_generation=False,
-                audio_output=True,
+                audio_output=audio_output,
                 manual_function_calls=True,
             )
         )
@@ -820,12 +821,13 @@ class FakeRealtimeSession(llm.RealtimeSession):
             call = llm.FunctionCall(call_id=part.call_id, name=part.name, arguments=part.arguments)
             calls = self._read(call)
         else:
+            audio_output = self._model.capabilities.audio_output
             modalities: asyncio.Future[list[Literal["text", "audio"]]] = loop.create_future()
-            modalities.set_result(["audio", "text"])
+            modalities.set_result(["audio", "text"] if audio_output else ["text"])
             message = llm.MessageGeneration(
                 message_id=shortuuid("msg_"),
                 text_stream=_one(part),
-                audio_stream=_one(audio_frame(0.2, level=0)),
+                audio_stream=_one(audio_frame(0.2, level=0)) if audio_output else _none(),
                 modalities=modalities,
             )
             messages = _one(message)
