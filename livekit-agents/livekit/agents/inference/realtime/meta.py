@@ -27,6 +27,10 @@ class RealtimeModel(_RealtimeModel):
     resolve to it.
     """
 
+    # Hosted agents get LIVEKIT_INFERENCE_URL as an internal http:// cluster URL, which
+    # becomes ws://. Direct Meta connections still require wss, except localhost.
+    _allow_insecure_ws_url = True
+
     def __init__(
         self,
         model: MetaRealtimeModels | str = "meta/muse-realtime-voice-1.0",
