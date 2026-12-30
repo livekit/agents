@@ -550,6 +550,13 @@ class _JobProc:
             _traceable_entrypoint(self._job_ctx), name="job_user_entrypoint"
         )
 
+        def _connection_progress() -> dict[str, bool | float | str]:
+            connect_called_mono = self._job_ctx._connect_called_mono
+            extra: dict[str, bool | float | str] = {"connect_started": bool(connect_called_mono)}
+            if connect_called_mono:
+                extra["connect_elapsed_s"] = round(time.monotonic() - connect_called_mono, 1)
+            return extra
+
         async def _warn_not_connected_task() -> None:
             if self._job_ctx.is_fake_job():
                 return
@@ -558,10 +565,8 @@ class _JobProc:
             if self._ctx_connect_called or self._ctx_shutdown_called:
                 return
 
-            connect_called_mono = self._job_ctx._connect_called_mono
-            extra: dict[str, bool | float | str] = {"connect_started": bool(connect_called_mono)}
-            if connect_called_mono:
-                extra["connect_elapsed_s"] = round(time.monotonic() - connect_called_mono, 1)
+            extra = _connection_progress()
+            if extra["connect_started"]:
                 extra["hint"] = "check the logs for connection timeouts or retries"
             else:
                 extra["hint"] = (
@@ -578,11 +583,17 @@ class _JobProc:
         warn_unconnected_task = asyncio.create_task(_warn_not_connected_task())
         job_entry_task.add_done_callback(lambda _: warn_unconnected_task.cancel())
 
+        def _entry_connection_progress() -> dict[str, bool | float | str] | None:
+            if self._job_ctx._connected_mono or self._job_ctx.is_fake_job():
+                return None
+            return _connection_progress()
+
         def _on_entry_done(t: asyncio.Task[Any]) -> None:
             if not t.cancelled() and t.exception():
                 logger.error(
                     "unhandled exception while running the job task",
                     exc_info=t.exception(),
+                    extra=_entry_connection_progress(),
                 )
                 # Errors while unwinding an already requested shutdown do not
                 # turn that shutdown into a failed job.
@@ -600,7 +611,8 @@ class _JobProc:
 
                 logger.warning(
                     "the job task completed without establishing a connection or performing a proper shutdown. "
-                    "Ensure that job_ctx.connect()/job_ctx.shutdown() is called and the job is correctly finalized"
+                    "Ensure that job_ctx.connect()/job_ctx.shutdown() is called and the job is correctly finalized",
+                    extra=_entry_connection_progress(),
                 )
 
         job_entry_task.add_done_callback(_on_entry_done)

@@ -780,35 +780,12 @@ async def test_start_job_error_reports_failure_and_exits():
     assert job_proc.failed
 
 
-@pytest.mark.virtual_time
-@pytest.mark.no_concurrent
-@pytest.mark.parametrize(
-    ("connect_delay", "warns"),
-    [
-        (None, True),
-        (1.0, True),
-        (0.0, False),
-    ],
-    ids=["no-attempt", "pending-attempt", "connected"],
-)
-async def test_job_room_connection_warning(
-    connect_delay: float | None,
-    warns: bool,
+async def _run_room_connection_job(
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+    entrypoint: Callable[[JobContext], Awaitable[None]],
+    connect_room: Callable[..., Awaitable[None]],
+) -> bool:
     from livekit.agents.ipc import job_proc_lazy_main, proto
-
-    async def entrypoint(ctx: JobContext) -> None:
-        if connect_delay is not None:
-            await asyncio.sleep(9.5)
-            await ctx.connect()
-        await asyncio.sleep(11)
-        ctx.shutdown()
-
-    async def connect_room(*args: object, **kwargs: object) -> None:
-        assert connect_delay is not None
-        await asyncio.sleep(connect_delay)
 
     room = MagicMock(
         remote_participants={}, connect=AsyncMock(side_effect=connect_room), disconnect=AsyncMock()
@@ -837,6 +814,38 @@ async def test_job_room_connection_warning(
     cch = utils.aio.Chan[ipc.channel.Message]()
     cch.send_nowait(start_req)
     await job_proc.entrypoint(cch)
+    return job_proc.failed
+
+
+@pytest.mark.virtual_time
+@pytest.mark.no_concurrent
+@pytest.mark.parametrize(
+    ("connect_delay", "warns"),
+    [
+        (None, True),
+        (1.0, True),
+        (0.0, False),
+    ],
+    ids=["no-attempt", "pending-attempt", "connected"],
+)
+async def test_job_room_connection_warning(
+    connect_delay: float | None,
+    warns: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def entrypoint(ctx: JobContext) -> None:
+        if connect_delay is not None:
+            await asyncio.sleep(9.5)
+            await ctx.connect()
+        await asyncio.sleep(11)
+        ctx.shutdown()
+
+    async def connect_room(*args: object, **kwargs: object) -> None:
+        assert connect_delay is not None
+        await asyncio.sleep(connect_delay)
+
+    failed = await _run_room_connection_job(monkeypatch, entrypoint, connect_room)
 
     warnings = [
         record
@@ -845,7 +854,7 @@ async def test_job_room_connection_warning(
             "the room connection was not established within 10 seconds"
         )
     ]
-    assert not job_proc.failed
+    assert not failed
     if not warns:
         assert not warnings
     else:
@@ -867,6 +876,72 @@ async def test_job_room_connection_warning(
             assert warning.__dict__["connect_started"] is True
             assert warning.__dict__["connect_elapsed_s"] == 0.5
             assert warning.__dict__["hint"] == "check the logs for connection timeouts or retries"
+
+
+@pytest.mark.virtual_time
+@pytest.mark.no_concurrent
+@pytest.mark.parametrize(
+    ("case", "started", "raises"),
+    [
+        ("return", False, False),
+        ("caught", True, False),
+        ("before", False, True),
+        ("failed", True, True),
+        ("after", None, True),
+    ],
+)
+async def test_job_entrypoint_connection_progress(
+    case: str,
+    started: bool | None,
+    raises: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def connect_room(*args: object, **kwargs: object) -> None:
+        await asyncio.sleep(0.5)
+        if case != "after":
+            raise RuntimeError("connection failed")
+
+    async def entrypoint(ctx: JobContext) -> None:
+        await asyncio.sleep(1)
+        if case == "before":
+            raise RuntimeError("before connect")
+        if case != "return":
+            try:
+                await ctx.connect()
+            except RuntimeError:
+                if case != "caught":
+                    raise
+            else:
+                raise RuntimeError("after connect")
+        # Let the runner log the return before requesting shutdown.
+        asyncio.get_running_loop().call_later(1, ctx.shutdown)
+
+    failed = await _run_room_connection_job(monkeypatch, entrypoint, connect_room)
+    assert failed is raises
+    records = [
+        r
+        for r in caplog.records
+        if r.getMessage().startswith(
+            (
+                "unhandled exception while running the job task",
+                "the job task completed without establishing",
+            )
+        )
+    ]
+    assert len(records) == 1
+    record = records[0]
+    assert record.levelno == (logging.ERROR if raises else logging.WARNING)
+    if raises:
+        assert record.exc_info and isinstance(record.exc_info[1], RuntimeError)
+    if started is None:
+        assert "connect_started" not in vars(record)
+    else:
+        assert vars(record)["connect_started"] is started
+    if started:
+        assert vars(record)["connect_elapsed_s"] == 0.5
+    else:
+        assert "connect_elapsed_s" not in vars(record)
 
 
 def _create_thread_proc(
