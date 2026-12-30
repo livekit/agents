@@ -1,0 +1,25 @@
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate.rs
+  s_9db8e0db3b2c27::t_68613dcea0c8fe 28,920-924
+rust/crates/lk-agents-voice/src/amd/mod.rs
+  s_9db8e0db3b2c27::t_68613dcea0c8fe 70
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_realtime_tests.rs
+  s_9db8e0db3b2c27::t_0675a40ae96b68 475
+  s_9db8e0db3b2c27::t_68613dcea0c8fe 468-471,489-506
+  s_9db8e0db3b2c27::t_24e5518503cae8 438-467,472-474,476-488,507-509
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f0abedc438029577a70ba483152afb66e0c7fcda",
+  "prompts": {},
+  "sessions": {
+    "s_9db8e0db3b2c27": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a796-d52c-7b01-a738-2c9c96f86c44",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
