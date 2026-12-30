@@ -280,7 +280,7 @@ class STT(stt.STT):
                 logger.debug(
                     "Speechmatics STT could not load the optional Silero VAD in EXTERNAL mode. "
                     "Use AgentSession turn handling, stream.flush(), or STT.finalize() "
-                    "to close turns."
+                    "to close turns"
                 )
 
         self._vad = vad if is_given(vad) else None
@@ -490,13 +490,19 @@ class STT(stt.STT):
         for idx, stream in enumerate(self._streams):
             # Skip streams that aren't actively connected
             if stream._client is None or not stream._client.is_connected:
-                logger.warning(f"Not connected in stream {idx}")
+                logger.warning(
+                    "cannot get Speechmatics speakers because the stream is disconnected",
+                    extra={"stream_index": idx},
+                )
                 results.append([])
                 continue
 
             # Return if diarization is not enabled
             if not stream._config.diarization:
-                logger.warning(f"Diarization is not enabled in stream {idx}")
+                logger.warning(
+                    "cannot get Speechmatics speakers because diarization is disabled",
+                    extra={"stream_index": idx},
+                )
                 results.append([])
                 continue
 
@@ -513,7 +519,10 @@ class STT(stt.STT):
                     timeout=5.0,
                 )
             except asyncio.TimeoutError:
-                logger.warning(f"GetSpeakers timed-out for stream {idx}")
+                logger.warning(
+                    "timed out requesting the Speechmatics speaker list",
+                    extra={"stream_index": idx},
+                )
                 results.append([])
                 continue
 
@@ -536,7 +545,10 @@ class STT(stt.STT):
         Agent STT does not support speaker focus, so there is nothing to update mid-session
         and the arguments are ignored. Diarization is unaffected — see `get_speaker_ids`.
         """
-        logger.warning(f"`STT.update_speakers()` is deprecated: {_SPEAKER_FOCUS_REMOVED}")
+        logger.warning(
+            "STT.update_speakers() is deprecated",
+            extra={"migration_guidance": _SPEAKER_FOCUS_REMOVED},
+        )
 
 
 class SpeechStream(stt.RecognizeStream):
@@ -567,8 +579,6 @@ class SpeechStream(stt.RecognizeStream):
         self._vad: vad.VAD | None = vad_instance
         self._vad_stream: vad.VADStream | None = None
 
-        self._tasks: list[asyncio.Task] = []
-
         # Speaker result event
         self._speaker_result_event: asyncio.Event = asyncio.Event()
         self._speaker_result: list[SpeakerIdentifier] | None = None
@@ -586,9 +596,26 @@ class SpeechStream(stt.RecognizeStream):
         return info.session_id if info is not None else None
 
     async def _run(self) -> None:
+        try:
+            await self._run_connection()
+        finally:
+            if self._vad_stream is not None:
+                await self._vad_stream.aclose()
+                self._vad_stream = None
+            if self._client is not None:
+                await self._client.close()
+                self._client = None
+
+    async def _main_task(self) -> None:
+        try:
+            await super()._main_task()
+        finally:
+            self._stt._streams.remove(self)
+
+    async def _run_connection(self) -> None:
         """Run the STT stream."""
         self._final_alternatives = []
-        logger.debug("Connecting to Speechmatics STT service")
+        logger.debug("connecting to Speechmatics STT service")
 
         # Config is required
         if not self._config:
@@ -612,8 +639,13 @@ class SpeechStream(stt.RecognizeStream):
             ),
         )
 
+        transcript_ended = asyncio.Event()
+        drain_started = asyncio.Event()
+
         # Add message handlers
         def add_message(message: dict[str, Any]) -> None:
+            if message.get("message") == ServerMessageType.END_OF_TRANSCRIPT:
+                transcript_ended.set()
             self._msg_queue.put_nowait(message)
 
         # Default messages to listen to
@@ -626,6 +658,7 @@ class SpeechStream(stt.RecognizeStream):
             ServerMessageType.ADD_SEGMENT,
             ServerMessageType.START_OF_TURN,
             ServerMessageType.END_OF_TURN,
+            ServerMessageType.END_OF_TRANSCRIPT,
         ]
 
         # Speaker IDs message handler
@@ -645,7 +678,8 @@ class SpeechStream(stt.RecognizeStream):
             raise APIError(f"Speechmatics rejected the session: {e}", retryable=False) from e
         except (SMConnectionError, SMTimeoutError, TransportError) as e:
             raise APIConnectionError(f"failed to connect to Speechmatics: {e}") from e
-        logger.debug("Connected to Speechmatics STT service")
+        logger.debug("connected to Speechmatics STT service")
+        client = self._client
 
         # Open external VAD stream (if provided) before tasks start pushing frames.
         # Only in EXTERNAL mode: the VAD exists solely to drive finalize(), and in VAD
@@ -653,55 +687,43 @@ class SpeechStream(stt.RecognizeStream):
         if self._vad is not None and self._turn_detection_mode == TurnDetectionMode.EXTERNAL:
             self._vad_stream = self._vad.stream()
 
-        # Audio and messaging tasks
-        audio_task = asyncio.create_task(self._process_audio())
-        message_task = asyncio.create_task(self._process_messages())
+        vad_task = (
+            asyncio.create_task(self._process_vad(self._vad_stream))
+            if self._vad_stream is not None
+            else None
+        )
 
-        # Tasks
-        self._tasks = [audio_task, message_task]
-
-        # Optional VAD task: calls `client.finalize()` on end of speech
-        vad_task: asyncio.Task | None = None
-        if self._vad_stream is not None:
-            vad_task = asyncio.create_task(self._process_vad(self._vad_stream))
-            self._tasks.append(vad_task)
-
-        # Wait for tasks to complete
-        try:
-            done, pending = await asyncio.wait(self._tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                task.result()
-
-        # Disconnect the client
-        finally:
-            # Cancel audio first — stops sending audio to the STT engine
-            audio_task.cancel()
-            try:
-                await audio_task
-            except asyncio.CancelledError:
-                pass
-
-            # Close the VAD stream so its task drains and exits
-            if self._vad_stream is not None:
-                await self._vad_stream.aclose()
-                self._vad_stream = None
-
+        async def finish() -> None:
             if vad_task is not None:
-                await utils.aio.cancel_and_wait(vad_task)
+                await vad_task
+            # disconnect() suppresses SDK teardown failures; stop_session() does not.
+            await client.stop_session()
+            if client.session_error is not None or not transcript_ended.is_set():
+                raise APIConnectionError("Speechmatics failed to finish transcription")
+            # SDK callbacks enqueue messages. Process the last callbacks before success.
+            await self._msg_queue.join()
 
-            # Disconnect flushes final messages from the STT engine
-            await self._client.disconnect()
+        async def send() -> None:
+            await self._process_audio()
+            drain_started.set()
+            await asyncio.wait_for(finish(), self._conn_options.final_response_timeout)
 
-            # Cancel message task after disconnect — final messages have been processed
-            message_task.cancel()
-            try:
-                await message_task
-            except asyncio.CancelledError:
-                pass
+        async def watch_transport() -> None:
+            # The SDK exposes no public wait_closed; this event also wakes on transport EOF.
+            await client._session_done_evt.wait()
+            if not transcript_ended.is_set() and client.session_error is None:
+                raise APIConnectionError("Speechmatics connection closed before EndOfTranscript")
 
-            # Remove from active streams so stale streams aren't iterated
-            if self in self._stt._streams:
-                self._stt._streams.remove(self)
+        await self._run_connection_tasks(
+            asyncio.create_task(send()),
+            asyncio.create_task(self._process_messages()),
+            background=[
+                asyncio.create_task(watch_transport()),
+                *([vad_task] if vad_task is not None else []),
+            ],
+            sender_waits_for_completion=True,
+            drain_started=drain_started,
+        )
 
     async def _process_audio(self) -> None:
         """Send queued audio and apply flushes in audio order.
@@ -709,62 +731,58 @@ class SpeechStream(stt.RecognizeStream):
         In `EXTERNAL` mode without a plugin-local VAD, a session or caller
         flush asks Speechmatics to finalize the turn after sending buffered audio.
         """
-        try:
-            # Input audio stream
-            audio_bstream = utils.audio.AudioByteStream(
-                sample_rate=self._stt._sample_rate,
-                num_channels=1,
-            )
-            # Custom STT nodes can disable framework flushes and still call stream.flush().
-            can_finalize = _supports_stream_flush(self._turn_detection_mode, self._vad)
-            audio_since_flush = False
+        # Input audio stream
+        audio_bstream = utils.audio.AudioByteStream(
+            sample_rate=self._stt._sample_rate,
+            num_channels=1,
+        )
+        # Custom STT nodes can disable framework flushes and still call stream.flush().
+        can_finalize = _supports_stream_flush(self._turn_detection_mode, self._vad)
+        audio_since_flush = False
 
-            # Process input audio
-            async for data in self._input_ch:
-                # Handle flush sentinel
-                if isinstance(data, self._FlushSentinel):
-                    frames = audio_bstream.flush()
-                else:
-                    # Forward the original frame to the VAD before resampling/repacking
-                    if self._vad_stream is not None:
-                        self._vad_stream.push_frame(data)
-                    frames = audio_bstream.write(data.data.tobytes())
+        # Process input audio
+        async for data in self._input_ch:
+            # Handle flush sentinel
+            if isinstance(data, self._FlushSentinel):
+                frames = audio_bstream.flush()
+            else:
+                # Forward the original frame to the VAD before resampling/repacking
+                if self._vad_stream is not None:
+                    self._vad_stream.push_frame(data)
+                frames = audio_bstream.write(data.data.tobytes())
 
-                if self._client:
-                    for frame in frames:
-                        await self._client.send_audio(frame.data.tobytes())
+            if self._client:
+                for frame in frames:
+                    await self._client.send_audio(frame.data.tobytes())
 
-                        # send_audio never raises: it closes the audio gate and drops
-                        # this and every later frame. A session error is already raised
-                        # as fatal in _handle_message, so only a clean gate close is a
-                        # lost connection.
-                        if not self._client.is_ready_for_audio:
-                            if self._client.session_error is None:
-                                raise APIConnectionError(
-                                    "lost connection to Speechmatics while sending audio"
-                                )
-                            break
+                    # send_audio never raises: it closes the audio gate and drops
+                    # this and every later frame. A session error is already raised
+                    # as fatal in _handle_message, so only a clean gate close is a
+                    # lost connection.
+                    if not self._client.is_ready_for_audio:
+                        if self._client.session_error is None:
+                            raise APIConnectionError(
+                                "lost connection to Speechmatics while sending audio"
+                            )
+                        break
 
-                        # Only audio the service accepted counts towards usage.
-                        self._speech_duration += frame.duration
-                        audio_since_flush = True
+                    # Only audio the service accepted counts towards usage.
+                    self._speech_duration += frame.duration
+                    audio_since_flush = True
 
-                    if (
-                        isinstance(data, self._FlushSentinel)
-                        and can_finalize
-                        and audio_since_flush
-                        and self._client.is_ready_for_audio
-                    ):
-                        # The SDK stamps the request with the position of the last audio sent.
-                        await self._client.force_end_of_utterance()
-                        audio_since_flush = False
+                if (
+                    isinstance(data, self._FlushSentinel)
+                    and can_finalize
+                    and audio_since_flush
+                    and self._client.is_ready_for_audio
+                ):
+                    # The SDK stamps the request with the position of the last audio sent.
+                    await self._client.force_end_of_utterance()
+                    audio_since_flush = False
 
-            # No more input — let the VAD flush any pending event
-            if self._vad_stream is not None:
-                self._vad_stream.end_input()
-
-        except asyncio.CancelledError:
-            pass
+        # No more input — let the VAD flush any pending event
+        if self._vad_stream is not None:
+            self._vad_stream.end_input()
 
     async def _process_vad(self, vad_stream: vad.VADStream) -> None:
         """Call `client.finalize()` when the plugin's local VAD detects end of speech."""
@@ -781,7 +799,10 @@ class SpeechStream(stt.RecognizeStream):
         try:
             while True:
                 message = await self._msg_queue.get()
-                self._handle_message(message)
+                try:
+                    self._handle_message(message)
+                finally:
+                    self._msg_queue.task_done()
         except asyncio.CancelledError:
             pass
 
@@ -800,9 +821,15 @@ class SpeechStream(stt.RecognizeStream):
             ServerMessageType.RECOGNITION_STARTED,
             ServerMessageType.INFO,
         ]:
-            logger.info(f"received {event} message", extra={"lk.pii.message": message})
+            logger.debug(
+                "received a Speechmatics message",
+                extra={"lk.pii.message": message, "lk.pii.event": event},
+            )
         elif event == ServerMessageType.WARNING:
-            logger.warning(f"received {event} message", extra={"lk.pii.message": message})
+            logger.debug(
+                "received a Speechmatics message",
+                extra={"lk.pii.message": message, "lk.pii.event": event},
+            )
         elif event == ServerMessageType.ERROR:
             # An agent-STT `Error` means the session is over. Raise it as an APIError so the
             # stream fails with the reason instead of silently hanging until timeout. It
@@ -836,7 +863,10 @@ class SpeechStream(stt.RecognizeStream):
 
         # Log all other messages
         else:
-            logger.debug(f"received {event} message", extra={"lk.pii.message": message})
+            logger.debug(
+                "received a Speechmatics message",
+                extra={"lk.pii.message": message, "lk.pii.event": event},
+            )
 
     def _handle_segment(self, message: dict[str, Any], is_final: bool) -> None:
         """Handle AddSegment / AddPartialSegment events.
@@ -909,31 +939,12 @@ class SpeechStream(stt.RecognizeStream):
         self._speaker_result_event.set()
 
     async def aclose(self) -> None:
-        """Close the STT stream."""
         await super().aclose()
-
-        # Cancel message processing task
-        if self._tasks:
-            for task in self._tasks:
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-
-        # Close the VAD stream if it's still open
-        if self._vad_stream is not None:
-            await self._vad_stream.aclose()
-            self._vad_stream = None
-
-        # Close the client
-        if self._client and self._client.is_connected:
-            await self._client.disconnect()
-        self._client = None
-
-        # Remove from active streams
         if self in self._stt._streams:
             self._stt._streams.remove(self)
+        if self._client is not None:
+            await self._client.close()
+            self._client = None
 
 
 def _build_diarization_config(opts: STTOptions) -> SpeakerDiarizationConfig | None:
@@ -1052,8 +1063,8 @@ def _resolve_turn_detection_mode(mode: TurnDetectionMode) -> TurnDetectionMode:
         return mode
 
     logger.warning(
-        f"`TurnDetectionMode.{mode.name}` is deprecated and will be removed after 2026-10-05; "
-        f"it resolves to `TurnDetectionMode.{DEFAULT_TURN_DETECTION_MODE.name}`, the default mode"
+        "Speechmatics turn detection mode is deprecated; using the default mode",
+        extra={"requested_mode": mode.name, "default_mode": DEFAULT_TURN_DETECTION_MODE.name},
     )
     if mode is TurnDetectionMode.FIXED:
         logger.warning(
@@ -1092,9 +1103,8 @@ def _resolve_base_url(base_url: NotGivenOr[str]) -> str:
 
     if not urlparse(resolved).path.rstrip("/").endswith(AGENT_URL_PATH):
         logger.warning(
-            f"{resolved!r} is not an Agent STT endpoint: those end in {AGENT_URL_PATH!r}. This "
-            "plugin only reads the Agent STT protocol, so the session will connect and then "
-            "produce no transcripts — if your transcripts are missing, this is why."
+            "Speechmatics STT requires the Agent STT endpoint; configure a URL with the expected path",
+            extra={"expected_path": AGENT_URL_PATH},
         )
 
     return resolved
@@ -1139,8 +1149,8 @@ def _resolve_model(
 
     if resolved_model and resolved_op and resolved_model != resolved_op:
         logger.warning(
-            f"`model` ({resolved_model!r}) and `operating_point` ({resolved_op!r}) name "
-            f"different options; using {resolved_model!r}."
+            "model and operating_point disagree; using model",
+            extra={"model": resolved_model, "operating_point": resolved_op},
         )
 
     resolved = resolved_model or resolved_op
@@ -1152,9 +1162,12 @@ def _resolve_model(
         return resolved
 
     logger.warning(
-        f"{resolved!r} is not a model agent-STT accepts ({', '.join(supported)}); using "
-        f"{DEFAULT_MODEL.value!r} instead. The old `enhanced` and `standard` operating points "
-        f"belong to the previous service and have no Agent STT equivalent."
+        "unsupported Speechmatics Agent STT model; using the default",
+        extra={
+            "requested_model": resolved,
+            "supported_models": ", ".join(supported),
+            "default_model": DEFAULT_MODEL.value,
+        },
     )
     return DEFAULT_MODEL.value
 
@@ -1197,7 +1210,7 @@ def _check_deprecated_args(kwargs: dict[str, Any], opts: STTOptions) -> None:
 
     for name, reason in _DROPPED_ARGS.items():
         if name in kwargs:
-            logger.warning(f"`{name}` is deprecated and ignored: {reason}")
+            logger.warning("ignoring a deprecated option", extra={"option": name, "reason": reason})
 
     for name, (replacement, coerce) in _MIGRATED_ARGS.items():
         if name not in kwargs:
@@ -1205,7 +1218,10 @@ def _check_deprecated_args(kwargs: dict[str, Any], opts: STTOptions) -> None:
 
         # An explicit new-style argument always wins over the deprecated alias.
         if getattr(opts, replacement) is not None:
-            logger.warning(f"Both `{name}` and `{replacement}` provided; using `{replacement}`")
+            logger.warning(
+                "both deprecated and replacement options were set; using the replacement",
+                extra={"deprecated_option": name, "replacement_option": replacement},
+            )
             continue
 
         try:
@@ -1213,7 +1229,10 @@ def _check_deprecated_args(kwargs: dict[str, Any], opts: STTOptions) -> None:
         except (TypeError, ValueError) as e:
             raise ValueError(f"`{name}` has an invalid value: {e}") from e
 
-        logger.warning(f"`{name}` is deprecated, migrated to `{replacement}`")
+        logger.warning(
+            "mapped a deprecated option to its replacement",
+            extra={"deprecated_option": name, "replacement_option": replacement},
+        )
         setattr(opts, replacement, value)
 
     # Anything left is a typo or an argument from some other plugin. `**kwargs` swallows it,
@@ -1221,6 +1240,6 @@ def _check_deprecated_args(kwargs: dict[str, Any], opts: STTOptions) -> None:
     unrecognized = sorted(set(kwargs) - _DROPPED_ARGS.keys() - _MIGRATED_ARGS.keys())
     if unrecognized:
         logger.warning(
-            f"unrecognized argument(s) ignored: {', '.join(unrecognized)}. Check for a typo — "
-            "nothing reads them."
+            "ignored unrecognized options; check for misspelled names",
+            extra={"unrecognized_options": ", ".join(unrecognized)},
         )

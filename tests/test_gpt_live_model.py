@@ -6,19 +6,25 @@ import contextlib
 import json
 import logging
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable, Iterator
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs
 
 import aiohttp
 import numpy as np
 import pytest
 from aiohttp import web
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from livekit import rtc
 from livekit.agents import (
+    Agent,
+    AgentSession,
     APIConnectionError,
     APIConnectOptions,
     APIError,
@@ -29,7 +35,7 @@ from livekit.agents import (
 from livekit.agents.inference.realtime import gpt_live as inference_gpt_live
 from livekit.agents.llm._realtime import gpt_live as gpt_live_model
 from livekit.agents.metrics import LLMMetrics, RealtimeModelMetrics
-from livekit.agents.telemetry import pii
+from livekit.agents.telemetry import pii, set_tracer_provider, trace_types, tracer
 from livekit.plugins.openai.realtime.gpt_live_model import (
     GPTLiveDelegation,
     GPTLiveModel,
@@ -37,6 +43,8 @@ from livekit.plugins.openai.realtime.gpt_live_model import (
 )
 from livekit.plugins.openai.realtime.gpt_live_types import ServiceTier
 from livekit.plugins.openai.tools import WebSearch
+
+from .trace_schema import assert_trace_well_formed
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
 
@@ -595,7 +603,10 @@ async def test_transport_errors_do_not_expose_provider_payloads(
         assert all(private not in repr(event.error) for event in errors)
         assert private not in caplog.text
         if max_retry:
-            assert any("retrying in" in record.getMessage() for record in caplog.records)
+            assert any(
+                "realtime provider connection failed; retrying" == record.getMessage()
+                for record in caplog.records
+            )
     finally:
         with contextlib.suppress(APIError):
             await session.aclose()
@@ -890,6 +901,29 @@ async def test_a_reply_is_asked_for_as_commentary_to_speak_now(
         assert ask["type"] == "session.commentary.append"
         assert ask["delegation_id"] is None
         assert ask["content"] == f"{gpt_live_model._ASK_INSTRUCTED}\n\nGreet the caller."
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_results_the_caller_missed_go_back_as_commentary_when_enabled(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    ws = _connect_hook(monkeypatch)
+
+    model = GPTLiveModel(api_key="sk-test", resend_unheard_results=enabled)
+    session = model.session()
+    try:
+        await session._update_session()
+        await asyncio.sleep(0.05)
+        sent = len(ws.sent)
+        session._send_unheard_results_note("The cancellation failed.")
+        await asyncio.sleep(0.05)
+        appended = [
+            e["content"] for e in ws.sent[sent:] if e["type"] == "session.commentary.append"
+        ]
+        assert appended == (["The cancellation failed."] if enabled else [])
     finally:
         await session.aclose()
         await model.aclose()
@@ -2370,6 +2404,44 @@ async def test_azure_carries_the_service_tier_too() -> None:
     assert seen.headers["OpenAI-Service-Tier"] == "ultrafast"
 
 
+@pytest.mark.usefixtures("_no_provider_env")
+@pytest.mark.parametrize(
+    "make_model,expected",
+    [
+        (lambda base: GPTLiveModel(api_key="sk-test", base_url=base), None),
+        (
+            lambda base: GPTLiveModel(api_key="sk-test", base_url=base, speech_eagerness="low"),
+            "low",
+        ),
+        (
+            lambda base: GPTLiveModel.with_azure(
+                azure_deployment="my-live",
+                azure_endpoint=base,
+                api_key="azure-key",
+                delegation="client",
+                speech_eagerness="low",
+            ),
+            "low",
+        ),
+        (
+            lambda base: _inference_model(
+                base_url=f"{base}/v1", extra_kwargs={"speech_eagerness": "low"}
+            ),
+            "low",
+        ),
+    ],
+    ids=["unset", "openai", "azure", "inference"],
+)
+@pytest.mark.real_time
+async def test_speech_eagerness_is_sent_at_startup_only_when_set(
+    make_model: Callable[[str], Any], expected: str | None
+) -> None:
+    async with _live_server() as (base, seen):
+        await _connect(make_model(base), seen)
+
+    assert seen.start["session"].get("speech_eagerness") == expected
+
+
 @pytest.mark.parametrize(
     "base_url,is_azure,expected",
     [
@@ -2473,8 +2545,12 @@ def test_inference_provider_pinning_warns_only_when_explicitly_passed(
 
     if kwargs:
         assert len(caplog.messages) == 1
-        assert "provider is deprecated and will be removed on March 1, 2027" in caplog.text
-        assert "Omit this argument" in caplog.text
+        assert any(
+            getattr(record, "options", None) == "provider"
+            and "March 1, 2027" in record.removal
+            and "Omit this argument" in record.hint
+            for record in caplog.records
+        )
     else:
         assert not caplog.messages
 
@@ -2510,6 +2586,80 @@ def test_inference_requires_a_model() -> None:
         inference.DuplexModel("gpt-live-1", api_key="lk-key", api_secret=_LK_SECRET)
 
 
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"delegation": "decisions"}, "does not support decisions"),
+        ({"triggers": [{"decisions": {}}]}, "does not support decisions"),
+    ],
+)
+def test_inference_region_restriction_refuses_work_outside_it(
+    options: dict[str, Any], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        _inference_model(region_restrictions="eu", extra_kwargs=options)
+
+
+@pytest.mark.parametrize("recovery", [True, {}, {"detector": None}, {"grace_period": 2.0}])
+async def test_inference_region_restriction_reaches_the_default_detector(
+    recovery: Any,
+) -> None:
+    model = _inference_model(
+        base_url="https://gateway.test/v1",
+        region_restrictions="eu",
+        extra_kwargs={"delegation_recovery": recovery},
+    )
+
+    options = model._opts.delegation_recovery
+    detector = options["detector"]
+    detector_opts = detector.model._opts
+    assert detector_opts.region_restriction == "eu"
+    assert (detector_opts.api_key, detector_opts.api_secret) == ("lk-key", _LK_SECRET)
+    assert detector_opts.base_url == "https://gateway.test/v1"
+    assert options["grace_period"] == (2.0 if recovery == {"grace_period": 2.0} else 0.5)
+    # the model made it, so the model closes it
+    with patch.object(detector.model, "aclose", AsyncMock()) as aclose:
+        await model.aclose()
+    aclose.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("region", "expected"),
+    [
+        ("eu", "google/gemma-4-31b-it"),
+        ("us", "openai/gpt-6-luna"),
+        ("india", "openai/gpt-6-luna"),
+    ],
+)
+def test_inference_default_detector_model_is_served_in_the_region(
+    region: Any, expected: str
+) -> None:
+    model = _inference_model(region_restrictions=region, extra_kwargs={"delegation_recovery": True})
+
+    detector_llm = model._opts.delegation_recovery["detector"].model
+    assert detector_llm.model == expected
+    effort = detector_llm._opts.extra_kwargs.get("reasoning_effort")
+    assert effort == (None if region == "eu" else "none")
+
+
+def test_inference_region_restriction_allows_a_callers_own_detector() -> None:
+    detector = llm.DelegationDetector(
+        inference.LLM(
+            "google/gemma-4-31b-it",
+            api_key="lk-key",
+            api_secret=_LK_SECRET,
+            region_restrictions="eu",
+        )
+    )
+
+    model = _inference_model(
+        region_restrictions="eu", extra_kwargs={"delegation_recovery": {"detector": detector}}
+    )
+
+    assert model._opts.delegation_recovery["detector"] is detector
+    assert model._owned_detector is None
+
+
 @pytest.mark.usefixtures("_no_provider_env")
 @pytest.mark.real_time
 async def test_inference_connects_to_the_gateway_with_a_livekit_token(
@@ -2521,7 +2671,7 @@ async def test_inference_connects_to_the_gateway_with_a_livekit_token(
         inference_gpt_live, "create_access_token", lambda key, secret: f"{next(tokens)}:{key}"
     )
     async with _live_server() as (base, seen):
-        model = _inference_model(base_url=f"{base}/v1", provider="openai")
+        model = _inference_model(base_url=f"{base}/v1", provider="openai", region_restrictions="eu")
         assert model.provider == "livekit"
         await _connect(model, seen)
 
@@ -2529,6 +2679,7 @@ async def test_inference_connects_to_the_gateway_with_a_livekit_token(
     assert parse_qs(seen.query) == {"model": ["openai/gpt-live-1"]}
     assert seen.headers["Authorization"] == "Bearer token-one:lk-key"
     assert seen.headers["X-LiveKit-Inference-Provider"] == "openai"
+    assert seen.headers["X-LiveKit-Deployment-Tags"] == "eu"
     assert "OpenAI-Service-Tier" not in seen.headers
     assert seen.start["session"]["model"] == "openai/gpt-live-1"
     assert seen.start["session"]["delegation"]["responses"]["model"] == "gpt-5.6-luna"
@@ -2934,3 +3085,191 @@ async def test_a_client_delegate_is_answered_like_the_models_own(
     finally:
         await session.aclose()
         await model.aclose()
+
+
+def _record_responses(session: GPTLiveSession) -> list[tuple[Any, ...]]:
+    """Each backend response the engine reports, and whether it is its delegation's last."""
+    record: list[tuple[Any, ...]] = []
+    session.on(
+        "_delegated_response", lambda r: record.append((r.response_id, r.text, r.error, r.final))
+    )
+    return record
+
+
+async def _answer(session: GPTLiveSession, call_id: str) -> None:
+    await session._append_items(
+        [
+            llm.FunctionCallOutput(
+                call_id=call_id, name="_get_weather", output="rainy", is_error=False
+            )
+        ]
+    )
+    await asyncio.sleep(0.05)
+
+
+_CREATED = {"type": "response.created", "response": {}}
+
+
+async def test_a_delegation_is_done_once_its_answer_needs_no_continuation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A response that calls a tool leaves the delegation open until a later one answers."""
+    _connect_hook(monkeypatch)
+    model = GPTLiveModel(api_key="sk-test")
+    session = model.session()
+    record = _record_responses(session)
+    try:
+        await session._update_session(tools=[_get_weather])
+        await asyncio.sleep(0.05)
+        for event in (_CREATED, _function_call_done("call_1"), _completed("resp_1")):
+            session._handle_event(_response_event("item_d1", event))
+        await _answer(session, "call_1")
+        for event in (
+            _CREATED,
+            {
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "message",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "It is rainy."}],
+                },
+            },
+            _completed("resp_2"),
+        ):
+            session._handle_event(_response_event("item_d1", event))
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+    assert record == [("resp_1", "", None, False), ("resp_2", "It is rainy.", None, True)]
+
+
+async def test_a_failed_response_ends_its_delegation_unless_it_is_continued(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An output sent while a response ran still continues the chain after that response fails."""
+    ws = _connect_hook(monkeypatch)
+    model = GPTLiveModel(api_key="sk-test")
+    session = model.session()
+    record = _record_responses(session)
+    failed = {"type": "response.failed", "response": {"error": {"code": "server_error"}}}
+    try:
+        await session._update_session(tools=[_get_weather])
+        await asyncio.sleep(0.05)
+        for event in (_CREATED, _function_call_done("call_1")):
+            session._handle_event(_response_event("item_d1", event))
+        await _answer(session, "call_1")
+        session._handle_event(_response_event("item_d1", failed))
+        await asyncio.sleep(0.05)
+        assert ws.sent[-1]["type"] == "response.create"
+        assert record == [(None, "", "server_error", False)]
+
+        for event in (_CREATED, failed):
+            session._handle_event(_response_event("item_d1", event))
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+    assert record[1:] == [(None, "", "server_error", True)]
+
+
+@pytest.fixture
+def span_exporter() -> Iterator[InMemorySpanExporter]:
+    original_provider = tracer._tracer_provider
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    set_tracer_provider(provider)
+    try:
+        yield exporter
+    finally:
+        set_tracer_provider(original_provider)
+        provider.shutdown()
+
+
+@pytest.mark.no_concurrent
+async def test_a_delegation_and_the_session_usage_reach_the_trace(
+    monkeypatch: pytest.MonkeyPatch, span_exporter: InMemorySpanExporter
+) -> None:
+    """The backend's requests nest in their delegation's span, which ends with its final response
+    or with the session; the voice model's seconds, which no turn owns, are in the session usage at close."""
+    ws = _connect_hook(monkeypatch)
+    async with AgentSession(llm=GPTLiveModel(api_key="sk-test"), aec_warmup_duration=None) as s:
+        await s.start(Agent(instructions="Be concise."))
+        for _ in range(100):
+            if ws.session is not None and ws.session.session_id == "live_test":
+                break
+            await asyncio.sleep(0.01)
+        live = ws.session
+        assert live is not None
+        for event in (
+            {"type": "session.usage.updated", "usage": {"seconds": 14.0}},
+            {
+                "type": "session.delegation.created",
+                "offset_ms": 1000,
+                "delegation": {"id": "item_d1", "type": "delegation", "target": "responses"},
+            },
+            _response_event("item_d1", {"type": "response.created", "response": {}}),
+            _response_event("item_d1", _completed("resp_1")),
+            _response_event("item_d2", {"type": "response.created", "response": {}}),
+        ):
+            live._handle_event(event)
+
+    spans = span_exporter.get_finished_spans()
+    (session_span,) = [s for s in spans if s.name == "agent_session"]
+    (close_span,) = [s for s in spans if s.name == "session_close"]
+    delegation, cut_off = [s for s in spans if s.name == "delegation"]
+    request, _ = [s for s in spans if s.name == "llm_request"]
+    assert delegation.parent and session_span.context
+    assert delegation.parent.span_id == session_span.context.span_id
+    assert request.parent and delegation.context
+    assert request.parent.span_id == delegation.context.span_id
+    assert delegation.attributes[trace_types.ATTR_DELEGATION_ID] == "item_d1"
+    # a delegation still running when the session closes ends with it
+    assert cut_off.attributes[trace_types.ATTR_DELEGATION_ID] == "item_d2"
+    assert cut_off.attributes[trace_types.ATTR_ERROR_TYPE] == "session_closed"
+    assert request.attributes[trace_types.ATTR_GEN_AI_RESPONSE_ID] == "resp_1"
+    assert request.attributes[trace_types.ATTR_GEN_AI_USAGE_INPUT_TOKENS] == 376
+
+    usage = {
+        u["model"]: u
+        for u in json.loads(str(close_span.attributes[trace_types.ATTR_SESSION_USAGE]))
+    }
+    assert usage["gpt-live-1"]["session_duration"] == 14.0
+    assert usage["gpt-5.6-sol"]["input_tokens"] == 376
+    assert_trace_well_formed(spans)
+
+
+@pytest.mark.no_concurrent
+async def test_a_delegation_keeps_its_span_across_a_handoff_that_reuses_the_session(
+    monkeypatch: pytest.MonkeyPatch, span_exporter: InMemorySpanExporter
+) -> None:
+    """The next agent takes over the realtime session and, with it, the delegations it runs."""
+    ws = _connect_hook(monkeypatch)
+    async with AgentSession(llm=GPTLiveModel(api_key="sk-test"), aec_warmup_duration=None) as s:
+        await s.start(Agent(instructions="Be concise."))
+        for _ in range(100):
+            if ws.session is not None and ws.session.session_id == "live_test":
+                break
+            await asyncio.sleep(0.01)
+        live = ws.session
+        assert live is not None
+        # a superseded response is reported without ending its delegation
+        for _ in range(2):
+            live._handle_event(_response_event("item_d1", _CREATED))
+
+        s.update_agent(Agent(instructions="Be concise."))
+        assert s._update_activity_atask is not None
+        await s._update_activity_atask
+        assert ws.session is live
+
+    spans = span_exporter.get_finished_spans()
+    (delegation,) = [s for s in spans if s.name == "delegation"]
+    requests = [s for s in spans if s.name == "llm_request"]
+    assert [r.attributes[trace_types.ATTR_ERROR_TYPE] for r in requests] == [
+        "superseded",
+        "session_closed",
+    ]
+    assert all(r.parent and r.parent.span_id == delegation.context.span_id for r in requests)
+    assert delegation.attributes[trace_types.ATTR_ERROR_TYPE] == "session_closed"
+    assert_trace_well_formed(spans)

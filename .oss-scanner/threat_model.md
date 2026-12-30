@@ -42,13 +42,8 @@ the representative plugins listed below. Prioritise:
   traces.
 - Representative plugins: `livekit-plugins-openai` (LLM, realtime, tools),
   `livekit-plugins-deepgram` (STT websocket), `livekit-plugins-cartesia` (TTS
-  websocket), `livekit-plugins-silero` (local ONNX VAD),
-  `livekit-plugins-turn-detector` (model download and local inference), and
-  `livekit-plugins-browser`, whose `browser/navigate`, `go-back`, and
-  `go-forward` RPCs and `browser-input` data packets let room participants
-  drive a Chromium page. Navigating to a participant-chosen http(s) URL is the
-  feature. Non-http(s) schemes, internal addresses, and navigation by a
-  participant who doesn't hold focus are in scope.
+  websocket), `livekit-plugins-silero` (local ONNX VAD), and
+  `livekit-plugins-turn-detector` (model download and local inference).
 
 Out of scope: `examples/`, `tests/`, `scripts/`, `.github/`, generated
 protobuf code, and plugins excluded from the workspace

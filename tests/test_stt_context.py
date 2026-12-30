@@ -3,13 +3,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 from typing import Any
 
 import pytest
 
 from livekit import rtc
+from livekit.agents.cli.log import JsonFormatter
 from livekit.agents.llm import LLM, ChatContext, ChatMessage, CollectedResponse, FunctionToolCall
 from livekit.agents.stt import STT, RecognizeStream, SpeechEvent, STTCapabilities
+from livekit.agents.telemetry import trace_types
 from livekit.agents.types import NOT_GIVEN, APIConnectOptions, NotGivenOr
 from livekit.agents.utils import AudioBuffer
 from livekit.agents.voice.events import ConversationItemAddedEvent
@@ -272,7 +275,8 @@ async def test_failed_pass_keeps_state() -> None:
 # -- STT binding --
 
 
-async def test_push_only_on_applied_change() -> None:
+async def test_push_only_on_applied_change(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="livekit.agents")
     stt = _RecordingSTT()
     session = _FakeSession()
     d = _detector(
@@ -290,6 +294,10 @@ async def test_push_only_on_applied_change() -> None:
     session.add_user("u2")
     await _drain(d)  # confirm Foo: push
     assert stt.pushed[-1] == ["Acme", "Foo"]
+    record = next(record for record in caplog.records if record.getMessage() == "keyterms changed")
+    assert record.__dict__[trace_types.ATTR_KEYTERMS_ADDED] == 1
+    assert record.__dict__[trace_types.ATTR_KEYTERMS_REMOVED] == 0
+    assert "Foo" not in repr(record.__dict__)
     await d.aclose()
 
 
@@ -335,6 +343,135 @@ async def test_start_same_stt_does_not_repush() -> None:
     d.start(session, stt=stt)
     assert stt.pushed == [["Acme"]]
     await d.aclose()
+
+
+async def test_swap_stt_starts_detection_when_new_stt_supports_keyterms() -> None:
+    session = _FakeSession()
+    fake = _RecordingLLM(([], ["Acme"], []))
+    d = _detector(static_keyterms=["Existing"], enabled=True, llm=fake)
+    d.start(session, stt=_RecordingSTT(supports_keyterms=False))
+    session.add_user("the Acme Company")
+    await _drain(d)
+    assert fake.calls == 0
+
+    supported = _RecordingSTT()
+    d.swap_stt(supported, session=session)
+    assert supported.pushed == [["Existing"]]
+    session.add_user("the Acme Company")
+    await _drain(d)
+    assert fake.calls == 1
+    assert supported.pushed[-1] == ["Existing", "Acme"]
+    await d.aclose()
+
+
+async def test_swap_stt_stops_detection_when_new_stt_loses_keyterms() -> None:
+    session = _FakeSession()
+    fake = _RecordingLLM(([], ["Acme"], []))
+    d = _detector(enabled=True, llm=fake)
+    d.start(session, stt=_RecordingSTT())
+    session.add_user("the Acme Company")
+    await _drain(d)
+    assert fake.calls == 1
+
+    unsupported = _RecordingSTT(supports_keyterms=False)
+    d.swap_stt(unsupported, session=session)
+    session.add_user("another turn")
+    await _drain(d)
+    assert fake.calls == 1
+    await d.aclose()
+
+
+async def test_swap_stt_to_supported_keeps_single_detection_listener() -> None:
+    session = _FakeSession()
+    fake = _RecordingLLM(([], ["Acme"], []))
+    d = _detector(enabled=True, llm=fake)
+    d.start(session, stt=_RecordingSTT())
+    second = _RecordingSTT()
+    d.swap_stt(second, session=session)
+    session.add_user("the Acme Company")
+    await _drain(d)
+    assert fake.calls == 1
+    assert second.pushed[-1] == ["Acme"]
+    await d.aclose()
+
+
+async def test_swap_stt_to_none_stops_detection() -> None:
+    from livekit.agents.metrics import LLMMetrics
+
+    received: list[LLMMetrics] = []
+    session = _FakeSession()
+    fake = _RecordingLLM(([], ["Acme"], []))
+    d = _detector(enabled=True, llm=fake)
+    d.on("metrics_collected", received.append)
+    d.start(session, stt=_RecordingSTT())
+    d.swap_stt(None, session=session)
+
+    session.add_user("the Acme Company")
+    await _drain(d)
+    assert fake.calls == 0
+
+    metrics = LLMMetrics(
+        label=fake.label,
+        request_id="r1",
+        timestamp=0.0,
+        duration=0.0,
+        ttft=0.0,
+        cancelled=False,
+        completion_tokens=1,
+        prompt_tokens=2,
+        prompt_cached_tokens=0,
+        total_tokens=3,
+        tokens_per_second=0.0,
+    )
+    fake.emit("metrics_collected", metrics)
+    assert received == []
+    await d.aclose()
+
+
+class _ClosableRecordingLLM(_RecordingLLM):
+    def __init__(self, *results: tuple[list[str], list[str], list[str]]) -> None:
+        super().__init__(*results)
+        self.closed = 0
+
+    async def aclose(self) -> None:
+        self.closed += 1
+
+
+async def test_swap_stt_reuses_detection_llm_and_closes_owned_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from livekit.agents.voice import keyterm_detection as kd
+
+    owned = _ClosableRecordingLLM()
+    calls = 0
+
+    def _factory(configured: object) -> LLM:
+        nonlocal calls
+        calls += 1
+        return owned
+
+    monkeypatch.setattr(kd, "_resolve_detection_llm", _factory)
+    session = _FakeSession()
+    d = _detector(enabled=True)
+    d.start(session, stt=_RecordingSTT())
+    assert calls == 1
+
+    d.swap_stt(_RecordingSTT(supports_keyterms=False), session=session)
+    d.swap_stt(_RecordingSTT(), session=session)
+    assert calls == 1
+    assert d._llm is owned
+
+    await d.aclose()
+    assert owned.closed == 1
+
+
+async def test_caller_supplied_llm_is_not_closed_on_aclose() -> None:
+    session = _FakeSession()
+    fake = _ClosableRecordingLLM()
+    d = _detector(enabled=True, llm=fake)
+    d.start(session, stt=_RecordingSTT())
+    await d.aclose()
+    assert fake.closed == 0
 
 
 async def test_static_terms_pushed_without_detection() -> None:
@@ -541,6 +678,24 @@ def test_parse_tool_call_missing() -> None:
     assert _parse_tool_call([]) == ([], [], [])
     bad = FunctionToolCall(call_id="1", name="record_keyterms", arguments="not json")
     assert _parse_tool_call([bad]) == ([], [], [])
+
+
+def test_invalid_keyterm_arguments_do_not_appear_in_cli_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    call = FunctionToolCall(
+        call_id="1",
+        name="record_keyterms",
+        arguments='["private keyterm"]',
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="livekit.agents"):
+        assert _parse_tool_call([call]) == ([], [], [])
+
+    (record,) = caplog.records
+    fields = json.loads(JsonFormatter().format(record))
+    assert fields[trace_types.ATTR_ERROR_TYPE] == "ValueError"
+    assert "private keyterm" not in json.dumps(fields)
 
 
 def test_parse_tool_call_non_list_term_group() -> None:

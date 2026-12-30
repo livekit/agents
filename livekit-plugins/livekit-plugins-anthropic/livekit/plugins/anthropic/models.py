@@ -15,3 +15,6 @@ ChatModels = Literal[
     "claude-opus-4-1-20250805",
     "claude-opus-4-6",
 ]
+
+# https://platform.claude.com/docs/en/build-with-claude/effort
+Effort = Literal["low", "medium", "high", "xhigh", "max"]

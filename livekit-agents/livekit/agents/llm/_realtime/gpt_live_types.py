@@ -19,6 +19,8 @@ InputRole = Literal["developer", "user", "assistant"]
 """The roles startup history accepts; there is no ``system``."""
 ServiceTier = Literal["auto", "default", "flex", "priority", "ultrafast"]
 """Processing tier the session asks the service for, sent as the ``OpenAI-Service-Tier`` header."""
+SpeechEagerness = Literal["low", "medium", "high"]
+"""How readily the model starts to reply when the caller pauses."""
 
 # shared parts
 
@@ -114,6 +116,7 @@ class SessionConfig(BaseModel):
     instructions: str | None = None
     input: list[InputItem] | None = None
     audio: AudioConfig | None = None
+    speech_eagerness: SpeechEagerness | None = None
     delegation: Delegation | None = None
     triggers: list[DecisionsTrigger] | None = None
 
@@ -291,8 +294,16 @@ class ResponseSnapshot(BaseModel):
     incomplete_details: dict[str, Any] | None = None
 
 
+class OutputContentPart(BaseModel):
+    """One part of a backend message: its text, or the refusal in its place."""
+
+    type: str = ""
+    text: str | None = None
+    refusal: str | None = None
+
+
 class OutputItem(BaseModel):
-    """Fields needed to dispatch a completed backend function call."""
+    """Fields needed to dispatch a completed backend function call, or to trace a message."""
 
     id: str | None = None
     type: str | None = None
@@ -300,6 +311,7 @@ class OutputItem(BaseModel):
     call_id: str | None = None
     name: str | None = None
     arguments: str | None = None
+    content: Optional[list[OutputContentPart]] = None  # noqa: UP045
 
 
 class ResponsesEvent(BaseModel):

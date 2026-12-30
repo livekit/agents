@@ -186,8 +186,12 @@ class ChunkedStream(tts.ChunkedStream):
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         logger.debug(
-            f"Camb.ai TTS request: voice_id={self._opts.voice_id}, "
-            f"model={self._opts.speech_model}, text_length={len(self._input_text)}"
+            "sending Camb.ai TTS request",
+            extra={
+                "voice_id": self._opts.voice_id,
+                "model": self._opts.speech_model,
+                "text_length": len(self._input_text),
+            },
         )
 
         # Determine MIME type based on output format

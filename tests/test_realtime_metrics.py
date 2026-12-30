@@ -629,7 +629,7 @@ async def test_realtime_user_turn_is_ordered_before_the_reply_it_prompted() -> N
 
 _REALTIME_AUDIO_REDACTION_WARNING = (
     "RealtimeModel user turns lack complete speech timestamps, so audio redaction may be "
-    "inaccurate; disable audio recording to prevent redaction leak."
+    "inaccurate; disable audio recording to prevent redaction leak"
 )
 
 

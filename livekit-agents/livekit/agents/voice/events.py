@@ -11,8 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_serializer
 from typing_extensions import Self
 
 from ..inference.interruption import (
-    AdaptiveInterruptionDetector,
     InterruptionDetectionError,
+    InterruptionDetector,
     OverlappingSpeechEvent,
 )
 from ..language import LanguageCode
@@ -420,7 +420,8 @@ class AgentFalseInterruptionEvent(BaseModel):
     def __getattribute__(self, name: str) -> Any:
         if name in ["message", "extra_instructions"]:
             logger.warning(
-                f"AgentFalseInterruptionEvent.{name} is deprecated, automatic resume is now supported"
+                "AgentFalseInterruptionEvent field is deprecated",
+                extra={"field": name, "hint": "automatic resume is supported"},
             )
         return super().__getattribute__(name)
 
@@ -587,12 +588,12 @@ class ErrorEvent(BaseModel):
         | ToolsetError
         | Any
     )
-    source: LLM | STT | TTS | RealtimeModel | AdaptiveInterruptionDetector | Any
+    source: LLM | STT | TTS | RealtimeModel | InterruptionDetector | Any
     created_at: float = Field(default_factory=time.time)
 
     @field_serializer("source")
     def _serialize_source(self, source: Any) -> Any:
-        if isinstance(source, LLM | STT | TTS | RealtimeModel | AdaptiveInterruptionDetector):
+        if isinstance(source, LLM | STT | TTS | RealtimeModel | InterruptionDetector):
             return {"model": source.model, "provider": source.provider}
         if isinstance(source, BaseModel):
             return source.model_dump()

@@ -249,7 +249,7 @@ def livekit_item_to_openai_item(item: llm.ChatItem) -> realtime.ConversationItem
                 elif isinstance(c, llm.ImageContent):
                     img = llm.utils.serialize_image(c)
                     if img.external_url:
-                        logger.warning("External URL is not supported for input_image")
+                        logger.warning("external URL is not supported for input_image")
                         continue
                     assert img.data_bytes is not None
                     user_content.append(

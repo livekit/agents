@@ -357,7 +357,7 @@ class STT(stt.STT):
         """
         if utils.is_given(model) and model != self._model:
             logger.warning(
-                "Cartesia STT update_options() ignores the model kwarg. Construct a new STT instance to change the model."
+                "Cartesia STT update_options() ignores the model kwarg. Construct a new STT instance to change the model"
             )
 
         if utils.is_given(language):
@@ -375,7 +375,8 @@ class STT(stt.STT):
         """
         if self._final_transcript_mode == "auto" and language and language.language != "en":
             logger.warning(
-                f'Cartesia STT model="{self._model}" currently only supports English. You provided {language}, which may produce unexpected results.'
+                "Cartesia STT model only supports English; the configured language may transcribe incorrectly",
+                extra={"model": self._model, "language": language},
             )
 
 

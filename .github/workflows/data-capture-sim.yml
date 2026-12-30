@@ -52,6 +52,7 @@ jobs:
           LIVEKIT_URL: ${{ secrets.LIVEKIT_URL }}
           LIVEKIT_API_KEY: ${{ secrets.LIVEKIT_API_KEY }}
           LIVEKIT_API_SECRET: ${{ secrets.LIVEKIT_API_SECRET }}
+          LIVEKIT_LEGACY_AUTH: "1"
         # `uv run` puts the synced workspace venv on PATH so lk resolves the
         # local livekit-agents checkout rather than a published SDK.
         run: |

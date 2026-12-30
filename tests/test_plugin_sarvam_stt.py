@@ -6,7 +6,7 @@ import gc
 import json
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -25,11 +25,14 @@ from livekit.agents import (
     llm,
     stt,
 )
+from livekit.agents.utils.aio.websocket import WebSocketCloseError
 from livekit.agents.voice import AgentSession
 from livekit.agents.voice.audio_recognition import AudioRecognition
 from livekit.agents.voice.endpointing import BaseEndpointing
 from livekit.plugins import sarvam
 from livekit.plugins.sarvam import _utils, stt as sarvam_stt
+
+from .fake_sarvam_ws import SarvamServer, sarvam_server, until
 
 pytestmark = pytest.mark.unit
 
@@ -51,6 +54,7 @@ def _bare_stream(**conn: Any) -> sarvam_stt.SpeechStream:
     stream._sent_samples = 0
     stream._end_speech_sample = None
     stream._release_at_end_speech = False
+    stream._flush_unsent = False
     stream._connection_offset = None
     return stream
 
@@ -152,31 +156,38 @@ async def test_non_json_text_raises() -> None:
 
 
 @pytest.mark.parametrize(
-    ("messages", "close_code", "body"),
+    ("messages", "close_code", "expected_code", "reason"),
     [
         # a 1000 close with an error reason is still a failure
         (
             [SimpleNamespace(type=aiohttp.WSMsgType.CLOSED, data=None, extra="invalid model")],
             1000,
-            {"msg_type": "CLOSED", "close_code": 1000, "close_reason": "invalid model"},
+            1000,
+            "invalid model",
         ),
         (
             [SimpleNamespace(type=aiohttp.WSMsgType.CLOSE, data=4000, extra="invalid model")],
             None,
-            {"msg_type": "CLOSE", "close_code": 4000, "close_reason": "invalid model"},
+            4000,
+            "invalid model",
         ),
         # the socket iterator ending on a non-graceful close code
-        ([], 4000, {"msg_type": "CLOSED", "close_code": 4000, "close_reason": None}),
+        ([], 4000, 4000, None),
     ],
     ids=["error-reason", "non-graceful", "after-loop"],
 )
 async def test_unexpected_close_raises(
-    messages: list[SimpleNamespace], close_code: int | None, body: dict[str, Any]
+    messages: list[SimpleNamespace],
+    close_code: int | None,
+    expected_code: int,
+    reason: str | None,
 ) -> None:
-    with pytest.raises(APIStatusError) as excinfo:
+    with pytest.raises(WebSocketCloseError) as excinfo:
         await _bare_stream()._process_messages(_FakeWS(messages, close_code=close_code))
 
-    assert excinfo.value.body == body
+    assert excinfo.value.close_code == expected_code
+    assert excinfo.value.body == reason
+    assert "closed unexpectedly" in excinfo.value.message
 
 
 async def test_recognize_forces_single_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -530,33 +541,72 @@ async def test_end_input_settles_on_an_empty_transcript(session: _Session) -> No
 
 @pytest.mark.virtual_time
 async def test_end_input_times_out_when_the_utterance_never_finishes(session: _Session) -> None:
+    """The turn still closes before the timeout fails the stream."""
     async with sarvam.STT(api_key="test-key", input_audio_codec="pcm_s16le") as model:
-        stream = model.stream(conn_options=APIConnectOptions(max_retry=0, timeout=0.2))
+        stream = model.stream(
+            conn_options=APIConnectOptions(max_retry=0, final_response_timeout=1.0)
+        )
         frame = _frame(50, 1, 16000)
         stream.push_frame(frame)
         await _expect_audio(session.ws, frame)
         await stream._handle_events({"data": {"signal_type": "START_SPEECH"}})
         stream.end_input()
 
-        with pytest.raises(APITimeoutError, match="final transcript"):
-            async for _ in stream:
-                pass
+        events = []
+        with pytest.raises(APITimeoutError):
+            async for event in stream:
+                events.append(event.type)
+
+        assert events == [stt.SpeechEventType.START_OF_SPEECH, stt.SpeechEventType.END_OF_SPEECH]
+        assert session.ws.closed
 
 
 @pytest.mark.virtual_time
-async def test_end_input_grace_does_not_count_against_timeout(
+async def test_end_input_grace_fits_a_short_final_response_timeout(
     session: _Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A timeout shorter than the grace still lets a clean stream end."""
+    """A final_response_timeout shorter than the grace still lets an idle stream end cleanly."""
     monkeypatch.setattr(sarvam_stt, "END_OF_INPUT_GRACE", 0.1)
     async with sarvam.STT(api_key="test-key", input_audio_codec="pcm_s16le") as model:
-        stream = model.stream(conn_options=APIConnectOptions(max_retry=0, timeout=0.02))
+        stream = model.stream(
+            conn_options=APIConnectOptions(max_retry=0, final_response_timeout=0.05)
+        )
         frame = _frame(50, 1, 16000)
         stream.push_frame(frame)
         await _expect_audio(session.ws, frame)
         stream.end_input()
         assert await session.ws.next_message() == {"type": "flush"}
         assert [event async for event in stream] == []
+        assert session.ws.closed
+
+
+@pytest.mark.virtual_time
+async def test_end_input_delivers_speech_that_starts_late_in_a_short_deadline(
+    session: _Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Speech found after half the deadline still gets its final within the deadline."""
+    monkeypatch.setattr(sarvam_stt, "END_OF_INPUT_GRACE", 0.5)
+    async with sarvam.STT(api_key="test-key", input_audio_codec="pcm_s16le") as model:
+        stream = model.stream(
+            conn_options=APIConnectOptions(max_retry=0, final_response_timeout=0.4)
+        )
+        frame = _frame(50, 1, 16000)
+        stream.push_frame(frame)
+        await _expect_audio(session.ws, frame)
+        stream.end_input()
+        assert await session.ws.next_message() == {"type": "flush"}
+
+        await asyncio.sleep(0.25)
+        await stream._handle_events({"data": {"signal_type": "START_SPEECH"}})
+        await asyncio.sleep(0.07)
+        await stream._handle_events({"data": {"signal_type": "END_SPEECH"}})
+        await stream._handle_transcript_data(
+            {"data": {"transcript": "check my balance", "language_code": "en-IN"}}
+        )
+        events = [event async for event in stream]
+
+        finals = [e for e in events if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT]
+        assert [e.alternatives[0].text for e in finals] == ["check my balance"]
         assert session.ws.closed
 
 
@@ -1775,3 +1825,249 @@ async def test_transcription_delay_measures_sarvam_speech_end_to_final(
     assert metrics.transcription_delay == pytest.approx(final_latency, abs=1e-3)
     # the turn commits one endpointing delay after the speech end, or on a later final
     assert metrics.end_of_turn_delay == pytest.approx(max(0.5, final_latency), abs=1e-3)
+
+
+def test_does_not_advertise_interim_results() -> None:
+    # The streaming endpoint only sends final transcripts, so the framework must not wait
+    # for partials. STTRealtime is the class that streams them.
+    assert sarvam_stt.STT(api_key="sk_test").capabilities.interim_results is False
+
+
+# ---------------------------------------------------------------------------
+# Sarvam's 2-hour session limit (close code 1008)
+# ---------------------------------------------------------------------------
+
+
+START_SPEECH = {"type": "events", "data": {"signal_type": "START_SPEECH"}}
+END_SPEECH = {"type": "events", "data": {"signal_type": "END_SPEECH"}}
+
+
+def _final(text: str, **data: Any) -> dict[str, Any]:
+    return {"type": "data", "data": {"transcript": text, "language_code": "hi-IN", **data}}
+
+
+class _LimitStream:
+    """A sarvam.STT stream on the local server, with everything it reported."""
+
+    def __init__(self, server: SarvamServer) -> None:
+        self.stt = sarvam_stt.STT(
+            api_key="sk_test",
+            sample_rate=16000,
+            input_audio_codec="pcm_s16le",
+            flush_signal=True,
+        )
+        self.errors: list[Any] = []
+        self.stt.on("error", self.errors.append)
+        self.stream = self.stt.stream()
+        # sarvam.STT works out its URL from the model, so check that the local one is used
+        assert self.stream._opts.streaming_url == server.url
+        self.events: list[stt.SpeechEvent] = []
+        self.done = asyncio.create_task(self._collect())
+
+    async def _collect(self) -> None:
+        async for event in self.stream:
+            self.events.append(event)
+
+    def types(self) -> list[str]:
+        ignored = stt.SpeechEventType.RECOGNITION_USAGE
+        return [event.type.value for event in self.events if event.type != ignored]
+
+    def finals(self) -> list[stt.SpeechEvent]:
+        return [e for e in self.events if e.type == stt.SpeechEventType.FINAL_TRANSCRIPT]
+
+
+@pytest.fixture
+async def limit(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[SarvamServer, Any]]:
+    async with sarvam_server() as server:
+        monkeypatch.setattr(sarvam_stt, "_get_urls_for_model", lambda _: (server.url, server.url))
+        # the tests close connections within milliseconds
+        monkeypatch.setattr(_utils, "MIN_SESSION_LIMIT_AGE_S", 0.0)
+        opened = _LimitStream(server)
+        yield server, opened
+        opened.done.cancel()
+        await asyncio.gather(opened.done, return_exceptions=True)
+        await opened.stt.aclose()
+
+
+async def test_session_limit_while_idle_opens_a_new_connection(limit) -> None:
+    server, opened = limit
+    first = await server.connection(0)
+    opened.stream.push_frame(_pcm_frame(100, 1))
+    await until(lambda: len(first.audio) == 3200)
+    await first.send(_final("हाँ", speech_end=0.1), {"type": "events", "request_id": "first"})
+    await until(lambda: opened.types() == ["final_transcript"])
+
+    await first.close()
+    second = await server.connection(1)
+    opened.stream.push_frame(_pcm_frame(100, 2))
+    await until(lambda: len(second.audio) == 3200)
+    # what the first final covered isn't sent again
+    assert bytes(second.audio) == _pcm_frame(100, 2).data.tobytes()
+    await second.send(START_SPEECH, _final("नमस्ते", speech_end=0.1), END_SPEECH)
+    await until(lambda: opened.types()[-1] == "end_of_speech")
+
+    assert opened.types() == [
+        "final_transcript",
+        "start_of_speech",
+        "final_transcript",
+        "end_of_speech",
+    ]
+    # Sarvam's clock restarted, and the new audio still comes after the old on the timeline
+    end_time = opened.finals()[1].alternatives[0].end_time
+    assert end_time == pytest.approx(opened.stream._timeline_offset() + 0.1)
+    assert opened.finals()[1].request_id != "first"
+    assert opened.errors == []
+    assert len(server.connections) == 2
+
+
+async def test_session_limit_mid_utterance_ends_the_turn_once(limit) -> None:
+    server, opened = limit
+    first = await server.connection(0)
+    opened.stream.push_frame(_pcm_frame(100, 1))
+    await first.send(START_SPEECH)
+    await until(lambda: opened.types() == ["start_of_speech"])
+    opened.stream.push_frame(_pcm_frame(30, 2))  # short of a 50 ms chunk, so not sent yet
+    await until(lambda: len(opened.stream._audio_buffer) == 480)
+
+    await first.close()
+    second = await server.connection(1)
+    await until(lambda: opened.types() == ["start_of_speech", "end_of_speech"])
+    opened.stream.push_frame(_pcm_frame(20, 3))
+    # the audio the first connection didn't transcribe, then the rest in order
+    expected = [_pcm_frame(100, 1), _pcm_frame(30, 2), _pcm_frame(20, 3)]
+    await until(lambda: len(second.audio) == 4800)
+    assert bytes(second.audio) == b"".join(frame.data.tobytes() for frame in expected)
+
+    # the next utterance is reported in full, so no speech state leaked over
+    await second.send(START_SPEECH, _final("नमस्ते"), END_SPEECH)
+    await until(lambda: len(opened.types()) == 5)
+    assert opened.types()[2:] == ["start_of_speech", "final_transcript", "end_of_speech"]
+    assert opened.errors == []
+
+
+async def test_session_limit_before_the_last_final_is_an_error(limit) -> None:
+    server, opened = limit
+    first = await server.connection(0)
+    opened.stream.push_frame(_pcm_frame(100, 1))
+    await first.send(START_SPEECH)
+    await until(lambda: opened.types() == ["start_of_speech"])
+    opened.stream.end_input()
+    await until(lambda: {"type": "flush"} in first.events)
+
+    # the final is lost with the connection, so the stream can't end as if it were complete
+    await first.close()
+    with pytest.raises(WebSocketCloseError, match="Session time limit exceeded"):
+        await asyncio.wait_for(opened.done, timeout=2)
+    assert opened.types() == ["start_of_speech", "end_of_speech"]
+    assert [error.recoverable for error in opened.errors] == [False]
+
+
+async def test_session_limit_keeps_audio_a_final_may_not_cover(limit) -> None:
+    server, opened = limit
+    first = await server.connection(0)
+    opened.stream.push_frame(_pcm_frame(200, 1))
+    await until(lambda: len(first.audio) == 6400)
+    await first.send(START_SPEECH)
+    opened.stream.push_frame(_pcm_frame(100, 2))  # the next turn starts before the final arrives
+    await until(lambda: len(first.audio) == 9600)
+    # Sarvam sends 0 when it has no speech_end, and END_SPEECH never comes
+    await first.send(_final("हाँ", speech_end=0))
+    await until(lambda: len(opened.finals()) == 1)
+
+    await first.close()
+    second = await server.connection(1)
+    opened.stream.push_frame(_pcm_frame(50, 3))
+    # nothing says where the final ended, so all of it is sent again rather than lost
+    frames = [_pcm_frame(200, 1), _pcm_frame(100, 2), _pcm_frame(50, 3)]
+    expected = b"".join(frame.data.tobytes() for frame in frames)
+    await until(lambda: len(second.audio) >= len(expected))
+    assert bytes(second.audio) == expected
+    assert opened.errors == []
+
+
+async def test_session_limit_during_a_flush_sends_it_on_the_new_connection(limit) -> None:
+    server, opened = limit
+    first = await server.connection(0)
+    opened.stream.push_frame(_pcm_frame(100, 1))
+    await until(lambda: len(first.audio) == 3200)
+    ws = opened.stream._ws
+    assert ws is not None
+    send = ws.send_str
+
+    async def close_before_flush(data: str) -> None:
+        if "flush" in data:
+            await first.close()
+            await until(lambda: ws.closed)
+        await send(data)
+
+    ws.send_str = close_before_flush  # type: ignore[method-assign]
+    opened.stream.flush()
+
+    second = await server.connection(1)
+    await until(lambda: second.events == [{"type": "flush"}])
+    # the flush follows the audio it closes, and is sent once
+    assert bytes(second.audio) == _pcm_frame(100, 1).data.tobytes()
+    opened.stream.push_frame(_pcm_frame(50, 2))
+    await until(lambda: len(second.audio) == 4800)
+    assert second.events == [{"type": "flush"}]
+    assert opened.errors == []
+
+
+@pytest.mark.parametrize("covered", [False, True])
+async def test_session_limit_during_the_last_flush(limit, covered: bool) -> None:
+    server, opened = limit
+    first = await server.connection(0)
+    opened.stream.push_frame(_pcm_frame(100, 1))
+    await until(lambda: len(first.audio) == 3200)
+    await first.send(START_SPEECH)
+    # an earlier final, which covers either half of the audio or all of it
+    await first.send(_final("हाँ", speech_end=0.1 if covered else 0.05))
+    await until(lambda: len(opened.finals()) == 1)
+    ws = opened.stream._ws
+    assert ws is not None
+    send = ws.send_str
+
+    async def close_before_flush(data: str) -> None:
+        if "flush" in data:
+            await first.close()
+            await until(lambda: ws.closed)
+        await send(data)
+
+    ws.send_str = close_before_flush  # type: ignore[method-assign]
+    opened.stream.end_input()
+
+    if covered:
+        await asyncio.wait_for(opened.done, timeout=2)
+        assert opened.errors == []
+    else:
+        with pytest.raises(WebSocketCloseError, match="Session time limit exceeded"):
+            await asyncio.wait_for(opened.done, timeout=2)
+        assert [error.recoverable for error in opened.errors] == [False]
+    assert len(server.connections) == 1
+
+
+async def test_another_1008_close_is_still_an_error(limit) -> None:
+    server, opened = limit
+    await (await server.connection(0)).close("No audio received for 60 seconds")
+    with pytest.raises(WebSocketCloseError) as excinfo:
+        await asyncio.wait_for(opened.done, timeout=2)
+    assert excinfo.value.close_code == 1008
+    assert [error.recoverable for error in opened.errors] == [False]
+    assert len(server.connections) == 1
+
+
+async def test_session_limit_on_a_new_connection_is_an_error(
+    limit, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_utils, "MIN_SESSION_LIMIT_AGE_S", 10.0)
+    server, opened = limit
+    first = await server.connection(0)
+    await until(lambda: opened.stream._connected_at > 0)
+    opened.stream._connected_at -= 7200  # only the first connection is 2 hours old
+    server.close_at_once = True
+    await first.close()
+
+    with pytest.raises(WebSocketCloseError, match="Session time limit exceeded"):
+        await asyncio.wait_for(opened.done, timeout=2)
+    assert [error.recoverable for error in opened.errors] == [False]
+    assert len(server.connections) == 2

@@ -20,6 +20,7 @@ from livekit.agents import (
     get_job_context,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 
@@ -189,23 +190,20 @@ class AvatarSession(BaseAvatarSession):
         livekit_url = livekit_url or (os.getenv("LIVEKIT_URL") or NOT_GIVEN)
         livekit_api_key = livekit_api_key or (os.getenv("LIVEKIT_API_KEY") or NOT_GIVEN)
         livekit_api_secret = livekit_api_secret or (os.getenv("LIVEKIT_API_SECRET") or NOT_GIVEN)
-        if not livekit_url or not livekit_api_key or not livekit_api_secret:
-            raise Exception(
-                "livekit_url, livekit_api_key, and livekit_api_secret must be set "
-                "by arguments or environment variables"
-            )
+        if not livekit_url:
+            raise Exception("livekit_url must be set by arguments or environment variables")
 
         job_ctx = get_job_context()
         local_participant_identity = job_ctx.local_participant_identity
-        livekit_token = (
-            api.AccessToken(api_key=livekit_api_key, api_secret=livekit_api_secret)
-            .with_kind("agent")
-            .with_identity(self._avatar_participant_identity)
-            .with_name(self._avatar_participant_name)
-            .with_grants(api.VideoGrants(room_join=True, room=room.name))
+        livekit_token = await job_ctx.create_participant_token(
+            kind="agent",
+            identity=self._avatar_participant_identity,
+            name=self._avatar_participant_name,
+            grants=api.VideoGrants(room_join=True, room=room.name),
             # allow the avatar agent to publish audio and video on behalf of your local agent
-            .with_attributes({ATTRIBUTE_PUBLISH_ON_BEHALF: local_participant_identity})
-            .to_jwt()
+            attributes={ATTRIBUTE_PUBLISH_ON_BEHALF: local_participant_identity},
+            api_key=livekit_api_key or None,
+            api_secret=livekit_api_secret or None,
         )
 
         logger.debug("starting avatar session")
@@ -219,15 +217,25 @@ class AvatarSession(BaseAvatarSession):
             session_token = token_response["session_token"]
             # e.g. a background_id that isn't the account's, which Simli drops
             if warnings := token_response.get("warnings"):
-                logger.warning("simli session token has warnings", extra={"warnings": warnings})
+                logger.warning(
+                    "simli session token has warnings", extra={"lk.pii.warnings": warnings}
+                )
         except APIStatusError as e:
             logger.error(
                 "failed to create simli session token",
-                extra={"status_code": e.status_code, "lk.pii.body": e.body},
+                extra={
+                    "error_message": e.message,
+                    "retryable": e.retryable,
+                    "status_code": e.status_code,
+                    "lk.pii.body": e.body,
+                },
             )
             return
         except (APIConnectionError, ValueError, KeyError, TypeError) as e:
-            logger.error("failed to create simli session token", extra={"error": repr(e)})
+            logger.error(
+                "failed to create simli session token",
+                extra={ATTR_LK_ERROR: repr(e), ATTR_ERROR_TYPE: type(e).__name__},
+            )
             return
 
         try:
@@ -242,11 +250,19 @@ class AvatarSession(BaseAvatarSession):
         except APIStatusError as e:
             logger.error(
                 "failed to connect to simli avatar session",
-                extra={"status_code": e.status_code, "lk.pii.body": e.body},
+                extra={
+                    "error_message": e.message,
+                    "retryable": e.retryable,
+                    "status_code": e.status_code,
+                    "lk.pii.body": e.body,
+                },
             )
             return
         except APIConnectionError as e:
-            logger.error("failed to connect to simli avatar session", extra={"error": repr(e)})
+            logger.error(
+                "failed to connect to simli avatar session",
+                extra={ATTR_LK_ERROR: repr(e), ATTR_ERROR_TYPE: type(e).__name__},
+            )
             return
 
         agent_session.output.replace_audio_tail(
@@ -292,14 +308,24 @@ class AvatarSession(BaseAvatarSession):
                     raise
                 logger.warning(
                     "failed to call simli api",
-                    extra={"attempt": attempt + 1, "status_code": e.status_code},
+                    extra={
+                        "error_message": e.message,
+                        "retryable": e.retryable,
+                        "attempt": attempt + 1,
+                        "status_code": e.status_code,
+                    },
                 )
                 if attempt >= self._conn_options.max_retry:
                     raise
                 await asyncio.sleep(self._conn_options.retry_interval)
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                 logger.warning(
-                    "failed to call simli api", extra={"attempt": attempt + 1, "error": str(e)}
+                    "failed to call simli api",
+                    extra={
+                        "attempt": attempt + 1,
+                        ATTR_LK_ERROR: str(e),
+                        ATTR_ERROR_TYPE: type(e).__name__,
+                    },
                 )
                 if attempt >= self._conn_options.max_retry:
                     raise APIConnectionError("Failed to call Simli API after all retries") from e

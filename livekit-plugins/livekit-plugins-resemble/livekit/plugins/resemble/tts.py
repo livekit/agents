@@ -350,7 +350,9 @@ class SynthesizeStream(tts.SynthesizeStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("Unexpected Resemble message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Resemble message", extra={"message_type": msg.type}
+                    )
                     continue
 
                 data = json.loads(msg.data)
@@ -365,7 +367,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                         output_emitter.end_segment()
                         break
                 else:
-                    logger.error("Unexpected Resemble message", extra={"lk.pii.data": data})
+                    logger.error("unexpected Resemble message", extra={"lk.pii.data": data})
 
         async with self._tts._pool.connection(timeout=self._conn_options.timeout) as ws:
             self._acquire_time = self._tts._pool.last_acquire_time

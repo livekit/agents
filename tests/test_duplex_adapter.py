@@ -79,6 +79,7 @@ class _FakeDuplexSession(llm.DuplexSession):
         self.config_batches: list[tuple[object, object, object]] = []
         self.appended: list[llm.ChatItem] = []
         self.replies_requested: list[object] = []
+        self.pushed: list[rtc.AudioFrame] = []
         self.fail_instructions = False
 
     @property
@@ -105,7 +106,7 @@ class _FakeDuplexSession(llm.DuplexSession):
         pass
 
     def push_audio(self, frame: rtc.AudioFrame) -> None:
-        pass
+        self.pushed.append(frame)
 
     async def aclose(self) -> None:
         await super().aclose()
@@ -1133,3 +1134,43 @@ async def test_delegation_passes_through_to_the_duplex_session(duplex) -> None:
     assert session._delegation_detection is None
     with pytest.raises(llm.RealtimeError):
         session.delegate()  # the fake duplex session cannot delegate
+
+
+async def test_input_disabled_from_the_start_feeds_the_model_paced_silence() -> None:
+    """A push-to-talk agent starts with input disabled, and the model must still greet."""
+    from livekit.agents import Agent, AgentSession
+
+    from .fake_io import FakeAudioInput
+
+    model = _FakeDuplexModel()
+    async with AgentSession(llm=model, aec_warmup_duration=None) as session:
+        session.input.audio = FakeAudioInput()
+        session.input.set_audio_enabled(False)
+        await session.start(Agent(instructions=""))
+        assert model.session_obj is not None
+        pushed = model.session_obj.pushed
+
+        await asyncio.sleep(0.35)
+        assert [f.sample_rate for f in pushed] == [24000] * 4
+        assert not any(np.frombuffer(f.data, dtype=np.int16).any() for f in pushed)
+
+        session.input.set_audio_enabled(True)
+        await asyncio.sleep(0.3)
+        assert len(pushed) == 4
+
+
+async def test_input_silence_takes_the_rate_of_the_users_audio() -> None:
+    from livekit.agents import Agent, AgentSession
+
+    from .fake_io import FakeAudioInput
+
+    model = _FakeDuplexModel()
+    async with AgentSession(llm=model, aec_warmup_duration=None) as session:
+        session.input.audio = audio_input = FakeAudioInput()
+        await session.start(Agent(instructions=""))
+        audio_input.push(0.1)
+        await asyncio.sleep(0.05)
+        session.input.set_audio_enabled(False)
+        await asyncio.sleep(0.15)
+        assert model.session_obj is not None
+        assert {f.sample_rate for f in model.session_obj.pushed} == {16000}

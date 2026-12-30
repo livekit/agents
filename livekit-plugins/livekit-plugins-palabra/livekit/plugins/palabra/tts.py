@@ -238,7 +238,10 @@ class TTS(tts.TTS):
             logger.exception("palabra tts reader failed")
         finally:
             if stale_chunks:
-                logger.debug("dropped %d audio chunks of cancelled generations", stale_chunks)
+                logger.debug(
+                    "dropped audio chunks from cancelled generations",
+                    extra={"dropped_chunk_count": stale_chunks},
+                )
             for route in set(self._routes.values()):
                 route.put_nowait(None)  # the session is gone: wake every stream
 
@@ -432,7 +435,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                 if event is None:
                     raise APIConnectionError("palabra tts session closed unexpectedly")
                 if isinstance(event, ServerError):
-                    logger.error("palabra tts error: %s", event.code)
+                    logger.error("Palabra TTS failed", extra={"error_code": event.code})
                     raise APIError(
                         f"palabra tts error: {event.code}",
                         retryable=event.code in _RETRYABLE_ERROR_CODES,
@@ -475,7 +478,10 @@ class SynthesizeStream(tts.SynthesizeStream):
             # Interruption: the framework awaits this task before the next reply, so return fast.
             # Cancel only our unfinished generations by id; other streams are not affected.
             if session is not None and pending_gens:
-                logger.debug("interrupted: cancelling %d generations", len(pending_gens))
+                logger.debug(
+                    "cancelling generations after interruption",
+                    extra={"generation_count": len(pending_gens)},
+                )
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(
                         self._send_cancel(session, set(pending_gens)), timeout=1.0
