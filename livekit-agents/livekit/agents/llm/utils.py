@@ -478,6 +478,15 @@ def _json_schema_matches(value: Any, schema: dict[str, Any], *, root: dict[str, 
     if value is None and "default" in schema and not _json_schema_allows_null(schema, root=root):
         return True
 
+    # A nested union (e.g. a nullable literal) can distinguish the outer variants.
+    for union_key in ("anyOf", "oneOf"):
+        variants = schema.get(union_key)
+        if isinstance(variants, list) and not any(
+            isinstance(variant, dict) and _json_schema_matches(value, variant, root=root)
+            for variant in variants
+        ):
+            return False
+
     if "const" in schema and value != schema["const"]:
         return False
     enum = schema.get("enum")

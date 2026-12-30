@@ -903,6 +903,26 @@ class TestNullSentinelForDefaults:
     resolves the sentinel in _prepare_function_arguments. Without the flag,
     defaults are dropped and fields stay required and non-nullable."""
 
+    @pytest.mark.parametrize("source, expected_limit", [("local", 5), ("remote", 20)])
+    def test_nested_union_selects_the_matching_tool_default(self, source: str, expected_limit: int):
+        class LocalSearch(BaseModel):
+            source: Literal["local"] | None
+            limit: int = 5
+
+        class RemoteSearch(BaseModel):
+            source: Literal["remote"] | None
+            limit: int = 20
+
+        @function_tool
+        async def search(query: LocalSearch | RemoteSearch) -> int:
+            """Search the selected source."""
+            return query.limit
+
+        args, _ = prepare_function_arguments(
+            fnc=search, json_arguments={"query": {"source": source, "limit": None}}
+        )
+        assert args[0].limit == expected_limit
+
     def test_sentinel_flag_advertises_null_for_all_defaulted_shapes(self):
         schema = to_strict_json_schema(_DefaultedFieldsModel, null_sentinel_for_defaults=True)
         for field in ("count", "label", "value", "child"):
