@@ -1,0 +1,21 @@
+rust/crates/lk-agents-fuzz/src/drive/finish.rs
+  s_461a4871729dba::t_a45a76aaa01507 193-208
+rust/crates/lk-agents-fuzz/tests/regressions/turns/user_turn.rs
+  s_461a4871729dba::t_df38961e26b520 6-8,300-328
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f2397c2383fb758ce64cd2d95663e710f38ed130",
+  "prompts": {},
+  "sessions": {
+    "s_461a4871729dba": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3ed6e2e0-85c0-47f7-89a9-06d7a4492c8b",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
