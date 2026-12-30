@@ -189,6 +189,11 @@ impl Delegation {
                     }
                 }
             }
+            driver::Message::Reconcile if reply.is_some() => {
+                // the open stream brings what a read would, and the peer may refuse a new one
+                command.done.resolve(Ok(()));
+                return Ok(None);
+            }
             driver::Message::Resume { .. } | driver::Message::Reconcile => None,
             driver::Message::Cancel { .. } => {
                 unreachable!("task controls are handled before messages")

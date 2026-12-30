@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import re
 import uuid
@@ -993,7 +994,7 @@ async def test_a_working_task_corrections_call_is_the_only_result_owner(
 @contextlib.asynccontextmanager
 async def travel_desk(
     peer: Peer | RemoteAgent,
-    action: str,
+    action: str | Callable[[dict[str, Any]], FunctionToolCall],
     task_id: str | None,
     judging: Hang | None = None,
     store: ContextStore | None = None,
@@ -1009,7 +1010,8 @@ async def travel_desk(
         return tool_call("travel", request=latest)
 
     def route(history: ChatContext) -> Any:
-        verdict = call_route(routing_input(history), action, task_id)
+        proposal = routing_input(history)
+        verdict = action(proposal) if callable(action) else call_route(proposal, action, task_id)
         return [judging, verdict] if judging else verdict
 
     remote = RemoteAgent(peer.url, name="travel") if isinstance(peer, Peer) else peer
@@ -1443,6 +1445,63 @@ async def test_a_repeat_after_a_call_back_reads_the_task_its_work_was_merged_int
             assert len(turns) == sent, "a repeat must not become new work"
         release.set()
         await taking
+
+
+@pytest.mark.parametrize("inbox", ["queue", "batch"])
+@pytest.mark.parametrize("words", ["Is it booked?", "Make it Saturday"], ids=["repeat", "change"])
+async def test_a_running_call_keeps_its_result_when_a_merged_task_leads_to_its_own(
+    a2a_door: Any, inbox: str, words: str
+) -> None:
+    """The first task asks, and the hotel request takes that question over. Then a repeat after a
+    call back, or a change in the same call, names the first task."""
+    turns: list[Any] = []
+    closed, taken, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    @function_tool
+    async def reserve() -> str:
+        """Reserve it."""
+        taken.set()
+        await release.wait()
+        return "reserved"
+
+    model = FakeLLM([tool_call("reserve"), "Booked the hotel", "Changed to Saturday"])
+    clerk = Agent(name="clerk", instructions="Book.", tools=[reserve], llm=model)
+
+    async def book(ctx: Any) -> Any:
+        turns.append(ctx)
+        if len(turns) == 1:
+            await closed.wait()
+            return InputRequired("Which city?")
+        return await clerk.run(ctx.message, context=ctx.store.bind())
+
+    def route(proposal: dict[str, Any]) -> FunctionToolCall:
+        if "proposed_call" not in proposal:
+            return tool_call("route_input_response", candidates=[], unclear=False)
+        if "hotel" in proposal["proposed_call"]["request"]:
+            return call_route(proposal, "new")
+        action = "skip" if words == "Is it booked?" else "continue"
+        return call_route(proposal, action, turns[0].task_id)
+
+    async with a2a_door(book, inbox=inbox) as door:
+        remote = RemoteAgent(str(door.base_url).rstrip("/"), name="travel", token="t")
+        call = functools.partial(travel_desk, remote, route, None, store=ContextStore())
+        if words == "Is it booked?":
+            async with call():
+                pass
+        closed.set()
+        async with call() as session:
+            await session.generate_reply(user_input="Also a hotel")
+            await until(taken.is_set, "the hotel request never ran")
+            await session.generate_reply(user_input=words)
+            await until(
+                lambda: any("already tracked" in o.output for o in call_outputs(session)),
+                "no call was led to the hotel's task",
+            )
+            release.set()
+            await until(
+                lambda: call_outputs(session)[1].output == "Booked the hotel",
+                "the hotel's result never arrived",
+            )
 
 
 async def test_a_call_whose_task_is_merged_as_it_ends_gets_the_other_tasks_result(
