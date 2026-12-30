@@ -1,0 +1,29 @@
+livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/tts.py
+  s_52d32042546a32::t_18fcab364a590c 50,138,196,228
+examples/voice_agents/llamaindex-rag/retrieval.py
+  s_52d32042546a32::t_1cfb944263f3b6 51
+livekit-plugins/livekit-plugins-krisp/README.md
+  s_52d32042546a32::t_a60500689ac83b 47
+livekit-plugins/livekit-plugins-krisp/examples/krisp_agent_example.py
+  s_52d32042546a32::t_b98be2dfd62843 79
+livekit-plugins/livekit-plugins-reson8/README.md
+  s_52d32042546a32::t_8aa822d8b3363b 36
+livekit-plugins/livekit-plugins-reson8/livekit/plugins/reson8/stt.py
+  s_52d32042546a32::t_33c28c9960098f 384
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3bd808ab62213c8b7a43be16b7531e00c0018086",
+  "prompts": {},
+  "sessions": {
+    "s_52d32042546a32": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c775-be29-7730-9c3b-786b769e03dd",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
