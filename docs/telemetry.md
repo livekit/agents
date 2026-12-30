@@ -338,6 +338,24 @@ logs do not appear in the Cloud session view; route standard output to your own
 log pipeline. The session report's records (transcript, events) reach Cloud as
 OTLP log records.
 
+A job also tells the LiveKit server the thread it resolved and its channel, so the
+server records the thread the job used and not only the one its dispatch named. The
+job reports again when its session resolves a different thread. A job that resolves
+no thread reports none.
+
+When the dispatch names a channel, the job reports that channel to the server, so
+the job's record and `lk.channel` agree.
+
+Known difference: when the dispatch names no channel and the job's primary session
+links a SIP participant, the job reports the channel `phone` to the server.
+`lk.channel` in logs, spans and Cloud metrics stays `voice` for that call. A SIP
+participant that the session does not link leaves the reported channel at `voice`.
+The channel stays `phone` after the caller hangs up, until the session links a
+participant that is not SIP. When the dispatch names the job's thread but no
+channel, and the session links no SIP participant, the job sends no update and
+the server records no channel. The report is best effort: a job that exits early,
+a full queue or a dropped worker connection can lose it.
+
 ## Prometheus
 
 A worker given a `prometheus` listener serves its own state (load, running jobs)

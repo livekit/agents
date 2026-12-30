@@ -511,9 +511,15 @@ impl Outputs {
 }
 
 impl VoiceDriver {
-    /// The one write of `session.output`, published to the data plane at once.
+    /// The one write of `session.output`, published to the data plane at once. What audio failed
+    /// to present can be tried again on other audio, or as text once no audio plays.
     pub(crate) fn set_outputs<R>(&mut self, f: impl FnOnce(&mut Outputs) -> R) -> R {
+        let playing = |o: &Outputs| o.audio.clone().filter(|_| o.audio_enabled);
+        let before = playing(&self.session.outputs);
         let r = f(&mut self.session.outputs);
+        if playing(&self.session.outputs) != before {
+            self.session.experts.output_replaced();
+        }
         self.record_effect(VoiceEffect::Outputs(self.session.outputs.clone()));
         r
     }

@@ -5,11 +5,12 @@ use crate::agent_session::machine::activity::scheduling::{
     PreemptiveDiscard, SpeechId, SpeechKind, VoiceRunParticipation,
 };
 use crate::agent_session::{
-    Answer, ClosePhase, GenerateReplyRequest, IdleWaiter, SayText, SpeechCall, SpeechCommand,
+    ClosePhase, GenerateReplyRequest, IdleWaiter, SayText, SpeechCall, SpeechCommand,
     VoiceCommandOrigin, VoiceDriver,
 };
 use crate::audio_recognition::{EndOfTurnInfo, TurnEdits};
 use crate::events::SessionEvent;
+use crate::experts::Question;
 use crate::generation::TurnOutcome as GenTurnOutcome;
 use crate::generation::{GenEvent, InputCheck, Providers, Replan, ReplyContext, ReplySource};
 use crate::tool_executor::{ToolCompletion, Toolset};
@@ -37,6 +38,8 @@ pub(crate) struct SpeechSpec {
     pub(crate) voice_run: VoiceRunParticipation,
     pub(crate) new_message: Option<ChatMessage>,
     pub(crate) turn_instructions: Option<String>,
+    /// Questions to present with the task status when the request is planned.
+    pub(crate) asks: Vec<Question>,
     pub(crate) source: ReplySource,
     /// Already resolved against the session default: the loop does not re-resolve options.
     pub(crate) allow_interruptions: bool,
@@ -72,6 +75,7 @@ impl SpeechSpec {
             voice_run: kind.voice_run(),
             new_message: None,
             turn_instructions: None,
+            asks: Vec::new(),
             source,
             allow_interruptions,
             add_to_chat_ctx: true,
@@ -94,7 +98,7 @@ impl super::AgentActivity {
         self.speech_history.finished(speech) && !self.speech_scheduler.contains(speech)
     }
 
-    fn reply_predecessor_settled(&self, speech: SpeechId) -> bool {
+    pub(super) fn reply_predecessor_settled(&self, speech: SpeechId) -> bool {
         self.speech_history.settled(speech)
             || self.speech_scheduler.speech(speech).is_none_or(|handle| handle.done())
     }
@@ -359,6 +363,7 @@ impl VoiceDriver {
             self.emit_eou_metrics(info, speech);
             return;
         }
+        let questions = self.turn_questions(edits.chat_ctx.as_ref());
         // A preemptive generation for another turn, against a record since changed, or whose
         // request the hook edited, answers a question this turn is not asking.
         let edited = edits.guardrail.is_some()
@@ -368,6 +373,7 @@ impl VoiceDriver {
         if let Some(preemptive) = self.activity.preemptive.take()
             && (preemptive.turn != info.turn_id
                 || edited
+                || !questions.is_empty()
                 || preemptive.record_version != self.session.chat_ctx.version())
             && self.activity.speech_scheduler.preemptive_generation().is_some()
         {
@@ -392,6 +398,7 @@ impl VoiceDriver {
         self.start_speech(
             now,
             SpeechSpec {
+                asks: questions,
                 new_message: Some(user),
                 chat_ctx,
                 guardrail,
@@ -460,7 +467,7 @@ impl VoiceDriver {
     }
 
     /// The single admission point for every speech.
-    pub(crate) fn start_speech(&mut self, now: Ts, spec: SpeechSpec) -> SpeechId {
+    pub(crate) fn start_speech(&mut self, now: Ts, mut spec: SpeechSpec) -> SpeechId {
         let wall = self.step.wall();
         let user_metrics = spec.new_message.as_ref().map(|m| m.metrics.clone());
         let is_reply = matches!(spec.source, ReplySource::Llm);
@@ -511,6 +518,7 @@ impl VoiceDriver {
         let (id, state) = self.new_speech(spec.host_speech, spec.allow_interruptions);
 
         self.activity.note_speech_agent(id, kind);
+        self.session.experts.presenting(id, std::mem::take(&mut spec.asks));
 
         let realtime = matches!(spec.source, ReplySource::Realtime);
         let opened = if is_reply || realtime {
@@ -529,10 +537,10 @@ impl VoiceDriver {
             None => self.session.ids.mint("item"),
         };
         let request = match &spec.source {
-            ReplySource::Llm
-            | ReplySource::Text(_)
-            | ReplySource::TextStream
-            | ReplySource::Audio { .. } => plan.plan(&record, &instructions, wall),
+            ReplySource::Llm => self.plan_request(id, &plan, spec.tool_choice.as_ref(), &[]),
+            ReplySource::Text(_) | ReplySource::TextStream | ReplySource::Audio { .. } => {
+                plan.plan(&record, &instructions, wall)
+            }
             // No plan: the server decides what to say. The step needs the record and tools; there
             // is no TTS leg, but the words still go on the text stream.
             ReplySource::Realtime => crate::generation::Request {
@@ -836,44 +844,6 @@ impl VoiceDriver {
         }
     }
 
-    /// Answers each waiting [`ReplyPlan`](crate::generation::ReplyPlan) whose record is ready, or
-    /// with `None` once its speech is gone or the close passed its edge. `true` when one was.
-    pub(crate) fn settle_reply_plans(&mut self) -> bool {
-        let mut ready = self.settle_canceled_input_plans();
-        let mut waiting = std::collections::VecDeque::new();
-        while let Some((call, plan)) = self.activity.reply_plans.pop_front() {
-            let cancelled = self.session.closing_past_edge()
-                || self
-                    .activity
-                    .speech_scheduler
-                    .speech(plan.speech)
-                    .is_none_or(|s| s.interrupted() || s.done());
-            let committed =
-                plan.after.is_none_or(|after| self.activity.reply_predecessor_settled(after));
-            if !cancelled && (!committed || self.input_capture_pending(plan.speech)) {
-                waiting.push_back((call, plan));
-                continue;
-            }
-            ready = true;
-            if cancelled {
-                self.answer(Some(call), Answer::ReplyPlan(None));
-                continue;
-            }
-            self.activity.speech_scheduler.resume_after_tools(plan.speech);
-            if let Some(message) = plan.spec.new_message.as_ref().filter(|message| {
-                message.role == Role::User
-                    && message.raw_text_content().is_some_and(|text| !text.trim().is_empty())
-            }) {
-                self.begin_input_route(plan.speech, message.clone());
-                self.input_plans.insert(plan.speech, (call, plan));
-                continue;
-            }
-            self.answer(Some(call), Answer::ReplyPlan(Some(self.plan_reply(plan))));
-        }
-        self.activity.reply_plans = waiting;
-        ready
-    }
-
     /// `speaking` and the start of agent speech (which enables interruption) at the same instant,
     /// once per step.
     fn agent_started_speaking(&mut self, now: Ts, speech: SpeechId) {
@@ -908,6 +878,7 @@ impl VoiceDriver {
     ) {
         let source = crate::events::ErrorSource::AudioOutput;
         self.report_error(now, source, true, error.clone(), Some(speech));
+        self.session.experts.output_failed(speech);
         if let Some(state) = self.activity.speech_scheduler.speech_mut(speech) {
             state.output_failed(error);
         }
@@ -988,8 +959,18 @@ impl VoiceDriver {
         // A realtime generation moves the agent's state before it adds the messages; the pipeline
         // adds its message first.
         let realtime = kind == Some(SpeechKind::Realtime);
+        // Words before a tool call do not count as asking.
+        let final_step = !has_tool_output && !tools_running;
+        if final_step
+            && self.activity.speech_scheduler.add_to_chat_ctx(speech)
+            && let Some((ChatItem::Message(message), _)) = &item
+            && message.role == Role::Assistant
+            && message.raw_text_content().is_some_and(|words| !words.trim().is_empty())
+        {
+            self.session.experts.spoken_prompt(speech, message);
+        }
         if !realtime {
-            self.commit_spoken(speech, item.take(), !interrupted);
+            self.commit_spoken(speech, item.take(), !interrupted && final_step);
         }
         self.activity.speech_scheduler.spoken(speech, now);
         // A blocked current speech's step ending is what a pause from inside its tool waits on.
@@ -1012,9 +993,13 @@ impl VoiceDriver {
                 .detection_enabled(),
         };
         self.apply_end_of_speech(now, eos);
-        self.commit_spoken(speech, item, !interrupted);
-        self.session.experts.presentation_ended(speech);
-        self.local_input_presentation_ended(speech);
+        self.commit_spoken(speech, item, !interrupted && final_step);
+        if final_step || interrupted {
+            self.session
+                .experts
+                .presentation_ended(speech, interrupted || kind == Some(SpeechKind::TurnReply));
+            self.local_input_presentation_ended(speech);
+        }
     }
 
     /// A step's words: into the record, or only told to the handle under `add_to_chat_ctx=False`.
@@ -1026,25 +1011,23 @@ impl VoiceDriver {
     ) {
         let Some((item, source)) = item else { return };
         if self.activity.speech_scheduler.add_to_chat_ctx(speech) {
-            let message_id = item
-                .as_message()
-                .filter(|message| {
-                    complete
-                        && !message.interrupted
-                        && message.role == Role::Assistant
-                        && message.raw_text_content().is_some_and(|text| !text.trim().is_empty())
-                })
-                .map(|message| message.id.clone());
-            let presents = match message_id {
-                Some(message_id) => {
-                    let mut requests = self.session.experts.delivered(speech);
-                    requests.extend(self.local_input_presented(speech, &message_id));
-                    requests.sort();
-                    requests.dedup();
-                    requests
+            let mut presents = Vec::new();
+            if complete
+                && let Some(message) = item.as_message()
+                && !message.interrupted
+                && message.role == Role::Assistant
+                && message.raw_text_content().is_some_and(|words| !words.trim().is_empty())
+            {
+                for request in self.session.experts.delivered(speech) {
+                    self.presenting_local_input(speech, request.request_id.clone());
+                    if let Some(reference) = self.session.experts.reference(&request) {
+                        presents.push(reference.clone());
+                    }
                 }
-                None => Vec::new(),
-            };
+                presents.extend(self.local_input_presented(speech, &message.id));
+                presents.sort();
+                presents.dedup();
+            }
             self.commit_presenting(item, source, Visibility::Both, presents);
         } else if let Some(state) = self.activity.speech_scheduler.speech_mut(speech) {
             state.item_added(&item);
@@ -1114,7 +1097,11 @@ impl VoiceDriver {
     }
 
     pub(crate) fn release_speech(&mut self, now: Ts, speech: SpeechId) {
-        self.session.experts.presentation_ended(speech);
+        let scheduler = &self.activity.speech_scheduler;
+        let retry = scheduler.kind(speech) == Some(SpeechKind::TurnReply)
+            || scheduler.speech(speech).is_some_and(|s| s.interrupted());
+        self.session.experts.presentation_ended(speech, retry);
+        self.local_input_presentation_ended(speech);
         let s = &mut self.session;
         let (requests, usage, mut run) = (&mut s.requests, &mut s.usage, s.runs.usage());
         requests.retain(|(of, _), unmeasured| {

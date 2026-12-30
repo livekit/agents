@@ -18,16 +18,27 @@ if TYPE_CHECKING:
 
 # The framework's turn instructions the frontend answers.
 ASK = "Ask the person this, in your own words"
-ASK_TOGETHER = "Ask the person these questions together"
+ASK_QUESTIONS = "The work waits for the person's answer to these questions"
+STATUS = "Status of the work you delegated, as of now."
+# Its last words while tasks are open, and once the last one ended.
+STATUS_ENDS = (
+    "This work is not done: never say or imply that it is.",
+    "Never imply this task is still running or that it did more.",
+)
+# What follows it while a task can still take the person's words.
+UNSENT = ("The person's last words were not sent to any task.", "When the person's last words also")
 PROGRESS = "Tell the person how their request is going"
 PROGRESS_TOGETHER = "Tell the person how their requests are going"
 RESULTS = "New results arrived from background tool calls"
 # Notes that leave the model to handle the person's latest message.
+FORWARDING = "The session is already forwarding the caller's entire message"
 NOTES = (
+    FORWARDING,
     "Continue the recognized human responses reserved for your remote tools",
     "This human message responds to these presented input requests",
     "This human message answers a question that no longer applies",
     "This message was not recognized as a response",
+    "Open questions for this message.",
     "Response routing was unclear or unavailable",
 )
 WAITING = "waiting for the person's answer to: "
@@ -67,16 +78,30 @@ def default(
 
 
 def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> list[Any]:
-    last = chat_ctx.items[-1]
+    items = chat_ctx.items
+    last = items[-1]
     instruction = (
         last.text_content or ""
         if isinstance(last, ChatMessage) and last.role in ("system", "developer")
         else ""
     )
+    # Text sessions still ask through this instruction.
     if instruction.startswith(ASK):
         return [instruction.split(": ", 1)[1]]
-    if instruction.startswith(ASK_TOGETHER):
-        return [" ".join(asked["question"] for asked in _data(instruction))]
+    # The status of the tasks comes first; what this reply answers, if anything, follows it.
+    if instruction.startswith(STATUS):
+        end = next(end for end in STATUS_ENDS if end in instruction)
+        instruction = instruction.partition(end)[2].lstrip("\n")
+        if instruction.startswith(UNSENT):
+            instruction = ""
+        if not instruction:
+            items = items[:-1]
+            last = items[-1]
+    questions = ""
+    if ASK_QUESTIONS in instruction:
+        questions = " ".join(asked["question"] for asked in _data(instruction))
+        if _answered(chat_ctx):
+            return [questions]
     if instruction.startswith(PROGRESS):
         return [instruction.split(": ", 1)[1]]
     if instruction.startswith(PROGRESS_TOGETHER):
@@ -94,13 +119,13 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
         ]
         unsaid = [result for result in results if not any(result in text for text in said)]
         return [" ".join(unsaid)] if unsaid else []
-    if instruction and not instruction.startswith(NOTES):
+    if instruction and not questions and not instruction.startswith(NOTES):
         raise PolicyFailure(f"no reply to the instruction {instruction[:200]!r}")
     if last.type == "function_call_output" and _answered(chat_ctx):
         # new work under way is acknowledged, a continued task is not; finished calls are reported
         if not last.output.startswith(RUNNING):
             finished: list[str] = []
-            for item in reversed(chat_ctx.items):
+            for item in reversed(items):
                 if item.type != "function_call_output":
                     break
                 if not item.output.startswith(RUNNING):
@@ -115,20 +140,32 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
     if isinstance(last, ChatMessage) and last.role == "assistant" and _answered(chat_ctx):
         return []  # asked again after its own reply, with nothing new to answer
     utterance = _latest_utterance(director, chat_ctx)
+    forwarded: set[str] = set()
+    # A pending question can precede the forwarding note in the same instruction.
+    if note := instruction.partition(FORWARDING)[2]:
+        names = note.partition("Do not call ")[2].partition(" or resend")[0]
+        forwarded.update(names.split(" or "))
+        if not forwarded.issubset(tools):
+            raise PolicyFailure(f"forwarding to {forwarded} changed the offered tools: {tools}")
     calls = [
         _by_id(task, utterance.text, chat_ctx, tools)
         for task in utterance.answers + utterance.changes
+        if not any(parent.backend.name in forwarded for parent in task.lineage)
     ]
     calls += [_by_id(task, None, chat_ctx, tools) for task in utterance.cancels]
     for backend in utterance.starts:
+        if backend.name in forwarded:
+            continue
         _offered(backend.name, tools)
         calls.append({"call": backend.name, "arguments": {"request": utterance.text}})
     if calls:
         return calls
     if utterance.asks_about is not None:
         return [_record(utterance.asks_about, chat_ctx)]
-    if utterance.reply is not None:
-        return [utterance.reply]
+    if utterance.reply is not None or questions:
+        return [" ".join(filter(None, [utterance.reply, questions]))]
+    if forwarded:
+        return [ACKNOWLEDGEMENT]
     raise PolicyFailure(f"the test gave no intent for {utterance}")
 
 
@@ -192,6 +229,13 @@ def _by_id(
         for item in chat_ctx.items
         if item.type == "function_call_output" and item.call_id in calls
     )
+    # Or the status of the open tasks, at the end of the request, names it.
+    last = chat_ctx.items[-1]
+    status = last.text_content or "" if isinstance(last, ChatMessage) else ""
+    if status.startswith(STATUS) and any(
+        open_.get("task_id") == task.id for open_ in _data(status)
+    ):
+        shown += f'\ntask_id "{task.id}"'
     if task.id not in shown and text is not None:
         return {"call": tool, "arguments": {"request": text}}
     if f'task_id "{task.id}"' not in shown:
@@ -421,4 +465,5 @@ def _backend(director: Director, agent: str, chat_ctx: ChatContext, tools: list[
 
 
 def _data(instruction: str) -> Any:
-    return json.loads(instruction.split(JSON_DATA, 1)[1])
+    # A routing note can follow the data.
+    return json.JSONDecoder().raw_decode(instruction.split(JSON_DATA, 1)[1])[0]
