@@ -32,6 +32,7 @@ from livekit.agents import (
     function_tool,
     persisted,
 )
+from livekit.agents._generated.a2a_metadata import MERGED_INTO
 from livekit.agents.a2a import RemoteAgent
 from livekit.agents.llm import ChatContext, FunctionCallOutput, FunctionToolCall
 from livekit.agents.storage import ContextStore
@@ -1441,6 +1442,22 @@ async def test_a_follow_up_that_arrives_while_another_reads_the_end_is_its_own_w
         assert not any("taskId" in message for message in peer.messages[2:])
         both_sent.set()
         await both_are_new_work(session)
+
+
+async def test_a_follow_up_queued_as_its_task_is_merged_is_not_a_change_of_the_other_task(
+    peer: Peer,
+) -> None:
+    """The backend ended the named task under another open one, which nobody asked to change."""
+    async with two_follow_ups_desk(peer, called_back=False) as session:
+        ended = peer.task_snapshot
+        assert ended is not None
+        peer.task_states["remote-task"] = {**ended, "metadata": {MERGED_INTO: "other"}}
+        working = {"state": "TASK_STATE_WORKING"}
+        peer.task_snapshot = {"id": "other", "contextId": ended["contextId"], "status": working}
+        await session.generate_reply(user_input="Two more")
+        await both_are_new_work(session)
+        assert [m.get("taskId") for m in peer.messages] == [None, "remote-task", None, None]
+        assert peer.methods.count("SubscribeToTask") == 1, "the first call follows the other task"
 
 
 @pytest.mark.parametrize(

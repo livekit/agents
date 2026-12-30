@@ -82,8 +82,9 @@ impl VoiceRuntime {
             structured: false,
             input_request: Some(request),
         };
+        let task = task.clone();
         Ok(Some(Box::pin(async move {
-            let sent = driver.input(None, input, admitted.response_claim, None);
+            let sent = driver.input(None, task, input, admitted.response_claim, None);
             sent.await.map_err(|failure| failure.error)
         })))
     }

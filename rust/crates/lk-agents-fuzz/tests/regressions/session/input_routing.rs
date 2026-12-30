@@ -57,6 +57,7 @@ impl RemoteTaskDriver for AdmissionCandidate {
     fn input<'a>(
         &'a self,
         _call_id: Option<&'a str>,
+        _task: lk_agents_abi::delegation::remote::RemoteTaskRef,
         _input: DelegationInput,
         _response_claim: Option<Arc<RemoteResponseClaim>>,
         _origin: Option<lk_agents_abi::session::ToolCallRef>,

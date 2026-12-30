@@ -65,12 +65,13 @@ pub trait RemoteTaskDriver: std::any::Any + Send + Sync {
     fn call_id(&self) -> &str;
 
     /// Resolves after the peer acknowledges the message. Dropping this waiter does not
-    /// retract a message already admitted by the driver. `call_id` is the item ID of the call
-    /// that sends it, none when the session forwards an answer; live only: `origin` is what the
-    /// journal saves.
+    /// retract a message already admitted by the driver, which sends it to `task` only.
+    /// `call_id` is the item ID of the call that sends it, none when the session forwards an
+    /// answer; live only: `origin` is what the journal saves.
     fn input<'a>(
         &'a self,
         call_id: Option<&'a str>,
+        task: crate::delegation::remote::RemoteTaskRef,
         input: DelegationInput,
         response_claim: Option<std::sync::Arc<RemoteResponseClaim>>,
         origin: Option<crate::session::ToolCallRef>,

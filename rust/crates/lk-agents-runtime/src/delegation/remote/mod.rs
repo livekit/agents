@@ -498,7 +498,8 @@ impl Delegation {
             };
             let origin = self.request.origin.clone();
             let claim = admitted.response_claim.take();
-            let sent = driver.input(Some(self.driver.call_id()), input, claim, origin);
+            let target = task.take().ok_or_else(|| protocol("a live task's message names it"))?;
+            let sent = driver.input(Some(self.driver.call_id()), target, input, claim, origin);
             let Err(failure) = sent.await else {
                 return Ok(Some(Prepared::Settled(facts::FORWARDED)));
             };
@@ -516,7 +517,6 @@ impl Delegation {
             if again.map_err(input_error)?.admission != CallAdmission::New {
                 return Err(failure.error);
             }
-            task = None;
         } else if task.is_some() {
             self.routed = Some(routing);
         }

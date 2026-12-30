@@ -46,12 +46,12 @@ async fn dropping_a_frontend_wait_keeps_the_admitted_task_message() {
     let claim = Arc::new(RemoteResponseClaim);
     let tracked = Arc::downgrade(&claim);
     let mut wait =
-        Box::pin(driver.input(Some("change"), input(), Some(claim), Some(origin.clone())));
+        Box::pin(driver.input(Some("change"), task(), input(), Some(claim), Some(origin.clone())));
     assert!(poll(wait.as_mut()).is_pending());
     drop(wait);
     let command = commands.try_recv().unwrap();
     assert!(tracked.upgrade().is_some(), "the queued command owns its response after caller loss");
-    let Message::Input(input) = command.message else { panic!("an ordinary task message") };
+    let Message::Input { input, .. } = command.message else { panic!("an ordinary task message") };
     assert_eq!(input.arguments, serde_json::json!({"request": "Saturday"}));
     assert_eq!(command.origin, Some(origin));
     command.done.resolve(Ok(()));
@@ -64,14 +64,15 @@ async fn canceling_before_queue_admission_releases_only_that_response_claim() {
     let (driver, commands) = channel();
     let mut waiting = Vec::new();
     for _ in 0..16 {
-        let mut wait = Box::pin(driver.input(Some("change"), input(), None, None));
+        let mut wait = Box::pin(driver.input(Some("change"), task(), input(), None, None));
         assert!(poll(wait.as_mut()).is_pending());
         waiting.push(wait);
     }
     assert_eq!(commands.capacity(), 0);
     let claim = Arc::new(RemoteResponseClaim);
     let tracked = Arc::downgrade(&claim);
-    let mut not_admitted = Box::pin(driver.input(Some("change"), input(), Some(claim), None));
+    let mut not_admitted =
+        Box::pin(driver.input(Some("change"), task(), input(), Some(claim), None));
     assert!(poll(not_admitted.as_mut()).is_pending());
     drop(not_admitted);
     assert!(tracked.upgrade().is_none());
@@ -82,8 +83,8 @@ async fn canceling_before_queue_admission_releases_only_that_response_claim() {
 #[tokio::test]
 async fn ending_the_native_driver_settles_every_queued_message_wait() {
     let (driver, commands) = channel();
-    let mut first = pin!(driver.input(Some("change"), input(), None, None));
-    let mut second = pin!(driver.input(Some("change"), input(), None, None));
+    let mut first = pin!(driver.input(Some("change"), task(), input(), None, None));
+    let mut second = pin!(driver.input(Some("change"), task(), input(), None, None));
     assert!(poll(first.as_mut()).is_pending());
     assert!(poll(second.as_mut()).is_pending());
     drop(commands);
@@ -100,7 +101,7 @@ async fn ending_the_native_driver_settles_every_queued_message_wait() {
 #[tokio::test]
 async fn message_admission_waits_for_the_peer_receipt() {
     let (driver, mut commands) = channel();
-    let mut wait = pin!(driver.input(Some("change"), input(), None, None));
+    let mut wait = pin!(driver.input(Some("change"), task(), input(), None, None));
     assert!(poll(wait.as_mut()).is_pending());
     let command = commands.try_recv().unwrap();
     assert!(poll(wait.as_mut()).is_pending());
@@ -111,7 +112,7 @@ async fn message_admission_waits_for_the_peer_receipt() {
 #[tokio::test]
 async fn losing_an_in_flight_message_resolves_its_waiter() {
     let (driver, mut commands) = channel();
-    let mut wait = pin!(driver.input(Some("change"), input(), None, None));
+    let mut wait = pin!(driver.input(Some("change"), task(), input(), None, None));
     assert!(poll(wait.as_mut()).is_pending());
     let command = commands.try_recv().unwrap();
     drop(command);
@@ -124,7 +125,7 @@ async fn losing_an_in_flight_message_resolves_its_waiter() {
 #[tokio::test]
 async fn only_a_message_that_never_left_the_queue_is_known_as_not_taken() {
     let (driver, mut commands) = channel();
-    let send = || driver.input(Some("change"), input(), None, None);
+    let send = || driver.input(Some("change"), task(), input(), None, None);
     let mut in_flight = pin!(send());
     assert!(poll(in_flight.as_mut()).is_pending());
     drop(commands.try_recv().unwrap());
@@ -281,7 +282,7 @@ async fn owner_death_releases_cancel_enqueue_waiting_for_queue_capacity() {
     let (driver, commands) = channel();
     let mut messages = Vec::new();
     for _ in 0..16 {
-        let mut wait = Box::pin(driver.input(Some("change"), input(), None, None));
+        let mut wait = Box::pin(driver.input(Some("change"), task(), input(), None, None));
         assert!(poll(wait.as_mut()).is_pending());
         messages.push(wait);
     }

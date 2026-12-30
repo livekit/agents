@@ -164,14 +164,24 @@ impl Delegation {
         }
         let response_claim = command.response_claim;
         let message = match &command.message {
-            driver::Message::Input(input) => match self.interaction.task_message(input) {
-                Ok(message) => Some(message),
-                Err(error) => {
+            driver::Message::Input { task, input } => {
+                let followed = self.interaction.0.lock().policy.snapshot().pending_task_id;
+                if followed.is_some_and(|id| id != task.task_id) {
+                    // its task was merged into the one now followed, which it never named
                     drop(response_claim);
-                    command.done.resolve(Err(error));
+                    let error = lk_agents_core::session::remote::TASK_ENDED.into();
+                    command.done.not_taken(AgentClientError::InvalidInput(error), false);
                     return Ok(None);
                 }
-            },
+                match self.interaction.task_message(input) {
+                    Ok(message) => Some(message),
+                    Err(error) => {
+                        drop(response_claim);
+                        command.done.resolve(Err(error));
+                        return Ok(None);
+                    }
+                }
+            }
             driver::Message::Resume { .. } | driver::Message::Reconcile => None,
             driver::Message::Cancel { .. } => {
                 unreachable!("task controls are handled before messages")
@@ -187,9 +197,9 @@ impl Delegation {
             close_observation(previous).await?;
         }
         let answers = matches!(&command.message,
-            driver::Message::Input(input) if input.input_request.is_some());
+            driver::Message::Input { input, .. } if input.input_request.is_some());
         let sent = match command.message {
-            driver::Message::Input(input) => {
+            driver::Message::Input { input, .. } => {
                 let message = message.expect("the message was built before closing the old reply");
                 match self
                     .send_context(message.task_id.as_deref(), input.input_request.as_ref())
@@ -245,7 +255,7 @@ impl Delegation {
                 // A send may have committed before losing its acknowledgement, or the task may
                 // have ended while the old stream closed. Read it before the sender hears of
                 // the failure, and never send to it again.
-                let asked = self.interaction.0.lock().policy.snapshot().input_request;
+                let asked = self.interaction.0.lock().policy.snapshot();
                 let event = self.reconcile_task().await;
                 // only the message's own id in the task's history proves that the peer took it
                 let taken = !refused
@@ -279,11 +289,13 @@ impl Delegation {
                         .0
                         .lock()
                         .policy
-                        .retain_input_request(asked)
+                        .retain_input_request(asked.input_request)
                         .map_err(protocol)?;
                     return Ok(None);
                 }
-                if !taken && !(refused && ended) && !self.commands.is_empty() {
+                let merged = matches!(&event, Ok(RemoteEvent::Follow { task_id, .. })
+                    if asked.pending_task_id.as_ref() != Some(task_id));
+                if !taken && !merged && !(refused && ended) && !self.commands.is_empty() {
                     return Ok(None);
                 }
                 event.map(Some)

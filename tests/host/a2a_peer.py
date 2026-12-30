@@ -61,7 +61,8 @@ class Peer:
         """How a message for a known task fails: an error reply, or a closed connection."""
         self.read_gate: asyncio.Event | None = None
         """An optional boundary holding each reply to a ``GetTask`` of ``task_snapshot``."""
-        self._task_states: dict[str, Json] = {}
+        self.task_states: dict[str, Json] = {}
+        """What a ``GetTask`` reads for one task, before ``task_snapshot``."""
         self.received = asyncio.Event()
         self._release = asyncio.Event()
         self._connections: set[asyncio.Task[None]] = set()
@@ -121,12 +122,12 @@ class Peer:
                 return
             state = "WORKING" if self.cancel_reply == "lost_unconfirmed" else "CANCELED"
             result["status"] = {"state": f"TASK_STATE_{state}"}
-            self._task_states[params["id"]] = result
+            self.task_states[params["id"]] = result
             if self.cancel_reply == "canceled":
                 await self._respond(writer, "application/json", _envelope(rpc, result))
             return
-        if rpc["method"] == "GetTask" and params.get("id") in self._task_states:
-            result = self._task_states[params["id"]]
+        if rpc["method"] == "GetTask" and params.get("id") in self.task_states:
+            result = self.task_states[params["id"]]
             await self._respond(writer, "application/json", _envelope(rpc, result))
             return
         if rpc["method"] == "GetTask" and self.task_snapshot is not None:

@@ -37,7 +37,11 @@ pub(super) struct Command {
 }
 
 pub(super) enum Message {
-    Input(DelegationInput),
+    Input {
+        /// The task the message was admitted for; the driver may follow another one since.
+        task: lk_agents_abi::delegation::remote::RemoteTaskRef,
+        input: DelegationInput,
+    },
     Cancel {
         task: lk_agents_abi::delegation::remote::RemoteTaskRef,
         retry_after: Option<String>,
@@ -175,11 +179,12 @@ impl RemoteTaskDriver for Driver {
     fn input<'a>(
         &'a self,
         call_id: Option<&'a str>,
+        task: lk_agents_abi::delegation::remote::RemoteTaskRef,
         input: DelegationInput,
         response_claim: Option<Arc<RemoteResponseClaim>>,
         origin: Option<ToolCallRef>,
     ) -> BoxFuture<'a, Result<(), RemoteInputFailure>> {
-        Box::pin(self.submit(Message::Input(input), call_id, response_claim, origin))
+        Box::pin(self.submit(Message::Input { task, input }, call_id, response_claim, origin))
     }
 
     fn resume<'a>(
