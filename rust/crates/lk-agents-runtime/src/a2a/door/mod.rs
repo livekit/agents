@@ -16,6 +16,7 @@ use lk_agents_abi::errors::HostError;
 use lk_agents_abi::storage::{Storage as _, StorageError, StorageNamespace, TaskState, Unapplied};
 use lk_agents_abi::worker::http::EndpointExchange;
 use lk_agents_core::a2a::auth::{authorize, first_message_scope};
+use lk_agents_core::a2a::policy::{channel_of, resolve_policy};
 use lk_agents_core::a2a::rpc::{self, Call, Request, TaskRef};
 use lk_agents_core::a2a::wire;
 use lk_agents_net::clock::unix_now_ms;
@@ -400,8 +401,7 @@ impl Inner {
         // record there. A task waits on a question only while that is the question: events after
         // it are its answer's turn, running while the task's row still says it waits.
         let mut at = Last::Other;
-        if !found.terminal()
-            && let Some(before) = previous(&offset)
+        if let Some(before) = previous(&offset)
             && let Ok(batch) = streams.read(&task.id, &before, false).await
             && let Some((cursor, record)) = batch.records.first()
             && cursor == &offset
@@ -500,9 +500,18 @@ impl Inner {
             };
             let stored = row.as_ref().map(|row| row.status);
             let terminal = stored.is_some_and(TaskState::is_terminal);
-            // Waiting on the question the stream ends at: not on one its answer's turn follows.
-            let questioned =
-                stored == Some(TaskState::InputRequired) && matches!(at, Last::Question(_));
+            // A question missing from the stream still needs delivery. If the stream
+            // already went past it, its answer is in progress and we must keep reading.
+            let questioned = match row.as_ref().filter(|r| r.status == TaskState::InputRequired) {
+                None => false,
+                Some(_) if batch.closed || matches!(at, Last::Question(_)) => true,
+                Some(row) => {
+                    let status = wire::task_status(row);
+                    let position =
+                        stream::continuation(&streams, &task.id, &status, &*self.clock).await;
+                    matches!(position, stream::Continuation::Missing)
+                }
+            };
             if let Some(state) = stored {
                 live = !waits(state, &at);
             }
@@ -529,6 +538,14 @@ impl Inner {
                     // Without a cursor, nothing sent yet: the subscription is still owed the task
                     // as it stands, as it is stored, the stream having nothing to say.
                     let last = if (terminal || questioned) && !snapshot {
+                        if terminal
+                            && at != Last::Terminal
+                            && let Some(answer) =
+                                row.data.artifacts.as_ref().and_then(|a| a.first())
+                        {
+                            let event = wire::final_answer(&row, &task.context_id, answer.clone());
+                            sender.send(Ok(wire::success(id.clone(), event, None))).await;
+                        }
                         wire::final_status(&row, &task.context_id)
                     } else {
                         a2a::StreamResponse::Task(wire::task(&row, &task.context_id, Some(0), true))
@@ -770,18 +787,20 @@ impl Inner {
         lk_agents_core::delegation::remote::validate_partition_delegation(&metadata, &target)?;
         message.context_id = Some(context.clone());
         let thread = self.namespace.storage().await?.open(&context).await?;
-        // A continuation's task, and the id of the stored question it answers.
-        let (continuing, asked) = match message.task_id.clone() {
+        // Only a finished exchange can hand off its stream. An active task
+        // already has a writer, even when its latest progress says Working.
+        let (continuing, previous) = match message.task_id.clone() {
             None => (None, None),
             Some(task_id) => {
                 let task = TaskRef { id: task_id, context_id: context.clone() };
                 let row = thread.task(&task.id).await?;
-                let asked = row
-                    .as_ref()
-                    .and_then(|row| row.data.status_message.as_ref())
-                    .map(|message| message.message_id.clone());
-                match rpc::follow_up(id.clone(), &task, row.as_ref(), &self.partition_key) {
-                    Ok(continuing) => (continuing, asked),
+                let policy = resolve_policy(&self.options.policy, &channel_of(&message));
+                match rpc::follow_up(id.clone(), &task, row.as_ref(), &self.partition_key, policy) {
+                    Ok(continuing) => {
+                        let previous =
+                            row.as_ref().filter(|_| continuing.is_some()).map(wire::task_status);
+                        (continuing, previous)
+                    }
                     Err(refused) => {
                         // a resend of an admitted message still gets its task's saved result
                         let receipt = thread
@@ -816,7 +835,7 @@ impl Inner {
             continuing,
             streaming.then_some(sender.clone()),
             streams.map(|streams| stream::Keeping {
-                asked,
+                previous,
                 message_id: message.message_id.clone(),
                 streams,
                 spawner: &*self.runtime,

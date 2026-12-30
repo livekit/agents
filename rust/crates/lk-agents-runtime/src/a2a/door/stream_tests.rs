@@ -92,7 +92,7 @@ async fn a_kept_exact_output_succeeds_and_a_refused_one_is_not_kept() {
         let (sender, mut receiver) = outbox(8);
         let task_id = format!("AST_exact_{closed}");
         let keeping = Keeping {
-            asked: None,
+            previous: None,
             message_id: "input".into(),
             streams: streams.clone(),
             spawner: &*spawner,
@@ -131,10 +131,11 @@ async fn a_resent_answers_reply_is_not_kept_again() {
         "state": "TASK_STATE_INPUT_REQUIRED",
         "message": {"messageId": "q", "role": "ROLE_AGENT", "parts": [{"text": "Which room?"}]}}}});
     let mut writer = streams.writer(&task_id, "AT_trip", "prd_asked".into());
+    let previous = serde_json::from_value(asked["statusUpdate"]["status"].clone()).unwrap();
     writer.append(&[asked], false).await.unwrap();
     let (sender, mut receiver) = outbox(8);
     let keeping = Keeping {
-        asked: Some("q".into()),
+        previous: Some(previous),
         message_id: "answer".into(),
         streams: streams.clone(),
         spawner: &*spawner,
@@ -171,7 +172,7 @@ async fn an_observer_that_stays_behind_is_detached_after_room_wait_in_all() {
     let clock = Arc::new(lk_agents_abi::VirtualClock::new());
     let (sender, mut receiver) = outbox(8);
     let keeping = Keeping {
-        asked: None,
+        previous: None,
         message_id: "input".into(),
         streams: streams.clone(),
         spawner: &*spawner,
@@ -228,7 +229,9 @@ async fn a_question_kept_while_its_answer_waits_is_found() {
     writer.append(&[status("TASK_STATE_WORKING", "started")], false).await.unwrap();
     // On a clock that never moves, a question missed would never settle: the test would time out.
     let clock = Watched::default();
-    let waiting = question(&streams, "AST_late", Some("q1"), &clock);
+    let asked = status("TASK_STATE_INPUT_REQUIRED", "q1");
+    let expected = serde_json::from_value(asked["statusUpdate"]["status"].clone()).unwrap();
+    let waiting = continuation(&streams, "AST_late", &expected, &clock);
     tokio::pin!(waiting);
     // Until the continuation read to the end without its question and waits for what follows.
     while clock.waits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -238,12 +241,11 @@ async fn a_question_kept_while_its_answer_waits_is_found() {
             () = tokio::task::yield_now() => {}
         }
     }
-    let asked = status("TASK_STATE_INPUT_REQUIRED", "q1");
     let cursor = writer.append(&[asked], false).await.unwrap().remove(0);
     let found = tokio::time::timeout(Duration::from_secs(5), waiting)
         .await
         .expect("the question is found when it arrives");
-    assert!(matches!(found, Question::At(at) if at == cursor));
+    assert!(matches!(found, Continuation::At(at) if at == cursor));
     store.close().await;
 }
 
@@ -275,7 +277,12 @@ async fn a_continuation_waits_for_a_stream_not_created_yet() {
     let store = lk_agents_storage::testing::Backend::streaming_store().await;
     let streams = store.namespace.task_streams().await.unwrap().unwrap();
     let clock = Watched::default();
-    let waiting = question(&streams, "AST_new", Some("q1"), &clock);
+    let question = serde_json::json!({"statusUpdate": {"taskId": "AST_new", "contextId": "AT_trip", "status": {
+        "state": "TASK_STATE_INPUT_REQUIRED",
+        "message": {"messageId": "q1", "role": "ROLE_AGENT", "parts": [{"text": "q1"}]},
+    }}});
+    let expected = serde_json::from_value(question["statusUpdate"]["status"].clone()).unwrap();
+    let waiting = continuation(&streams, "AST_new", &expected, &clock);
     tokio::pin!(waiting);
     // Until the continuation found no stream and waits to look again.
     while clock.waits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -285,15 +292,11 @@ async fn a_continuation_waits_for_a_stream_not_created_yet() {
             () = tokio::task::yield_now() => {}
         }
     }
-    let question = serde_json::json!({"statusUpdate": {"taskId": "AST_new", "contextId": "AT_trip", "status": {
-        "state": "TASK_STATE_INPUT_REQUIRED",
-        "message": {"messageId": "q1", "role": "ROLE_AGENT", "parts": [{"text": "q1"}]},
-    }}});
     let mut writer = streams.writer("AST_new", "AT_trip", "prd_asker".into());
     let cursor = writer.append(&[question], false).await.unwrap().remove(0);
     clock.clock.advance(super::super::CREATE_POLL);
     let found = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap();
-    assert!(matches!(found, Question::At(at) if at == cursor));
+    assert!(matches!(found, Continuation::At(at) if at == cursor));
     store.close().await;
 }
 
@@ -309,7 +312,7 @@ async fn a_turn_waits_once_the_backlog_is_full() {
     let clock = Arc::new(lk_agents_abi::VirtualClock::new());
     let (sender, receiver) = outbox(8);
     let keeping = Keeping {
-        asked: None,
+        previous: None,
         message_id: "input".into(),
         streams,
         spawner: &*spawner,

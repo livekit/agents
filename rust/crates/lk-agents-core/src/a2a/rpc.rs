@@ -11,7 +11,7 @@ use lk_agents_abi::a2a::metadata::REASON_KEY;
 use lk_agents_abi::storage::thread::{TaskReason, TaskRow};
 use lk_agents_abi::storage::{StorageError, TASK_TERMINAL, TaskState};
 
-use crate::a2a::wire;
+use crate::a2a::{Policy, wire};
 
 /// Subscriptions require retained response events, which this server does not provide.
 pub fn subscription_unsupported(id: JsonRpcId) -> DoorFrame {
@@ -422,14 +422,13 @@ pub fn listed(
     wire::success(id, result, None)
 }
 
-/// What a message naming `taskId` meets before its turn: the task's row on the thread. A task
-/// not in the thread is not found, a terminal one takes no follow-up; a question of this partition
-/// waiting is the task the answer is announced under.
+/// A follow-up can continue the stream of a question or a settled Working exchange.
 pub fn follow_up(
     id: JsonRpcId,
     task: &TaskRef,
     row: Option<&TaskRow>,
     partition_key: &str,
+    policy: Policy,
 ) -> Result<Option<String>, DoorFrame> {
     match row {
         None => Err(task_not_found(id, task)),
@@ -438,8 +437,14 @@ pub fn follow_up(
             None,
         )),
         Some(row) => Ok((row.partition_key == partition_key
-            && row.status == TaskState::InputRequired
-            && row.internal.as_ref().is_some_and(|internal| internal.ask.is_some()))
+            && row.internal.as_ref().is_some_and(|internal| match row.status {
+                TaskState::InputRequired => internal.ask.is_some(),
+                TaskState::Working => {
+                    internal.answered
+                        && matches!(policy, Policy::Queue | Policy::Batch | Policy::Live)
+                }
+                _ => false,
+            }))
         .then(|| task.id.clone())),
     }
 }
@@ -699,11 +704,12 @@ mod tests {
             |f: DoorFrame| serde_json::from_str::<Value>(&f.json).unwrap()["error"]["code"].clone();
         let id = || JsonRpcId::Number(1);
         assert_eq!(
-            code(follow_up(id(), &task, None, "desk").unwrap_err()),
+            code(follow_up(id(), &task, None, "desk", crate::a2a::Policy::Queue).unwrap_err()),
             json!(error_code::TASK_NOT_FOUND)
         );
         let done = row(TaskState::Completed);
-        let refused = follow_up(id(), &task, Some(&done), "desk").unwrap_err();
+        let refused =
+            follow_up(id(), &task, Some(&done), "desk", crate::a2a::Policy::Queue).unwrap_err();
         assert_eq!(code(refused), json!(error_code::UNSUPPORTED_OPERATION));
         let raced = storage_failure(id(), &StorageError::Invalid(TASK_TERMINAL.into()));
         assert_eq!(code(raced), json!(error_code::UNSUPPORTED_OPERATION));

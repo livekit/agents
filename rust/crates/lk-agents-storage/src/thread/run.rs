@@ -711,6 +711,18 @@ impl Tasks {
         }
     }
 
+    /// Pickup and cancellation can change a task after acquisition. A live run can
+    /// also have staged earlier messages for the same task before its first commit.
+    async fn current(&self, task_id: &str) -> Result<Option<TaskRow>, StorageError> {
+        let stored = self.partition_key.task(task_id).await?;
+        if !stored.as_ref().is_some_and(TaskRow::terminal)
+            && let Some(write) = self.writes.iter().find(|w| w.task_id == task_id)
+        {
+            return Ok(Some(write.row(self.partition_key.name())));
+        }
+        Ok(stored)
+    }
+
     /// An addressed open task or pending question; a merged task stands for the task it was
     /// merged into. Only a question can be implicit.
     pub async fn continuation(
@@ -718,13 +730,11 @@ impl Tasks {
         task_id: Option<&str>,
     ) -> Result<Option<TaskRow>, StorageError> {
         if let Some(task_id) = task_id {
-            let mut named =
-                self.find(|row| row.task_id == task_id, self.partition_key.task(task_id)).await?;
+            let mut named = self.current(task_id).await?;
             if let Some(owner) =
                 named.as_ref().and_then(|row| row.data.metadata.get(MERGED_INTO_KEY)?.as_str())
             {
-                named =
-                    self.find(|row| row.task_id == owner, self.partition_key.task(owner)).await?;
+                named = self.current(owner).await?;
             }
             return Ok(named.filter(|row| {
                 matches!(row.status, TaskState::Submitted | TaskState::Working)
