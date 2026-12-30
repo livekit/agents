@@ -580,6 +580,14 @@ class _BufferingHandler(logging.Handler):
         self.buffer.append(record)
 
 
+def _skip_buffered_logs(record: logging.LogRecord) -> bool:
+    from ..job import get_job_context
+
+    # Another job may already have attached the live handler. Replay owns early records.
+    ctx = get_job_context(required=False)
+    return ctx is None or ctx._early_log_handler is None
+
+
 class _TraceLevelLoggingHandler(LoggingHandler):
     """Custom LoggingHandler that properly maps TRACE_LEVEL to OTel TRACE severity.
 
@@ -1163,6 +1171,7 @@ class _CloudTelemetry:
         self._log_handler = _TraceLevelLoggingHandler(
             level=logging.NOTSET, logger_provider=self._logger_provider
         )
+        self._log_handler.addFilter(_skip_buffered_logs)
 
     def _ensure_meter_provider(self, resource: Resource, url: str) -> None:
         if self._owned_meter_provider is not None or self._metrics_unavailable:
