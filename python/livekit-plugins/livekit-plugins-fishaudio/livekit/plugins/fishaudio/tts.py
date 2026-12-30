@@ -31,6 +31,10 @@ DEFAULT_BASE_URL = "https://api.fish.audio"
 NUM_CHANNELS = 1
 USER_AGENT = f"livekit-plugins-fishaudio/{__version__}"
 
+# How the texts of the `error` events that refuse a request start, as captured from the service:
+# "Invalid sample rate ...", "Reference not found", "reference_id must be ...".
+_REFUSED_REQUEST_PREFIXES = ("Invalid ", "Reference ", "reference_id ")
+
 # Fish Audio's default sample rate per output format. Opus only supports 48 kHz;
 # the other formats default to 24 kHz, which matches the previous plugin default.
 _DEFAULT_SAMPLE_RATE: dict[OutputFormat, int] = {
@@ -85,7 +89,15 @@ class _Finish(TypedDict):
     reason: str
 
 
-_Message = _Audio | _Finish
+class _Error(TypedDict):
+    """Fish ends a session it cannot start or continue with this, for example for a voice that
+    does not exist. No ``finish`` follows it, and the socket can stay open."""
+
+    event: Literal["error"]
+    error: NotRequired[str]
+
+
+_Message = _Audio | _Finish | _Error
 _MESSAGE: TypeAdapter[_Message] = TypeAdapter(_Message)
 
 
@@ -420,7 +432,7 @@ def _decode(frame: bytes | str) -> _Message | None:
     except ValueError as e:
         raise APIError("Fish Audio sent a malformed frame", kind="protocol", detail=str(e)) from e
     event = value.get("event") if isinstance(value, dict) else None
-    if event not in ("audio", "finish"):
+    if event not in ("audio", "finish", "error"):
         # an event the stream does not read (a log, or one Fish added since): named once
         tts.log_skipped("Fish Audio", str(event))
         return None
@@ -597,5 +609,17 @@ class SynthesizeStream(tts.WebSocketStream[_Message, bytes]):
                     "Fish Audio TTS reported an error", kind="invalid_request", body=message
                 )
             self.report(tts.SegmentDone(self._segment_id))
+        elif message["event"] == "error":
+            detail = message.get("error", "")
+            # Fish refuses the same request again, so a refusal is not retried. Anything else is,
+            # like a dropped connection: a concurrency refusal or a failure on Fish's side can pass.
+            raise APIError(
+                "Fish Audio TTS reported an error",
+                kind="invalid_request"
+                if detail.startswith(_REFUSED_REQUEST_PREFIXES)
+                else "server",
+                body=message,
+                detail=detail or None,
+            )
         else:
             self._skip_unknown_message(message)

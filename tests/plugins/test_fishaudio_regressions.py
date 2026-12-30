@@ -1,10 +1,11 @@
-"""Fish Audio socket reuse regression."""
+"""Fish Audio TTS regressions: socket reuse and error events."""
 
 import msgpack  # type: ignore[import-untyped]  # msgpack ships no type information
+import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from livekit.agents import APIConnectOptions, http
+from livekit.agents import APIConnectOptions, APIError, http
 from livekit.plugins.fishaudio import TTS
 
 
@@ -53,3 +54,56 @@ async def test_a_short_reply_flushes_on_finish_and_the_next_reuses_its_socket() 
             assert connections == 1
         finally:
             await provider.aclose()
+
+
+async def _tts_answering_with_an_error(text: str) -> tuple[APIError, int]:
+    """A /v1/tts/live server that answers every session with an `error` event and no `finish`,
+    leaving the socket open as Fish does. Returns the raised error and how many sockets opened."""
+    connections = 0
+
+    async def speak(request: web.Request) -> web.StreamResponse:
+        nonlocal connections
+        connections += 1
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        async for msg in ws:
+            if msgpack.unpackb(msg.data, raw=False)["event"] == "start":
+                await ws.send_bytes(msgpack.packb({"event": "error", "error": text}))
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/v1/tts/live", speak)
+    async with TestServer(app) as server, http.open() as session:
+        provider = TTS(api_key="key", base_url=str(server.make_url("")), http_session=session)
+        try:
+            options = APIConnectOptions(max_retry=1, retry_interval=0)
+            async with provider.stream(conn_options=options) as stream:
+                stream.push_text("Hello.")
+                stream.end_input()
+                with pytest.raises(APIError) as raised:
+                    async for _ in stream:
+                        pass
+        finally:
+            await provider.aclose()
+    return raised.value, connections
+
+
+async def test_an_error_event_for_a_refused_request_fails_the_stream_without_a_retry() -> None:
+    """Fish's `error` event has no `finish` after it; the stream used to wait for good.
+
+    https://github.com/livekit/agents/pull/9318
+    """
+    error, connections = await _tts_answering_with_an_error("Reference not found")
+
+    assert error.kind == "invalid_request"
+    assert not error.retryable
+    assert error.detail == "Reference not found"
+    assert connections == 1
+
+
+async def test_any_other_error_event_is_retried_on_a_new_socket() -> None:
+    """https://github.com/livekit/agents/pull/9318"""
+    error, connections = await _tts_answering_with_an_error("Too many concurrent requests")
+
+    assert error.retryable
+    assert connections == 2
