@@ -8,6 +8,7 @@ use lk_agents_abi::a2a::client::AgentClientError;
 pub(super) struct Configuration {
     endpoint: String,
     credential: Credential,
+    pub(super) share_transcript: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -37,7 +38,7 @@ impl Configuration {
                 None => Credential::Anonymous,
             },
         };
-        Ok(Self { endpoint: endpoint.into(), credential })
+        Ok(Self { endpoint: endpoint.into(), credential, share_transcript: true })
     }
 }
 

@@ -348,6 +348,7 @@ async fn a_resent_follow_up_gets_the_result_of_its_ended_task(backend: Backend) 
     assert_eq!(resent.result, Some(answered), "{:?}", resent.error);
     let refused = send("late", "Grace", Some(&asked)).await.error.unwrap();
     assert_eq!(refused.code, a2a::error_code::UNSUPPORTED_OPERATION);
+    assert_eq!(refused.data, Some(json!({"taskState": "TASK_STATE_COMPLETED"})));
     door.aclose().await;
     store.close().await;
 }

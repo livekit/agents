@@ -58,7 +58,7 @@ async fn a_stale_poll_cannot_reopen_the_original_call_after_accepted_terminal_co
             result = &mut running => panic!("the original body still owns its input question: {result:?}"),
         }
         let target = RemoteTaskRef { task_id: "booking".into(), context_id: "trip".into() };
-        let driver = owner.remote_driver(ENDPOINT, ENDPOINT, &target).await.unwrap().unwrap();
+        let driver = owner.remote_driver(ENDPOINT, ENDPOINT, &target, None).await.unwrap().unwrap();
         let reconcile = driver.reconcile();
         tokio::pin!(reconcile);
         tokio::select! {

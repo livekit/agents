@@ -4,8 +4,7 @@ use super::StorageError;
 
 /// The host's declared field contract and its already validated JSON value.
 #[crate::host(record(module = "storage_context", extract, emit))]
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ContextField {
     pub name: String,
     pub schema: Value,
@@ -14,8 +13,7 @@ pub struct ContextField {
 
 /// One application's declaration, retained to detect removed or renamed fields on reload.
 #[crate::host(record(module = "storage_context", extract, emit))]
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ContextManifest {
     pub identity: String,
     pub fields: Vec<String>,
@@ -23,8 +21,7 @@ pub struct ContextManifest {
 
 /// One scope's committed data. Revisions and schema metadata are separate from app values.
 #[crate::host(record(module = "storage_context", extract, emit))]
-#[derive(Debug, Clone, Default, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ContextScope {
     pub scope_id: String,
     pub revision: i64,
@@ -35,8 +32,7 @@ pub struct ContextScope {
 
 /// A scope replacement conditional on the revision this activation loaded.
 #[crate::host(record(module = "storage_context", extract, emit))]
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ContextScopeWrite {
     pub expected_revision: i64,
     pub scope: ContextScope,
@@ -45,8 +41,7 @@ pub struct ContextScopeWrite {
 /// One application SQL statement a managed transaction staged for the turn's commit. `params`
 /// are JSON scalars: null, booleans, numbers and strings.
 #[crate::host(record(module = "storage_context", extract, emit))]
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AppStatement {
     pub sql: String,
     pub params: Vec<Value>,

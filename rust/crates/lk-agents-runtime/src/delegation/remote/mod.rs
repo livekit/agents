@@ -148,7 +148,7 @@ impl Port for RemoteInteraction {
         host: Arc<dyn DelegationHost>,
         arguments: Value,
         structured: bool,
-        history: Vec<ChatItem>,
+        history: Option<Vec<ChatItem>>,
         token: Option<String>,
         thread_id: Option<String>,
         conn_options: Option<ApiConnectOptions>,
@@ -279,7 +279,8 @@ impl Port for RemoteInteraction {
 pub struct RemoteInvocation {
     pub arguments: Value,
     pub structured: bool,
-    pub history: Vec<ChatItem>,
+    /// None disables transcript sharing on this tool and its live task driver.
+    pub history: Option<Vec<ChatItem>>,
     pub shared: Option<(String, Option<String>)>,
     /// The application's original custom credential; default minting stays native.
     pub configured_token: Option<String>,
@@ -319,17 +320,19 @@ impl RemoteInteraction {
                 })
             }),
         );
-        let (call_id, configuration) = {
+        let (call_id, output_id, configuration) = {
             let state = self.inner.0.lock();
-            let configuration = configuration::Configuration::new(
+            let mut configuration = configuration::Configuration::new(
                 &state.policy.snapshot().id.endpoint,
                 &state.project,
                 request.configured_token.as_deref(),
                 request.shared.as_ref().map(|(thread, _)| thread.as_str()),
             )?;
-            (state.call.id.clone(), configuration)
+            configuration.share_transcript = request.history.is_some();
+            (state.call.id.clone(), state.call.output_id(), configuration)
         };
-        let (driver, commands) = driver::Driver::channel(&background, call_id, configuration);
+        let (driver, commands) =
+            driver::Driver::channel(&background, call_id, output_id, configuration);
         let delegation = Delegation {
             interaction: self.inner.clone(),
             client,
@@ -663,29 +666,11 @@ impl Delegation {
                 let Some(Prepared::Message { arguments, structured }) = prepared else {
                     return Err(protocol("a new delegation needs prepared business input"));
                 };
-                let default_context = match &self.request.owner {
-                    Some(owner) => {
-                        let identity = self.interaction.0.lock().policy.snapshot().id;
-                        owner
-                            .default_context(&identity.remote_id, &identity.endpoint)
-                            .await
-                            .map_err(|error| AgentClientError::Protocol(error.to_string()))?
-                    }
-                    None => None,
-                };
                 let driver = self.driver.clone();
                 let sent = loop {
-                    let message = self.interaction.message(
-                        arguments.clone(),
-                        structured,
-                        self.client.offers_extension(),
-                        &self.request.history,
-                        self.request.shared.clone(),
-                        default_context.clone(),
-                    )?;
-                    let input = self.interaction.0.lock().policy.snapshot().input_request;
-                    let answers = input.is_some();
-                    match self.send(message, None, input).await {
+                    let answers =
+                        self.interaction.0.lock().policy.snapshot().input_request.is_some();
+                    match self.send_prepared(arguments.clone(), structured).await? {
                         Ok(reply) => break self.claim_reply(reply, Some(driver.call_id())).await,
                         Err(error) => {
                             let Some(mut ended) = self.refused_as_ended(&error).await else {
@@ -708,6 +693,7 @@ impl Delegation {
                             (self.driver, self.commands) = driver::Driver::channel(
                                 &self.background,
                                 self.driver.call_id().into(),
+                                self.interaction.0.lock().call.output_id(),
                                 self.driver.configuration.clone(),
                             );
                             if let (Some(owner), Some((routing, verdict))) =
@@ -980,7 +966,7 @@ impl Interaction {
                 .request
         };
         let original_call = state.policy.snapshot().id.parent_call_id;
-        let caller_history = offers_extension
+        let caller_history = (offers_extension && !history.is_empty())
             .then(|| {
                 CallerHistory::from_chat_items(
                     history,

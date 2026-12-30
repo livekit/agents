@@ -15,6 +15,7 @@ fn channel() -> (Arc<Driver>, mpsc::Receiver<Command>) {
     Driver::channel(
         &background,
         "call".into(),
+        "call_out".into(),
         super::super::configuration::Configuration::new(
             "https://booking.test",
             &super::super::Project {

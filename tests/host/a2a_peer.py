@@ -15,6 +15,14 @@ URI = "https://livekit.io/a2a/ext/agents/v1"
 
 Json = Any  # parsed JSON-RPC: whatever `json.loads` returns
 
+TERMINAL_TEXT = "a follow-up to a terminal task must start a new task"
+TASK_ENDED: Json = {
+    "code": -32004,
+    "message": TERMINAL_TEXT,
+    "data": {"taskState": "TASK_STATE_COMPLETED"},
+}
+"""How a LiveKit server refuses a message to an ended task."""
+
 
 class Peer:
     """``hold=True`` keeps each task working until it is cancelled or the peer closes;
@@ -126,6 +134,14 @@ class Peer:
                 await self._until(self.read_gate)
             await self._respond(writer, "application/json", _envelope(rpc, self.task_snapshot))
             return
+        if (
+            rpc["method"] == "SubscribeToTask"
+            and self.task_snapshot is not None
+            and params["id"] == self.task_snapshot["id"]
+            and self.task_snapshot["status"]["state"] == "TASK_STATE_WORKING"
+        ):
+            await self._hold(writer, rpc, [{"task": self.task_snapshot}])
+            return
         if rpc["method"] not in ("SendStreamingMessage", "SendMessage"):
             await self._respond(
                 writer,
@@ -188,15 +204,7 @@ class Peer:
             _status(task, "WORKING", "Checking"),
         ]
         if self.hold:
-            writer.write(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-            )
-            for event in events:
-                data = b"data: " + _envelope(rpc, event) + b"\n\n"
-                writer.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
-            await writer.drain()
-            await self._release.wait()
+            await self._hold(writer, rpc, events)
             return
         if self.auth_required:
             events.append(_status(task, "AUTH_REQUIRED", "Sign in to continue."))
@@ -218,6 +226,17 @@ class Peer:
             events.append(_status(task, "COMPLETED", ""))
         stream = b"".join(b"data: " + _envelope(rpc, event) + b"\n\n" for event in events)
         await self._respond(writer, "text/event-stream", stream)
+
+    async def _hold(self, writer: asyncio.StreamWriter, rpc: Json, events: list[Json]) -> None:
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+            b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        )
+        for event in events:
+            data = b"data: " + _envelope(rpc, event) + b"\n\n"
+            writer.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+        await writer.drain()
+        await self._release.wait()
 
     async def _until(self, gate: asyncio.Event) -> None:
         """Waits for ``gate``; closing the peer releases every held stream."""

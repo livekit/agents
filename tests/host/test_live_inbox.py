@@ -28,7 +28,7 @@ from livekit.agents._generated.a2a_metadata import KIND, MERGED_INTO
 from livekit.agents.a2a import A2ASessionContext, AgentClient, RemoteAgent
 from livekit.agents.llm import ChatContext, FunctionCallOutput
 from livekit.agents.storage import ContextStore
-from tests.fakes import FakeLLM, Hang, Reply, tool_call, until
+from tests.fakes import FakeLLM, Hang, Reply, before_status, tool_call, until
 
 from .a2a_door import message_send
 
@@ -765,7 +765,8 @@ async def test_a_delegating_call_ends_with_its_live_tasks_result_after_a_change(
         return result
 
     def frontend(history: ChatContext) -> Reply:
-        text = history.items[-1].text_content if history.items[-1].type == "message" else None
+        last = before_status(history)[-1]
+        text = last.text_content if last.type == "message" else None
         if text == "Reserve a room.":
             return tool_call("hotel", request=text)
         if text == "Make it two nights.":
@@ -1016,7 +1017,7 @@ async def test_a_delegated_change_of_a_merged_task_gets_the_owners_answer(a2a_do
         return f"Done: {turns[-1]}"
 
     def frontend(history: ChatContext) -> Reply:
-        last = history.items[-1]
+        last = before_status(history)[-1]
         return calls.get(last.text_content or "", "Okay.") if last.type == "message" else "Okay."
 
     def outputs() -> list[str]:

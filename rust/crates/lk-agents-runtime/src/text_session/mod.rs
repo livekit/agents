@@ -257,7 +257,7 @@ impl Driver {
                 );
                 return;
             }
-            SessionCommand::RemoteDriver { remote_id, endpoint, task, drivers, done } => {
+            SessionCommand::RemoteDriver { remote_id, endpoint, task, drivers, done, .. } => {
                 done.resolve(drivers.get(&self.session.snapshot(), &remote_id, &endpoint, &task));
                 return;
             }
@@ -348,8 +348,13 @@ impl Driver {
                 );
                 return;
             }
-            SessionCommand::DefaultContext { remote_id, endpoint, done } => {
-                done.resolve(self.session.remote_context(&remote_id, &endpoint));
+            SessionCommand::SendContext { remote_id, endpoint, task_id, answer, done } => {
+                done.resolve(self.session.remote_context(
+                    &remote_id,
+                    &endpoint,
+                    task_id.as_deref(),
+                    answer.as_ref(),
+                ));
                 return;
             }
             SessionCommand::Apply { command, done } => (command, done),

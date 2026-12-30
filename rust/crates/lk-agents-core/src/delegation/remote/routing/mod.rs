@@ -143,7 +143,7 @@ pub fn request(
     offered: &[InputCandidate],
 ) -> Result<CallRoutingRequest, StorageError> {
     let remote = crate::session::remote::state(state, remote_id, endpoint)?;
-    let selected_task = selected_task
+    let mut selected_task = selected_task
         // an ID that no remote has saved, or that names ended work, names no task; words held as
         // the answer to the ended task's own question are not a request of their own
         .filter(|task_id| {
@@ -191,6 +191,27 @@ pub fn request(
             // A terminal task cannot accept new continuation, but a duplicate answer can
             // still refer to its original admission rather than silently starting work again.
             if saved.task.status.state.is_terminal() && responses.is_empty() {
+                if selected_task.is_some() {
+                    // Even without a captured offer, the same human turn may have
+                    // already answered this task. Do not start that work twice.
+                    if let Some(human) = state
+                        .chat_history
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == lk_agents_abi::Role::User)
+                        && saved
+                            .input_requests
+                            .values()
+                            .any(|i| i.human_response_id.as_ref() == Some(&human.id))
+                    {
+                        return Err(invalid(
+                            "this response was already forwarded to the finished task",
+                        ));
+                    }
+                    // This follow-up needs fresh work. Never redirect it to another open task.
+                    selected_task = None;
+                    break;
+                }
                 continue;
             }
             if task.task_id.is_empty() || task.context_id.is_empty() || saved.task.id != *task_id {

@@ -17,6 +17,7 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 pub(super) struct Driver {
+    output_id: String,
     sender: mpsc::Sender<Command>,
     call_id: String,
     pub configuration: super::configuration::Configuration,
@@ -92,6 +93,7 @@ impl Driver {
     pub fn channel(
         background: &Background,
         call_id: String,
+        output_id: String,
         configuration: super::configuration::Configuration,
     ) -> (Arc<Self>, mpsc::Receiver<Command>) {
         let (sender, receiver) = mpsc::channel(16);
@@ -99,6 +101,7 @@ impl Driver {
             Background::new(Arc::default(), background.spawner.clone(), background.clock.clone());
         (
             Arc::new(Self {
+                output_id,
                 sender,
                 call_id,
                 configuration,
@@ -146,6 +149,10 @@ impl Driver {
 }
 
 impl RemoteTaskDriver for Driver {
+    fn output_id(&self) -> Option<&str> {
+        Some(&self.output_id)
+    }
+
     fn same_configuration(&self, other: &dyn RemoteTaskDriver) -> bool {
         (other as &dyn std::any::Any)
             .downcast_ref::<Self>()
