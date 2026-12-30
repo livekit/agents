@@ -42,6 +42,8 @@ impl Rule for GateSettles {
             denied_and_kept,
             allowed_and_the_model_spoke_late,
             allowed_and_the_late_words_heard,
+            realtime_denied_and_transcribed,
+            realtime_settled_in_its_hook_and_heard,
         ],
         counterexamples: &[
             never_reported,
@@ -50,6 +52,8 @@ impl Rule for GateSettles {
             allowed_reply_never_heard,
             denied_but_answered,
             allowed_and_the_late_words_never_heard,
+            realtime_denied_and_lost_without_transcription,
+            realtime_settled_in_its_hook_and_never_heard,
         ],
         probe: Some(a_denied_turn),
     };
@@ -111,12 +115,24 @@ impl Rule for GateSettles {
 fn outcome(r: &Recording, turn: &GatedTurn, check: &mut Check) {
     let amd = r.amd_view();
     let requests = amd.requests_answering(turn);
-    let made: Vec<_> = requests.iter().filter(|q| !amd.preemptive(q)).collect();
-    let heard = requests.iter().filter_map(|q| amd.first_audio(q.speech?)).min();
-    // A turn with no words has none to keep; `StopResponse` ignores the turn, as Python does
-    // (`agent_activity.py`); a turn dropped behind a speech it could not interrupt keeps none.
-    let kept = turn.item_id.is_some()
-        || turn.words.trim().is_empty()
+    // A realtime reply is a response the session dispatched for a speech it reported for the
+    // turn; a response asked in the turn's window for no reply and no opening is a stray.
+    let responses = amd.rt_responses_for(turn);
+    let strays = amd.rt_strays(turn).len();
+    let made = requests.iter().filter(|q| !amd.preemptive(q)).count() + responses.len() + strays;
+    let heard = (requests.iter().filter_map(|q| amd.first_audio(q.speech?)))
+        .chain(responses.iter().filter_map(|q| amd.first_audio(q.speech?)))
+        .min();
+    // A turn with no words has none to keep. A realtime turn's words are the server's transcript
+    // of the audio committed for it when the socket's model transcribes; otherwise the turn's
+    // own item, from the session's STT or AMD's insertion. `StopResponse` ignores the turn, as
+    // Python does (`agent_activity.py`); a turn dropped behind a speech it could not interrupt
+    // keeps none.
+    let words = !turn.words.trim().is_empty() || amd.amd_sent_words(turn);
+    let transcribed = amd.audio_committed(turn).is_some_and(|socket| amd.rt_transcribes(socket));
+    let kept = !words
+        || turn.item_id.is_some()
+        || transcribed
         || amd.stopped(turn)
         || amd.dropped_unanswered(turn);
     let Some((answer, applied)) = amd.applied(turn) else {
@@ -133,12 +149,11 @@ fn outcome(r: &Recording, turn: &GatedTurn, check: &mut Check) {
     };
     // A turn that asked for no reply gets none, whatever AMD decided.
     if !answer.allows() || amd.skips_reply(turn.turn) {
-        check.expect_with(Subject::Session, kept && made.is_empty() && heard.is_none(), || {
+        check.expect_with(Subject::Session, kept && made == 0 && heard.is_none(), || {
             format!(
-                "turn {} was denied ({answer:?}) and kept={kept}, was asked {} times, heard at \
-                 {heard:?}",
-                turn.turn,
-                made.len()
+                "turn {} was denied ({answer:?}) and kept={kept}, was asked {made} times, heard \
+                 at {heard:?}",
+                turn.turn
             )
         });
         return;
@@ -151,11 +166,9 @@ fn outcome(r: &Recording, turn: &GatedTurn, check: &mut Check) {
     if !explained.model_owes || explained.otherwise {
         check.expect_with(Subject::Session, explained.otherwise, || {
             format!(
-                "turn {} was allowed ({answer:?}, applied at {} ms), asked {} times, and not \
-                 heard by {due} ms with nothing to explain it",
-                turn.turn,
-                applied.at_ms,
-                made.len()
+                "turn {} was allowed ({answer:?}, applied at {} ms), asked {made} times, and \
+                 not heard by {due} ms with nothing to explain it",
+                turn.turn, applied.at_ms
             )
         });
         return;
@@ -213,9 +226,11 @@ fn unheard_explained(
     if amd.stopped(turn) || amd.dropped_unanswered(turn) {
         return Explained { otherwise: true, model_owes: false };
     }
-    let refused = r.journal().iter().any(|(at, step)| {
-        after(*at) && matches!(step, Step::Speech(SpeechStep::ScheduleRejected { .. }))
-    });
+    // A newer turn committed under the run cancels a reply the gate still held (spec §10.3).
+    let refused = turn.superseded.is_some_and(after)
+        || r.journal().iter().any(|(at, step)| {
+            after(*at) && matches!(step, Step::Speech(SpeechStep::ScheduleRejected { .. }))
+        });
     let faulted = r.faults().iter().any(|(at, _, _)| after(*at));
     let acted = r.applied().iter().filter(|a| a.accepted && after(a.at)).any(|a| {
         matches!(
@@ -259,8 +274,9 @@ fn unheard_explained(
         })
     };
     let model_owes = requests.iter().any(|q| r.live().has(Kind::Chat, q.chat) || !spoke(q.chat));
-    // A voice or a playout the case still owes.
-    let voice_owes = [Kind::Tts, Kind::Stream, Kind::Segment].into_iter().any(|kind| {
+    // A voice, a realtime response or a playout the case still owes.
+    let owed = [Kind::Tts, Kind::Stream, Kind::Segment, Kind::Generation];
+    let voice_owes = owed.into_iter().any(|kind| {
         r.opened().iter().any(|o| {
             o.kind == kind
                 && after(o.at)
@@ -402,6 +418,44 @@ fn allowed_and_the_late_words_never_heard() -> Recording {
         .closed(Kind::Chat, 0)
         .later(20_000)
         .done()
+}
+
+/// A realtime turn denied: the socket's model transcribes the committed audio, and nothing
+/// answers it.
+fn realtime_denied(transcribes: bool) -> Authored {
+    use crate::record::RtSent;
+    Authored::new()
+        .rt_sent(RtSent::Opened { transcribes })
+        .sent(Input::AmdAttach {})
+        .user_turn_unsaved(Some(1), 1, "please hold")
+        .rt_sent(RtSent::CommitAudio)
+        .sent(Input::AmdDecide { turn: Ref::new(0), verdict: AmdVerdict::Deny })
+        .amd(1, ended(TurnEnd::Denied))
+        .later(3_000)
+}
+
+fn realtime_denied_and_transcribed() -> Recording {
+    realtime_denied(true).done()
+}
+
+/// The model does not transcribe and the session kept no item: the committed audio is no
+/// evidence that the words were kept.
+fn realtime_denied_and_lost_without_transcription() -> Recording {
+    realtime_denied(false).done()
+}
+
+/// The detach allows a realtime turn still in its hook: its reply is made as the hook returns,
+/// with no run left to report it to.
+fn realtime_settled_in_its_hook() -> Authored {
+    turn().settled_in_hook(1, AmdVerdict::Allow, 10).rt_request("rt_1", 10, None)
+}
+
+fn realtime_settled_in_its_hook_and_heard() -> Recording {
+    realtime_settled_in_its_hook().pushed(10).later(20_000).done()
+}
+
+fn realtime_settled_in_its_hook_and_never_heard() -> Recording {
+    realtime_settled_in_its_hook().later(20_000).done()
 }
 
 /// Denied, and answered anyway.

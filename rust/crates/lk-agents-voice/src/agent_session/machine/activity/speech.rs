@@ -148,7 +148,7 @@ impl VoiceDriver {
                 add_to_chat_ctx,
                 call,
             } if self.realtime_says() => {
-                self.realtime_say(now, text, allow_interruptions, add_to_chat_ctx, call)
+                self.realtime_say(now, text, allow_interruptions, add_to_chat_ctx, call);
             }
             SpeechCommand::Say { text: SayText::Stream, call, .. } if self.realtime_says() => {
                 self.refuse_realtime_say_stream(call)
@@ -350,22 +350,26 @@ impl VoiceDriver {
         self.activity.last_turn = Some(info.turn_id);
         if let Some(action) = edits.guardrail.as_deref().filter(|a| a.block) {
             self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
-            if self.activity.realtime().is_some() {
-                self.rt_send(lk_agents_abi::RealtimeCommand::ClearAudio(
-                    lk_agents_abi::llm::realtime::ClearAudio {},
-                ));
+            if gate.is_some() {
+                // Its audio was committed at commit: the server's buffer holds newer speech.
+                self.commit_gated_turn_item(info, edits.user_text.as_deref());
+            } else {
+                if self.activity.realtime().is_some() {
+                    self.rt_send(lk_agents_abi::RealtimeCommand::ClearAudio(
+                        lk_agents_abi::llm::realtime::ClearAudio {},
+                    ));
+                }
+                let user = self.user_turn_item(info, edits.user_text.as_deref());
+                self.commit_item(
+                    ChatItem::Message(user),
+                    Source::UserTurn { turn: info.turn_id },
+                    Visibility::Both,
+                );
             }
-            let user = self.user_turn_item(info, edits.user_text.as_deref());
-            self.commit_item(
-                ChatItem::Message(user),
-                Source::UserTurn { turn: info.turn_id },
-                Visibility::Both,
-            );
             // The replacement is the turn's reply: under AMD it is held as one, not refused.
             let text = self.guardrail_replacement(action.say.clone())?;
             if self.realtime_says() {
-                self.realtime_say(now, text, None, true, None);
-                return None;
+                return self.realtime_say(now, text, None, true, None);
             }
             let interruptible = self.session.config.effective.turn.interruption.enabled();
             let spec = SpeechSpec::new(SpeechKind::Say, ReplySource::Text(text), interruptible);
@@ -373,11 +377,16 @@ impl VoiceDriver {
             return self.activity.speech_scheduler.contains(speech).then_some(speech);
         }
         // A realtime session answers from the audio it heard: the STT's words are neither sent
-        // nor kept; the server's own transcript fills the user item.
+        // nor kept; the server's own transcript fills the user item. A gated turn keeps them for
+        // a model without user transcription.
         if self.activity.realtime().is_some() {
             self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
+            if gate.is_some() {
+                self.commit_gated_turn_item(info, edits.user_text.as_deref());
+            }
             // Its speech is announced now, so the metrics name it.
-            let speech = self.realtime_checked_turn(now, edits.guardrail.as_deref());
+            let gated = gate.map(|payload| payload.realtime());
+            let speech = self.realtime_checked_turn(now, edits.guardrail.as_deref(), gated);
             self.emit_eou_metrics(info, speech);
             return speech;
         }
@@ -1148,6 +1157,9 @@ impl VoiceDriver {
         self.storage_speech_released(now, speech);
         self.speech_finished(now, speech);
         self.voice_task_speech_released(now, speech);
+        // A gated realtime reply's tools leave the server once its speech is done: a reply with
+        // no tool call ends with no player report.
+        self.realtime_response_closed(speech);
         // A realtime session swapped meanwhile gets its frame once what it cut is released.
         self.realtime_replay(now, Some(speech));
     }

@@ -153,8 +153,10 @@ pub enum AmdAnswer {
     /// The decision for a committed turn. It may arrive before or after the customer
     /// hook returns.
     ReplyDecided { run: AmdRunId, turn: TurnId, decision: ReplyDecision },
-    /// The transcript for a realtime model without user transcription (spec §7.2),
-    /// also for an older turn's late final and a turn whose prediction was reused.
+    /// A turn's transcript on a realtime session (spec §7.2), also for an older turn's
+    /// late final and a turn whose prediction was reused. The session keeps it only for
+    /// a model without user transcription and without session STT, read when it
+    /// arrives. It goes to the agent's context and history, never to the server.
     InsertUserItem { run: AmdRunId, turn: TurnId, text: String },
     /// AMD completed. `pending` settles every turn committed under the gate whose
     /// decision is not applied yet: the `wait` and "AMD completed" rows of spec §10.1.
@@ -178,7 +180,9 @@ Attaching AMD is a session command, as entering any other mode is. It installs t
 gate for the run, sets the rules in
 [Session rules while attached](#session-rules-while-attached) and starts the hold.
 `AmdCommand::Attach` carries the `ToolSpec` of AMD's built-in `send_dtmf_events`, as the
-host declares it. The core does not keep its own copy of the schema.
+host declares it. The core does not keep its own copy of the schema. It also carries
+`amd_stt`, which says whether the run has its own STT. The session needs it for the
+realtime entry check in [Realtime](#realtime).
 
 ## The session side
 
@@ -342,24 +346,71 @@ These need no answer from AMD:
 
 ### Realtime
 
-AMD refuses a realtime model with server-side turn detection at entry (spec §5.1),
-because server-initiated replies never reach the gate. With client-side detection,
-both realtime commit paths currently skip it: `on_turn(Commit)` calls
-`realtime_user_turn` and returns, and `commit_user_turn` forces `skip_reply` and
+The session checks a realtime model at attach, in `detector.py`'s order (spec §5.1).
+Each check has its own `AmdAttachRefused` reason:
+
+1. `RealtimeServerTurnDetection`: the server detects turns. Server-initiated replies
+   never reach the gate. A model whose server detection the session switched off is
+   client-side.
+2. `RealtimeTools`: the model cannot take per-response tools, or it replies to tool
+   results on its own.
+3. `RealtimeNoStt`: the session has no STT and the run has none (`amd_stt`). AMD
+   would have nothing to classify.
+
+All three are session refusals, as the handoff and task checks are. The runtime
+reports AMD's STT in `Attach` and does not check it again.
+
+Without the gate, both realtime commit paths skip `on_end_of_turn`: `on_turn(Commit)`
+calls `realtime_user_turn` and returns, and `commit_user_turn` forces `skip_reply` and
 returns early when session STT is disabled. With the gate attached and `!skip_reply`:
 
 - the session commits the server audio buffer at commit, before the decision, as
   Python does, so a denied `wait` turn leaves no audio for the next allowed reply
 - the turn goes through `on_end_of_turn`, even with no session STT; its classifier
-  text then comes from AMD's late final (spec §6.2)
+  text then comes from AMD's late final (spec §6.2). A manual commit still waits the
+  endpointing delay, as `_run_eou_detection` does
 - `reply_to_turn` sends the response request once, after an allowed decision. The
   request is sent at authorization, so a reply held for silence starts generating
-  after it, as spec §10.3 requires
-- the request carries the decision's instructions, and the session tools are updated
-  to the decision's tools for the response and restored after it, since
-  `SpeechSpec.toolset` alone does not reach the server
-- `InsertUserItem` is sent only for a model without user transcription and without
-  session STT, so the item is never added twice
+  after it, as spec §10.3 requires. The server takes one response at a time, so the
+  request may leave after an older response settles
+- the request carries the decision's stage instructions, passed through unchanged.
+  The reply's tool follow-ups carry them too
+- a decision that allows DTMF resolves its toolset once: the agent's tools, the
+  session's tools and `send_dtmf_events`, unless an agent tool has that name. The
+  speech runs that toolset. The session sets the server's tools to it with
+  `UpdateTools` before the reply's first request, because `SpeechSpec.toolset` alone
+  does not reach the server. The agent's tools come back when the reply's speech ends,
+  after its last tool follow-up. A fallback swap's frame also sends the agent's tools
+- the target is a per-response `tools` field on the realtime `GenerateReply`, as
+  Python's `generate_reply(tools=...)` sends. It would replace the swap and its
+  restore. `GenerateReply` is a host-recorded type on the realtime wire, so the field
+  changes the host ABI and every realtime plugin. This step keeps the swap
+- `commit_gated_turn_item` is the one owner of a gated turn's words, for a reply, a
+  denial and a turn superseded in its hook. A pipeline keeps the STT's words. A
+  realtime model with user transcription keeps none: the server's transcript of the
+  committed audio is the turn's item. A model without it keeps the session's STT
+  words, when there are some
+- AMD sends `InsertUserItem` for every turn of a realtime run. The session decides
+  on its live model and STT when the answer arrives: it keeps the words only for a
+  model without user transcription and without session STT, so the item is never
+  added twice. It adds them to the agent's context and history and emits
+  `conversation_item_added`, as `_add_realtime_transcript` does. In any other case it
+  drops them as `NotNeeded`. The runtime does not decide from the model at entry: a
+  handoff can change the model's transcription before AMD enters
+- both items stay off the wire. The server holds the turn's audio, so the realtime
+  projection (`for_realtime`) leaves these items out, as it leaves out the server's
+  own items. A later `UpdateChatCtx`, such as a host `update_chat_ctx` or a transcript
+  correction, does not send the turn again
+
+**Known limit: guardrails.** A gated turn commits its audio before its hook and
+guardrail run. When a guardrail blocks the turn, the session asks for no reply, but the
+audio stays in the server's conversation, as a denied turn's does, so a later reply can
+use it. Clearing the input buffer would drop newer speech instead.
+
+The opening also works on a realtime model (spec §10.6). Opening text uses the model's
+`say()` when it supports it and the session has no TTS. Opening instructions ask the
+model for a reply with `tool_choice = none`. Both bypass the hold like a pipeline
+opening.
 
 ### Reply payload
 
@@ -396,6 +447,17 @@ The gate's presence gates these, so DST rules read the same flag (spec §5.3): s
 except the opening, cancel handoffs, skip `on_user_turn_exceeded`, drop deferred tool
 replies, do not regenerate after a realtime fallback swap, and discard participant audio
 until `Activated`.
+
+- **Realtime backchannels.** A realtime model without session STT drops a backchannel
+  over agent speech instead of committing it (spec §5.3). While the gate is attached,
+  the session asks whether the server's turn detection runs, not whether the model
+  has it. A model whose server detection the session switched off then drops the
+  backchannel too. Without the gate the check is unchanged: it reads the model's
+  capability, while Python's `_rt_turn_detection_enabled` reads whether detection is
+  enabled. That divergence predates AMD.
+- **False interruptions.** The same value decides `cancel_false_interruption` at
+  commit. Under the gate, a model whose server detection the session switched off
+  cancels a pending false interruption at commit, as Python does.
 
 - **Interruptions.** AMD's requirement is laid over every option layer while the run is
   attached, so a host `override_options` entered during AMD does not turn interruptions
@@ -647,7 +709,7 @@ test or story before the port is done:
 | §4.1 | Options, defaults (`idle_timeout` 10 s, `voicemail_idle_timeout` 10 s, `timeout` 60 s, `inference_timeout` 2 s, `machine_silence_threshold` 1.5 s, `max_uncertain_turns` 3, `max_inference_timeouts` 3, `wait_until_answered` true, built-in stage instructions) and every `ValueError` | Python host and AMD constructor |
 | §4.1 | Model selection: auto models when credentials exist, else the session's; `None` inherits a non-realtime Agent LLM; a decision model must support `choice`; the source of each model is logged; `llm_conn_options`; the `AMD` feature header only on Inference requests and Inference STT connections | Runtime legs |
 | §4.3, §12.1 | Event fields: prediction (`speech_duration`, `delay`, `inference_duration`, `transcript`), completion (`voicemail_message_played`, `last_prediction`, `is_error`, the ten reasons), menu (`session_id`, `extraction_duration`). Turn ids are local to each run, start at 1 and may skip | `AmdEffect::Emit` |
-| §5.1 | Entry checks: session started, no handoff or `AgentTask` in flight, one run at a time, realtime needs per-response tools and client tool replies and some STT, opening text needs TTS or realtime `say()`, opening instructions need an LLM | Attach command |
+| §5.1 | Entry checks: session started, no handoff or `AgentTask` in flight, one run at a time, realtime needs client-side turn detection, per-response tools and client tool replies, and session STT or AMD STT, opening text needs TTS or realtime `say()`, opening instructions need an LLM | Attach command (`amd_stt`) |
 | §5.2 | Listening setup: 5 s track wait (`participant_missing`), `participant_disconnected` during setup or later, the participant the room I/O links when no identity is given (waited for within the same 5 s), no timeout on the SIP answer, overall deadline armed at activation | Callee leg and `In::Callee` |
 | §5.3 | Attached rules beyond the list above: `update_agent()` and inline `AgentTask` switches raise; a realtime model without session STT drops a backchannel over agent speech | Session |
 | §8.1 | Request contents: `stage`, `previous_prediction` (shown as "uncertain (likely human)" when marked), recommended list, `speech_duration`; the dual-transcript format; the decision-model transcript format; exactly one `record_result` call | Machine builds `ClassifyRequest`; leg renders it |
@@ -666,6 +728,10 @@ protocol must hold under all of them.
   menu; hold → `wait`) and injects delays, failures and stale answers. A decision-model
   fake records `choice` calls. AMD's STT is a fake stream with its own lag. The fake
   LLM and the realtime fake record each request's messages, instructions and tools.
+  The realtime fake also records each socket's model transcription and each `say()`.
+  The session journals the speech each realtime request is for
+  (`RealtimeStep::Requested`), so the rules join a response to its turn by speech, not
+  by a time window.
 - **Scripted AMD.** Before the AMD machine exists, a scripted answerer drives the
   session's gate. It answers early (before the customer hook returns), late, for stale
   turns, detaches with a turn in its hook, and activates after participant speech.
@@ -754,6 +820,12 @@ followed its own rules:
   a reply from `Detach`.
 - `detached_is_prompt`: `Detached` follows `Detach` within a bound that does not
   depend on a customer hook.
+
+On a realtime model, `gated_turn_has_one_user_item` checks the words rule from what AMD
+sent and the fake server's commits: a turn has no item of the session's own when the
+socket's model transcribes, else exactly one, and none is empty.
+`realtime_turn_audio_committed` checks that every gated turn commits the server's buffer
+once, before its reply's request.
 
 `speech_is_heard` treats a speech as waiting legitimately while the gate holds it. The
 opening never waits on the hold. A reply to a bound turn with an applied allow waits only

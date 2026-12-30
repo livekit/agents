@@ -572,6 +572,11 @@ impl VoiceSession {
         Some((self.rtc.clone()?, Arc::clone(&self.room_io)))
     }
 
+    /// The session opened on a realtime model: AMD sends it the transcripts it may need.
+    pub(crate) fn amd_realtime(&self) -> bool {
+        self.realtime.is_some()
+    }
+
     /// What an AMD run executes against, and the agent running now. Refused unless running.
     pub(crate) fn amd_peer(&self) -> Result<(crate::voice::amd::AmdPeer, String), SessionRefused> {
         let agent = self.view.get().agent.clone();

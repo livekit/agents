@@ -65,7 +65,8 @@ impl VoiceDriver {
             if self.realtime_says()
                 && let Some(text) = say.take()
             {
-                return self.realtime_say(now, text, allow_interruptions, true, call);
+                self.realtime_say(now, text, allow_interruptions, true, call);
+                return;
             }
             if call.is_some() || say.is_some() {
                 let allow = allow_interruptions
@@ -87,7 +88,7 @@ impl VoiceDriver {
         }
         match input {
             GuardedInput::Audio => {
-                self.realtime_checked_turn(now, action.as_ref());
+                self.realtime_checked_turn(now, action.as_ref(), None);
             }
             GuardedInput::Typed {
                 text,

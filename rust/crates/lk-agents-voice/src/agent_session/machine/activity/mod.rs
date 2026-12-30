@@ -382,6 +382,7 @@ impl VoiceDriver {
                     self.rt_send(lk_agents_abi::RealtimeCommand::UpdateTools(
                         lk_agents_abi::UpdateTools { tools: self.activity.toolset.specs.clone() },
                     ));
+                    self.realtime_tools_reset();
                 }
                 self.record_trace(ToolStep::ToolsetUpdated { tools });
             }
@@ -527,6 +528,7 @@ impl VoiceDriver {
         self.rt_send(lk_agents_abi::RealtimeCommand::UpdateTools(lk_agents_abi::UpdateTools {
             tools: self.activity.toolset.specs.clone(),
         }));
+        self.realtime_tools_reset();
     }
 
     /// `AgentHandoff` is history-only; `AgentConfigUpdate` goes to the agent's context and history.
@@ -585,13 +587,13 @@ impl VoiceDriver {
     /// and a realtime server's copy follows once.
     pub(crate) fn replace_items(&mut self, items: impl IntoIterator<Item = ChatItem>) {
         self.conversation_changed();
-        let mut replaced = false;
+        let mut on_wire = false;
         for item in items {
             let Some(entry) = self.session.chat_ctx.entry(item.id()) else { continue };
             let (source, visibility, agent) =
                 (entry.source.clone(), entry.visibility, entry.agent.clone());
             let (entry, _) = self.session.chat_ctx.commit(item, source, visibility, &agent);
-            replaced = true;
+            on_wire |= !self.session.chat_ctx.is_server_audio(entry.item.id());
             if entry.visibility.history() {
                 if self.run_owns_item(&entry.source) {
                     self.session.runs.record(&entry.item);
@@ -606,7 +608,9 @@ impl VoiceDriver {
                 });
             }
         }
-        if !replaced {
+        // Words that stand in for audio the server holds never went to it: an update carries only
+        // what the session sent, so one here would delete that audio.
+        if !on_wire {
             return;
         }
         if self.activity.realtime().is_some() {

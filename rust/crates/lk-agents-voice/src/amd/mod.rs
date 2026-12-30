@@ -140,7 +140,9 @@ pub enum AmdAnswer {
     /// The decision for a committed turn. It may arrive before or after the customer hook
     /// returns.
     ReplyDecided { run: AmdRunId, turn: TurnId, decision: ReplyDecision },
-    /// The transcript for a realtime model without user transcription (spec §7.2).
+    /// A turn's transcript on a realtime session (spec §7.2), also for an older turn's late final
+    /// and a turn whose prediction was reused. The session keeps it only for a model without user
+    /// transcription and without session STT, read when it arrives.
     InsertUserItem { run: AmdRunId, turn: TurnId, text: String },
     /// AMD completed. `pending` settles every turn committed under the gate whose decision is
     /// not applied yet.
@@ -210,12 +212,18 @@ pub enum AmdCommand {
     /// Install the gate for `run`, hold authorization, and set the attached rules. Answered with
     /// [`Answer::AmdAttach`](crate::agent_session::Answer::AmdAttach). `dtmf_tool` declares
     /// AMD's built-in `send_dtmf_events`, which the host runs: a reply whose decision allows DTMF
-    /// offers it, unless the agent has a tool by that name.
-    Attach { run: AmdRunId, dtmf_tool: lk_agents_abi::ToolSpec, call: Option<RequestId> },
+    /// offers it, unless the agent has a tool by that name. `amd_stt` says the run has its own STT,
+    /// which a realtime model without session STT needs (spec §5.1).
+    Attach {
+        run: AmdRunId,
+        dtmf_tool: lk_agents_abi::ToolSpec,
+        amd_stt: bool,
+        call: Option<RequestId>,
+    },
     /// The attach's refusals, in its order, with nothing installed: `AMD.__aenter__` checks the
     /// session before it creates the models it names by string, and a refused instance stays
     /// unentered. Answered with [`Answer::AmdAttach`](crate::agent_session::Answer::AmdAttach).
-    Check { call: Option<RequestId> },
+    Check { amd_stt: bool, call: Option<RequestId> },
 }
 
 /// Why the session refused to attach a run.
@@ -227,9 +235,18 @@ pub enum AmdAttachRefused {
     HandoffInFlight,
     #[error("finish the AgentTask before entering AMD")]
     TaskRunning,
-    /// Realtime commit paths are not gated yet.
-    #[error("amd does not support realtime models yet")]
-    Realtime,
+    /// The realtime server detects turns and starts its replies itself, past the gate.
+    #[error("amd requires client-side turn detection with realtime models")]
+    RealtimeServerTurnDetection,
+    /// The realtime model cannot take a response's instructions and tools, or replies to tool
+    /// results on its own.
+    #[error(
+        "amd requires a realtime model with per-response tools and client-controlled tool replies"
+    )]
+    RealtimeTools,
+    /// A realtime model with neither session STT nor AMD's own: AMD would classify nothing.
+    #[error("amd requires session STT or AMD STT with realtime models")]
+    RealtimeNoStt,
     #[error("the session is closing")]
     Closing,
 }

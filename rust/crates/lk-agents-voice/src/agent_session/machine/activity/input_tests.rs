@@ -237,7 +237,7 @@ fn steered_realtime_user_turn_still_routes_the_spoken_answer() {
 
     let mut driver = crate::agent_session::tests::realtime_driver();
     let action = GuardrailAction { instructions: Some("Be brief.".into()), ..Default::default() };
-    let speech = driver.realtime_checked_turn(Ts::ZERO, Some(&action)).unwrap();
+    let speech = driver.realtime_checked_turn(Ts::ZERO, Some(&action), None).unwrap();
     let ReplyInputGate::Capturing { request, .. } =
         driver.activity.tools.replies[&speech].input_gate
     else {

@@ -509,8 +509,6 @@ impl Talk {
     ) -> Self {
         // A provider delay strays from the measured ones as often as the run makes a uniform move.
         setup.stray = dials.randomness / (1.0 + dials.randomness);
-        // Realtime sessions stay ungated in the gate's first step (the AMD proposal).
-        let realtime = setup.realtime.is_some();
         Self {
             run: Run::start(&setup, seed, policy).await,
             outcome: Outcome {
@@ -541,7 +539,7 @@ impl Talk {
             tool_rng: Rng::with_seed(seed ^ 0x546f_6f6c_426f_6479),
             keypad_done: false,
             tool_events: BTreeMap::new(),
-            amd: answerer::Answerer::draw(seed, realtime),
+            amd: answerer::Answerer::draw(seed),
         }
     }
 

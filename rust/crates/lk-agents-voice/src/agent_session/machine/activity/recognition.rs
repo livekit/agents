@@ -107,8 +107,16 @@ impl super::AgentActivity {
             allow_interruptions: handle.allow_interruptions(),
             interrupted: handle.interrupted(),
         });
-        let rt_turn_detection =
-            self.realtime().is_some_and(|session| session.capabilities.turn_detection);
+        // Under the AMD gate, what counts is whether the server's detection runs: a realtime
+        // model without session STT drops a backchannel over agent speech (spec §5.3). Python's
+        // `_rt_turn_detection_enabled` is that "enabled" value everywhere; ungated, this port
+        // still reads the model's capability, an existing divergence. The value also decides
+        // `cancel_false_interruption`, so under the gate a model whose server detection the
+        // session switched off cancels a pending false interruption at commit, as in Python.
+        let rt_turn_detection = self.realtime_activity().is_some_and(|rt| match self.gate {
+            Some(_) => rt.server_segments(),
+            None => rt.session.capabilities.turn_detection,
+        });
         let decision = decide_commit(&CommitInputs {
             // Scheduling stays paused through the close's hard edge.
             scheduling_paused: self.speech_scheduler.is_paused()
@@ -314,6 +322,8 @@ impl VoiceDriver {
     pub(super) fn correct_user_words(&mut self, now: Ts, promoted: PromotedWords, text: &str) {
         let turn = promoted.turn;
         let a = &mut self.activity;
+        // A realtime reply has no check of its own: a parked turn keeps the interim's verdict.
+        let rechecks = a.checks_user_turn && a.realtime().is_none();
         let mut item_id = None;
         if let Some(pending) = a.pending_turn.as_mut().filter(|t| t.info.turn_id == turn) {
             pending.corrected = promoted.replace(&mut pending.info.new_transcript, text);
@@ -322,7 +332,7 @@ impl VoiceDriver {
         } else if let Some(parked) =
             a.gate.as_mut().and_then(|gate| gate.parked_mut()).filter(|t| t.info.turn_id == turn)
         {
-            if promoted.replace(&mut parked.info.new_transcript, text) && a.checks_user_turn {
+            if promoted.replace(&mut parked.info.new_transcript, text) && rechecks {
                 // The verdict covered the interim: the reply's own check judges the final.
                 parked.edits.guardrail = None;
                 parked.edits.input_check = Some(InputCheck::default());
@@ -481,9 +491,12 @@ impl VoiceDriver {
         match cmd {
             TurnCommand::Commit { skip_reply } => {
                 self.record_trace(TurnStep::CommitRequested { skip_reply });
+                // A realtime turn the AMD gate decides goes through end of turn like any other.
+                let gated = self.activity.gates_commit(skip_reply);
                 // With local words, commit through recognition. It consumes the
                 // transcript and gives the turn hook its edit before the check.
                 if self.activity.realtime().is_some()
+                    && !gated
                     && (!self.activity.checks_user_turn
                         || skip_reply
                         || self.activity.audio_recognition.current_transcript().is_empty())
@@ -762,8 +775,15 @@ impl VoiceDriver {
     }
 
     /// A turn a newer one arrived behind while its hook ran is outdated: its words are committed
-    /// with the hook's edits (none under `StopResponse`), and it is not answered.
-    fn supersede_turn(&mut self, info: EndOfTurnInfo, edits: Vec<crate::agent::TurnEdit>) {
+    /// with the hook's edits (none under `StopResponse`), and it is not answered. A turn the AMD
+    /// gate decided, or whose decision `Detach` settled, keeps its words by the gate's rule.
+    fn supersede_turn(
+        &mut self,
+        info: EndOfTurnInfo,
+        edits: Vec<crate::agent::TurnEdit>,
+        settled: bool,
+    ) {
+        let gated = settled || self.gating_run(info.turn_id).is_some();
         self.activity.last_turn = Some(info.turn_id);
         self.gate_turn_ended(info.turn_id, crate::amd::TurnEnd::Superseded);
         let mut text = None;
@@ -777,6 +797,9 @@ impl VoiceDriver {
                 | crate::agent::TurnEdit::Guardrail(_)
                 | crate::agent::TurnEdit::ReplaceItems(_) => {}
             }
+        }
+        if gated {
+            return self.commit_gated_turn_item(&info, text.as_deref());
         }
         let user = self.user_turn_item(&info, text.as_deref());
         self.commit_item(
@@ -804,7 +827,7 @@ impl VoiceDriver {
             return;
         }
         if !self.activity.waiting_turns.is_empty() {
-            self.supersede_turn(info, edits);
+            self.supersede_turn(info, edits, settled.is_some());
             return;
         }
         if recheck_guardrail
@@ -981,10 +1004,11 @@ impl VoiceDriver {
         call: Option<RequestId>,
     ) {
         // A realtime session commits its server buffer itself, and only when the server does not
-        // segment audio (a client commit of a server-segmented buffer is refused).
-        if let Some(rt) = self.activity.realtime_activity() {
-            let server_segments =
-                rt.session.capabilities.turn_detection && !rt.turn_detection_disabled;
+        // segment audio (a client commit of a server-segmented buffer is refused). A turn the AMD
+        // gate decides commits it at end of turn instead, even with no session STT.
+        let gated = self.activity.gates_commit(skip_reply);
+        if let Some(rt) = self.activity.realtime_activity().filter(|_| !gated) {
+            let server_segments = rt.server_segments();
             if skip_reply {
                 if let Some(rt) = self.activity.realtime_activity_mut() {
                     rt.heard.answered(now);
@@ -1013,6 +1037,9 @@ impl VoiceDriver {
         }
         // Reads the configured recogniser, so a dead stream still waits the timeout.
         if !self.activity.audio_recognition.stt_enabled() || self.session.closing.is_some() {
+            if gated && self.activity.realtime().is_some() && self.session.closing.is_none() {
+                self.on_turn(now, TurnCommand::Commit { skip_reply });
+            }
             self.record_trace(TurnStep::CommitAnswered { transcript: String::new() });
             self.answer(call, Answer::Commit(Ok(String::new())));
             return;
