@@ -98,6 +98,52 @@ def test_adaptive_verdict_enables_audio_activity_after_releasing_gate() -> None:
     activity._interrupt_by_audio_activity.assert_called_once_with()  # type: ignore[attr-defined]
 
 
+def _update_options_activity(*, boundary_active: bool) -> tuple[AgentActivity, MagicMock]:
+    activity = _make_activity(
+        AgentSession(
+            llm=FakeLLM(fake_responses=[]),
+            stt=FakeSTT(),
+            vad=FakeVAD(fake_user_speeches=[]),
+            turn_handling=TurnHandlingOptions(
+                turn_detection="vad", interruption={"mode": "adaptive"}
+            ),
+        )
+    )
+    recognition = MagicMock()
+    recognition._adaptive_interruption_active = True
+    recognition._backchannel_boundary_active = boundary_active
+    activity._audio_recognition = recognition
+    activity._turn_detection = "manual"
+    activity._default_interruption_by_audio_activity_enabled = False
+    activity._interruption_by_audio_activity_enabled = False
+    activity._false_interruption_timer = None
+    activity._false_interruption_pending = False
+    activity._session._agent_state = "speaking"
+    return activity, recognition
+
+
+def test_restoring_vad_during_playout_preserves_adaptive_ownership() -> None:
+    activity, recognition = _update_options_activity(boundary_active=False)
+
+    activity.update_options(turn_detection="vad")
+
+    assert activity.interruption_by_audio_activity_enabled is False
+    assert activity._default_interruption_by_audio_activity_enabled is True
+    recognition._cancel_backchannel_boundary.assert_not_called()
+
+
+def test_restoring_vad_during_start_boundary_keeps_scheduled_handoff() -> None:
+    activity, recognition = _update_options_activity(boundary_active=True)
+
+    activity.update_options(turn_detection="vad")
+
+    assert activity.interruption_by_audio_activity_enabled is True
+    assert activity._default_interruption_by_audio_activity_enabled is True
+    recognition._cancel_backchannel_boundary.assert_not_called()
+    recognition._backchannel_boundary_callback()
+    assert activity.interruption_by_audio_activity_enabled is False
+
+
 def test_audio_activity_waits_for_min_words() -> None:
     activity = AgentActivity.__new__(AgentActivity)
     activity._interruption_by_audio_activity_enabled = True

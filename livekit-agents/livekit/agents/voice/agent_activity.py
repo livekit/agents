@@ -922,7 +922,22 @@ class AgentActivity(RecognitionHooks):
             audio_activity_disabled = self._turn_detection in ("manual", "realtime_llm")
             self._default_interruption_by_audio_activity_enabled = not audio_activity_disabled
             if was_audio_activity_disabled != audio_activity_disabled:
-                self.interruption_by_audio_activity_enabled = not audio_activity_disabled
+                restoring_audio_activity = not audio_activity_disabled
+                audio_recognition = self._audio_recognition
+                adaptive_playout = (
+                    restoring_audio_activity
+                    and self._session.agent_state == "speaking"
+                    and audio_recognition is not None
+                    and audio_recognition._adaptive_interruption_active
+                )
+                if adaptive_playout:
+                    if audio_recognition._backchannel_boundary_active:
+                        self._interruption_by_audio_activity_enabled = True
+                        self._disable_vad_interruption_soon()
+                    else:
+                        self._interruption_by_audio_activity_enabled = False
+                else:
+                    self.interruption_by_audio_activity_enabled = restoring_audio_activity
 
         if self._audio_recognition:
             self._audio_recognition._update_options(
