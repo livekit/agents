@@ -1,9 +1,10 @@
-"""Unit tests for the Smallest AI TTS auto_mode chunker (no network)."""
+"""Unit tests for the Smallest AI TTS plugin's auto_mode streaming and continuations
+drain-timing logic (no network)."""
 
 from __future__ import annotations
 
 import asyncio
-import re
+import json
 from dataclasses import replace
 
 import pytest
@@ -14,70 +15,11 @@ from livekit.plugins.smallestai import tts as smallestai_tts
 from livekit.plugins.smallestai.tts import (
     TTS as SmallestTTS,
     _drain_wait_timeout,
-    _EagerChunker,
     _is_drained,
     _resolve_max_buffer_delay_ms,
 )
 
 pytestmark = pytest.mark.plugin("smallestai")
-
-
-def _chunks(text: str, **kw: int) -> list[str]:
-    chunker = _EagerChunker(first_chunk_min_chars=kw.pop("first_chunk_min_chars", 25), **kw)
-    out: list[str] = []
-    for token in re.findall(r"\S+\s*", text):  # word-sized deltas, like an LLM stream
-        out += chunker.push(token)
-    tail = chunker.flush()
-    return out + ([tail] if tail else [])
-
-
-def test_first_sentence_released_then_whole_sentences() -> None:
-    assert _chunks(
-        "Sure, I can help you with that. Could you please confirm your account number?"
-    ) == [
-        "Sure, I can help you with that.",
-        "Could you please confirm your account number?",
-    ]
-
-
-def test_short_first_sentence_goes_out_alone() -> None:
-    assert _chunks("Hello! Thanks for calling. How can I help you today?") == [
-        "Hello!",
-        "Thanks for calling.",
-        "How can I help you today?",
-    ]
-
-
-def test_first_chunk_cut_at_clause_once_long_enough() -> None:
-    chunks = _chunks(
-        "I have gone ahead and checked the details on your account, and it looks like "
-        "your last payment was received. Thanks!"
-    )
-    assert chunks[0] == "I have gone ahead and checked the details on your account,"
-    assert chunks[1] == "and it looks like your last payment was received."
-
-
-def test_numbers_are_not_split() -> None:
-    chunks = _chunks("Your balance is $1,250.50 today. The rate is 3.5 percent.")
-    assert "".join(chunks).replace(" ", "") == "Yourbalanceis$1,250.50today.Therateis3.5percent."
-    assert all(not c.endswith(("1,", "3.")) for c in chunks)
-
-
-def test_unpunctuated_first_sentence_is_capped() -> None:
-    chunks = _chunks(
-        "Just to make sure I have everything right you would like to move your delivery "
-        "from Tuesday to Friday afternoon and keep the same address on file."
-    )
-    assert len(chunks[0]) <= 60
-    assert " ".join(chunks) == (
-        "Just to make sure I have everything right you would like to move your delivery "
-        "from Tuesday to Friday afternoon and keep the same address on file."
-    )
-
-
-def test_no_text_is_lost() -> None:
-    text = "One. Two three, four five six seven eight nine ten. Eleven? Twelve!"
-    assert " ".join(_chunks(text)) == text
 
 
 def test_auto_mode_defaults_to_false() -> None:
@@ -86,6 +28,19 @@ def test_auto_mode_defaults_to_false() -> None:
     provider = SmallestTTS(api_key="test-key")
     assert provider._opts.auto_mode is False
     assert _resolve_max_buffer_delay_ms(provider._opts) == 3000
+
+
+def test_tokenizer_defaults_to_blingfire() -> None:
+    """auto_mode's default tokenizer should match what Cartesia and ElevenLabs's
+    auto_mode already use, instead of a plugin-specific chunker."""
+    provider = SmallestTTS(api_key="test-key", auto_mode=True)
+    assert isinstance(provider._opts.tokenizer, tokenize.blingfire.SentenceTokenizer)
+
+
+def test_custom_tokenizer_is_preserved() -> None:
+    custom = tokenize.blingfire.SentenceTokenizer(min_sentence_len=5)
+    provider = SmallestTTS(api_key="test-key", auto_mode=True, tokenizer=custom)
+    assert provider._opts.tokenizer is custom
 
 
 def test_max_buffer_delay_resolves_per_mode_and_survives_toggle() -> None:
@@ -194,11 +149,48 @@ def _bare_stream(provider: SmallestTTS) -> smallestai_tts.SynthesizeStream:
     return stream
 
 
-async def test_sentence_tokenizer_failure_propagates_instead_of_hanging() -> None:
+async def _send_via_auto_mode(provider: SmallestTTS, deltas: list[str]) -> list[str]:
+    stream = _bare_stream(provider)
+    for delta in deltas:
+        stream._input_ch.send_nowait(delta)
+    stream._input_ch.close()
+    ws = _FakeWS()
+    ctx_state = {"opened": False, "finalized": False, "finalized_at": None}
+    await asyncio.wait_for(stream._send_task(ws, "ctx-1", ctx_state), timeout=2.0)
+    return [text for p in ws.sent if (text := json.loads(p)["text"].strip())]
+
+
+async def test_auto_mode_does_not_split_mid_abbreviation() -> None:
+    """Regression: the default auto_mode tokenizer (blingfire) must not end a chunk at
+    an abbreviation like "Dr." the way a bare punctuation+whitespace regex chunker would."""
+    provider = SmallestTTS(api_key="test-key", auto_mode=True)
+    try:
+        texts = await _send_via_auto_mode(
+            provider, ["Dr. Smith will see you now. Please take a seat."]
+        )
+        assert texts == ["Dr. Smith will see you now.", "Please take a seat."]
+    finally:
+        await provider.aclose()
+
+
+async def test_auto_mode_splits_unspaced_cjk_sentences() -> None:
+    """Regression: CJK text with no latin-style spaces must still stream sentence by
+    sentence instead of waiting for the whole reply, as a whitespace-driven chunker would."""
+    cjk = "你好这是中文句子没有任何空格而且非常长" * 13 + "。完。"
+    provider = SmallestTTS(api_key="test-key", auto_mode=True)
+    try:
+        texts = await _send_via_auto_mode(provider, [cjk])
+        assert len(texts) == 2
+        assert "".join(texts) == cjk
+    finally:
+        await provider.aclose()
+
+
+async def test_tokenizer_failure_propagates_instead_of_hanging() -> None:
     """Regression: a push_text()/end_input() failure in the tokenizer feeder must cancel
     the consumer and raise, not leave _send_task waiting on the tokenizer forever."""
     provider = SmallestTTS(
-        api_key="test-key", auto_mode=True, sentence_tokenizer=_FailingSentenceTokenizer()
+        api_key="test-key", auto_mode=True, tokenizer=_FailingSentenceTokenizer()
     )
     try:
         stream = _bare_stream(provider)
