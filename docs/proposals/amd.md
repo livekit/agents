@@ -493,11 +493,13 @@ Python times `classify` alone, after the late-final wait.
   `Replied` prevents it. `TurnEnded { Replied }` does not release the reply: the gate
   sends `ReplyCreated`, then `TurnEnded { Replied }`, and only then enters the hold.
   A turn that asked for no reply (`skip_reply`), or that ended before its prediction,
-  is never held. This matches Python's `_reply_held_at` (`detector.py:1126`), which
-  is true from the prediction until the silence ends, whether or not a speech exists
-  yet. Counting from `ReplyCreated` instead would let the third inference timeout
-  complete AMD before the reply exists, and `Detach` would then replace its silence
-  and stage instructions.
+  is never held. As in Python's `_reply_held_at` (`detector.py:1126`), the hold starts
+  at the decision, whether or not a speech exists yet. Counting from `ReplyCreated`
+  instead would let the third inference timeout complete AMD before the reply exists,
+  and `Detach` would then replace its silence and stage instructions. Unlike Python, a
+  denied turn, or participant speech that commits no turn, holds nothing. Python stays
+  busy in a machine stage until the silence threshold passes even then, so its idle
+  deadline can be up to `machine_silence_threshold` later.
 - **Idle** (`_update_idle`). The run is busy while a request is pending, the category
   is `wait`, a reply is held, the participant speaks, or `AgentBusy` is set.
   `AgentBusy` covers every queued or playing speech except the preemptive generation.
