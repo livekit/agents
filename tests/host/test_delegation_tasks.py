@@ -1269,6 +1269,17 @@ async def test_the_refusal_alone_makes_a_follow_up_new_work(peer: Peer) -> None:
         assert "taskId" not in peer.messages[2] and len(peer.messages) == 3
 
 
+async def test_new_work_refused_as_ended_too_is_not_sent_again(peer: Peer) -> None:
+    peer.hold = True
+    peer.refuses = lambda message: TASK_ENDED if len(peer.messages) > 1 else None
+    async with travel_desk(peer, "continue", "remote-task") as session:
+        [ended] = travel_task({"contextId": "remote-context"}, "remote-task", "", completed=True)
+        peer.task_snapshot = ended["task"]
+        await session.generate_reply(user_input="Actually Saturday")
+        await until(lambda: call_outputs(session)[-1].is_error, "the call never read the error")
+        assert ["taskId" in message for message in peer.messages[1:]] == [True, False]
+
+
 async def test_a_repeat_of_the_answer_that_ended_its_task_sends_nothing(peer: Peer) -> None:
     """The same turn calls again with the answer's words; sending them could pay twice."""
 

@@ -390,7 +390,9 @@ impl Delegation {
         &mut self,
         error: &ClientError,
     ) -> Option<Result<RemoteEvent, AgentClientError>> {
-        if self.request.owner.is_none() || !refused_ended_task(error) {
+        // a refused message that named no task was already new work: it is never sent again
+        let named = self.interaction.0.lock().policy.snapshot().pending_task_id.is_some();
+        if self.request.owner.is_none() || !named || !refused_ended_task(error) {
             return None;
         }
         let event = self.reconcile_task().await;
