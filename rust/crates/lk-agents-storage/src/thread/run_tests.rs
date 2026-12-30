@@ -495,6 +495,34 @@ async fn a_pickup_leaves_a_row_answered_working(backend: Backend) {
     fx.cleanup(&[&s]).await;
 }
 
+/// A question keeps the caller's private lines for the turn that continues the task. The stored
+/// status decides when they go, so a write that ends the task still carries them.
+async fn a_task_stored_as_ended_loses_its_caller_transcript(backend: Backend) {
+    let lines = vec![lk_agents_abi::storage::CallerLine {
+        id: "u1".into(),
+        text: "Do not charge the card".into(),
+        from_frontend: false,
+        interrupted: false,
+    }];
+    for access in [RunOptions::new("", "").access, PartitionAccess::Concurrent] {
+        let fx = backend.fixture(None).await;
+        let s = fx.thread().await;
+        let partition_key = s.partition(PARTITION_KEY);
+        for (run_id, status) in [("r1", TaskState::InputRequired), ("r2", TaskState::Completed)] {
+            let opts = RunOptions { access, ..RunOptions::new(run_id, "AST_1") };
+            let mut run = partition_key.open(opts, &crate::Holder::new("test")).await.unwrap();
+            let patch = TaskPatch { caller_transcript: Some(lines.clone()), ..Default::default() };
+            run.tasks().write("AST_1", status, patch).await.unwrap();
+            run.commit(CommitOptions::default()).await.unwrap();
+            let row = partition_key.task("AST_1").await.unwrap().unwrap();
+            assert_eq!(row.status, status);
+            let kept = row.internal.map(|internal| internal.caller_transcript);
+            assert_eq!(kept, (!status.is_terminal()).then(|| lines.clone()));
+        }
+        fx.cleanup(&[&s]).await;
+    }
+}
+
 /// A concurrent run reads its rows live, so a client's cancel mid-turn is the base of its write.
 /// The write keeps the client's row, as the commit would, instead of refusing the whole turn.
 async fn a_concurrent_write_keeps_a_row_canceled_mid_turn(backend: Backend) {
@@ -650,6 +678,7 @@ crate::contract!(
     an_item_id_of_another_partition_fails_the_commit_without_mutation,
     a_cancel_never_overwrites_a_terminal_task,
     a_pickup_leaves_a_row_answered_working,
+    a_task_stored_as_ended_loses_its_caller_transcript,
     a_commit_never_overwrites_a_canceled_task,
     a_concurrent_write_keeps_a_row_canceled_mid_turn,
     the_second_partition_waits_while_the_first_holds_and_gets_it_after_the_commit,
