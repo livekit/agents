@@ -360,19 +360,47 @@ async def test_emoji_filter():
         ),
         ({"LiveKit": "Lyve Kit"}, "a LiveKit and livekit agent", "a Lyve Kit and Lyve Kit agent"),
         ({"um": ""}, "um well um", " well "),
-        ({"ab": "cab"}, "xabc ab", "xcabc cab"),
         # overlapping keys resolve to the longest match, not insertion order
         ({"a": "X", "ab": "Y"}, "ab", "Y"),
         # a replacement's output is never re-matched (single pass)
         ({"a": "b", "b": "c"}, "a", "b"),
         ({"hello": "hi", "hi there": "GT"}, "hello there, hello there", "hi there, hi there"),
+        # words that contain a key are left alone, at the start, middle and end
+        (
+            {"API": "A P I"},
+            "The API helps therapists in the capital. APIs, API's, okapi, API",
+            "The A P I helps therapists in the capital. APIs, A P I's, okapi, A P I",
+        ),
+        (
+            {"AI": "A I"},
+            "AI said the email is again AI-made",
+            "A I said the email is again A I-made",
+        ),
+        ({"ИИ": "и-и"}, "ИИ в России", "и-и в России"),
+        ({"cafe": "X"}, "cafeé cafe", "cafeé X"),
+        # digits and symbols may touch a key
+        ({"kg": "kilograms", "C++": "C plus plus"}, "15kg C++20", "15kilograms C plus plus20"),
+        # and so may letters of scripts that attach words to each other
+        ({"API": "A P I", "東京": "とうきょう"}, "このAPIは東京都", "このA P Iはとうきょう都"),
+        ({"API": "A P I"}, "הAPI API를", "הA P I A P I를"),
+    ],
+)
+async def test_replace(replacements: dict[str, str], text: str, expected: str):
+    assert await _outputs(replace(replacements), text) == {expected}
+
+
+@pytest.mark.parametrize(
+    "replacements, text, expected",
+    [
+        ({"API": "A P I"}, "MyAPIs", "MyA P Is"),
+        ({"ab": "cab"}, "xabc ab", "xcabc cab"),
         # input right after a replacement is not swallowed by the held-back output
         ({"ab": "a"}, "abb", "ab"),
         ({"Texas": "Tex"}, "Texasas", "Texas"),
     ],
 )
-async def test_replace(replacements: dict[str, str], text: str, expected: str):
-    assert await _outputs(replace(replacements), text) == {expected}
+async def test_replace_inside_words(replacements: dict[str, str], text: str, expected: str):
+    assert await _outputs(replace(replacements, whole_words=False), text) == {expected}
 
 
 async def test_replace_case_sensitive():
