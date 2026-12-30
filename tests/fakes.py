@@ -651,13 +651,13 @@ class FakeTranscriptionOutput(TranscriptionOutput):
 # -- realtime, duplex and avatar
 
 
-RealtimeReply: TypeAlias = "str | llm.FunctionToolCall"
+RealtimeReply: TypeAlias = "str | llm.FunctionToolCall | tuple[str, llm.FunctionToolCall]"
 
 
 class FakeRealtime(llm.RealtimeModel):
     """Answers each reply request with one spoken message, or with what a function of the
-    session's chat context and the request's instructions returns: a text it speaks or a tool
-    call it makes. Keeps each request's ``(chat context, instructions)`` in ``requests``, each
+    session's chat context and the request's instructions returns: text, a tool call, or both
+    in one generation. Keeps each request's ``(chat context, instructions)`` in ``requests``, each
     tool call the framework read in ``calls_read``, and its sessions, each ``configured`` once
     the session sent it its tools (the end of its frame) and ``closed`` once closed. With
     ``dies="at_open"`` each session it opens fails at once with an unrecoverable error; with
@@ -770,15 +770,17 @@ class FakeRealtimeSession(llm.RealtimeSession):
         part = reply(self._chat_ctx, asked) if callable(reply) else reply
         messages: AsyncIterator[llm.MessageGeneration] = _none()
         calls: AsyncIterator[llm.FunctionCall] = _none()
-        if isinstance(part, llm.FunctionToolCall):
-            call = llm.FunctionCall(call_id=part.call_id, name=part.name, arguments=part.arguments)
+        tool = part[1] if isinstance(part, tuple) else part
+        text = part[0] if isinstance(part, tuple) else part
+        if isinstance(tool, llm.FunctionToolCall):
+            call = llm.FunctionCall(call_id=tool.call_id, name=tool.name, arguments=tool.arguments)
             calls = self._read(call)
-        else:
+        if isinstance(text, str):
             modalities: asyncio.Future[list[Literal["text", "audio"]]] = loop.create_future()
             modalities.set_result(["audio", "text"])
             message = llm.MessageGeneration(
                 message_id=shortuuid("msg_"),
-                text_stream=_one(part),
+                text_stream=_one(text),
                 audio_stream=_one(audio_frame(0.2, level=0)),
                 modalities=modalities,
             )

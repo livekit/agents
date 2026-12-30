@@ -29,6 +29,7 @@ from livekit.agents import (
     VoiceSession,
     _core,
     a2a as agents_a2a,
+    function_tool,
     persisted,
 )
 from livekit.agents.a2a import RemoteAgent
@@ -3255,3 +3256,105 @@ async def test_a_streamed_answer_is_saved_whole_without_a_write_for_each_chunk(p
         assert "".join(part.text or "" for part in artifacts[0].parts) == "".join(words)
         # the request, the task, the chunks as one update, the last chunk and the outcome
         assert len(remote.events) == 5
+
+
+# Catches: a second reply that repeats "I'm checking" right after the model said it, or silence
+# after a delegation without a word.
+@pytest.mark.parametrize(
+    "preamble", ["Let me check.", "", " \n"], ids=["words", "call-only", "blank"]
+)
+async def test_a_delegation_is_acknowledged_once(peer: Peer, preamble: str) -> None:
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        [working] = travel_task(message, "flight", "")
+        working["task"]["status"] = {"state": "TASK_STATE_WORKING"}
+        return [working, asyncio.Event()]  # no progress to tell, and no end
+
+    peer.events = events
+
+    def desk(history: ChatContext) -> str | list[Any] | FunctionToolCall:
+        if any(item.type == "function_call" for item in history.items):
+            return "I'm still checking."
+        call = tool_call("travel", request="Book a flight")
+        return [preamble, call] if preamble else call
+
+    async with VoiceSession(
+        context=ContextStore().bind(), vad=None, delegation=DelegationOptions(routing_model=None)
+    ) as session:
+        await session.start(
+            Agent(
+                name="desk",
+                instructions="Help with travel.",
+                tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+                llm=FakeLLM(desk),
+            )
+        )
+        await session.generate_reply(user_input="Book a flight")
+        await until(lambda: len(peer.messages) == 1, "the work was not delegated")
+        await session.wait_for_idle()
+        assert said(session, "Let me check.") is bool(preamble.strip())
+        assert said(session, "I'm still checking.") is not bool(preamble.strip())
+
+
+# Catches: a report made while the person's turn still runs a tool. Its model sees the new request
+# without an answer, and says that the work is done.
+@pytest.mark.parametrize("spoke", [True, False], ids=["words", "call-only"])
+async def test_a_result_waits_for_the_tools_of_the_turn(peer: Peer, spoke: bool) -> None:
+    booked = asyncio.Event()
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        [working] = travel_task(message, "flight", "")
+        working["task"]["status"] = {"state": "TASK_STATE_WORKING"}
+        return [working, booked, *travel_task(message, "flight", "Booked.", completed=True)]
+
+    peer.events = events
+    recorded = asyncio.Event()
+    bag_known: list[bool] = []
+
+    @function_tool
+    async def add_bag() -> str:
+        """Add a bag."""
+        booked.set()
+        await recorded.wait()
+        await asyncio.sleep(0.05)
+        return "There is no space for a bag."
+
+    def desk(history: ChatContext) -> str | FunctionToolCall | list[Any]:
+        bag = "There is no space for a bag." in [
+            i.output for i in history.items if i.type == "function_call_output"
+        ]
+        if "New results arrived" in (last_input(history) or ""):
+            bag_known.append(bag)
+            return "Your flight is booked."
+        if latest_human(history) == "Book a flight":
+            delegated = any(item.type == "function_call" for item in history.items)
+            return "Let me check." if delegated else tool_call("travel", request="Book a flight")
+        if bag:
+            return "There is no space."
+        return ["Let me see.", tool_call("add_bag")] if spoke else tool_call("add_bag")
+
+    async with VoiceSession(
+        context=ContextStore().bind(), vad=None, delegation=DelegationOptions(routing_model=None)
+    ) as session:
+
+        @session.on("tool_execution_updated")
+        def on_update(event: Any) -> None:
+            if event.update.type == "tool_call_ended" and event.update.message == "Booked.":
+                recorded.set()
+
+        await session.start(
+            Agent(
+                name="desk",
+                instructions="Help with travel.",
+                tools=[RemoteAgent(peer.url, name="travel").as_tool(), add_bag],
+                llm=FakeLLM(desk),
+            )
+        )
+        await session.generate_reply(user_input="Book a flight")
+        await session.wait_for_idle()
+        await session.generate_reply(user_input="Add a bag")
+        await until(lambda: said(session, "Your flight is booked."), "the result was not reported")
+        await session.wait_for_idle()
+
+    assert bag_known == [True], "the result was reported while the turn's tool ran"
+    replies = assistant_replies(session)
+    assert replies[-2:] == ["There is no space.", "Your flight is booked."], replies

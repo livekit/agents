@@ -150,6 +150,10 @@ session's [voice policy](voice-session.md); interrupting speech alone does not c
 
 The frontend should acknowledge admitted work when useful, without claiming that an action
 already succeeded. Acknowledgement is model behavior; there is no automatic `announce` option.
+If the model spoke before it called the tool, a voice session skips the second acknowledgment.
+If it supplied only whitespace or no text, the session asks for a reply. A
+`function_tools_executed` handler can change this through `reply_required`. Some realtime
+providers always answer tool results. The session keeps that reply on the original speech handle.
 Results remain grounded in the remote's actual observations and the application service.
 
 ### Moving the conversation forward
@@ -735,11 +739,12 @@ dinner bookings. "Seven" requires clarification if either booking is plausible.
 
 #### R1. A result arrives during a human turn
 
-In voice, results do not take the floor while the person is speaking. A result is in the
-conversation once it arrives: the frontend includes it in a relevant reply or presents it
-afterward, and does not describe that work as still pending. A realtime server that only takes
-new items is the exception: it learns the result with the reply that presents it, and if the
-person asks first, it answers from the output that the call first had.
+In voice, results do not take the floor while the person is speaking, or while the reply to
+their turn still runs a tool. A result is in the conversation once it arrives: the frontend
+includes it in a relevant reply or presents it afterward, and does not describe that work as
+still pending. A realtime server that only takes new items is the exception: it learns the
+result with the reply that presents it, and if the person asks first, it answers from the output
+that the call first had.
 
 In text, the reply accounts for available results. A result that misses the reply's inclusion
 boundary remains pending for later presentation.
