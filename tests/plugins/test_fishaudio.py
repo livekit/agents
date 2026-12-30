@@ -1,12 +1,25 @@
-"""Fish Audio plugin: TTS request building."""
+"""Fish Audio plugin: what the TTS sends."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, get_args
+
+import msgpack  # type: ignore[import-untyped]  # msgpack ships no type information
+import pytest
+from aiohttp import web
+
+from livekit.agents import APIConnectOptions
 from livekit.agents.types import NOT_GIVEN
+from livekit.plugins.fishaudio import TTS, TTSModels
 from livekit.plugins.fishaudio.tts import (
     DEFAULT_BASE_URL,
     DEFAULT_MODEL,
     _build_tts_request,
     _TTSOptions,
 )
+
+if TYPE_CHECKING:
+    from tests.plugins.conftest import Connection, Frame, Wire, WsPeer
 
 
 def test_normalize_loudness_with_speed_and_volume() -> None:
@@ -40,31 +53,79 @@ def test_normalize_loudness_with_speed_and_volume() -> None:
     assert prosody == {"speed": 1.2, "volume": -3.0, "normalize_loudness": True}
 
 
-def test_s3_pro_is_the_default_model() -> None:
-    """https://github.com/livekit/agents/pull/8822"""
-    from livekit.plugins.fishaudio import TTS
+def test_the_models_offered() -> None:
+    """https://github.com/livekit/agents/pull/7799
+    https://github.com/livekit/agents/pull/8822
+    """
+    assert set(get_args(TTSModels)) == {"s1", "s2-pro", "s2.1-pro", "s3-pro", "drama-3"}
 
-    assert TTS(api_key="test-key").model == "s3-pro"
 
+@pytest.mark.parametrize("path", ["/v1/tts", "/v1/tts/live"])
+async def test_the_model_and_language_of_each_request(ws_peer: WsPeer, path: str) -> None:
+    """Each request names its model in a header, s3-pro unless set, and its language as a BCP-47
+    tag; without one, Fish detects it from the text. An update reaches the next request.
 
-def test_language_is_left_out_unless_set() -> None:
-    """Unset, Fish detects the language from the text.
-
+    https://github.com/livekit/agents/pull/8822
     https://github.com/livekit/agents/pull/9276
     """
-    from livekit.plugins.fishaudio import TTS
+    pcm = b"\x03\x00" * 2400
+    requests: list[tuple[str, str]] = []
 
-    assert "language" not in _build_tts_request(TTS(api_key="test-key")._opts, text="hi")
+    def received(request: web.Request, body: Wire) -> None:
+        assert request.path == path
+        requests.append((request.headers["model"], body.get("language", "(left out)")))
 
+    async def synthesize(request: web.Request) -> web.Response:
+        received(request, msgpack.unpackb(await request.read()))
+        return web.Response(body=pcm, content_type="audio/pcm")
 
-def test_language_from_the_constructor_and_update_options() -> None:
-    """The tag is normalized to BCP-47.
+    def speak(connection: Connection, message: str | bytes) -> list[Frame]:
+        packet = msgpack.unpackb(message)
+        if packet["event"] == "start":
+            received(connection.request, packet["request"])
+        if packet["event"] != "stop":
+            return []
+        return [
+            msgpack.packb({"event": "audio", "audio": pcm}),
+            msgpack.packb({"event": "finish", "reason": "stop"}),
+        ]
 
-    https://github.com/livekit/agents/pull/9276
-    """
-    from livekit.plugins.fishaudio import TTS
+    ws_peer.http = synthesize
+    ws_peer.reply = speak
 
-    provider = TTS(api_key="test-key", language="es_mx")
-    assert _build_tts_request(provider._opts, text="hi")["language"] == "es-MX"
-    provider.update_options(language="zh-TW")
-    assert _build_tts_request(provider._opts, text="hi")["language"] == "zh-TW"
+    async def say(provider: TTS) -> None:
+        options = APIConnectOptions(max_retry=0)
+        if path == "/v1/tts":
+            async with provider.synthesize("Hello.", conn_options=options) as chunked:
+                assert [ev async for ev in chunked]
+        else:
+            async with provider.stream(conn_options=options) as stream:
+                stream.push_text("Hello.")
+                stream.end_input()
+                assert [ev async for ev in stream]
+
+    provider = TTS(api_key="key", output_format="pcm", base_url=ws_peer.url)
+    configured = TTS(
+        api_key="key",
+        model="s2.1-pro",
+        language="pt_br",
+        output_format="pcm",
+        base_url=ws_peer.url,
+    )
+    try:
+        await say(provider)
+        provider.update_options(language="es_mx")
+        await say(provider)
+        provider.update_options(model="drama-3", language="zh-TW")
+        await say(provider)
+        await say(configured)
+    finally:
+        await provider.aclose()
+        await configured.aclose()
+
+    assert requests == [
+        ("s3-pro", "(left out)"),
+        ("s3-pro", "es-MX"),
+        ("drama-3", "zh-TW"),
+        ("s2.1-pro", "pt-BR"),
+    ]
