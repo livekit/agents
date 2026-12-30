@@ -213,6 +213,41 @@ async def test_auto_mode_splits_unspaced_cjk_sentences() -> None:
         await provider.aclose()
 
 
+async def test_auto_mode_streams_long_single_sentence_before_it_ends() -> None:
+    """Regression: BufferedTokenStream (what the default blingfire tokenizer streams
+    through) withholds a sentence until a second one starts, so it can confirm the first
+    one actually ended. A single long run-on sentence with no boundary never provides
+    that confirmation, so auto_mode would otherwise stay silent until the whole reply
+    finishes generating. The fallback must force an early release once the unconfirmed
+    sentence grows past the threshold, so a long single-sentence reply still streams
+    mid-generation instead of only at the very end."""
+    provider = SmallestTTS(api_key="test-key", auto_mode=True)
+    try:
+        stream = _bare_stream(provider)
+        ws = _FakeWS()
+        ctx_state = {"opened": False, "finalized": False, "finalized_at": None}
+        send_task = asyncio.create_task(stream._send_task(ws, "ctx-1", ctx_state))
+        try:
+            long_run_on = (
+                "this reply just keeps going with no sentence ending punctuation "
+                "whatsoever and it is going to run on for quite a long while yet"
+            )
+            assert len(long_run_on) > smallestai_tts._DEFAULT_TOKENIZER_FALLBACK_CHARS
+            # Pushed in one delta and never finalized - if nothing streams before we
+            # close the channel below, the fallback isn't working.
+            stream._input_ch.send_nowait(long_run_on)
+            for _ in range(50):
+                await asyncio.sleep(0)
+                if ws.sent:
+                    break
+            assert ws.sent, "expected an early fragment before the run-on sentence ended"
+        finally:
+            stream._input_ch.close()
+            await asyncio.wait_for(send_task, timeout=1.0)
+    finally:
+        await provider.aclose()
+
+
 async def test_tokenizer_failure_propagates_instead_of_hanging() -> None:
     """Regression: a push_text()/end_input() failure in the tokenizer feeder must cancel
     the consumer and raise, not leave _send_task waiting on the tokenizer forever."""

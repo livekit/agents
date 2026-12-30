@@ -53,6 +53,15 @@ SMALLEST_WS_URL = "wss://api.smallest.ai/waves/v1/tts/live"
 # (see _run), so a too-short value costs a truncated tail, not a corrupted response.
 _CONTINUATIONS_IDLE_TIMEOUT = 0.6
 
+# BufferedTokenStream (what the default blingfire tokenizer streams through) withholds
+# a sentence until a second one starts, so it can confirm the first actually ended. A
+# single long run-on sentence never provides that confirmation, so nothing would stream
+# until the whole reply finishes. Force an early release once that unconfirmed sentence
+# grows this long, so long single-sentence replies still stream instead of going silent.
+# Only applies to the plugin's own default tokenizer; an explicitly passed `tokenizer=`
+# stays in full control of its own boundaries.
+_DEFAULT_TOKENIZER_FALLBACK_CHARS = 120
+
 
 @dataclass
 class _TTSOptions:
@@ -75,6 +84,7 @@ class _TTSOptions:
     pronunciation_dicts: list[str] | None
     auto_mode: bool
     tokenizer: tokenize.SentenceTokenizer
+    tokenizer_is_default: bool
     base_url: str
     ws_url: str
 
@@ -203,6 +213,7 @@ class TTS(tts.TTS):
             pronunciation_dicts=list(pronunciation_dicts) if pronunciation_dicts else None,
             auto_mode=auto_mode,
             tokenizer=tokenizer if is_given(tokenizer) else tokenize.blingfire.SentenceTokenizer(),
+            tokenizer_is_default=not is_given(tokenizer),
             base_url=base_url,
             ws_url=ws_url,
         )
@@ -528,16 +539,25 @@ class SynthesizeStream(tts.SynthesizeStream):
                 ctx_state["opened"] = True
 
             sent_stream = self._opts.tokenizer.stream()
+            pending_chars = 0
 
             async def _feed() -> None:
+                nonlocal pending_chars
                 async for data in self._input_ch:
                     if isinstance(data, self._FlushSentinel):
                         break
                     sent_stream.push_text(data)
+                    if self._opts.tokenizer_is_default:
+                        pending_chars += len(data)
+                        if pending_chars >= _DEFAULT_TOKENIZER_FALLBACK_CHARS:
+                            sent_stream.flush()
+                            pending_chars = 0
                 sent_stream.end_input()
 
             async def _consume() -> None:
+                nonlocal pending_chars
                 async for ev in sent_stream:
+                    pending_chars = 0
                     await _send_chunk(ev.token)
 
             feed_task = asyncio.create_task(_feed())
