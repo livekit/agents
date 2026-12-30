@@ -1,0 +1,34 @@
+livekit-agents/livekit/agents/telemetry/traces.py
+  s_d864d9c61e349f::t_79f6c74b6a6369 583-590,1174
+livekit-agents/livekit/agents/job.py
+  s_d864d9c61e349f::t_8a53875bd9c360 317-319
+  s_d864d9c61e349f::t_79f6c74b6a6369 315-316
+tests/test_recording.py
+  s_3938a49654b731::t_8e10d2688b8c63 1824-1885
+  s_d864d9c61e349f::t_dd43e6924c778f 1775-1821
+  s_3938a49654b731::t_1e5d35bbce77da 1822-1823
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4e48165f75ff6419ec26c774770cd359ca4672e4",
+  "prompts": {},
+  "sessions": {
+    "s_3938a49654b731": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "4db3859c-3af8-4585-93da-4c1b9a1bf272",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    },
+    "s_d864d9c61e349f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c753-1536-7ce3-ad43-9f1614ce28c0",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
