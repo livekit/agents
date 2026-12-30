@@ -923,6 +923,21 @@ class TestNullSentinelForDefaults:
         )
         assert args[0].limit == expected_limit
 
+    def test_nullable_integer_accepts_whole_number_float_when_matching_defaults(self):
+        class Search(BaseModel):
+            offset: int | None
+            limit: int = 20
+
+        @function_tool
+        async def search(query: Search | None) -> int:
+            """Search from the given offset."""
+            return query.limit if query else 0
+
+        args, _ = prepare_function_arguments(
+            fnc=search, json_arguments='{"query": {"offset": 3.0, "limit": null}}'
+        )
+        assert args[0] == Search(offset=3, limit=20)
+
     def test_sentinel_flag_advertises_null_for_all_defaulted_shapes(self):
         schema = to_strict_json_schema(_DefaultedFieldsModel, null_sentinel_for_defaults=True)
         for field in ("count", "label", "value", "child"):

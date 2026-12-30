@@ -533,6 +533,8 @@ def _json_type_matches(value: Any, typ: str) -> bool:
     if typ == "boolean":
         return isinstance(value, bool)
     if typ == "integer":
+        if isinstance(value, float):
+            return value.is_integer()
         return isinstance(value, int) and not isinstance(value, bool)
     if typ == "number":
         return isinstance(value, int | float) and not isinstance(value, bool)
