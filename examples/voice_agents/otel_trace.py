@@ -33,19 +33,27 @@ load_dotenv()
 # module scope so jobs in THREAD mode share its exporters and background threads.
 #
 # Configure the destination either by passing `endpoint`/`headers` to `setup_otel`, or
-# by leaving them unset and exporting the standard OTLP environment variables:
+# by leaving them unset and exporting the standard OTLP environment variables. `endpoint` is used
+# as is, so include `/v1/traces`; the environment variable gets that path added:
 #   OTEL_EXPORTER_OTLP_ENDPOINT=https://my-collector.example.com
 #   OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer <token>
 #
-# Worked example — Langfuse: the endpoint is `<LANGFUSE_HOST>/api/public/otel` and auth
+# Worked example — Langfuse: the endpoint is `<LANGFUSE_HOST>/api/public/otel/v1/traces` and auth
 # is a base64-encoded `Authorization: Basic` header built from the public/secret keys:
 #   import base64
 #   auth = base64.b64encode(f"{public_key}:{secret_key}".encode()).decode()
 #   setup_otel(
-#       endpoint=f"{host.rstrip('/')}/api/public/otel",
+#       endpoint=f"{host.rstrip('/')}/api/public/otel/v1/traces",
 #       headers={"Authorization": f"Basic {auth}", "x-langfuse-ingestion-version": "4"},
 #   )
 # Refer to their docs for latest instructions: https://langfuse.com/integrations/native/opentelemetry#opentelemetry-endpoint
+#
+# Worked example — LangWatch: auth is a plain `Authorization: Bearer` header with the API key:
+#   setup_otel(
+#       endpoint="https://app.langwatch.ai/api/otel/v1/traces",
+#       headers={"Authorization": f"Bearer {api_key}"},
+#   )
+# Refer to their docs for latest instructions: https://langwatch.ai/docs/integration/opentelemetry/guide
 
 
 def get_context_data() -> dict[str, AttributeValue]:
