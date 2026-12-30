@@ -16,7 +16,7 @@ use lk_agents_abi::agent::run::{RunError, RunOutcome as AgentOutcome};
 use lk_agents_abi::storage::thread::{
     Backoff, InboxRow, RunOutcome, TaskData, TaskReason, TaskRow, TaskWrite,
 };
-use lk_agents_abi::storage::{StorageError, TASK_TERMINAL, TaskState};
+use lk_agents_abi::storage::{StorageError, TASK_TERMINAL, TaskInternal, TaskState};
 use serde_json::Value;
 
 use crate::a2a::{
@@ -625,14 +625,18 @@ impl TaskMachine {
         vec![A2aTaskEffect::Execute { id: self.sequence, operation }]
     }
 
+    /// The caller's lines stay private: the public history excludes them.
     fn submitted(&self) -> TaskWrite {
+        let mut lines = Vec::new();
+        crate::a2a::caller_history::model_context(std::slice::from_ref(&self.message), &mut lines);
         TaskWrite {
             task_id: self.task_id.clone(),
             status: TaskState::Submitted,
             message_id: Some(self.message.message_id.clone()),
             name: None,
             data: TaskData { history: vec![self.message.to_a2a()], ..Default::default() },
-            internal: None,
+            internal: (!lines.is_empty())
+                .then(|| TaskInternal { caller_transcript: lines, ..Default::default() }),
         }
     }
 

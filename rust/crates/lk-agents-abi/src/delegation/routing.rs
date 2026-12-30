@@ -18,6 +18,8 @@ pub enum CallAction {
 pub struct CallCandidate {
     pub task: RemoteTaskRef,
     pub state: crate::a2a_protocol::TaskState,
+    /// The person has not heard the task's open question yet.
+    pub question_unheard: bool,
     /// Observed communication supplies the task's intent even while it is still working.
     pub messages: Vec<crate::a2a_protocol::Message>,
     /// Only occurrences offered to this frontend model turn may supply held responses.

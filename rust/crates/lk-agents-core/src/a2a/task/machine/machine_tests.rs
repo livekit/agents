@@ -157,11 +157,12 @@ fn a_message_taken_along_keeps_its_callers_lines() {
     let said = ChatMessage::text("u1", Role::User, "From Newark", std::time::UNIX_EPOCH);
     let said = [lk_agents_abi::ChatItem::Message(said)];
     let history = CallerHistory::from_chat_items(&said, None, &HistorySharing::default()).unwrap();
-    let mut first = machine(Policy::Queue).message.to_a2a();
+    let mut sender = machine(Policy::Queue);
+    let mut first = sender.message.to_a2a();
     first.parts.push(history.to_part().unwrap());
     first.metadata = Some([(KIND_KEY.to_owned(), "delegation".into())].into());
-    let mut waiting = TaskRow { task_id: "waiting".into(), ..row(TaskState::Submitted) };
-    waiting.data.history = vec![first];
+    sender.message = Message::from_a2a(&first, 0.0, None).unwrap();
+    let waiting = TaskRow { task_id: "waiting".into(), ..sender.submitted().row("partition_key") };
     let mut m = continuing(Policy::Queue, Some("waiting"));
     let settled = settlement(&mut m, Some(waiting), answered("Friday"));
     let answer = settled.transitions.iter().find(|t| t.task_id == "waiting").unwrap();
