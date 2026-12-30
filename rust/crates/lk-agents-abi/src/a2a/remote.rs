@@ -43,7 +43,7 @@ pub struct RemoteInputFailure {
     pub error: AgentClientError,
     /// The peer definitely never took the message, so sending its words again is safe.
     pub not_taken: bool,
-    /// The peer refused the message because its task has ended.
+    /// The peer said that the message's task has ended, when it refused this or another message.
     pub ended: bool,
 }
 

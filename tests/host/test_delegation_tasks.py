@@ -1450,10 +1450,12 @@ async def test_two_follow_ups_queued_as_their_task_ends_are_both_new_work(
         await both_are_new_work(session)
 
 
+@pytest.mark.parametrize("read", ["ended", "stale", "failed"])
 async def test_a_follow_up_that_arrives_while_another_reads_the_end_is_its_own_work(
-    peer: Peer,
+    peer: Peer, read: str
 ) -> None:
-    """It was admitted for the ended task, so it must not reach the other one's new task."""
+    """It was admitted for the ended task, so it must not reach the other one's new task. The
+    other one's refusal says that the task ended, whatever the read shows."""
     judging = Hang()
 
     def route(history: ChatContext) -> Any:
@@ -1471,6 +1473,11 @@ async def test_a_follow_up_that_arrives_while_another_reads_the_end_is_its_own_w
     peer.read_gate = asyncio.Event()
     async with two_follow_ups_desk(peer, called_back=True, routing_model=FakeLLM(route)) as session:
         peer.events = events
+        if read == "stale":
+            working = {"state": "TASK_STATE_WORKING"}
+            peer.task_snapshot = {**(peer.task_snapshot or {}), "status": working}
+        elif read == "failed":
+            peer.task_snapshot = None
         turn = asyncio.ensure_future(session.generate_reply(user_input="Two more"))
         await judging.started.wait()
         await until(lambda: "GetTask" in peer.methods, "the end was never read")

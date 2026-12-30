@@ -21,6 +21,8 @@ pub(super) struct Driver {
     sender: mpsc::Sender<Command>,
     call_id: String,
     pub configuration: super::configuration::Configuration,
+    /// The task that a refusal of the peer says has ended, whatever a read of it shows.
+    pub refused: Mutex<Option<String>>,
     enqueues: Background,
     cancellations: Mutex<
         BTreeMap<lk_agents_abi::delegation::remote::RemoteTaskRef, Weak<dyn RemoteCancellation>>,
@@ -113,6 +115,7 @@ impl Driver {
                 sender,
                 call_id,
                 configuration,
+                refused: Mutex::default(),
                 enqueues,
                 cancellations: Mutex::default(),
             }),
@@ -127,6 +130,18 @@ impl Driver {
             log::warn!(target: lk_agents_abi::LOG_TARGET,
                 "remote task control enqueue cleanup incomplete: {late:?}");
         }
+    }
+
+    /// Why a message that never left this driver failed.
+    pub fn unsent(&self, message: &Message) -> RemoteInputFailure {
+        let refused = matches!(message, Message::Input { task, .. }
+            if self.refused.lock().as_ref() == Some(&task.task_id));
+        let error = if refused {
+            AgentClientError::InvalidInput(lk_agents_core::session::remote::TASK_ENDED.into())
+        } else {
+            ended()
+        };
+        RemoteInputFailure { error, not_taken: true, ended: refused }
     }
 
     async fn submit(
@@ -147,7 +162,7 @@ impl Driver {
                 response_claim,
             })
             .await
-            .map_err(|_| RemoteInputFailure { error: ended(), not_taken: true, ended: false })?;
+            .map_err(|unsent| self.unsent(&unsent.0.message))?;
         receipt.wait().await.map_err(|_| RemoteInputFailure {
             error: ended(),
             not_taken: false,

@@ -274,6 +274,9 @@ impl Delegation {
                 // have ended while the old stream closed. Read it before the sender hears of
                 // the failure, and never send to it again.
                 let asked = self.interaction.0.lock().policy.snapshot();
+                if refused {
+                    *self.driver.refused.lock() = asked.pending_task_id.clone();
+                }
                 let event = self.reconcile_task().await;
                 // only the message's own id in the task's history proves that the peer took it
                 let taken = !refused
@@ -431,10 +434,11 @@ impl Delegation {
         error: &ClientError,
     ) -> Option<Result<RemoteEvent, AgentClientError>> {
         // a refused message that named no task was already new work: it is never sent again
-        let named = self.interaction.0.lock().policy.snapshot().pending_task_id.is_some();
-        if self.request.owner.is_none() || !named || !refused_ended_task(error) {
+        let named = self.interaction.0.lock().policy.snapshot().pending_task_id;
+        if self.request.owner.is_none() || named.is_none() || !refused_ended_task(error) {
             return None;
         }
+        *self.driver.refused.lock() = named;
         let event = self.reconcile_task().await;
         self.end_commands().await;
         Some(event)
@@ -444,12 +448,8 @@ impl Delegation {
     pub(super) async fn end_commands(&mut self) {
         self.commands.close();
         while let Some(command) = self.commands.recv().await {
-            command.done.not_taken(
-                AgentClientError::InvalidInput(
-                    "the remote task observer ended before this command ran".into(),
-                ),
-                false,
-            );
+            let failure = self.driver.unsent(&command.message);
+            command.done.not_taken(failure.error, failure.ended);
         }
         self.driver.close().await;
     }
