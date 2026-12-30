@@ -26,8 +26,7 @@ from livekit.agents import (
     stt,
 )
 from livekit.agents.llm import ChatContext
-from livekit.plugins.mistralai import STT, TTS
-from livekit.plugins.mistralai.llm import LLM, ApiMode
+from livekit.plugins.mistralai import LLM, STT, TTS
 from tests.fakes import FakeVAD, until
 
 RETRIES = APIConnectOptions(max_retry=3, retry_interval=0.0)
@@ -37,11 +36,11 @@ RETRIES = APIConnectOptions(max_retry=3, retry_interval=0.0)
 Wire = dict[str, Any]
 
 
-def _conversation_sse(*events: Wire) -> bytes:
-    return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
-
-
-def _completion_sse(*deltas: Wire, finish_reason: str | None = None) -> bytes:
+def _completion_sse(
+    *deltas: Wire,
+    finish_reason: str | None = None,
+    usage: Wire | None = None,
+) -> bytes:
     chunks = [
         {
             "id": "cmpl_1",
@@ -55,16 +54,11 @@ def _completion_sse(*deltas: Wire, finish_reason: str | None = None) -> bytes:
                     "finish_reason": finish_reason if i == len(deltas) - 1 else None,
                 }
             ],
+            **({"usage": usage} if usage is not None and i == len(deltas) - 1 else {}),
         }
         for i, delta in enumerate(deltas)
     ]
     return ("".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n").encode()
-
-
-_DONE = {
-    "type": "conversation.response.done",
-    "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
-}
 
 
 @contextlib.asynccontextmanager
@@ -122,17 +116,18 @@ async def _reply(
 
 
 async def test_chat_mode_sends_developer_instructions_as_system_messages() -> None:
-    """In chat-completions mode a developer message is sent as a system message."""
+    """A developer message is sent as a system message to Chat Completions."""
     context = ChatContext.empty()
     context.add_message(role="developer", content="Follow these instructions.")
     context.add_message(role="user", content="Hello.")
     async with _mistral_server([_completion_sse({"content": "Hi."})]) as (client, received):
-        model = LLM(client=client, model="test", api_mode=ApiMode.CHAT_COMPLETIONS)
+        model = LLM(client=client, model="test", reasoning_effort="low")
 
         await _reply(model, context, conn_options=APIConnectOptions(max_retry=0))
 
     [(path, body)] = received
     assert path == "/v1/chat/completions"
+    assert body["reasoning_effort"] == "low"
     assert body["messages"] == [
         {"role": "system", "content": "Follow these instructions."},
         {"role": "user", "content": "Hello."},
@@ -174,9 +169,19 @@ async def test_failure_after_output_is_not_retried() -> None:
 
     https://github.com/livekit/agents/pull/7308
     """
-    partial = _conversation_sse(
-        {"type": "message.output.delta", "id": "msg_1", "content": "partial"}
-    )
+    partial = (
+        "data: "
+        + json.dumps(
+            {
+                "id": "cmpl_1",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "test",
+                "choices": [{"index": 0, "delta": {"content": "partial"}, "finish_reason": None}],
+            }
+        )
+        + "\n\n"
+    ).encode()
     async with _mistral_server([(partial, "drop")]) as (client, received):
         model = LLM(client=client, model="test")
         chunks: list[llm.ChatChunk] = []
@@ -206,7 +211,7 @@ async def test_tool_call_accumulation() -> None:
     }
     reply = _completion_sse(first, second, finish_reason="tool_calls")
     async with _mistral_server([reply]) as (client, _):
-        model = LLM(client=client, model="test", api_mode=ApiMode.CHAT_COMPLETIONS)
+        model = LLM(client=client, model="test")
 
         chunks = await _reply(model, conn_options=APIConnectOptions(max_retry=0))
 
@@ -242,18 +247,30 @@ async def test_transcription_without_segment_timestamps_keeps_text() -> None:
 
 async def test_sdk_stream_assembles_text_and_tool_calls_and_replays_full_history() -> None:
     """The installed SDK's wire shapes round-trip, statelessly; https://github.com/livekit/agents/pull/3157 https://github.com/livekit/agents/issues/5115 https://github.com/livekit/agents/pull/5586."""
-    call = {"type": "function.call.delta", "id": "fc_1", "name": "lookup", "tool_call_id": "call_1"}
-    first = _conversation_sse(
-        {"type": "message.output.delta", "id": "msg_1", "content": "Checking."},
-        {**call, "arguments": '{"room": '},
-        {**call, "arguments": '"203"}'},
-        _DONE,
+    usage = {
+        "prompt_tokens": 5,
+        "completion_tokens": 2,
+        "total_tokens": 7,
+        "prompt_tokens_details": {"cached_tokens": 3},
+    }
+    first = _completion_sse(
+        {"content": "Checking."},
+        {
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "id": "call_1",
+                    "function": {"name": "lookup", "arguments": '{"room": '},
+                }
+            ]
+        },
+        {"tool_calls": [{"index": 0, "function": {"name": "", "arguments": '"203"}'}}]},
+        finish_reason="tool_calls",
+        usage=usage,
     )
-    second = _conversation_sse(
-        {"type": "message.output.delta", "id": "msg_2", "content": "Room 203 is free."}, _DONE
-    )
+    second = _completion_sse({"content": "Room 203 is free."}, finish_reason="stop", usage=usage)
     async with _mistral_server([first, second]) as (client, received):
-        model = LLM(client=client, model="mistral-small-latest")
+        model = LLM(client=client, model="mistral-5-nano")
         agent = Agent(instructions="Check rooms.", llm=model)
 
         @agent.tool
@@ -264,64 +281,53 @@ async def test_sdk_stream_assembles_text_and_tool_calls_and_replays_full_history
         result = await agent.run("Is room 203 free?")
 
     assert result.status == "completed"
-
     assert result.output == "Room 203 is free."
-    assert [path for path, _ in received] == ["/v1/conversations", "/v1/conversations"]
+    assert [path for path, _ in received] == ["/v1/chat/completions", "/v1/chat/completions"]
     body = received[1][1]
-    assert "conversation_id" not in body
-    assert body["instructions"] == "Check rooms."
-    assert [
-        (e["type"], e.get("content") or e.get("arguments") or e.get("result"))
-        for e in body["inputs"]
-    ] == [
-        ("message.input", "Is room 203 free?"),
-        ("message.output", "Checking."),
-        ("function.call", '{"room": "203"}'),
-        ("function.result", "203 is free"),
-    ]
-    assert {e.get("tool_call_id") for e in body["inputs"][2:]} == {"call_1"}
+    assert body["messages"][0] == {"role": "system", "content": "Check rooms."}
+    assert body["messages"][1] == {"role": "user", "content": "Is room 203 free?"}
+    assert body["messages"][2]["role"] == "assistant"
+    assert body["messages"][2]["tool_calls"][0]["id"] == "call_1"
+    assert body["messages"][3]["role"] == "tool"
+    assert body["messages"][3]["tool_call_id"] == "call_1"
+    assert body["messages"][3]["content"] == "203 is free"
 
 
 async def test_base_prompt_and_assistant_ending_context_are_sent_validly() -> None:
     """Keep the base prompt, inline later instructions, end on a user entry; https://github.com/livekit/agents/pull/6591 https://github.com/livekit/agents/issues/7030 https://github.com/livekit/agents/pull/7036."""
-    reply = _conversation_sse(
-        {"type": "message.output.delta", "id": "msg_1", "content": "Sure."}, _DONE
-    )
+    reply = _completion_sse({"content": "Sure."}, finish_reason="stop")
     context = ChatContext.empty()
     context.add_message(role="system", content="You are the front desk.")
     context.add_message(role="user", content="Hi.")
     context.add_message(role="system", content="Mention the breakfast hours.")
     context.add_message(role="assistant", content="Hello!")
     async with _mistral_server([reply]) as (client, received):
-        model = LLM(client=client, model="mistral-small-latest")
+        model = LLM(client=client, model="mistral-5-nano")
         async with model.chat(chat_ctx=context, conn_options=APIConnectOptions(max_retry=0)) as s:
             text = "".join([c.delta.content async for c in s if c.delta and c.delta.content])
 
     assert text == "Sure."
     body = received[0][1]
-    assert body["instructions"] == "You are the front desk."
-    assert [(e["type"], e["content"]) for e in body["inputs"]] == [
-        ("message.input", "Hi."),
-        ("message.input", "<instructions>\nMention the breakfast hours.\n</instructions>"),
-        ("message.output", "Hello!"),
-        ("message.input", "(empty)"),
+    assert [(m["role"], m["content"]) for m in body["messages"]] == [
+        ("system", "You are the front desk."),
+        ("user", "Hi."),
+        ("user", "<instructions>\nMention the breakfast hours.\n</instructions>"),
+        ("assistant", "Hello!"),
+        ("user", "(empty)"),
     ]
 
 
-async def test_in_band_error_is_not_retried() -> None:
-    """A provider error event fails the request once. https://github.com/livekit/agents/pull/8169"""
-    error = _conversation_sse(
-        {"type": "conversation.response.error", "message": "model overloaded", "code": 3000}
-    )
-    async with _mistral_server([error]) as (client, received):
+async def test_finish_reason_error_raises_status_error() -> None:
+    """A stream terminating with finish_reason='error' raises an APIStatusError."""
+    error = _completion_sse({"content": ""}, finish_reason="error")
+    async with _mistral_server([error]) as (client, _):
         model = LLM(client=client, model="test")
 
-        with pytest.raises(APIError) as caught:
-            await _reply(model, conn_options=RETRIES)
+        with pytest.raises(APIStatusError) as caught:
+            await _reply(model, conn_options=APIConnectOptions(max_retry=0))
 
-    assert len(received) == 1
-    assert isinstance(caught.value, APIStatusError)
-    assert caught.value.kind == "invalid_request"
+    assert caught.value.status_code == 500
+    assert caught.value.request_id == "cmpl_1"
 
 
 @pytest.mark.parametrize("language", ["en", None])
