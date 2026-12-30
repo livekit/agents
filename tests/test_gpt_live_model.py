@@ -60,6 +60,8 @@ class _FakeWS:
         self.sent: list[dict[str, Any]] = []
         self.auto_start = auto_start
         self.session: GPTLiveSession | None = None
+        self.close_code: int | None = None
+        self._incoming: asyncio.Queue[aiohttp.WSMessage] = asyncio.Queue()
 
     async def send_str(self, data: str) -> None:
         event = json.loads(data)
@@ -73,11 +75,11 @@ class _FakeWS:
                 {"type": "session.closed", "reason": "close_requested", "usage": {"seconds": 0}}
             )
 
-    async def receive(self) -> None:
-        await asyncio.Event().wait()
+    async def receive(self) -> aiohttp.WSMessage:
+        return await self._incoming.get()
 
     async def ping(self) -> None:
-        pass
+        self._incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.PONG, b"", ""))
 
     async def close(self) -> None:
         pass
@@ -104,6 +106,7 @@ class _LifecycleWS:
         self.started = asyncio.Event()
         self.close_requested = asyncio.Event()
         self.closed = asyncio.Event()
+        self.close_code: int | None = None
 
     def emit(self, event: dict[str, Any]) -> None:
         self.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps(event), ""))
@@ -124,7 +127,7 @@ class _LifecycleWS:
         return await self.incoming.get()
 
     async def ping(self) -> None:
-        pass
+        self.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.PONG, b"", ""))
 
     async def close(self) -> None:
         self.closed.set()
@@ -3341,3 +3344,30 @@ async def test_silent_websocket_fails_with_connection_error() -> None:
     finally:
         silent_release.set()
         await runner.cleanup()
+
+
+async def test_policy_close_code_remains_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
+    ws = _LifecycleWS(start=True)
+
+    async def connect(self: GPTLiveSession) -> _LifecycleWS:
+        return ws
+
+    monkeypatch.setattr(GPTLiveSession, "_create_ws_conn", connect)
+    model = GPTLiveModel(
+        api_key="sk-test",
+        conn_options=APIConnectOptions(max_retry=0, retry_interval=0),
+    )
+    session = model.session()
+    try:
+        await session._update_session(instructions="Be concise.")
+        await asyncio.wait_for(ws.started.wait(), timeout=2.0)
+        ws.close_code = 1008
+        ws.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1008, "policy"))
+        with pytest.raises(APIConnectionError) as exc_info:
+            await asyncio.wait_for(asyncio.shield(session._main_atask), timeout=2.0)
+        assert exc_info.value.retryable is True
+        assert exc_info.value.__cause__ is None
+    finally:
+        with contextlib.suppress(APIError):
+            await session.aclose()
+        await model.aclose()
