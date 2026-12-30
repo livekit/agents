@@ -22,6 +22,7 @@ from livekit.agents import (
     RunContext,
     SessionState,
     VoiceSession,
+    Working,
     persisted,
 )
 from livekit.agents._generated.a2a_metadata import KIND, MERGED_INTO
@@ -513,6 +514,46 @@ async def test_a_waiting_handler_gets_the_tasks_saved_outcome(
             assert booked == ([] if answer is None else ["Reservation R1"])
         if hold == "beside-the-tool" and answer is not None:
             assert requests[0] > 0, "the tool's own turn asked the model"
+
+
+async def test_a_working_answer_after_the_tools_ended_releases_every_waiter(a2a_door: Door) -> None:
+    """The last handler answers `Working`: each request and waiting handler ends with it."""
+    service = BookingService()
+    agent = front_desk(service)
+    replied, entered, go = (asyncio.Event() for _ in range(3))
+    got: dict[str, str] = {}
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        message = ctx.messages[0].message_id
+        if message == "m-newest":
+            entered.set()
+            await go.wait()
+            return Working("The hotel will confirm.")
+        result = await agent.run(ctx.message, context=ctx.store.bind())
+        got[message] = result.status
+        if message == "m-booking":
+            replied.set()
+        return result
+
+    async with (
+        a2a_door(handler, inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(service.acknowledged.is_set, "the booking's first turn did not reply")
+        named = {"context_id": booking.task["contextId"], "task_id": booking.task["id"]}
+        async with streaming(door, send("When is check-in?", "m-early", **named)) as early:  # type: ignore[arg-type]
+            await until(early.progress, "the early change got no reply")
+            async with streaming(door, send("Never mind.", "m-newest", **named)) as newest:  # type: ignore[arg-type]
+                await until(entered.is_set, "the newest change was not picked up")
+                service.gate.set()
+                await until(replied.is_set, "the tool's turn did not end")
+                go.set()
+                readers = (booking.reader, early.reader, newest.reader)
+                await asyncio.wait_for(asyncio.gather(*readers), timeout=5)
+    for stream in (booking, early, newest):
+        assert stream.final()["status"]["state"] == "TASK_STATE_WORKING"  # type: ignore[index]
+        assert stream.progress()[-1] == "The hotel will confirm."
+    assert got == {"m-booking": "completed", "m-early": "no_output"}
 
 
 async def test_a_wait_that_its_handler_gave_up_ends_with_the_task(a2a_door: Door) -> None:

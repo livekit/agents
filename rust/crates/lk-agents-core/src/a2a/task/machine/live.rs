@@ -384,12 +384,12 @@ impl TaskMachine {
         }
     }
 
-    /// The ending in the saved row. A held save leaves the row `working`.
+    /// The ending in the saved row. A held save leaves the row `working` and unanswered.
     fn task_ending(&self, row: &TaskRow) -> Option<TaskEnding> {
         let report = self.live.report.as_ref();
         let working = report.is_some_and(|report| report.working);
         let ended = match row.status {
-            TaskState::Submitted | TaskState::Working => false,
+            TaskState::Submitted | TaskState::Working => answered(row),
             // a question beside a running tool is not the task's end
             _ => row.terminal() || !working,
         };
@@ -415,9 +415,10 @@ impl TaskMachine {
                 question: said,
                 verbatim: false,
             }))),
+            (TaskState::Working, _) => Some(Ok(AgentOutcome::NoOutput)),
             _ => Some(Err(RunError::Host(said))),
         };
-        Some(TaskEnding { task_id: row.task_id.clone(), result })
+        Some(TaskEnding { task_id: row.task_id.clone(), open: !row.terminal(), result })
     }
 
     /// The waiting handlers get the ending before the turn's own save is acknowledged: the

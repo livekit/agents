@@ -635,8 +635,10 @@ The reply to a follow-up reaches the stream of the request that sent it, also wh
 right after. A `message/send` request has no stream and gets only the outcome.
 A handler that waits in `agent.run` for the task's outcome gets it once it is saved. A task that
 failed, was rejected or was cancelled raises there; one that another handler answered without
-`agent.run` gives a completed result with the answer's text. While a tool of its own message runs,
-the handler gets the outcome when that tool ends.
+`agent.run` gives a completed result with the answer's text. One that another handler answered
+`Working`, with nothing of the task left to run, gives a result without output: the exchange ended
+and the task is still `working`. While a tool of its own message runs, the handler gets the outcome
+when that tool ends.
 The handler whose own turn ended gets that turn's result before the save, also when a newer message
 then replaces it, and its context and application writes are kept.
 The last turn to end gives the outcome: while a picked-up message has not had its turn, no end of

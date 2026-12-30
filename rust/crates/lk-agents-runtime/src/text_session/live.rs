@@ -1,5 +1,4 @@
 use super::*;
-use lk_agents_abi::agent::run::RunOutcome;
 use lk_agents_abi::errors::Invalid;
 use lk_agents_abi::storage::{StorageError, Unapplied};
 use lk_agents_abi::text_session::{LiveTurnOrigin, LiveTurnReport};
@@ -311,13 +310,15 @@ impl Driver {
 
     /// Ends the task's requests that wait, and names them. One with a turn or a tool of its own
     /// still to end gets the ending after that.
-    async fn end_task(&mut self, TaskEnding { task_id, result }: TaskEnding) -> Vec<String> {
+    async fn end_task(&mut self, ending: TaskEnding) -> Vec<String> {
+        let TaskEnding { task_id, open, result } = ending;
         let saved = self.live_commit.as_ref().and_then(|commit| {
             commit.outcome.clone().map(|outcome| (commit.origin.request_id.as_str(), outcome))
         });
         let answered = saved.as_ref().map(|(request, _)| *request);
-        // a question beside work of the task is not its end
-        if matches!(&result, Some(Ok(RunOutcome::InputRequired(_))))
+        // another handler's question or `Working` beside work of the task is not its end
+        if open
+            && result.is_some()
             && self.session.unowned_live_tasks(std::slice::from_ref(&task_id)).is_empty()
         {
             return Vec::new();

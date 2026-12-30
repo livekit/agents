@@ -44,6 +44,8 @@ pub enum A2aTaskEvent {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskEnding {
     pub task_id: String,
+    /// A question or a `Working` answer: only the exchange ended.
+    pub open: bool,
     /// `None`: the result of the conversation's turn that was just saved.
     pub result: Option<Result<AgentOutcome, RunError>>,
 }
