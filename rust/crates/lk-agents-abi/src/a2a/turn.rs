@@ -33,8 +33,7 @@ pub struct TurnContext {
 
 /// A conversation tool's pending call, the one an `InputRequired` came from.
 #[crate::host(record(module = "storage_turn", extract, emit))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PendingCall {
     /// Canonical originating call item; provider IDs may repeat across model requests.
     pub id: String,

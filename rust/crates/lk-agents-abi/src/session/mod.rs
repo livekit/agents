@@ -73,8 +73,7 @@ pub enum InputRoute {
 }
 
 /// Ephemeral detector input, resolved from canonical content and actual presentation evidence.
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct InputCandidate {
     pub reference: InputRequestRef,
     pub question: String,
@@ -351,8 +350,7 @@ pub enum InputRequestState {
     kw_only,
     slots
 ))]
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AgentInputRequest {
     /// This occurrence's response lifecycle, independent of its asking tool's completion.
     pub state: InputRequestState,
