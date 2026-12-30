@@ -1,0 +1,35 @@
+docs/proposals/amd.md
+  s_9db8e0db3b2c27::t_837224bf7e3261 127,582
+python/livekit-agents/livekit/agents/_generated/amd.py
+  s_9db8e0db3b2c27::t_d964abd389af1b 219-220,274-275
+rust/crates/lk-agents-abi/src/voice/amd.rs
+  s_9db8e0db3b2c27::t_df79aa47a9cc9b 313-314
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate.rs
+  s_9db8e0db3b2c27::t_858e16a65f0be4 77,174,889,917-918,920-923,929
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_realtime_tests.rs
+  s_9db8e0db3b2c27::t_10aea52bc088bc 421,431,451,455
+rust/crates/lk-agents-voice/src/amd/machine/limits_tests.rs
+  s_9db8e0db3b2c27::t_ae4823d9fe289c 655,661,665,675,682
+rust/crates/lk-agents-voice/src/amd/machine/mod.rs
+  s_9db8e0db3b2c27::t_e8a9427f6d7fd9 280,332,408
+rust/crates/lk-agents-voice/src/amd/machine/reply.rs
+  s_9db8e0db3b2c27::t_429954a6c31376 231
+rust/crates/lk-agents-voice/src/amd/mod.rs
+  s_9db8e0db3b2c27::t_8357b97c25e4c6 70-71
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3b2120303a294d09726c9ff390f00cabdc20a5a5",
+  "prompts": {},
+  "sessions": {
+    "s_9db8e0db3b2c27": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a796-d52c-7b01-a738-2c9c96f86c44",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
