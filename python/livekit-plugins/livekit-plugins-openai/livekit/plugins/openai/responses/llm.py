@@ -300,7 +300,7 @@ def _output_items(output: list[ResponseOutputItem]) -> list[dict[str, object]]:
         if part.type == "output_text"
     )
     items: list[dict[str, object]] = [{"role": "assistant", "content": text}] if text else []
-    items += [
+    items.extend(
         {
             "type": "function_call",
             "call_id": item.call_id,
@@ -309,7 +309,7 @@ def _output_items(output: list[ResponseOutputItem]) -> list[dict[str, object]]:
         }
         for item in output
         if isinstance(item, ResponseFunctionToolCall)
-    ]
+    )
     return items
 
 
