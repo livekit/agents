@@ -788,9 +788,10 @@ With a routing model, a change, a correction or an added detail continues the ru
 the backend receives it as one more message. On a `queue` backend the running turn ends first,
 its effects kept, and only the outcome of the turn with the change is sent. A repeat, or a
 question about how the work is going, sends nothing while a running call brings the task's
-result; otherwise the call is sent. A call judged a repeat is never new work when its task has
-ended: it could act twice. Nor is a call judged to answer the task. A call judged to continue an
-ended task is new work, so a repeat that the routing model takes for a change can still act twice.
+result; otherwise the call is sent. A repeat of submitted, working or ended work is never new
+work, because it could act twice. Nor is a call judged to answer the task. A repeat of a task that
+waits for an answer goes to that task like a change. A call judged to continue an ended task is
+new work, so a repeat sent as a change can still act twice when its task has ended.
 Routing never cancels or replaces a task. The call reads:
 
 | The call | What the model reads |
@@ -803,8 +804,9 @@ Routing never cancels or replaces a task. The call reads:
 
 A message becomes new work only when it never left the ended task's queue, or when the backend
 refused it with `UnsupportedOperationError` and a terminal `taskState` in the error data. It then
-goes out once more, with the recent transcript that new work gets. After a lost reply or any other
-error it is not sent again, and the model reads the error.
+goes out once more, with the recent transcript that new work gets. If the backend refuses the new
+work too, or after a lost reply or any other error, it is not sent again, and the model reads the
+error.
 
 **Example:** "Find a table Friday for six" becomes "Make it Saturday". Six remains the party
 size, and a Friday result cannot be presented as Saturday's booking. The same task receives
