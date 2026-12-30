@@ -514,9 +514,14 @@ class _JobProc:
                 # entrypoint runs, and renew them for as long as the job does
                 claims = (INFERENCE_CLAIMS, OBSERVABILITY_CLAIMS)
                 delay = await self._job_token_client.renew(*claims)
-                self._job_tokens_task = asyncio.create_task(
-                    self._job_token_client.keep_current(delay, *claims), name="job_tokens"
-                )
+                if not (self._shutdown_fut.done() and self.failed):
+                    self._job_tokens_task = asyncio.create_task(
+                        self._job_token_client.keep_current(delay, *claims), name="job_tokens"
+                    )
+
+            if self._shutdown_fut.done() and self.failed:
+                await self._cleanup_job(job_ctx_token, hosted_output_token)
+                return
 
             self._job_ctx._on_setup()
             self._job_ctx._start_log_buffering()
