@@ -4,10 +4,11 @@ import os
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Literal, NotRequired, TypedDict, assert_never
+from typing import Literal, NotRequired, assert_never
 
 import msgpack
 from pydantic import TypeAdapter, ValidationError
+from typing_extensions import TypedDict  # pydantic refuses typing's own before Python 3.12
 
 from livekit.agents import (
     APIConnectionError,
