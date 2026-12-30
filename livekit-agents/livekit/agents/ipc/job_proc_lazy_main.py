@@ -17,6 +17,7 @@ if current_process().name == "job_proc":
 import asyncio
 import contextlib
 import contextvars
+import ctypes
 import json
 import socket
 import time
@@ -32,7 +33,7 @@ from livekit.protocol import agent
 
 from .. import _hosted_logs
 from .._token_mode import INFERENCE_CLAIMS, OBSERVABILITY_CLAIMS, token_mode_token
-from ..job import JobContext, JobExecutorType, JobProcess, RunningJobInfo, _JobContextVar
+from ..job import JobContext, JobExecutorType, JobProcess, RunningJobInfo, _JobContextVar, _JoinStep
 from ..log import _add_global_log_fields, logger
 from ..telemetry import loop_monitor, trace_types, tracer, utils as trace_utils
 from ..telemetry.traces import _end_job_token_source, _resource
@@ -78,6 +79,7 @@ class ProcStartArgs:
     mp_cch: socket.socket
     log_cch: socket.socket
     logger_levels: dict[str, int]
+    join_step: ctypes.c_ubyte | None = None
     simulation_end_fnc: Callable[[Any], Any] | None = None
 
 
@@ -106,6 +108,7 @@ def proc_main(args: ProcStartArgs) -> None:
         simulation_end_fnc=args.simulation_end_fnc,
     )
 
+    job_proc._join_step = args.join_step
     client = _ProcClient(args.mp_cch, args.log_cch, job_proc.initialize, job_proc.entrypoint)
     try:
         client.initialize()
@@ -330,6 +333,7 @@ class _JobProc:
         self._session_end_timeout = session_end_timeout
         self._job_task: asyncio.Task[None] | None = None
         self._join_timing_task: asyncio.Task[None] | None = None
+        self._join_step: ctypes.c_ubyte | None = None
         self._entrypoint_started_mono = 0.0
 
         # used to warn users if both connect and shutdown are not called inside the job_entry
@@ -537,6 +541,9 @@ class _JobProc:
                 if (monitor := loop_monitor.get_monitor(asyncio.get_running_loop())) is not None:
                     monitor.set_report_context(contextvars.copy_context())
                 try:
+                    if self._join_step is not None:
+                        job_ctx._join_step = self._join_step
+                        self._join_step.value = _JoinStep.ENTRYPOINT
                     await self._job_entrypoint_fnc(job_ctx)
                 except asyncio.CancelledError:
                     job_span.add_event("entrypoint_cancelled")

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import ctypes
 import functools
 import inspect
 import json
@@ -27,7 +28,7 @@ import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from datetime import timedelta
-from enum import Enum, unique
+from enum import Enum, IntEnum, unique
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, overload
 from urllib.parse import urlparse
@@ -214,6 +215,13 @@ class _ContextLogFieldsFilter(logging.Filter):
         return True
 
 
+class _JoinStep(IntEnum):
+    UNKNOWN = 0
+    ENTRYPOINT = 1
+    CONNECT = 2
+    CONNECTED = 3
+
+
 class JobContext:
     _hosted_output: JobOutput | None = None
     _rejected_recording: tuple[bool, bool] | None = None
@@ -281,6 +289,7 @@ class JobContext:
             self._session_directory = Path(self._tempdir.name)
 
         self._connected = False
+        self._join_step: ctypes.c_ubyte | None = None
         # monotonic, the first connect() call: the end of the entrypoint's own work before it
         self._connect_called_mono = 0.0
         # monotonic, connect() returned: the SDK returns once the primary transport connected
@@ -815,6 +824,8 @@ class JobContext:
         async with self._lock:
             if self._connected:
                 return
+            if self._join_step is not None:
+                self._join_step.value = _JoinStep.CONNECT
             self._connect_called_mono = self._connect_called_mono or time.monotonic()
 
             encryption = encryption or e2ee
@@ -836,6 +847,8 @@ class JobContext:
                 job_ctx=self,
             ) as connect_span:
                 await self._room.connect(self._info.url, self._info.token, options=room_options)
+                if self._join_step is not None:
+                    self._join_step.value = _JoinStep.CONNECTED
                 self._connected_mono = time.monotonic()
                 connect_span.set_attributes(
                     {

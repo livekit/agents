@@ -24,7 +24,7 @@ import psutil
 import pytest
 
 from livekit import api
-from livekit.agents import JobContext, JobProcess, ipc, job, utils
+from livekit.agents import JobContext, JobProcess, ipc, job, utils, worker
 from livekit.agents.ipc.log_queue import LogQueueHandler, LogQueueListener
 from livekit.agents.llm import LLMError
 from livekit.agents.utils.aio import duplex_unix
@@ -718,6 +718,95 @@ async def test_entrypoint_error_reports_failure(executor_type: job.JobExecutorTy
         if executor_type == job.JobExecutorType.PROCESS:
             assert proc.exitcode != 0
             assert not proc.killed
+    finally:
+        await proc.aclose()
+
+
+async def _prejoin_entrypoint(ctx: JobContext) -> None:
+    case = ctx.job.metadata
+    if case == "raise":
+        raise RuntimeError("private application detail")
+    if case == "exit":
+        os._exit(41)
+    if case == "return":
+        ctx.proc.user_arguments.entrypoint_counter.value = 1
+        return
+    if case == "stall":
+
+        async def stall(*args: object, **kwargs: object) -> None:
+            ctx.proc.user_arguments.entrypoint_counter.value = 1
+            await asyncio.Event().wait()
+
+        with patch.object(ctx.room, "connect", side_effect=stall):
+            await ctx.connect()
+        return
+    await ctx.connect()
+    if case == "after_join":
+        raise RuntimeError("after join")
+    ctx.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("case", "step", "status"),
+    [
+        ("raise", "entrypoint", agent.JobStatus.JS_FAILED),
+        ("exit", "entrypoint", agent.JobStatus.JS_FAILED),
+        ("stall", "connect", agent.JobStatus.JS_FAILED),
+        ("return", None, agent.JobStatus.JS_SUCCESS),
+        ("success", None, agent.JobStatus.JS_SUCCESS),
+        ("after_join", None, agent.JobStatus.JS_FAILED),
+    ],
+)
+async def test_prejoin_status(case: str, step: str | None, status: int) -> None:
+    proc, args = _create_proc(
+        close_timeout=5, mp_ctx=mp.get_context("spawn"), job_entrypoint_fnc=_prejoin_entrypoint
+    )
+    info = _generate_fake_job()
+    info.job.metadata = case
+    try:
+        await proc.start()
+        await proc.initialize()
+        await proc.launch_job(info)
+        if case in ("return", "stall"):
+            await _poll_until(lambda: args.entrypoint_counter.value == 1)
+            if case == "stall":
+                await proc.kill()
+            else:
+                await proc.aclose()
+        await asyncio.wait_for(proc.join(), timeout=20)
+        server = AsyncMock()
+        await worker.AgentServer._update_job_status(server, proc)
+        server._queue_msg.assert_awaited_once()
+        message = server._queue_msg.await_args.args[0]
+        update = agent.WorkerMessage.FromString(message.SerializeToString()).update_job
+        assert update.job_id == info.job.id
+        assert update.status == status
+        assert not update.HasField("join_timing")
+        if case == "exit":
+            assert proc.exitcode == 41
+        expected = (
+            f"Job process exited (last step: {step}, exit code: {proc.exitcode})" if step else ""
+        )
+        assert update.error == expected
+    finally:
+        await proc.aclose()
+
+
+async def test_prejoin_without_shared_memory() -> None:
+    context = mp.get_context("spawn")
+    with patch.object(context, "RawValue", side_effect=OSError("unavailable")):
+        proc, _ = _create_proc(
+            close_timeout=5, mp_ctx=context, job_entrypoint_fnc=_prejoin_entrypoint
+        )
+    info = _generate_fake_job()
+    info.job.metadata = "exit"
+    try:
+        await proc.start()
+        await proc.initialize()
+        await proc.launch_job(info)
+        await asyncio.wait_for(proc.join(), timeout=20)
+        assert proc.exitcode == 41
+        assert proc.prejoin_error() == ""
     finally:
         await proc.aclose()
 

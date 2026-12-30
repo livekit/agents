@@ -1869,8 +1869,14 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         elif proc.status == ipc.job_executor.JobStatus.RUNNING:
             status = agent.JobStatus.JS_RUNNING
 
+        error = ""
+        if status == agent.JobStatus.JS_FAILED and isinstance(
+            proc, ipc.job_proc_executor.ProcJobExecutor
+        ):
+            error = proc.prejoin_error()
+
         update = agent.UpdateJobStatus(
-            job_id=job_info.job.id, status=status, error="", join_timing=join_timing
+            job_id=job_info.job.id, status=status, error=error, join_timing=join_timing
         )
         msg = agent.WorkerMessage(update_job=update)
         await self._queue_msg(msg)

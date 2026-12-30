@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import logging
 import multiprocessing as mp
 import socket
@@ -11,7 +12,7 @@ from typing import Any
 from livekit.protocol import agent
 
 from .. import _hosted_logs
-from ..job import JobContext, JobProcess, RunningJobInfo
+from ..job import JobContext, JobProcess, RunningJobInfo, _JoinStep
 from ..log import logger
 from ..telemetry import metrics
 from ..utils import aio, log_exceptions, shortuuid
@@ -61,6 +62,14 @@ class ProcJobExecutor(SupervisedProc):
             http_proxy_from_env=http_proxy_from_env,
         )
 
+        # One child writes this byte. The parent reads only after exit, even on SIGKILL.
+        # A lock could stay held forever if the child dies while updating the step.
+        self._join_step: ctypes.c_ubyte | None = None
+        try:
+            self._join_step = mp_ctx.RawValue(ctypes.c_ubyte, _JoinStep.UNKNOWN)
+        except (OSError, MemoryError, ImportError):
+            # A diagnostic must never prevent a worker from starting.
+            logger.debug("shared memory unavailable for job progress", exc_info=True)
         self._user_args: Any | None = None
         self._job_status: JobStatus | None = None
         self._running_job: RunningJobInfo | None = None
@@ -103,6 +112,14 @@ class ProcJobExecutor(SupervisedProc):
     def running_job(self) -> RunningJobInfo | None:
         return self._running_job
 
+    def prejoin_error(self) -> str:
+        if not self.exitcode or self._join_step is None:
+            return ""
+        step = _JoinStep(self._join_step.value)
+        if step not in (_JoinStep.ENTRYPOINT, _JoinStep.CONNECT):
+            return ""
+        return f"Job process exited (last step: {step.name.lower()}, exit code: {self.exitcode})"
+
     def _create_process(self, cch: socket.socket, log_cch: socket.socket) -> mp.Process:
         levels = {}
         root = logging.getLogger()
@@ -122,6 +139,7 @@ class ProcJobExecutor(SupervisedProc):
             mp_cch=cch,
             user_arguments=self._user_args,
             logger_levels=levels,
+            join_step=self._join_step,
         )
 
         return self._mp_ctx.Process(  # type: ignore
