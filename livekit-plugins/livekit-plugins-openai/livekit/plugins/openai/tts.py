@@ -54,6 +54,7 @@ RESPONSE_FORMATS = Literal["mp3", "opus", "aac", "flac", "wav", "pcm"] | str
 
 # Models that use audio stream format (character-based billing)
 AUDIO_STREAM_MODELS = {"tts-1", "tts-1-hd"}
+_RATE_LIMIT_CODES = {"rate_limit_exceeded", "inference_rate_limit_exceeded"}
 
 SSE_CONTENT_TYPE = "text/event-stream"
 
@@ -432,11 +433,15 @@ class SynthesizeStream(tts.SynthesizeStream):
         sentences = tokenize.blingfire.SentenceTokenizer(retain_format=True).stream()
 
         async def forward_input() -> None:
+            has_text = False
             async for data in self._input_ch:
                 if isinstance(data, self._FlushSentinel):
-                    sentences.flush()
-                else:
-                    sentences.push_text(data)
+                    # A stream accepts one segment. Drain it on flush even if input stays open.
+                    if has_text:
+                        break
+                    continue
+                has_text = True
+                sentences.push_text(data)
             sentences.end_input()
 
         task = asyncio.create_task(forward_input())
@@ -491,9 +496,9 @@ class SynthesizeStream(tts.SynthesizeStream):
         except APIStatusError:
             raise
         except asyncio.TimeoutError as e:
-            raise APITimeoutError(retryable=not self._started_audio) from e
+            raise APITimeoutError() from e
         except Exception as e:
-            raise APIConnectionError(retryable=not self._started_audio) from e
+            raise APIConnectionError() from e
 
     async def _connect(self, stack: AsyncExitStack) -> AsyncRealtimeConnection:
         manager = self._client.realtime.connect(
@@ -547,7 +552,10 @@ class SynthesizeStream(tts.SynthesizeStream):
                 raise APIStatusError(
                     event.error.message,
                     retryable=not self._started_audio
-                    and event.error.type != "invalid_request_error",
+                    and (
+                        event.error.type != "invalid_request_error"
+                        or event.error.code in _RATE_LIMIT_CODES
+                    ),
                 )
             if event.type == "response.output_audio.delta":
                 pcm = base64.b64decode(event.delta, validate=True)
@@ -566,7 +574,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                     error = response.status_details.error if response.status_details else None
                     transient = error is not None and (
                         error.type == "server_error"
-                        or error.code == "rate_limit_exceeded"
+                        or error.code in _RATE_LIMIT_CODES
                         or error.type == "rate_limit_exceeded"
                     )
                     raise APIStatusError(

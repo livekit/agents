@@ -21,7 +21,7 @@ from websockets.datastructures import Headers
 from websockets.exceptions import InvalidStatus
 from websockets.http11 import Response
 
-from livekit.agents import APIConnectOptions, APIStatusError
+from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, APITimeoutError
 from livekit.agents.llm import CacheBreakpoint, ChatContext
 from livekit.agents.llm.chat_context import Instructions
 from livekit.agents.voice.generation import mark_instructions_cache_boundary, update_instructions
@@ -479,14 +479,17 @@ async def test_tts_realtime_stream_reuses_socket_before_end_input() -> None:
                 ),
             ] * 2
             async with tts.stream() as stream:
+                stream.flush()  # An empty flush must not finish the stream.
                 stream.push_text("Your appointment ")
                 stream.push_text("is confirmed. Please come early")
                 first = await asyncio.wait_for(stream.__anext__(), 1)
                 assert first.frame.data.tobytes().startswith(PCM[:100])
                 stream.push_text(" tomorrow.")
+                stream.flush()
+                while not (await asyncio.wait_for(stream.__anext__(), 1)).is_final:
+                    pass
                 stream.end_input()
-                frames = [event async for event in stream]
-                assert frames[-1].is_final
+                assert not [event async for event in stream]
             connect.assert_called_once()
             assert [
                 call.kwargs["response"]["input"][0]["content"][0]["text"].strip()
@@ -514,12 +517,23 @@ async def test_tts_realtime_handshake_preserves_status(status: int, attempts: in
 
 @pytest.mark.virtual_time
 @pytest.mark.parametrize("audio_first", [False, True])
-async def test_tts_realtime_retries_transient_failure_only_before_audio(audio_first: bool) -> None:
+@pytest.mark.parametrize("event_type", ["error", "response.done"])
+@pytest.mark.parametrize(
+    "error_type, code",
+    [
+        ("server_error", None),
+        ("invalid_request_error", "inference_rate_limit_exceeded"),
+        ("invalid_request_error", "invalid_value"),
+    ],
+)
+async def test_tts_realtime_retries_only_transient_failures_before_audio(
+    audio_first: bool, event_type: str, error_type: str, code: str | None
+) -> None:
     async with TTS(api_key="test", model="gpt-realtime-2.1-mini") as tts:
         with patch.object(tts._client.realtime, "connect") as connect:
             conn = connect.return_value.__aenter__.return_value
             delta = SimpleNamespace(type="response.output_audio.delta", delta=base64.b64encode(PCM))
-            error = SimpleNamespace(type="server_error", code=None)
+            error = SimpleNamespace(type=error_type, code=code, message="test error")
             failed = SimpleNamespace(
                 type="response.done",
                 response=SimpleNamespace(
@@ -529,11 +543,13 @@ async def test_tts_realtime_retries_transient_failure_only_before_audio(audio_fi
             done = SimpleNamespace(
                 type="response.done", response=SimpleNamespace(status="completed", usage=None)
             )
+            if event_type == "error":
+                failed = SimpleNamespace(type="error", error=error)
             conn.recv.side_effect = [delta, failed] if audio_first else [failed, delta, done]
             async with tts.stream(conn_options=APIConnectOptions(max_retry=1)) as stream:
                 stream.push_text("Test")
                 stream.end_input()
-                if audio_first:
+                if audio_first or code == "invalid_value":
                     with pytest.raises(APIStatusError):
                         async for _ in stream:
                             pass
@@ -541,6 +557,53 @@ async def test_tts_realtime_retries_transient_failure_only_before_audio(audio_fi
                 else:
                     assert [frame async for frame in stream]
                     assert connect.call_count == 2
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize("failure", [ConnectionError, asyncio.TimeoutError])
+async def test_tts_realtime_partial_transport_retry(
+    streaming: bool, failure: type[Exception]
+) -> None:
+    async with TTS(api_key="test", model="gpt-realtime-2.1-mini") as tts:
+        with patch.object(tts._client.realtime, "connect") as connect:
+            conn = connect.return_value.__aenter__.return_value
+            delta = SimpleNamespace(type="response.output_audio.delta", delta=base64.b64encode(PCM))
+            done = SimpleNamespace(
+                type="response.done", response=SimpleNamespace(status="completed", usage=None)
+            )
+            played = asyncio.Event()
+            events = iter([delta, failure(), delta, done])
+
+            async def recv() -> Any:
+                event = next(events)
+                if isinstance(event, Exception):
+                    await played.wait()
+                    raise event
+                return event
+
+            conn.recv.side_effect = recv
+            opts = APIConnectOptions(max_retry=1)
+            if streaming:
+                async with tts.stream(conn_options=opts) as stream:
+                    stream.push_text("Test")
+                    stream.end_input()
+                    await stream.__anext__()
+                    played.set()
+                    with pytest.raises(
+                        APITimeoutError if failure is asyncio.TimeoutError else APIConnectionError
+                    ):
+                        async for _ in stream:
+                            pass
+                assert connect.call_count == 1
+            else:
+                async with tts.synthesize("Test", conn_options=opts) as chunks:
+                    first = await chunks.__anext__()
+                    played.set()
+                    remaining = [frame async for frame in chunks]
+                assert remaining[-1].is_final
+                assert remaining[-1].request_id != first.request_id
+                assert connect.call_count == 2
 
 
 @pytest.mark.parametrize("model", [None, "tts-1"])
