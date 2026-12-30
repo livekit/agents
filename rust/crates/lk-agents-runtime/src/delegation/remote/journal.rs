@@ -20,6 +20,8 @@ pub struct Journal {
     observed_input: Mutex<Option<InputRequestRef>>,
     /// The ids in the task's history as the peer last sent it here.
     observed_messages: Mutex<Vec<String>>,
+    /// The request may have reached the peer.
+    sent: AtomicBool,
     /// An event of this exchange is saved, so recovery knows which task to read.
     task_saved: AtomicBool,
     /// Streamed answer chunks received since the last checkpoint, merged into one update.
@@ -45,6 +47,7 @@ impl Journal {
             input_request,
             observed_input: Mutex::new(None),
             observed_messages: Mutex::default(),
+            sent: AtomicBool::new(false),
             task_saved: AtomicBool::new(false),
             chunks: Mutex::new(None),
             control_scope: None,
@@ -64,6 +67,11 @@ impl Journal {
     /// The peer's own history shows that it took this message.
     pub fn observed_message(&self, message_id: &str) -> bool {
         self.observed_messages.lock().iter().any(|id| id == message_id)
+    }
+
+    /// Whether the peer may have this request: false proves that nothing left.
+    pub(super) fn may_have_arrived(&self) -> bool {
+        self.sent.load(Ordering::Acquire)
     }
 
     /// A partial answer proves no outcome, so its chunks wait for the next checkpoint: one write
@@ -163,6 +171,10 @@ impl RequestObserver for Journal {
                 .await
                 .map(|_| ())
         })
+    }
+
+    fn sent(&self) {
+        self.sent.store(true, Ordering::Release);
     }
 
     fn response<'a>(

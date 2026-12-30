@@ -93,15 +93,22 @@ impl VoiceDriver {
     /// The task that `first_call_id` started took the message of the call `call_id`.
     pub(crate) fn call_forwarded(&mut self, call_id: &str, first_call_id: &str) {
         let running = |id: &str| self.activity.tools.running.iter().find(|r| r.call.id == id);
-        // an outcome never waits for the output of a call this session does not run
-        let (Some(newest), Some(first)) = (running(call_id), running(first_call_id)) else {
-            return;
-        };
-        let (speech, newest, first) = (newest.speech, newest.output_id.clone(), first.clone());
+        let Some(first) = running(first_call_id).cloned() else { return };
+        let newest = running(call_id).map(|r| (r.output_id.clone(), r.speech));
         // the peer can take both calls of one step before the first is heard to detach
         self.open_expert(first.speech, first.run_call, &first.call.call_id);
-        self.activity.tools.awaited.insert(newest.clone(), speech);
-        self.session.experts.forwarded(&first.output_id, newest);
+        if let Some((newest, speech)) = newest {
+            self.activity.tools.awaited.insert(newest.clone(), speech);
+            self.session.experts.forwarded(&first.output_id, newest);
+        } else if let Some(entry) = self.session.chat_ctx.entry(call_id)
+            && let ChatItem::FunctionCall(call) = &entry.item
+            && let newest = call.output_id()
+            && self.session.chat_ctx.entry(&newest).is_some()
+        {
+            // the call ended before the peer was known to have taken its message
+            self.session.experts.forwarded(&first.output_id, newest.clone());
+            self.session.experts.recorded(&newest);
+        }
     }
 
     /// The reply is over: an outcome that waited for one of its outputs is written without it.

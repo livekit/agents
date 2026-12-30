@@ -432,12 +432,22 @@ Until the task ends, its first call keeps the running fact or the open question.
 written when the steps that made the first and the newest call are recorded, so a slow local tool
 in either step holds it back. If one of them never is, as when the session closes first, the other
 call takes the outcome. An answer that a voice session forwards by itself has no call, so the
-outcome stays on the newest call before it. When a desk attaches a message that names no task to a
-running task, an outcome that arrives at the same moment can stay on the earlier call. When a message names a
-task that was merged into another, the outcome is the output of the other task's newest call,
-which can be older than that message. The application's
-`ToolCallEnded` still names the first call, whose body is what ended, and comes when the task ends,
-also while the history waits to write the outcome on the newest one.
+outcome stays on the newest call before it.
+
+If a message may have left but its reply is lost, and the task does not show the message yet, its
+call reads that the message is not confirmed. A message that never left, as when the connection is
+refused, is an error and can be sent again. When the task ends, a voice session reads it once, for
+at most 1.5 seconds. If the task's history has the message, its call gets the outcome. If the
+history does not have it, or the read fails or takes longer, the outcome stays on the earlier call
+and the message stays not confirmed: a peer may leave messages out of its history, so this does not
+prove that the task ignored it. The model is told to offer to send the message if the result does
+not show it.
+
+When a desk attaches a message that names no task to a running task, an outcome that arrives at the
+same moment can stay on the earlier call. When a message names a task that was merged into another,
+the outcome is the output of the other task's newest call, which can be older than that message. The
+application's `ToolCallEnded` still names the first call, whose body is what ended, and comes when
+the task ends, also while the history waits to write the outcome on the newest one.
 
 A pipeline voice call never rewrites the call's output while the task runs. The current status
 of each open task goes in the last message of the request instead, and is not saved in the
@@ -790,17 +800,18 @@ With a routing model, a change, a correction or an added detail continues the ru
 the backend receives it as one more message. On a `queue` backend the running turn ends first,
 its effects kept, and only the outcome of the turn with the change is sent. A repeat, or a
 question about how the work is going, sends nothing while a running call brings the task's
-result; otherwise the call is sent. A call judged a repeat of submitted, working or ended work is
-never new work, because it could act twice. A call that names a task already known to have ended is
-not judged: it is new work, even when it repeats. Nor is a call judged to answer the task new work. A repeat of a task that
-waits for an answer goes to that task like a change. A call judged to continue an ended task is
-new work, so a repeat sent as a change can still act twice when its task has ended.
-Routing never cancels or replaces a task. The call reads:
+result, or its question that the person has not heard yet; otherwise the call is sent. A call judged
+a repeat of submitted, working or ended work is never new work, because it could act twice. A call
+that names a task already known to have ended is not judged: it is new work, even when it repeats.
+Nor is a call judged to answer the task new work. A repeat of a task whose question the person has
+heard goes to that task like a change. A call judged to continue an ended task is new work, so a
+repeat sent as a change can still act twice when its task has ended. Routing never cancels or
+replaces a task. The call reads:
 
 | The call | What the model reads |
 | --- | --- |
 | Its message went to an existing task | `Follow-up forwarded to the existing task.` |
-| It sent nothing, because running or just-ended work already covers it | `This request is already tracked by the existing remote task; ...` |
+| It sent nothing, because an open or just-ended task already covers it | `This request is already tracked by the existing remote task; ...` |
 | It repeats work that ended at the backend unseen | The outcome of that work |
 | The backend refused its message because the task had ended there, even if the frontend had not seen that | The same as for any new work; the task is saved as ended |
 | It passed on the answer to a question of a task that has ended | `the task has ended; start new work without task_id` |
@@ -809,8 +820,9 @@ A message becomes new work only when it never left the ended task's queue, or wh
 refused it with `UnsupportedOperationError` and a terminal `taskState` in the error data. It then
 goes out once more, with the recent transcript that new work gets. This is also so when the backend
 answered the ended task under another open one: the session never sends the message there itself. If
-the backend refuses the new work too, or after a lost reply or any other error, it is not sent
-again, and the model reads the error.
+the backend refuses the new work too, or after any other error, it is not sent again, and the model
+reads the error. After a lost reply it is not sent again either, and the call reads that the message
+is not confirmed.
 
 **Example:** "Find a table Friday for six" becomes "Make it Saturday". Six remains the party
 size, and a Friday result cannot be presented as Saturday's booking. The same task receives

@@ -346,6 +346,7 @@ impl RemoteInteraction {
             repeats: false,
             answers: false,
             routed: None,
+            unconfirmed: Vec::new(),
         };
         // The process's task: a dropped `run` leaves it to the host, which stops it in the same
         // turn (`cancelled()`), and `settled()` waits for its cleanup.
@@ -379,6 +380,8 @@ struct Delegation {
     answers: bool,
     /// What admitted this call to an existing task, to admit it again when that task has ended.
     routed: Option<CallRoutingRequest>,
+    /// The message and call IDs of the changes sent since the last one the peer confirmed.
+    unconfirmed: Vec<(String, String)>,
 }
 
 /// The call as one that names no task.
@@ -503,6 +506,9 @@ impl Delegation {
             let Err(failure) = sent.await else {
                 return Ok(Some(Prepared::Settled(facts::FORWARDED)));
             };
+            if matches!(failure.error, AgentClientError::Unconfirmed) {
+                return Ok(Some(Prepared::Settled(facts::UNCONFIRMED)));
+            }
             if !failure.not_taken {
                 return Err(failure.error);
             }
@@ -798,6 +804,13 @@ impl Delegation {
                     Next::Stop => return Ok(cancelled()),
                 }
             };
+            // only a voice session writes an outcome on a later call
+            if self.request.live
+                && matches!(event, RemoteEvent::Outcome { .. })
+                && !self.unconfirmed.is_empty()
+            {
+                self.credit_taken_change().await;
+            }
             self.progress(&mut event).await?;
             match event {
                 RemoteEvent::Pending | RemoteEvent::Progress { .. } | RemoteEvent::Exact { .. } => {

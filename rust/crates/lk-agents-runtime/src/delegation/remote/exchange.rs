@@ -3,6 +3,9 @@
 use super::*;
 use lk_agents_core::a2a::client::ClientError;
 
+/// How long an outcome waits for the read that shows which change the task took last.
+const LAST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// Whether the peer refused a message because its task has ended: only the state in the error's
 /// data says so.
 fn refused_ended_task(error: &ClientError) -> bool {
@@ -70,6 +73,11 @@ impl Delegation {
         input_request: Option<lk_agents_abi::session::InputRequestRef>,
         context: lk_agents_abi::session::RemoteSendContext,
     ) -> Result<Reply, ClientError> {
+        let observer = self.observer_for_input(
+            lk_agents_net::strings::shortuuid("request_"),
+            origin,
+            input_request,
+        );
         let message = MessageInput::Message(Box::new(message));
         let mut message = lk_agents_net::a2a_client::host::message_to_wire(message)
             .map_err(|error| ClientError::InvalidInput(error.to_string()))?;
@@ -81,11 +89,6 @@ impl Delegation {
                 .map_err(|error| ClientError::Protocol(error.to_string()))?;
             message.parts.push(part);
         }
-        let observer = self.observer_for_input(
-            lk_agents_net::strings::shortuuid("request_"),
-            origin,
-            input_request,
-        );
         self.client.send_observed(message, None, None, None, &self.request.cx, observer).await
     }
 
@@ -108,6 +111,9 @@ impl Delegation {
             };
             self.driver_elsewhere(&task).await?
         };
+        if call_id.is_some() {
+            self.unconfirmed.clear();
+        }
         self.call_forwarded(
             call_id,
             elsewhere.as_ref().map_or(self.driver.call_id(), |d| d.call_id()),
@@ -230,6 +236,15 @@ impl Delegation {
             }
         };
         let refused = matches!(&sent, Ok(Err(error)) if refused_ended_task(error));
+        let arrived = self.journal.as_ref().is_some_and(|sent| sent.may_have_arrived());
+        // an error reply, a rejection or an unavailable server says that nothing was taken
+        let lost = match &sent {
+            Ok(Err(ClientError::Protocol(_))) => arrived,
+            Ok(Err(ClientError::Transport(error))) => {
+                error.status_code.map_or(arrived, |status| !matches!(status, 400..=499 | 503))
+            }
+            _ => false,
+        };
         let sent = match sent {
             Ok(Ok(reply)) => self.claim_reply(reply, command.call_id.as_deref()).await,
             Ok(Err(error)) => Err(error.into()),
@@ -247,8 +262,11 @@ impl Delegation {
                 Ok(Some(settled(facts::FORWARDED)))
             }
             Err(mut error) => {
+                let change = message_id.clone().zip(command.call_id.clone()).filter(|_| lost);
                 if !refused && !self.commands.is_empty() {
                     // A failed input does not discard a different, already-admitted message.
+                    let error = change.as_ref().map_or(error, |_| AgentClientError::Unconfirmed);
+                    self.unconfirmed.extend(change);
                     command.done.resolve(Err(error));
                     return Ok(None);
                 }
@@ -273,8 +291,15 @@ impl Delegation {
                     error = AgentClientError::Ended(Box::new(error));
                 }
                 if taken {
+                    self.unconfirmed.clear();
                     self.call_forwarded(command.call_id.as_deref(), self.driver.call_id());
                     command.done.resolve(Ok(()));
+                } else if let Some(change) = change
+                    && matches!(event, Ok(RemoteEvent::Follow { .. }))
+                {
+                    // a peer can take a message before its task shows it
+                    self.unconfirmed.push(change);
+                    command.done.resolve(Err(AgentClientError::Unconfirmed));
                 } else if refused {
                     command.done.not_taken(error, true);
                 } else {
@@ -341,7 +366,7 @@ impl Delegation {
                 let A2ARequest::Send(send) = request.as_ref() else {
                     return Err(protocol("a recovered task message needs its saved send"));
                 };
-                driver
+                let resumed = driver
                     .resume(
                         self.driver.call_id(),
                         request_id.clone(),
@@ -350,8 +375,11 @@ impl Delegation {
                         input_request.clone(),
                         self.request.origin.clone(),
                     )
-                    .await?;
-                Some(facts::FORWARDED)
+                    .await;
+                match resumed {
+                    Err(AgentClientError::Unconfirmed) => Some(facts::UNCONFIRMED),
+                    resumed => resumed.map(|()| Some(facts::FORWARDED))?,
+                }
             }
             RemoteRecovery::GetTask(_) => {
                 driver.reconcile().await;
@@ -424,6 +452,30 @@ impl Delegation {
             );
         }
         self.driver.close().await;
+    }
+
+    /// The ended task's history shows which unconfirmed change it took last: the outcome is that
+    /// call's. A failed or slow read proves nothing, and the outcome does not wait for it.
+    pub(super) async fn credit_taken_change(&mut self) {
+        // a change sent from here on meets an ended task, not a driver that will never read it
+        self.commands.close();
+        let state = self.interaction.0.lock().policy.snapshot();
+        let (Some(id), Some(context_id)) = (state.pending_task_id, state.context_id) else {
+            return;
+        };
+        let task = lk_agents_core::a2a::rpc::TaskRef { id, context_id };
+        let observer = self.observer();
+        let read = self.client.get_task(task, &self.request.cx, observer);
+        let clock = &*self.background.clock;
+        if !matches!(lk_agents_abi::timeout(clock, LAST_READ_TIMEOUT, read).await, Ok(Ok(_))) {
+            return;
+        }
+        // the session keeps the outcome it already has, so only the read itself has the history
+        let Some(read) = &self.journal else { return };
+        let unconfirmed = std::mem::take(&mut self.unconfirmed);
+        if let Some((_, call_id)) = unconfirmed.iter().rfind(|(id, _)| read.observed_message(id)) {
+            self.call_forwarded(Some(call_id), self.driver.call_id());
+        }
     }
 
     async fn reconcile_task(&mut self) -> Result<RemoteEvent, AgentClientError> {

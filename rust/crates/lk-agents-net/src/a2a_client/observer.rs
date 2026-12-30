@@ -6,6 +6,8 @@ use lk_agents_core::a2a::client::{ClientError, Request};
 pub trait RequestObserver: Send + Sync {
     fn prepared<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, Result<(), ClientError>>;
     fn dispatch_started(&self) -> BoxFuture<'_, Result<(), ClientError>>;
+    /// The request may have reached the peer, whether or not a reply comes.
+    fn sent(&self);
     /// Checkpoint the raw SDK value before returning the owner's accepted observation.
     /// This prevents a stale poll from reopening an already accepted terminal task.
     fn response<'a>(

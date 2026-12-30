@@ -506,7 +506,7 @@ fn waiting_handlers_get_a_saved_ending_before_its_turn_is_acknowledged() {
                 scopes: Vec::new(),
             };
             next = machine.live_step(LiveStep::Open, opened, Duration::ZERO).unwrap();
-            let ending = TaskEnding { task_id: "task_A".into(), result: None };
+            let ending = TaskEnding { task_id: "task_A".into(), open: false, result: None };
             assert_eq!(next, Some(Operation::EndTask(ending)));
             let ended = Completion::EndedTask(vec![waiting.clone()]);
             next = machine.live_step(LiveStep::EndTask, ended, Duration::ZERO).unwrap();

@@ -216,8 +216,8 @@ a Message. Task completion is the execution owner's decision, not an arbitrary n
 return. See [response routing](../text-session.md#responses-to-requests-for-input).
 
 Under the `queue`, `batch` and `live` request policies, a message to a working task is that
-task's next turn: the running turn's answer, question or failure is not the task's outcome, and
-both requests end with the next turn's outcome on the one task. Under `live`, a turn that ends
+task's next turn: the running turn's answer, question, failure or `working` is not the task's
+outcome, and both requests end with the next turn's outcome on the one task. Under `live`, a turn that ends
 while a tool of the task runs is not the outcome: its reply is a `working` status message. When
 that turn answered a follow-up, the reply is also sent on the follow-up's own stream before the
 outcome, and a resend gets both. A question or a failure of such a turn is the task's state and not a reply: a follow-up's

@@ -1114,6 +1114,47 @@ async def test_a_change_with_a_lost_acknowledgement_is_credited_only_when_proved
         assert peer.methods == ["SendStreamingMessage"] * 3 + ["GetTask"]
 
 
+@pytest.mark.parametrize("taken", [True, False])
+async def test_a_change_not_known_to_be_taken_gets_the_result_once_the_ended_task_shows_it(
+    peer: Peer, taken: bool
+) -> None:
+    """The peer drops its reply, and the first read shows the task working without the change."""
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        [ended] = travel_task(message, "trip", "Booked", completed=True)
+        working = {**ended["task"], "status": {"state": "TASK_STATE_WORKING"}}
+        if "taskId" not in message:
+            return [{"task": working}, asyncio.Event()]
+        peer.task_snapshot = {**working, "history": peer.messages[:1]}
+        peer.subscription = [release, ended]
+        return []
+
+    release = asyncio.Event()
+    peer.events = events
+    async with travel_desk(peer, "continue", "trip") as session:
+        await session.generate_reply(user_input="Actually Saturday")
+        await until(lambda: "SubscribeToTask" in peer.methods, "the task was not followed")
+        await until(lambda: len(call_outputs(session)) == 2, "the change never ended")
+        change = call_outputs(session)[1]
+        assert (change.output, change.is_error) == (UNCONFIRMED_CHANGE, False)
+        assert peer.task_snapshot is not None
+        peer.task_snapshot["status"] = {"state": "TASK_STATE_COMPLETED"}
+        peer.task_snapshot["history"] = peer.messages if taken else peer.messages[:1]
+        release.set()
+        await until(
+            lambda: any(o.output == "Booked" for o in call_outputs(session)),
+            "the result never arrived",
+        )
+        outputs = [o.output for o in call_outputs(session)]
+        ended = ENDED.format("Book Friday")
+        assert outputs == ([ended, "Booked"] if taken else ["Booked", UNCONFIRMED_CHANGE])
+        assert peer.methods == ["SendStreamingMessage"] * 2 + [
+            "GetTask",
+            "SubscribeToTask",
+            "GetTask",
+        ]
+
+
 @dataclass
 class HeldChange:
     """A task that ended after a change, whose step a slow local tool still holds open."""
@@ -2919,6 +2960,11 @@ async def test_one_utterance_answering_both_tasks_reaches_each_once(peer: Peer) 
 
 RESULTS = "New results arrived from background tool calls"
 FORWARDED = "Follow-up forwarded to the existing task."
+UNCONFIRMED_CHANGE = (
+    "It is not confirmed that the existing task received this follow-up. Do not send it again "
+    "while the task runs, and do not say that it was passed on or applied. If the task's result "
+    "does not show it, say so and offer to send it."
+)
 ENDED = 'The request ("{}") has ended; its outcome, if any, is a later item.'
 
 

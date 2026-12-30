@@ -146,6 +146,34 @@ async def test_a_speech_forbidding_tool_opens_no_reply_after_its_output(
     assert await answer(session, "t2", "lookup") == 1
 
 
+async def test_a_result_cannot_ask_phonic_for_silence(
+    conversation: tuple[_Peer, RealtimeSession, Wire],
+) -> None:
+    """The result message has no field for it, so the voice session must expect a reply."""
+    peer, session, _ = conversation
+    chat_ctx = session.chat_ctx
+    sent: list[Wire] = []
+    for call_id, reply_required in (("t1", True), ("t2", False)):
+        await peer.send(
+            {"type": "tool_call", "tool_call_id": call_id, "tool_name": "lookup", "parameters": {}}
+        )
+        await until(lambda c=call_id: c in session._pending_tool_call_ids, "no call arrived")
+        chat_ctx.insert(llm.FunctionCall(call_id=call_id, name="lookup", arguments="{}"))
+        chat_ctx.insert(
+            llm.FunctionCallOutput(
+                call_id=call_id,
+                name="lookup",
+                output="done",
+                is_error=False,
+                reply_required=reply_required,
+            )
+        )
+        await session.update_chat_ctx(chat_ctx)
+        sent.append(await peer.next("tool_call_output"))
+    assert {**sent[0], "tool_call_id": "t2"} == sent[1]
+    assert not session.capabilities.supports_silent_tool_replies
+
+
 async def test_a_provider_validation_error_settles_the_pending_reply_and_keeps_its_code(
     conversation: tuple[_Peer, RealtimeSession, Wire],
 ) -> None:

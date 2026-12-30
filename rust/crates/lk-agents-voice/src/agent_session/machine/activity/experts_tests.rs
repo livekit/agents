@@ -669,6 +669,20 @@ fn an_outcome_before_the_notice_of_a_change_stays_on_the_call_before() {
     assert_eq!(output(&driver, "b"), facts::FORWARDED);
 }
 
+/// A change is known as taken only after its call ended: the outcome is still written on it.
+#[test]
+fn a_change_confirmed_after_its_call_ended_takes_the_outcome() {
+    let mut driver = delegating(&["a"]);
+    let mut call = running("b", 1).call;
+    (call.id, call.call_id) = ("b".into(), "b".into());
+    driver.commit_item(call.into(), Source::HostCtx, Visibility::Both);
+    end_change(&mut driver, "b");
+    driver.call_forwarded("b", "a");
+    finish(&mut driver, "a", value("Table at seven.", false));
+    assert!(output(&driver, "a").contains(ENDED));
+    assert_eq!(output(&driver, "b"), "Table at seven.");
+}
+
 /// The peer can take both calls of one step before the first one detaches.
 #[test]
 fn a_change_from_the_first_calls_own_step_takes_the_outcome() {
