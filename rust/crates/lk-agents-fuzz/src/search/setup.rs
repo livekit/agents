@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use crate::{
     drive::{
-        AmdAnswer, AmdSetup, ConnSetup, Faults, KeytermDetectionSetup, NodeSetup, PreConnect,
-        ProcessorFaults, RealtimeSetup, RoomLegs, RoomSetup, Setup, StorageSetup, TtsAlignment,
+        ConnSetup, Faults, KeytermDetectionSetup, NodeSetup, PreConnect, ProcessorFaults,
+        RealtimeSetup, RoomLegs, RoomSetup, Setup, StorageSetup, TtsAlignment,
     },
     fakes::a2a_peer::{CancelReply, PeerEnd, PeerScript},
     fakes::{CaptureFault, UnreportedClear},
@@ -61,8 +61,6 @@ pub fn sample_setup(rng: &mut Rng) -> Setup {
         realtime: rng
             .bool()
             .then(|| RealtimeSetup { turn_detection: rng.bool(), ..RealtimeSetup::default() }),
-        ivr: None,
-        amd: None,
         keyterms: if rng.bool() { names(rng) } else { vec![] },
         keyterm_detection: None,
         nodes: None,
@@ -251,25 +249,6 @@ pub fn sample_setup(rng: &mut Rng) -> Setup {
         setup.remote = Some(peer_script(rng));
         setup.tools.push(crate::fakes::remote_tool::REMOTE_TOOL.into());
     }
-    // Draw telephony options last to preserve the other settings for each seed.
-    // No navigator, one the host starts, or one navigating from session start.
-    setup.ivr = match rng.usize(0..3) {
-        0 => None,
-        1 => Some(false),
-        _ => Some(true),
-    };
-    setup.amd = rng.bool().then(|| AmdSetup {
-        interrupt_on_machine: rng.bool(),
-        ivr_detection: rng.bool(),
-        wait_until_finished: rng.bool(),
-        own_stt: rng.bool(),
-        // Most callees pick up; one call in eight rings out with nobody joining.
-        answer: match rng.usize(0..8) {
-            0..=4 => AmdAnswer::Track,
-            5 | 6 => AmdAnswer::Sip,
-            _ => AmdAnswer::Missing,
-        },
-    });
     setup
 }
 
