@@ -66,17 +66,23 @@ fn delegation_authority_matrix_shares_only_after_local_grant_verification() {
         )
         .unwrap();
     assert_eq!(outgoing.context_id.as_deref(), Some(THREAD));
-    assert_eq!(
-        verify(
-            "https://foreign.livekit.cloud/agents/expert/production/help",
-            THREAD,
-            CALLER,
-            assertion(&valid),
-            SystemTime::now()
-        )
-        .unwrap_err(),
-        AuthorityError::WrongProject,
-    );
+    let own_domain = ENDPOINT.replace("livekit.cloud", "livekit.app");
+    verify(&own_domain, THREAD, CALLER, assertion(&valid), SystemTime::now())
+        .expect("the project's agent endpoints on their own domain");
+    for foreign in ["foreign.livekit.cloud", "foreign.livekit.app", "project.livekit.app.evil.com"]
+    {
+        assert_eq!(
+            verify(
+                &format!("https://{foreign}/agents/expert/production/help"),
+                THREAD,
+                CALLER,
+                assertion(&valid),
+                SystemTime::now()
+            )
+            .unwrap_err(),
+            AuthorityError::WrongProject,
+        );
+    }
 
     let no_read = AgentThreadGrants { read: false, ..grants() };
     let no_write = AgentThreadGrants { write: false, ..grants() };

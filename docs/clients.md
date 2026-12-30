@@ -194,8 +194,9 @@ with `create` and `write` in its scope ([tokens](protocol/a2a.md#tokens)). A
 project credential (`agentEndpoint.call` alone) reads the card but is refused
 403 for messages, so a backend sends with a thread grant it minted.
 `RemoteAgent(url, token=)` sends the token it was given. Given none, for an
-endpoint on the project's own origin (`LIVEKIT_URL`, with `LIVEKIT_API_KEY`
-and `LIVEKIT_API_SECRET` set), each call mints a one-hour thread grant,
+endpoint on the project (the origin of `LIVEKIT_URL`, or the project's
+`livekit.app` host on Cloud, with `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET`
+set), each call mints a one-hour thread grant,
 identity `delegate`, with `read` and `write` on the caller's thread, and shares
 that thread with the endpoint: the message carries it as `contextId`, and the
 endpoint answers in it on its own partition
@@ -204,7 +205,7 @@ endpoint finds that thread in the project's threads service, so the caller
 needs the same storage: a caller without storage, whose thread lives only in
 memory, is refused with `thread-not-found`; this does not require a failed task. The same thread grant reads
 the card; with no thread to share, a project credential reads it. Off the
-project's origin it sends no token.
+project it sends no token.
 `chat_ctx` goes as a `chat_ctx` part only to a card that lists the LiveKit
 extension ([conversation data](protocol/a2a.md#conversation-data-part)).
 The proposed reply iterator yields a direct `Message` or a `TaskUpdate`. A Message keeps its

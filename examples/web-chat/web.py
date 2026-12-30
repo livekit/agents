@@ -24,7 +24,10 @@ SECRET = os.environ["LIVEKIT_API_SECRET"]
 
 # The agent's endpoints on LiveKit Cloud, under the deployment `lk agent dev` registered.
 DEPLOYMENT = os.environ.get("LIVEKIT_AGENT_DEPLOYMENT", "_")
-AGENT = os.environ["LIVEKIT_URL"].replace("ws", "http", 1) + f"/agents/web-chat/{DEPLOYMENT}"
+# Staging serves them on a domain of their own.
+PROJECT = os.environ["LIVEKIT_URL"].replace("ws", "http", 1)
+HOST = PROJECT.replace(".staging.livekit.cloud", ".staging.livekit.app")
+AGENT = f"{HOST}/agents/web-chat/{DEPLOYMENT}"
 
 TOKEN_TTL = 15 * 60  # seconds; the page asks for a fresh token per message
 

@@ -471,8 +471,9 @@ impl ServerSettings {
     }
 }
 
-/// `https://<project>/agents/<agent>/<deployment>`, where the text doors are reached,
-/// when the URL and the agent are known; a worker registered without a deployment is `_`.
+/// `https://<host>/agents/<agent>/<deployment>`, where the text doors are reached, when the URL
+/// and the agent are known. The host is the one Cloud serves them on; a worker registered without
+/// a deployment is `_`.
 pub fn endpoint_url_base(ws_url: &str, agent_name: &str, deployment: &str) -> Option<String> {
     if ws_url.is_empty() || agent_name.is_empty() {
         return None;
@@ -483,6 +484,7 @@ pub fn endpoint_url_base(ws_url: &str, agent_name: &str, deployment: &str) -> Op
         (None, Some(rest)) => format!("http://{rest}"),
         (None, None) => base.to_owned(),
     };
+    let base = lk_agents_net::strings::agent_endpoints_url(&base).unwrap_or(base);
     let deployment = if deployment.is_empty() { "_" } else { deployment };
     Some(format!("{base}/agents/{agent_name}/{deployment}"))
 }

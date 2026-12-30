@@ -39,6 +39,27 @@ fn the_servers_own_endpoints_are_signed_for_wherever_its_listener_is() {
     assert!(unsigned.serving("http://127.0.0.1:8081/agents/desk/_/backend").unwrap().is_none());
 }
 
+// Catches: a delegation refused because Cloud serves the endpoint on the project's other host, and
+// a task that loses its control scope because it was started before the endpoint moved there.
+#[test]
+fn cloud_endpoints_on_their_own_domain_belong_to_the_project() {
+    let project = Project {
+        url: "wss://p.staging.livekit.cloud".into(),
+        endpoints: "https://p.staging.livekit.app/agents/desk/_".into(),
+        ..project()
+    };
+    for endpoint in [
+        "https://p.staging.livekit.app/agents/desk/_/backend",
+        "https://p.staging.livekit.app/agents/other/_/backend",
+        "https://p.staging.livekit.cloud/agents/desk/_/backend",
+    ] {
+        let serving = project.serving(endpoint).unwrap().unwrap();
+        assert_eq!(serving.url, "https://p.staging.livekit.cloud/", "{endpoint}");
+    }
+    let foreign = "https://q.staging.livekit.app/agents/desk/_/backend";
+    assert!(project.serving(foreign).unwrap().is_none());
+}
+
 #[test]
 fn default_identity_uses_canonical_url_and_explicit_ids_remain_exact() {
     let target = endpoint("HTTPS://EXAMPLE.TEST:443/expert/").unwrap();

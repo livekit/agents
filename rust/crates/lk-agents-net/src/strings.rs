@@ -9,6 +9,33 @@ pub fn is_staging_cloud_url(url: &str) -> bool {
     host_of(url).is_some_and(|host| host.ends_with(".staging.livekit.cloud"))
 }
 
+/// Where LiveKit Cloud serves a project's agent endpoints: a domain of their own, so that customer
+/// code never answers on the domain of the project's APIs. `None` where they are still on the
+/// project's own host: in production, until it serves `livekit.app`, and outside Cloud.
+pub fn agent_endpoints_url(project_url: &str) -> Option<String> {
+    let host = host_of(project_url)?;
+    let project = host.strip_suffix(".staging.livekit.cloud")?;
+    Some(format!("https://{project}.staging.livekit.app"))
+}
+
+/// Do two URLs reach the same LiveKit project? The same origin does, and so do the two hosts of a
+/// Cloud project: `<project>.livekit.cloud`, and `<project>.livekit.app` for its agent endpoints.
+/// Workers and callers of different versions advertise and call either one.
+pub fn same_project(a: &url::Url, b: &url::Url) -> bool {
+    a.origin() == b.origin()
+        || matches!((cloud_project(a), cloud_project(b)), (Some(a), Some(b)) if a == b)
+}
+
+/// What names a project in a LiveKit Cloud host, on either of its domains: `<project>`, or
+/// `<project>.staging`.
+fn cloud_project(url: &url::Url) -> Option<&str> {
+    if url.scheme() != "https" || url.port().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    host.strip_suffix(".livekit.cloud").or_else(|| host.strip_suffix(".livekit.app"))
+}
+
 /// Minimal `urlparse().hostname`: scheme, optional userinfo, strip port and IPv6 brackets, lowercase.
 pub(crate) fn host_of(url: &str) -> Option<String> {
     let rest = url.split_once("://").map(|(_, r)| r)?;
@@ -76,6 +103,50 @@ pub fn observability_url(livekit_url: &str, env_override: Option<&str>) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Catches: production endpoints advertised on a domain that it does not serve yet, or a
+    // suffix match that rewrites a host outside Cloud.
+    #[test]
+    fn only_staging_serves_agent_endpoints_on_their_own_domain() {
+        for (project, endpoints) in [
+            ("wss://p.staging.livekit.cloud", Some("https://p.staging.livekit.app")),
+            ("https://P.staging.livekit.cloud/", Some("https://p.staging.livekit.app")),
+            ("wss://p.livekit.cloud", None),
+            ("wss://pstaging.livekit.cloud", None),
+            ("wss://p.staging.livekit.cloud.evil.com", None),
+            ("ws://localhost:7880", None),
+            ("", None),
+        ] {
+            assert_eq!(agent_endpoints_url(project).as_deref(), endpoints, "{project}");
+        }
+    }
+
+    // Catches: a grant refused or a card rejected because the caller and the worker name the
+    // project's two hosts, and one sent to another project, environment or a lookalike host.
+    #[test]
+    fn a_cloud_project_is_the_same_on_both_of_its_hosts() {
+        let same = |a: &str, b: &str| {
+            let (a, b) = (url::Url::parse(a).unwrap(), url::Url::parse(b).unwrap());
+            assert_eq!(same_project(&a, &b), same_project(&b, &a), "{a} {b}");
+            same_project(&a, &b)
+        };
+        assert!(same("https://p.livekit.cloud", "https://p.livekit.app/agents/a/_/chat"));
+        assert!(same("https://p.staging.livekit.cloud", "https://p.staging.livekit.app/v1"));
+        assert!(same("http://127.0.0.1:8080/a", "http://127.0.0.1:8080/b"));
+        for other in [
+            "https://q.livekit.app",
+            "https://p.staging.livekit.app",
+            "https://livekit.app",
+            "https://p.livekit.app.evil.com",
+            "https://p.evil-livekit.app",
+            "http://p.livekit.app",
+            "https://p.livekit.app:8443",
+        ] {
+            assert!(!same("https://p.livekit.cloud", other), "{other}");
+        }
+        assert!(!same("http://127.0.0.1:8080", "http://127.0.0.1:8081"));
+    }
+
     // Catches: staging decided by a substring anywhere in the URL, so a path or query fakes it.
     #[test]
     fn only_the_hostname_decides_staging() {

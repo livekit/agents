@@ -152,6 +152,10 @@ fn delegation_follows_who_routes_the_endpoints() {
         s.delegation_url(&Serving::Cloud, "backend").unwrap(),
         "https://proj.livekit.cloud/agents/dentist/dev-123/backend"
     );
+    s.ws_url = "wss://proj.staging.livekit.cloud".into();
+    let staging = "https://proj.staging.livekit.app/agents/dentist/dev-123/backend";
+    assert_eq!(s.delegation_url(&Serving::Cloud, "backend").unwrap(), staging);
+    assert_eq!(s.endpoint_url(&Serving::Cloud, "backend").as_deref(), Some(staging));
     let local = Serving::Local { base: "http://127.0.0.1:5000/agents/dentist/_".into() };
     assert_eq!(
         s.delegation_url(&local, "backend").unwrap(),

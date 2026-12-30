@@ -29,7 +29,7 @@ pub enum AuthorityError {
     MissingCaller,
     #[error("the delegation grant is not signed by this project")]
     InvalidToken,
-    #[error("the delegation endpoint is outside the locally configured project origin")]
+    #[error("the delegation endpoint is outside the locally configured project")]
     WrongProject,
     #[error("the delegation grant is expired or not yet active")]
     InactiveToken,
@@ -56,7 +56,7 @@ pub fn verify(
     }
     match assertion {
         AuthorityAssertion::Grant { project_url, api_key, api_secret, token } => {
-            if checked_endpoint(project_url)?.origin() != destination.origin() {
+            if !crate::strings::same_project(&checked_endpoint(project_url)?, &destination) {
                 return Err(AuthorityError::WrongProject);
             }
             if api_key.is_empty() || api_secret.is_empty() || token.is_empty() {
