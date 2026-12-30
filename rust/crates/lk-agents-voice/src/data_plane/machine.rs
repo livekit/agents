@@ -22,8 +22,8 @@ pub const TURN_EDGE: Duration = Duration::from_millis(200);
 const TURN_BACKLOG: Duration = Duration::from_secs(30);
 
 /// The audio the AMD channel holds for AMD's STT stream still opening, counted in media
-/// duration; beyond it the oldest goes. Its opening is bounded by the stream's own connection
-/// timeouts, well within this.
+/// duration; beyond it the oldest goes. The hold ends when `Stt::stream` returns its sink: a
+/// stream that connects after that keeps the audio in its own input queue.
 pub const AMD_BACKLOG: Duration = Duration::from_secs(30);
 
 /// Control inputs to the microphone fan-out. External commands enter through the owner's queue;

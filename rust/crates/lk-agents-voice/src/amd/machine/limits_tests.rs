@@ -303,19 +303,16 @@ fn test_inference_timeout_limit_waits_for_silence_before_completion() {
     }
 }
 
-/// At the limit, `_update_idle` completes before the turn's decision unless the reply would wait
-/// for silence (`_reply_held_at`): the participant speaks, or has been silent for less than the
-/// threshold. `Detach` then settles the turn with the "AMD completed" row, without stage
-/// instructions.
+/// At the limit the turn is decided first, however long the participant has been silent: the
+/// reply keeps its stage instructions, and AMD completes when its hold ends. Python completes
+/// first when the silence is already long enough.
 #[test]
-fn test_the_timeout_limit_completes_before_deciding_unless_the_reply_would_wait() {
-    // (case, threshold, held)
-    for (case, threshold, held) in [
-        ("no threshold", Duration::ZERO, false),
-        ("silent long enough", SILENCE, false),
-        ("silent long enough by the eot delay", SILENCE, false),
-        ("silent too briefly", SILENCE, true),
-        ("speaking", SILENCE, true),
+fn test_the_timeout_limit_decides_the_reply_before_completing() {
+    for (case, threshold) in [
+        ("no threshold", Duration::ZERO),
+        ("silent past the threshold", SILENCE),
+        ("silent too briefly", SILENCE),
+        ("speaking", SILENCE),
     ] {
         let options = AmdOptions {
             inference_timeout: ms(200),
@@ -326,44 +323,50 @@ fn test_the_timeout_limit_completes_before_deciding_unless_the_reply_would_wait(
         let mut h = H::started(options);
         let first = h.turn("Please state your name.", Category::MachineScreening);
         h.reply_played(first, "This is Alex.");
-        h.advance(secs(1));
-        let mut commit = Commit::text("hello");
-        match case {
-            "silent long enough" => {
-                h.speech_started(h.now);
-                h.speech_ended(h.now);
-                h.advance(ms(1400));
-            }
-            // no boundary since the previous commit: the silence starts at the endpoint
-            "silent long enough by the eot delay" => commit.eot_delay = Some(ms(1400)),
-            "silent too briefly" => {
-                h.speech_started(h.now);
-                h.advance(ms(500));
-                h.speech_ended(h.now);
-            }
-            "speaking" => {
-                h.speech_started(h.now);
-                commit.speaking = true;
-            }
-            _ => {}
+        h.speech_started(h.now);
+        let speaking = case == "speaking";
+        if !speaking {
+            h.speech_ended(h.now);
         }
-        let turn = h.commit_with(commit);
+        if case == "silent past the threshold" {
+            h.advance(SILENCE);
+        }
+        let turn = h.commit_with(Commit { speaking, ..Commit::text("hello") });
         h.advance(ms(200));
         assert_eq!(h.last_prediction().reason, AmdReason::InferenceTimeout, "{case}");
-        if !held {
-            assert!(h.decisions(turn).is_empty(), "{case}: no decision before completion");
-            assert_eq!(h.detach(), completed_with(plain(), DetachCancel::Keep), "{case}");
-            assert_eq!(h.outcome().reason, AmdReason::InferenceTimeout, "{case}");
-            continue;
+        let silence = (!threshold.is_zero()).then_some(threshold);
+        let expected =
+            crate::amd::ReplyDecision { silence, ..staged(DEFAULT_SCREENING_INSTRUCTIONS) };
+        assert_eq!(h.decision(turn), expected, "{case}");
+        if silence.is_some() {
+            assert!(h.detaches().is_empty(), "{case}: the reply is held");
+            h.replied(turn);
+            h.silence_held(turn);
+            assert!(h.detaches().is_empty(), "{case}: held");
+            h.silence_released(turn);
         }
-        assert_eq!(h.decision(turn), staged(DEFAULT_SCREENING_INSTRUCTIONS), "{case}");
-        assert!(h.detaches().is_empty(), "{case}: the reply waits for silence");
-        h.replied(turn);
-        h.silence_held(turn);
-        assert!(h.detaches().is_empty(), "{case}: held");
-        h.silence_released(turn);
         assert_eq!(h.detach(), completed_with(plain(), DetachCancel::Keep), "{case}");
+        assert_eq!(h.outcome().reason, AmdReason::InferenceTimeout, "{case}");
     }
+}
+
+/// At the limit, a turn denied because the voicemail message played has no reply to hold: AMD
+/// completes in the same step, after the denial.
+#[test]
+fn test_the_timeout_limit_denies_another_voicemail_message_before_completing() {
+    let options = AmdOptions {
+        inference_timeout: ms(200),
+        max_inference_timeouts: 1,
+        ..AmdOptions::default()
+    };
+    let mut h = H::started(options);
+    let first = h.turn("Please leave a message.", Category::MachineVm);
+    h.reply_after_silence(first, "Hi Sam, this is Alex.");
+    let turn = h.commit("Beep.");
+    h.advance(ms(200));
+    assert_eq!(h.decision(turn), deny());
+    assert_eq!(h.detach(), completed_with(plain(), DetachCancel::Keep));
+    assert_eq!(h.outcome().reason, AmdReason::InferenceTimeout);
 }
 
 /// A turn that asks for no reply, or ends without one, has no reply to hold: the idle timer and

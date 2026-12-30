@@ -63,7 +63,7 @@ pub struct AmdTap {
     routes: Arc<Mutex<AmdRoutes>>,
     /// The last run id handed out: runs are numbered per session, from 1.
     runs: Arc<std::sync::atomic::AtomicU64>,
-    /// Each run's task: its attach, its executor, its legs' join and its models' close.
+    /// Each run's task: its attach, its executor and its legs' join.
     tasks: Arc<lk_agents_net::task::TaskSet>,
 }
 
@@ -129,7 +129,7 @@ impl AmdTap {
         &self.tasks
     }
 
-    /// Waits until every run settled (legs joined, models closed), or `deadline`; then cancels
+    /// Waits until every run settled (its legs joined), or `deadline`; then cancels
     /// what is left and names it.
     pub async fn join(
         &self,

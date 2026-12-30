@@ -1,5 +1,5 @@
-//! A run's lifecycle on a real session with no room: entry checks, completion, `execute()` and
-//! the models AMD closes. Turn-level behavior over a call is in the DST
+//! A run's lifecycle on a real session with no room: entry checks, completion and `execute()`.
+//! Turn-level behavior over a call is in the DST
 //! (`lk-agents-fuzz/tests/regressions/amd/executor.rs`). Expected values come from
 //! `voice/amd/detector.py` and `tests/test_amd.py` on `main`.
 
@@ -248,7 +248,6 @@ async fn the_session_close_completes_the_run_with_cancelled() {
     assert_eq!(within("execute()", run.execute()).await, cancelled());
 }
 
-// Catches: models AMD created left open, closed twice, or closed after `execute()` returned.
 // Catches: a second run attached beside the first, or a refused second run that cancels the
 // first (its route replaced, the first run's executor reading the end of its observations).
 // Spec §5.1: one run at a time; Python raises "amd is already active" and leaves the first run
@@ -451,6 +450,32 @@ async fn a_failed_host_listener_ends_the_run_with_internal_error() {
     // Only the first completion counts: a later failure or close changes nothing.
     run.fail();
     assert_eq!(within("a close", run.close()).await, outcome);
+}
+
+// Catches: a host that stopped reading its events blocking the run, or losing its outcome with the
+// dropped `amd_completed`.
+#[tokio::test(start_paused = true)]
+async fn a_full_event_queue_does_not_hold_back_the_outcome() {
+    let api = session().await;
+    let Prepared { peer, run, machine, legs, .. } =
+        prepare(&api, config(AmdOptions::default()), None).expect("the run is prepared");
+    let (observed, observations) = unbounded_channel();
+    let (reports_tx, reports) = unbounded_channel();
+    let (events_tx, mut events) = tokio::sync::mpsc::channel(EVENTS_CAPACITY);
+    let unread = AmdEvent::Completed(executor::lost());
+    for _ in 0..EVENTS_CAPACITY {
+        events_tx.try_send(unread.clone()).expect("the queue has room");
+    }
+    observed.send(AmdObservation::Detached { run }).expect("the run's observations are open");
+    let inputs = Inputs {
+        observations,
+        reports,
+        close: CancellationToken::new(),
+        host_failed: CancellationToken::new(),
+    };
+    let executor = executor::Executor::new(machine, peer, legs, reports_tx, events_tx);
+    assert_eq!(within("the run's end", executor.run(inputs)).await, cancelled());
+    assert_eq!(drain(&mut events), vec![unread; EVENTS_CAPACITY], "the newest event is dropped");
 }
 
 // Catches: `check` refusing a session that would take an attach, accepting one that would

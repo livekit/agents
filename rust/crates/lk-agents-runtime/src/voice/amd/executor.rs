@@ -6,7 +6,7 @@
 //! them. The two directions interleave freely; the protocol needs nothing more.
 //!
 //! Teardown: once the machine completes (its `Detach` already sent), every leg is asked to stop
-//! and joined, then the models AMD created close and the machine hears `LegsClosed`.
+//! and joined, then the machine hears `LegsClosed`. The host closes the models it created.
 //! `amd_completed` comes after both that and the session's `Detached`, in either order.
 //!
 //! Every leg feeds the machine through [`TaskSet::scoped_feeding`]: a leg that dies reports its
@@ -26,6 +26,7 @@ use crate::telemetry;
 use crate::voice::legs::OpeningLeg;
 use crate::voice::resources::Resources;
 use crate::voice::session::{AmdTap, Journal, Timebase, Tx};
+use lk_agents_abi::errors::ProviderError;
 use lk_agents_abi::resources::ResourceId;
 use lk_agents_abi::{ApiConnectOptions, Spawner, Stt, TimerSet};
 use lk_agents_net::owned::Background;
@@ -57,8 +58,8 @@ pub(crate) enum LegReport {
     /// AMD's STT stream opened; its owner closes it if nobody adopts it.
     SttOpened(Box<OpeningLeg>),
     AmdFinal(String),
-    /// AMD's STT will not open, failed, ended or died.
-    SttFailed,
+    /// AMD's STT will not open, failed, ended or died; the error, if the provider gave one.
+    SttFailed(Option<ProviderError>),
     Callee(Callee),
     /// The menu or callee leg died: `In::LegFailed`.
     Died,
@@ -435,7 +436,7 @@ impl Executor {
             self.leg_token.child_token(),
             self.reporter(),
         );
-        self.leg("amd stt open", work, LegReport::SttFailed);
+        self.leg("amd stt open", work, LegReport::SttFailed(None));
     }
 
     fn on_report(&mut self, report: LegReport) {
@@ -461,11 +462,12 @@ impl Executor {
             }
             LegReport::SttOpened(leg) => self.adopt_stt(*leg),
             LegReport::AmdFinal(text) => self.step(In::AmdFinal(text)),
-            LegReport::SttFailed => {
+            LegReport::SttFailed(error) => {
                 if matches!(self.stt, SttLeg::Done) {
                     return;
                 }
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "AMD's STT failed; it goes on with the session's transcripts");
+                let error_type = error.as_ref().map_or("none", |error| error.host_kind());
+                log::warn!(target: lk_agents_abi::LOG_TARGET, error_type; "AMD's STT failed; it goes on with the session's transcripts");
                 self.remove_stt();
                 self.step(In::SttFailed);
             }
@@ -490,7 +492,7 @@ impl Executor {
         }
         self.stt = SttLeg::Installed(sink);
         let work = stt::drain(leg, self.leg_token.child_token(), self.reporter());
-        self.leg("amd stt", work, LegReport::SttFailed);
+        self.leg("amd stt", work, LegReport::SttFailed(None));
     }
 }
 
