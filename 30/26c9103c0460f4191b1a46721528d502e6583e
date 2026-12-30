@@ -1,0 +1,19 @@
+rust/crates/lk-agents-voice/src/amd/machine/mod.rs
+  s_461a4871729dba::t_5c4350b5ffb661 387,457-479
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3026c9103c0460f4191b1a46721528d502e6583e",
+  "prompts": {},
+  "sessions": {
+    "s_461a4871729dba": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3ed6e2e0-85c0-47f7-89a9-06d7a4492c8b",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
