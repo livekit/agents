@@ -476,6 +476,8 @@ pub fn asked_by(
                 ChatItem::FunctionCall(call) => execution::asked(&call.extra, question),
                 _ => None,
             })
+            // the records of a child agent that ended
+            .chain(state.chat_history.iter().flat_map(|said| execution::kept(&said.extra, question)))
             .collect(),
     };
     let recorded = !found.is_empty();
@@ -533,9 +535,7 @@ pub fn asked_by(
         if found.is_empty()
             && let Some(id) = presented
         {
-            let said = state.chat_history.iter().find(|said| said.id == id);
-            let kept = said.and_then(|said| execution::recorded(&said.extra));
-            found.extend(kept.or_else(|| execution_of(state, id)));
+            found.extend(execution_of(state, id));
         }
         log::warn!(
             target: lk_agents_abi::LOG_TARGET,

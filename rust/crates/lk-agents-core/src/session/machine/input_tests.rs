@@ -643,29 +643,96 @@ fn asking_child() -> Driver {
     asked
 }
 
-/// The remote question outlives the child agent whose call asked it, and so does its task.
-#[test]
-fn a_remote_question_keeps_its_task_when_the_child_agent_that_asked_it_ends() {
-    let mut asked = asking_child();
-    let flight = question(&mut asked.session);
+/// Adds the calls that were asked a remote question, each on its task, in the child agent or in
+/// its parent; one message presents every question.
+fn waiting_on_remote(
+    asked: &mut Driver,
+    calls: &[(&InputRequestRef, &str, bool)],
+) -> SessionSnapshot {
     asked.reply("Which day?", &[]);
     asked.present_text();
     let mut waiting = asked.turn().state;
-    let presented = waiting.chat_history.last().unwrap().id.clone();
-    let child = waiting.frames.get_mut(&waiting.active_frame_id).unwrap();
-    child.input_requests.clear();
-    child.history.push(function_call("call").into());
-    let requirement = asked_by("call", Some(flight.clone()));
-    let stamp = std::time::UNIX_EPOCH;
-    super::super::continuation::retain_input(child, &requirement, Some("task-42"), stamp);
-    let presented =
-        SessionInputCommand::Presented { requests: vec![flight], message_id: presented };
+    let (child, root) = (waiting.active_frame_id.clone(), waiting.root_frame_id.clone());
+    waiting.frames.get_mut(&child).unwrap().input_requests.clear();
+    for (at, (question, task, in_child)) in calls.iter().enumerate() {
+        let frame = waiting.frames.get_mut(if *in_child { &child } else { &root }).unwrap();
+        let id = format!("asked-{at}");
+        frame.history.push(function_call(&id).into());
+        let requirement = asked_by(&id, Some((*question).clone()));
+        let stamp = std::time::UNIX_EPOCH;
+        super::super::continuation::retain_input(frame, &requirement, Some(task), stamp);
+    }
+    let requests: BTreeSet<_> = calls.iter().map(|(question, ..)| (*question).clone()).collect();
+    let presented = SessionInputCommand::Presented {
+        requests: requests.into_iter().collect(),
+        message_id: waiting.chat_history.last().unwrap().id.clone(),
+    };
     crate::session::input::apply(&mut waiting, vec![presented]).unwrap();
+    waiting
+}
 
+/// A remote question outlives the child agent whose calls asked it, and so does every task it
+/// was asked on, also when one message presented the questions of several tasks.
+#[test]
+fn a_remote_question_keeps_every_task_when_a_child_agent_that_asked_it_ends() {
+    let mut asked = asking_child();
+    let flight = question(&mut asked.session);
+    let hotel = question_for(&mut asked.session, "again", "hotel", "hotel-question");
+    let calls = [
+        (&flight, "task-42", true),
+        (&flight, "task-44", true),
+        (&flight, "task-45", false),
+        (&hotel, "task-46", true),
+    ];
+    let waiting = waiting_on_remote(&mut asked, &calls);
     let ended = ended_by_another_task(&asked, waiting);
-    let on = |task| ended.offered(task, true).len();
-    assert_eq!(["task-42", "task-43", "task-44"].map(on), [1, 0, 0]);
-    assert!(ended.state.ended_waits.is_empty(), "task-42 still waits on the remote question");
+    let saved = serde_json::to_value(&ended.state).unwrap();
+    let input = super::input(Some(serde_json::from_value(saved).unwrap()));
+    let restored = Session::new(asked.config.clone(), input).unwrap();
+    for (task, question) in [
+        ("task-42", Some(&flight)),
+        ("task-43", None),
+        ("task-44", Some(&flight)),
+        ("task-45", Some(&flight)),
+        ("task-46", Some(&hotel)),
+    ] {
+        let offered = restored.offered(task, true);
+        assert_eq!(offered.iter().map(|asked| &asked.reference).next(), question, "{task}");
+        assert_eq!(offered.len(), usize::from(question.is_some()), "{task}");
+    }
+    assert!(ended.state.ended_waits.is_empty(), "every task still waits on its remote question");
+}
+
+/// The task's second child agent ends too, while the remote question of the first is still open.
+#[test]
+fn a_task_keeps_waiting_on_a_shared_remote_question_when_its_next_child_agent_ends() {
+    let mut asked = asking_child();
+    let flight = question(&mut asked.session);
+    let calls = [(&flight, "task-42", true), (&flight, "task-44", true)];
+    let waiting = waiting_on_remote(&mut asked, &calls);
+    let state = ended_by_another_task(&asked, waiting).state;
+
+    let input = SessionInput { task_id: Some("task-44".into()), ..super::input(Some(state)) };
+    let session = Session::new(asked.config.clone(), input).unwrap();
+    let config = asked.config.clone();
+    let mut next = Driver { session, config, effects: Vec::new(), auto_release: false };
+    next.send(SessionEvent::Start(message("hotel", Role::User, "Book a hotel")));
+    if matches!(next.session.phase, Phase::Routing { .. }) {
+        next.send(SessionEvent::InputRouted {
+            request_id: routing_id(&next.session),
+            result: Some(Ok(InputRoute::NoMatch)),
+            usage: Default::default(),
+        });
+    }
+    next.reply("", &[("book", json!({"nights":2}))]);
+    next.prepare(json!({"nights":2}));
+    let invocation_id = next.invocation();
+    next.send(SessionEvent::InvocationReleased { invocation_id, delivered: Default::default() });
+    next.reply("Which hotel?", &[]);
+    next.present_text();
+    let waiting = next.turn().state;
+    let ended = ended_by_another_task(&next, waiting);
+    assert!(ended.state.ended_waits.is_empty(), "task-44 still waits on the remote question");
 }
 
 /// A question that no saved item can place is offered to a task without a question of its own.

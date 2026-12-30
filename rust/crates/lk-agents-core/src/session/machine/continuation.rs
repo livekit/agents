@@ -400,16 +400,11 @@ impl Session {
         self.state.active_frame_id = parent_call.frame_id;
         self.state.ancestors.pop();
         for (question, presented, tasks) in forwarded {
-            if let Some(task) = tasks.first()
-                && let Some(id) = presented.as_deref()
-                && input::asked_by(&self.state, &question, Some(id)).is_disjoint(&tasks)
-                && let Some(said) = self
-                    .state
-                    .chat_history
-                    .iter_mut()
-                    .find(|said| said.id == id && execution::recorded(&said.extra).is_none())
+            if !tasks.is_empty()
+                && let Some(id) = presented
+                && let Some(said) = self.state.chat_history.iter_mut().find(|said| said.id == id)
             {
-                execution::record(&mut said.extra, task, None);
+                execution::keep(&mut said.extra, question, tasks);
             }
         }
         // a task keeps waiting while another of its questions is open
