@@ -3,6 +3,7 @@
 Language lists are taken from the FonadaLabs API docs:
 
 - Klone V3 Flash: https://fonadalabs.ai/docs/text-to-speech/klone-v3-flash
+- Komet v4:       https://fonadalabs.ai/docs/speech-to-text/komet-v4
 - Kapture 3.1:    https://fonadalabs.ai/docs/speech-to-text/kapture-v3-1
 
 Klone voices are selected only by their 8-character Voice Arena ``share_id``.
@@ -48,10 +49,12 @@ TTSFlashLanguages = Literal[
 # Speech-to-Text
 # ---------------------------------------------------------------------------
 
-STTModels = Literal["kapture_v3_1"]
-"""``kapture_v3_1`` = Kapture 3.1, the current FonadaLabs ASR model."""
+STTModels = Literal["komet_v4", "komet_latest", "kapture_v3_1"]
+"""``komet_v4`` = Komet v4, the current FonadaLabs ASR model (default);
+``komet_latest`` = always the newest Komet model, chosen by the server;
+``kapture_v3_1`` = Kapture 3.1, the previous model."""
 
-KAPTURE_LANGUAGES: dict[str, str] = {
+KOMET_V4_LANGUAGES: dict[str, str] = {
     "en": "English",
     "bn": "Bengali",
     "gu": "Gujarati",
@@ -65,13 +68,21 @@ KAPTURE_LANGUAGES: dict[str, str] = {
     "te": "Telugu",
 }
 
+# Kapture 3.1 supports the same 11 languages.
+KAPTURE_LANGUAGES = KOMET_V4_LANGUAGES
+
 STTLanguages = Literal["auto", "en", "bn", "gu", "hi", "kn", "ml", "mr", "or", "pa", "ta", "te"]
-"""Language codes accepted by Kapture 3.1; ``auto`` detects the spoken language."""
+"""Language codes accepted by Komet v4 and Kapture 3.1; ``auto`` detects the spoken language."""
 
 STTModes = Literal["native", "codemix"]
 """``native`` writes every word in the language's own script; ``codemix`` keeps
-English words in Latin script (Hindi, Tamil, Telugu and ``auto`` only)."""
+English words in Latin script (every language except English on Komet; Hindi,
+Tamil, Telugu and ``auto`` only on Kapture 3.1)."""
 
+# Languages that support code-mix on Komet: every language except English, plus auto.
+KOMET_CODEMIX_LANGUAGES = frozenset(KOMET_V4_LANGUAGES.keys() - {"en"} | {"auto"})
+
+# Languages that support code-mix on Kapture 3.1.
 CODEMIX_LANGUAGES = frozenset({"auto", "hi", "ta", "te"})
 
 
