@@ -1,0 +1,51 @@
+rust/crates/lk-agents-voice/src/amd/machine/mod.rs
+  s_9db8e0db3b2c27::t_29e794c62cc5bd 403,474-475,479,484-497
+rust/crates/lk-agents-runtime/src/voice/amd/executor_tests.rs
+  s_9db8e0db3b2c27::t_29e794c62cc5bd 1-2,542-566
+  s_9db8e0db3b2c27::t_95099c4a868baa 567-568
+rust/crates/lk-agents-voice/src/amd/mod.rs
+  s_9db8e0db3b2c27::t_29e794c62cc5bd 45
+rust/crates/lk-agents-runtime/src/voice/session/mod.rs
+  s_9db8e0db3b2c27::t_29e794c62cc5bd 733-734
+rust/crates/lk-agents-runtime/src/voice/amd/stt.rs
+  s_9db8e0db3b2c27::t_29e794c62cc5bd 46-51,81-82,86,94,97-98,102-105
+rust/crates/lk-agents-voice/src/amd/machine/limits_tests.rs
+  s_9db8e0db3b2c27::t_29e794c62cc5bd 307-309,311-316,327-330,332-335,338-347,350,354-370
+  s_9db8e0db3b2c27::t_f5f2b6331ab04c 371-372
+rust/crates/lk-agents-voice/src/amd/machine/harness.rs
+  s_9db8e0db3b2c27::t_29e794c62cc5bd 206
+rust/crates/lk-agents-fuzz/tests/regressions/turns/user_turn.rs
+  s_9db8e0db3b2c27::t_29e794c62cc5bd 6-8,300-327
+  s_9db8e0db3b2c27::t_c54314cb351383 328
+docs/proposals/amd.md
+  s_9db8e0db3b2c27::t_29e794c62cc5bd 523,572-578,592-597
+rust/crates/lk-agents-fuzz/src/drive/finish.rs
+  s_9db8e0db3b2c27::t_29e794c62cc5bd 193-208
+rust/crates/lk-agents-runtime/src/voice/session/shared.rs
+  s_9db8e0db3b2c27::t_29e794c62cc5bd 66,132
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/recognition.rs
+  s_9db8e0db3b2c27::t_29e794c62cc5bd 7,325-326,335,895-946,1196-1201
+  s_9db8e0db3b2c27::t_d441d21177dcb7 1202
+rust/crates/lk-agents-voice/src/data_plane/machine.rs
+  s_9db8e0db3b2c27::t_29e794c62cc5bd 25-26
+rust/crates/lk-agents-runtime/src/voice/amd/executor.rs
+  s_9db8e0db3b2c27::t_29e794c62cc5bd 9,29,63-64,474,500,504-505,530
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_realtime_tests.rs
+  s_9db8e0db3b2c27::t_29e794c62cc5bd 860-888
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d6c55946bf159d0371843e434a14ae756b4a03a7",
+  "prompts": {},
+  "sessions": {
+    "s_9db8e0db3b2c27": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a796-d52c-7b01-a738-2c9c96f86c44",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
