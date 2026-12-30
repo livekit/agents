@@ -763,9 +763,7 @@ def test_create_audio_resampler_serializes_concurrent_init() -> None:
         threads = [
             threading.Thread(target=_worker, args=(None,)),
             threading.Thread(target=_worker, args=(None,)),
-            threading.Thread(
-                target=_worker, args=(audio_utils.rtc.AudioResamplerQuality.QUICK,)
-            ),
+            threading.Thread(target=_worker, args=(audio_utils.rtc.AudioResamplerQuality.QUICK,)),
             threading.Thread(target=_worker, args=(None,)),
         ]
         for t in threads:
