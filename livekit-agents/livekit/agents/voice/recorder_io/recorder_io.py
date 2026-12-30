@@ -92,7 +92,7 @@ class _Track:
 
         if self._resampler is None or self._source_rate != frame.sample_rate:
             self._source_rate = frame.sample_rate
-            self._resampler = rtc.AudioResampler(
+            self._resampler = utils.audio.create_audio_resampler(
                 input_rate=frame.sample_rate, output_rate=self._sample_rate, num_channels=1
             )
 

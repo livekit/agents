@@ -723,3 +723,57 @@ async def test_a_restart_does_not_record_audio_left_over_from_a_failed_run(
 
     pcm, rate = _decode(path)
     assert not any(_energy_bins(pcm[0], rate))
+
+
+def test_create_audio_resampler_serializes_concurrent_init() -> None:
+    import threading
+    import time
+
+    from livekit.agents.utils import audio as audio_utils
+
+    in_flight = 0
+    max_in_flight = 0
+    counter_lock = threading.Lock()
+    barrier = threading.Barrier(4)
+    recorded_kwargs: list[dict[str, object]] = []
+
+    def _fake_resampler(**kwargs: object) -> object:
+        nonlocal in_flight, max_in_flight
+        with counter_lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            recorded_kwargs.append(kwargs)
+        try:
+            time.sleep(0.02)
+            return object()
+        finally:
+            with counter_lock:
+                in_flight -= 1
+
+    def _worker(quality: object) -> None:
+        barrier.wait()
+        audio_utils.create_audio_resampler(
+            input_rate=48000,
+            output_rate=16000,
+            num_channels=1,
+            quality=quality,  # type: ignore[arg-type]
+        )
+
+    with patch.object(audio_utils.rtc, "AudioResampler", side_effect=_fake_resampler):
+        threads = [
+            threading.Thread(target=_worker, args=(None,)),
+            threading.Thread(target=_worker, args=(None,)),
+            threading.Thread(
+                target=_worker, args=(audio_utils.rtc.AudioResamplerQuality.QUICK,)
+            ),
+            threading.Thread(target=_worker, args=(None,)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+            assert not t.is_alive()
+
+    assert max_in_flight == 1
+    assert len(recorded_kwargs) == 4
+    assert sum("quality" in kw for kw in recorded_kwargs) == 1

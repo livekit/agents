@@ -3192,7 +3192,7 @@ class RealtimeSession(llm.RealtimeSession):
             frame.sample_rate != INPUT_AUDIO_SAMPLE_RATE
             or frame.num_channels != INPUT_AUDIO_CHANNELS
         ):
-            self._input_resampler = rtc.AudioResampler(
+            self._input_resampler = audio_utils.create_audio_resampler(
                 input_rate=frame.sample_rate,
                 output_rate=INPUT_AUDIO_SAMPLE_RATE,
                 num_channels=INPUT_AUDIO_CHANNELS,
