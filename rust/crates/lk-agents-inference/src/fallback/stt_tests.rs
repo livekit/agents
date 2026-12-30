@@ -115,6 +115,7 @@ struct SttSess {
     flushes: AtomicUsize,
     ended: AtomicBool,
     closed: AtomicBool,
+    close_gate: Mutex<Option<lk_agents_net::signal::Cell<Option<()>>>>,
     /// Events this session handed to whoever was draining it.
     emitted: AtomicUsize,
 }
@@ -155,6 +156,10 @@ impl StreamOutput<SpeechEvent> for SttSessSource {
     }
     fn close(mut self: Box<Self>, _deadline: Ts) -> BoxFuture<'static, Closed> {
         Box::pin(async move {
+            let gate = self.sess.close_gate.lock().take();
+            if let Some(gate) = gate {
+                let _ = gate.wait().await;
+            }
             self.sess.closed.store(true, Ordering::SeqCst);
             self.rx.close();
             Closed::Clean
@@ -283,7 +288,8 @@ fn stt_chain(entries: Vec<Arc<DuplexStt>>) -> FallbackStt {
 #[tokio::test]
 async fn closing_the_fallback_stream_early_closes_the_serving_member() {
     let a = DuplexStt::new("a", 0);
-    let fb = stt_chain(vec![Arc::clone(&a)]);
+    let backup = DuplexStt::new("backup", 0);
+    let fb = stt_chain(vec![Arc::clone(&a), backup.clone()]);
     let (_sink, mut source) =
         within("stream", fb.stream(&lk_agents_abi::telemetry::Cx::NONE, None, None))
             .await
@@ -305,6 +311,7 @@ async fn closing_the_fallback_stream_early_closes_the_serving_member() {
         source.close(fb.chain().clock().now().saturating_add(lk_agents_abi::HOST_TEARDOWN_TIMEOUT)),
     )
     .await;
+    assert_eq!(backup.sessions(), 0, "closing the stream must not trigger fallback");
     assert_eq!(closed, Closed::Clean, "the task honoured the stop and reported done");
     assert!(
         a.sess(0).closed.load(Ordering::SeqCst),
@@ -401,6 +408,153 @@ async fn a_streaming_probe_shadows_the_live_audio_and_only_a_real_transcript_is_
         1,
         "a finished probe has left the tee and stops consuming the user's audio"
     );
+    source.close(NO_DEADLINE).await;
+    fb.aclose();
+}
+
+// Catches: failover off after the first event (AGT-4465), audio lost during teardown, and replay.
+#[tokio::test]
+async fn live_audio_moves_to_the_backup_after_a_delivered_transcript() {
+    let primary = DuplexStt::new("primary", 0);
+    let backup = DuplexStt::new("backup", 0);
+    let fb = stt_chain(vec![primary.clone(), backup.clone()]);
+    let (sink, mut source) =
+        within("stream", fb.stream(&lk_agents_abi::telemetry::Cx::NONE, None, None))
+            .await
+            .expect("opened")
+            .expect("duplex")
+            .split();
+
+    sink.push(frame(1)).expect("first frame");
+    until("primary audio", || primary.sessions() == 1 && !primary.sess(0).frames.lock().is_empty())
+        .await;
+    primary.send(0, Ok(speech(SpeechEventType::FinalTranscript, "hello")));
+    let first = within("primary transcript", source.next()).await.unwrap().unwrap();
+    assert_eq!(first.best_alternative().unwrap().text, "hello");
+    let (closing, gate) = lk_agents_net::signal::once();
+    *primary.sess(0).close_gate.lock() = Some(gate);
+    primary.send(0, Err(boom("socket died")));
+    until("primary teardown", || primary.sess(0).close_gate.lock().is_none()).await;
+    sink.push(frame(2)).expect("frame during teardown");
+    closing.resolve(());
+    until("backup to open", || backup.sessions() == 1).await;
+    until("primary probe", || primary.sessions() == 2).await;
+    sink.end_input();
+    let session = backup.sess(0);
+    until("backup input to finish", || session.ended.load(Ordering::SeqCst)).await;
+    assert_eq!(session.frames.lock().len(), 1, "no replay of transcribed audio");
+    assert_eq!(session.frames.lock()[0].data, frame(2).data);
+    backup.send(0, Ok(speech(SpeechEventType::FinalTranscript, "world")));
+    backup.end(0);
+    let second = within("backup transcript", source.next()).await.unwrap().unwrap();
+    assert_eq!(second.best_alternative().unwrap().text, "world");
+    assert_eq!(fb.active().label(), "backup");
+    assert!(within("clean end", source.next()).await.unwrap().is_none());
+    source.close(NO_DEADLINE).await;
+    fb.aclose();
+}
+
+// Catches: a finished stream's probe holding its entry's slot.
+#[tokio::test]
+async fn each_stream_can_probe_an_unavailable_primary() {
+    let primary = DuplexStt::new("primary", 1);
+    let backup = DuplexStt::new("backup", 0);
+    let fb = stt_chain(vec![primary.clone(), backup.clone()]);
+    for i in 0..2 {
+        let (sink, mut source) = fb
+            .stream(&lk_agents_abi::telemetry::Cx::NONE, None, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .split();
+        until("backup and probe", || backup.sessions() == i + 1 && primary.sessions() == i + 1)
+            .await;
+        sink.push(frame(1)).unwrap();
+        until("fresh probe hears audio", || !primary.sess(i).frames.lock().is_empty()).await;
+        if i == 0 {
+            sink.end_input();
+            backup.end(i);
+            assert!(within("EOF", source.next()).await.unwrap().is_none());
+        }
+        source.close(NO_DEADLINE).await;
+    }
+    for i in 0..2 {
+        until("probe closed", || primary.sess(i).closed.load(Ordering::SeqCst)).await;
+    }
+    fb.aclose();
+}
+
+/// The default policy: one retry of each entry, over a clock the test advances past the wait.
+fn retrying_chain(entries: Vec<Arc<dyn Stt>>) -> (FallbackStt, Arc<lk_agents_abi::VirtualClock>) {
+    let clock = Arc::new(lk_agents_abi::VirtualClock::new());
+    let (_, spawner, observer) = parts();
+    let policy = ChainPolicy::stt_defaults();
+    let fb = FallbackStt::new(entries, policy, clock.clone(), spawner, observer).unwrap();
+    (fb, clock)
+}
+
+// Catches: a probe beside the retry (the provider hears the audio twice), an entry skipped by other
+// streams while it is retried, and a retry budget spent by events that prove no recognition: a
+// plugin's own VAD emits speech boundaries while its provider is down.
+#[tokio::test]
+async fn only_final_transcripts_renew_a_live_entrys_retries() {
+    let primary = DuplexStt::new("primary", 0);
+    let backup = DuplexStt::new("backup", 0);
+    let (fb, clock) = retrying_chain(vec![primary.clone(), backup.clone()]);
+    let (_sink, mut source) =
+        fb.stream(&lk_agents_abi::telemetry::Cx::NONE, None, None).await.unwrap().unwrap().split();
+    until("primary", || primary.sessions() == 1).await;
+    for dropped in 0..3 {
+        primary.send(dropped, Ok(speech(SpeechEventType::FinalTranscript, "hello")));
+        assert!(within("final", source.next()).await.unwrap().is_some());
+        primary.send(dropped, Err(boom("disconnected")));
+        until("teardown", || primary.sess(dropped).closed.load(Ordering::SeqCst)).await;
+        until("primary retry", || {
+            clock.advance(std::time::Duration::from_secs(1));
+            primary.sessions() > dropped + 1
+        })
+        .await;
+        assert_eq!(primary.sessions(), dropped + 2, "one retry and no probe");
+        assert!(fb.chain().is_available(0), "a retried entry stays available");
+    }
+    primary.send(3, Err(boom("disconnected")));
+    until("backup", || backup.sessions() == 1).await;
+    assert!(!fb.chain().is_available(0), "its retries ran out");
+
+    backup.send(0, Ok(SpeechEvent::new(SpeechEventType::StartOfSpeech)));
+    assert!(within("speech", source.next()).await.unwrap().is_some());
+    backup.send(0, Err(boom("disconnected")));
+    until("backup retry", || {
+        clock.advance(std::time::Duration::from_secs(1));
+        backup.sessions() == 2
+    })
+    .await;
+    backup.send(1, Ok(SpeechEvent::new(SpeechEventType::StartOfSpeech)));
+    assert!(within("speech", source.next()).await.unwrap().is_some());
+    backup.send(1, Err(boom("disconnected")));
+    assert!(within("exhaustion", source.next()).await.is_err());
+    assert!(within("end", source.next()).await.unwrap().is_none());
+    assert_eq!(backup.sessions(), 2, "no probe once every entry gave up");
+    source.close(NO_DEADLINE).await;
+    fb.aclose();
+}
+
+// Catches: a drained stream moved to an entry with nothing to transcribe, hiding the failure.
+#[tokio::test]
+async fn drained_input_starts_neither_a_probe_nor_a_backup() {
+    let primary = DuplexStt::new("primary", 0);
+    let backup = DuplexStt::new("backup", 0);
+    let fb = stt_chain(vec![primary.clone(), backup.clone()]);
+    let (sink, mut source) =
+        fb.stream(&lk_agents_abi::telemetry::Cx::NONE, None, None).await.unwrap().unwrap().split();
+    until("primary", || primary.sessions() == 1).await;
+    sink.flush().unwrap();
+    sink.end_input();
+    primary.send(0, Err(boom("disconnected")));
+    let error = within("original error", source.next()).await.unwrap_err();
+    assert_eq!(error.message(), "disconnected");
+    assert!(within("end", source.next()).await.unwrap().is_none());
+    assert_eq!((primary.sessions(), backup.sessions()), (1, 0));
     source.close(NO_DEADLINE).await;
     fb.aclose();
 }
