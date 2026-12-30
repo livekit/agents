@@ -1,0 +1,21 @@
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_realtime_tests.rs
+  s_461a4871729dba::t_cdd0959ed95358 840-868
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/recognition.rs
+  s_461a4871729dba::t_a828949cc9cdfe 325-326,335
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "26c47a427a7b1d49c781c94b0f87d2015585951e",
+  "prompts": {},
+  "sessions": {
+    "s_461a4871729dba": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3ed6e2e0-85c0-47f7-89a9-06d7a4492c8b",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
