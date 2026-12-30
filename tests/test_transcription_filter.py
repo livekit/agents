@@ -380,8 +380,11 @@ async def test_emoji_filter():
         ({"cafe": "X"}, "cafeé cafe", "cafeé X"),
         # digits and symbols may touch a key
         ({"kg": "kilograms", "C++": "C plus plus"}, "15kg C++20", "15kilograms C plus plus20"),
+        ({"км": "километров"}, "15км² ½км", "15километров² ½километров"),
         # and so may letters of scripts that attach words to each other
         ({"API": "A P I", "東京": "とうきょう"}, "このAPIは東京都", "このA P Iはとうきょう都"),
+        ({"ລາວ": "X"}, "ພາສາລາວ", "ພາສາX"),
+        ({"ខ្មែរ": "X"}, "ប្រទេសខ្មែរ", "ប្រទេសX"),
         ({"API": "A P I"}, "הAPI API를", "הA P I A P I를"),
     ],
 )

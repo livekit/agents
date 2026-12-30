@@ -64,8 +64,18 @@ def _apply_text_transforms(
 
 _LATIN = r"a-zA-Z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f"
 _LATIN_LETTER = rf"[{_LATIN}]"
+# scripts written without spaces between words
+_UNSPACED_SCRIPTS = (
+    _FLUSH_EMPHASIS_SCRIPTS + r"\u0e80-\u0eff"  # lao
+    r"\u0f00-\u0fff"  # tibetan
+    r"\u1000-\u109f"  # myanmar
+    r"\u1780-\u17ff"  # khmer
+    r"\U00020000-\U0003ffff"  # cjk unified ideographs extension b and later
+)
+# ``\w`` includes these, but ``\d`` does not: superscripts, subscripts, fractions, circled digits
+_OTHER_NUMBERS = r"\u00b2\u00b3\u00b9\u00bc-\u00be\u2070-\u24ff"
 # letters of the other scripts that separate words with spaces
-_OTHER_LETTER = rf"[^\W\d_{_LATIN}{_FLUSH_EMPHASIS_SCRIPTS}]"
+_OTHER_LETTER = rf"[^\W\d_{_LATIN}{_UNSPACED_SCRIPTS}{_OTHER_NUMBERS}]"
 
 
 def _same_word_letter(char: str) -> str | None:
