@@ -25,7 +25,7 @@ from livekit.agents import (
 from livekit.agents.a2a import RemoteAgent
 from livekit.agents.storage import ContextStore
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
-from tests.fakes import FakeLLM, last_input, tool_call, until
+from tests.fakes import FakeLLM, Hang, last_input, tool_call, until
 from tests.host.a2a_peer import serving
 
 from .models import write_live_report
@@ -274,6 +274,7 @@ class CallCase:
     selected: int | None = None  # the task the frontend names in the call
     accepts: tuple[str, ...] = ()  # other actions that do the person no harm here
     after_talk: bool = False  # small talk comes before `human`
+    unheard: bool = False  # the last task's question is cut off before the person hears it
 
 
 CALL_TOOL = "route_remote_call"
@@ -319,17 +320,18 @@ async def evaluate_call_routing(case: CallCase, model: RoutingModel, directory: 
         case.human: tool_call("travel", **call),
     }
 
-    def frontend(history: llm.ChatContext) -> str | llm.FunctionToolCall:
+    cut_off = Hang()
+
+    def frontend(history: llm.ChatContext) -> Any:
         latest = last_input(history) or ""
-        if asked := next(
-            (t.question for t in case.tasks if t.question and t.question in latest), None
-        ):
-            return asked
         human = [
             item.text_content
             for item in history.items
             if item.type == "message" and item.role == "user"
         ][-1]
+        asked = next((t.question for t in case.tasks if t.question and t.question in latest), None)
+        if asked and human != case.human:
+            return [cut_off, asked] if case.unheard and asked == case.tasks[-1].question else asked
         # each of the person's messages is answered once
         return answers.pop(human or "", "OK.")
 
@@ -389,6 +391,9 @@ async def evaluate_call_routing(case: CallCase, model: RoutingModel, directory: 
                     for count, task in enumerate(case.tasks, 1):
                         await session.generate_reply(user_input=task.human or task.request)
                         await until(lambda n=count: len(peer.messages) == n, "a task never started")
+                        if case.unheard and count == len(case.tasks):
+                            await until(cut_off.started.is_set, "the question was never asked")
+                            continue
                         words = task.question or "OK."
                         await until(
                             lambda words=words: any(
@@ -401,6 +406,8 @@ async def evaluate_call_routing(case: CallCase, model: RoutingModel, directory: 
                     for human, _ in talk:
                         await session.generate_reply(user_input=human)
                         await session.wait_for_idle()
+                    if case.unheard:
+                        session.interrupt()
                     await session.generate_reply(user_input=case.human)
                     await until(
                         lambda: any(offered == CALL_TOOL for offered, _ in model.durations),

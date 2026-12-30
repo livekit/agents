@@ -490,8 +490,8 @@ effects have their own commit boundaries.
 - **An early row.** Each message's task row is written `submitted` before
   its run waits for the lease, so `tasks/get` from any worker finds it at
   once; it goes `working` when the run takes the partition and reaches its
-  terminal state in the commit. A commit writes no answer, question or failure to a
-  task while another message that names it waits for its turn: that message's row is still
+  terminal state in the commit. A commit writes no answer, question, failure or
+  `Working` reply to a task while another message that names it waits for its turn: that message's row is still
   `submitted`, or the `live` owner that picked it up names the task in the commit, which then
   writes no cancellation or rejection by another turn either.
 - **A dead worker.** A run whose worker died is not run again: its task

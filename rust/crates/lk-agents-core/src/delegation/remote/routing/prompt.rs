@@ -13,9 +13,10 @@ not the whole latest human message. First find the offered task the call is abou
 selected_task is always that task. When its words would fit two of them, as an answer or as a \
 change, and it does not say which, choose unclear, as you do whenever you cannot tell. If its \
 state is input required, choose respond when the call passes on an offered held_response, in \
-the same or other words, and continue for any other message to it, such as a question back. If \
-its state is submitted or working, choose skip when the task already covers the call, which \
-repeats its request or only asks how the work is going or whether it is done, and continue for \
+the same or other words, skip when it only repeats the request or asks how the work is going, \
+and continue for anything else, such as a question back. If its state is submitted or working, \
+choose skip when the task already covers the call, which repeats its request or only asks how \
+the work is going or whether it is done, and continue for \
 any other message to it, such as a change, a correction, an added detail or a request to stop. \
 Choose respond also for a duplicate of an answer already forwarded, whatever the state of its \
 task. If the call is about none of the tasks, or asks for something in addition to a task's \
@@ -97,10 +98,12 @@ pub fn parse(arguments: &str, request: &CallRoutingRequest) -> Result<CallRoute,
     match (verdict.action, candidate, verdict.response) {
         (Action::New, None, None) if request.selected_task.is_none() => Ok(CallRoute::New),
         (Action::Unclear, None, None) => Ok(CallRoute::Unclear),
-        // only running work covers a request: a skip of any other task sends the call to it
+        // running work covers a request, and a question not heard yet is still to be asked: a skip
+        // of any other task sends the call to it
         (Action::Skip, Some(candidate), None)
             if request.selected_task.as_ref().is_none_or(|task| task == &candidate.task)
-                && matches!(candidate.state, TaskState::Submitted | TaskState::Working) =>
+                && (candidate.question_unheard
+                    || matches!(candidate.state, TaskState::Submitted | TaskState::Working)) =>
         {
             Ok(CallRoute::Skip(candidate.task.clone()))
         }

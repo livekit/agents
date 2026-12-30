@@ -794,12 +794,13 @@ With a routing model, a change, a correction or an added detail continues the ru
 the backend receives it as one more message. On a `queue` backend the running turn ends first,
 its effects kept, and only the outcome of the turn with the change is sent. A repeat, or a
 question about how the work is going, sends nothing while a running call brings the task's
-result; otherwise the call is sent. Routing never cancels or replaces a task. The call reads:
+result, or its question that the person has not heard yet; otherwise the call is sent. Routing
+never cancels or replaces a task. The call reads:
 
 | The call | What the model reads |
 | --- | --- |
 | Its message went to an existing task | `Follow-up forwarded to the existing task.` |
-| It sent nothing, because running work already covers it | `This request is already tracked by the existing remote task; ...` |
+| It sent nothing, because an open task already covers it | `This request is already tracked by the existing remote task; ...` |
 | The backend refused its message because the task had ended there | The same as for any new work |
 | It passed on the answer to a question of a task that has ended | `the task has ended; start new work without task_id` |
 

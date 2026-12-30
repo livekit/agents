@@ -417,6 +417,15 @@ fn a_skip_of_a_task_that_waits_for_input_continues_it() {
 }
 
 #[test]
+fn a_skip_of_a_task_whose_question_was_not_heard_leaves_the_question() {
+    let (mut state, _) = reserved();
+    observe(&mut state, question("question_2", "Which airport?"));
+    let request = routing(&state, "Is it booked?");
+    let task = request.candidates[0].task.clone();
+    assert_eq!(skip(&request).unwrap(), CallRoute::Skip(task));
+}
+
+#[test]
 fn transcript_tracks_accepted_versions_per_task_and_retries_undelivered_lines() {
     use crate::a2a::caller_history::{CallerHistory, HistorySharing};
     use crate::delegation::remote::transcript;

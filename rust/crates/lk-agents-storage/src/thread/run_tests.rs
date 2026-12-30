@@ -466,6 +466,32 @@ async fn a_cancel_keeps_only_the_replies(backend: Backend) {
     fx.cleanup(&[&s]).await;
 }
 
+/// A task that ends without a message of its own does not show an earlier turn's reply.
+async fn a_task_that_ends_drops_its_earlier_status_message(backend: Backend) {
+    let fx = backend.fixture(None).await;
+    let s = fx.thread().await;
+    let partition_key = s.partition(PARTITION_KEY);
+    for (task_id, cancel) in [("AST_1", false), ("AST_2", true)] {
+        let reply = crate::thread::run::agent_message(Vec::new(), task_id, "msg_reply".into());
+        let progress = TaskPatch { status_message: Some(reply), ..TaskPatch::default() };
+        let ends = [(TaskState::Working, progress), (TaskState::Completed, TaskPatch::default())];
+        for (status, patch) in ends.into_iter().take(if cancel { 1 } else { 2 }) {
+            let options = RunOptions::new(format!("{task_id}_{}", status.as_str()), task_id);
+            let mut run = partition_key.open(options, &crate::Holder::new("test")).await.unwrap();
+            run.tasks().write(task_id, status, patch).await.unwrap();
+            run.commit(CommitOptions::default()).await.unwrap();
+        }
+        if cancel {
+            partition_key.cancel_task(task_id, Default::default()).await.unwrap();
+        }
+
+        let row = partition_key.task(task_id).await.unwrap().unwrap();
+        assert!(row.terminal());
+        assert_eq!(row.data.status_message, None, "{:?}", row.status);
+    }
+    fx.cleanup(&[&s]).await;
+}
+
 /// The answer, question or failure of a turn does not end a task whose change waits for its turn.
 async fn a_commit_keeps_a_changing_task_open(backend: Backend) {
     let fx = backend.fixture(None).await;
@@ -479,6 +505,7 @@ async fn a_commit_keeps_a_changing_task_open(backend: Backend) {
         (3, TaskState::InputRequired, TaskPatch { ask, ..TaskPatch::default() }),
         (4, TaskState::Rejected, TaskPatch::default()),
         (5, TaskState::Canceled, TaskPatch { metadata: interrupted, ..TaskPatch::default() }),
+        (6, TaskState::Working, TaskPatch { answered: true, ..TaskPatch::default() }),
     ] {
         let (task_id, run_id) = (format!("AST_{n}"), format!("r{n}"));
         let mut run = partition_key
@@ -491,7 +518,7 @@ async fn a_commit_keeps_a_changing_task_open(backend: Backend) {
 
         let row = partition_key.task(&task_id).await.unwrap().unwrap();
         assert_eq!(row.status, TaskState::Working, "{status:?}");
-        assert!(row.internal.is_none_or(|internal| internal.ask.is_none()));
+        assert!(row.internal.is_none_or(|i| i.ask.is_none() && !i.answered));
         assert!(row.data.metadata.is_empty(), "{:?}", row.data.metadata);
     }
     fx.cleanup(&[&s]).await;
@@ -765,6 +792,7 @@ crate::contract!(
     an_item_id_of_another_partition_fails_the_commit_without_mutation,
     a_cancel_never_overwrites_a_terminal_task,
     a_cancel_keeps_only_the_replies,
+    a_task_that_ends_drops_its_earlier_status_message,
     a_commit_keeps_a_changing_task_open,
     a_pickup_leaves_a_row_answered_working,
     a_pickup_leaves_a_row_another_turn_extended,

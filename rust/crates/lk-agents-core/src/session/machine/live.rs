@@ -337,7 +337,12 @@ impl Session {
                 state: turn.state,
             }),
             Err(error) => {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = origin.task_ids.join(",").as_str(); "a turn failed while a message of its task waited: {error}");
+                log::warn!(
+                    target: lk_agents_abi::LOG_TARGET,
+                    taskId = origin.task_ids.join(",").as_str(),
+                    (crate::telemetry::log_keys::ERROR) = error.to_string().as_str();
+                    "a turn failed while a message of its task waited"
+                );
                 Ok(self.turn_without_output(Usage::default()))
             }
         };
