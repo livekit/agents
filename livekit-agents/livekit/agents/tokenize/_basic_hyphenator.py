@@ -587,7 +587,10 @@ def _cluster_syllables(cluster: str, *, word_final: bool) -> int:
     A consonant has its inherent "a" vowel unless a virama follows it, and every
     independent vowel is a syllable. Hindi leaves out the inherent "a" of a bare
     word-final consonant ("कल" is "kal", one syllable), and of a word-final conjunct
-    that ends in an obstruent ("अर्थ" is one syllable).
+    that ends in an obstruent ("अर्थ" is one syllable). `word_final` is only set on a
+    word of several clusters: a one-cluster word keeps its vowel ("क" is "ka") and
+    `hyphenate_word` applies the rule to each hyphen-separated part ("क-ख-ग-घ" is
+    "ka-kha-ga-gha").
     """
     letters = [i for i, ch in enumerate(cluster) if _is_devanagari_letter(ch)]
     count = 0
@@ -658,7 +661,9 @@ def _devanagari_pieces(word: str) -> list[tuple[str, int]]:
 
     for k, index in enumerate(clusters):
         cluster, _ = pieces[index]
-        pieces[index] = (cluster, _cluster_syllables(cluster, word_final=k == len(clusters) - 1))
+        # a one-cluster word keeps its vowel: "क" is "ka", while "कल" is "kal"
+        word_final = len(clusters) > 1 and k == len(clusters) - 1
+        pieces[index] = (cluster, _cluster_syllables(cluster, word_final=word_final))
     return pieces
 
 

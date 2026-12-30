@@ -976,6 +976,10 @@ def test_hyphenate_devanagari_word_by_syllable(word: str, syllables: int):
         # a hyphen separates words, so each part ends its own word
         ("गीत-संगीत", 3),
         ("कल-कल", 2),
+        # a single-consonant word keeps its vowel ("ka"), so its letter name is
+        # one syllable in a spelling exercise
+        ("क", 1),
+        ("क-ख-ग-घ", 4),
     ],
 )
 def test_hyphenate_devanagari_word_keeps_punctuation_and_latin(word: str, syllables: int):
