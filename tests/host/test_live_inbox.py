@@ -952,26 +952,73 @@ async def test_a_direct_message_that_answers_nothing_and_does_not_complete_ends_
     ]
 
 
-@pytest.mark.parametrize("inbox", ["queue", "batch"])
-async def test_a_task_canceled_while_its_answer_is_routed_stays_canceled(
+async def cancel(door: httpx.AsyncClient, task: dict[str, Any]) -> None:
+    """Cancels a waiting task, which the client is told."""
+    params = {"id": task["id"], "contextId": task["contextId"]}
+    body = {"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": params}
+    told = (await door.post("/v1", json=body)).json()["result"]
+    assert told["status"]["state"] == "TASK_STATE_CANCELED"
+
+
+@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
+async def test_a_task_canceled_while_its_answer_is_routed_books_nothing(
     a2a_door: Door, inbox: str
 ) -> None:
     routing = Hang()
-    agent, _, routed = yes_to_days("friday", "monday", routing=routing)
+    agent, booked, routed = yes_to_days("friday", "monday", routing=routing)
     async with a2a_door(handler_for(agent, routed), inbox=inbox) as door:
         friday, monday = await waiting_days(door, "friday", "monday")
         thread = friday["contextId"]
         async with streaming(door, send("Yes, friday", "m-yes", context_id=thread)) as yes:
             await asyncio.wait_for(routing.started.wait(), timeout=5)
-            params = {"id": friday["id"], "contextId": thread}
-            cancel = {"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": params}
-            await door.post("/v1", json=cancel)
+            await cancel(door, friday)
             routing.release()
             await asyncio.wait_for(yes.reader, timeout=5)
         saved: list[Any] = [await get_task(door, task["id"], thread) for task in (friday, monday)]
     states = [task["status"]["state"] for task in saved]
+    assert booked == []
     assert states == ["TASK_STATE_CANCELED", "TASK_STATE_INPUT_REQUIRED"]
     assert MERGED_INTO not in json.dumps(saved)
+
+
+@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
+async def test_only_a_yes_to_the_new_question_books_after_a_waiting_task_is_canceled(
+    a2a_door: Door, inbox: str
+) -> None:
+    agent, booked, routed = yes_to_days("friday")
+    async with a2a_door(handler_for(agent, routed), inbox=inbox) as door:
+        [friday] = await waiting_days(door, "friday")
+        await cancel(door, friday)
+        for state, days in [("INPUT_REQUIRED", []), ("COMPLETED", ["friday"])]:
+            said = send("Yes, friday", f"m-{state}", context_id=friday["contextId"])
+            answer = (await door.post("/v1", json=said)).json()["result"]["task"]
+            assert (answer["status"]["state"], booked) == (f"TASK_STATE_{state}", days)
+
+
+async def test_a_call_is_told_that_the_task_behind_a_yes_was_canceled(
+    a2a_door: Door, thread_storage: Storage
+) -> None:
+    """A call asks for its own approval, so only its model sees what became of the typed one."""
+    agent, booked, routed = yes_to_days("friday")
+    async with a2a_door(handler_for(agent, routed), inbox="queue", partition_key="desk") as door:
+        [friday] = await waiting_days(door, "friday")
+        thread = friday["contextId"]
+        stores = _core._core_ContextStores(thread_storage.threads)
+        store = ContextStore(
+            activation=await stores.bound(thread, "desk"),
+            thread=Thread(thread_storage, thread, partition_key="desk"),
+        )
+        async with VoiceSession(context=store.bind(), vad=None, delegation=routed) as call:
+            await call.start(agent)
+            await cancel(door, friday)
+            await call.generate_reply(user_input="Yes, friday")
+            await call.wait_for_idle()
+        store._close()
+    assert isinstance(agent.llm, FakeLLM)
+    messages = [item for item in agent.llm.requests[-1].items if item.type == "message"]
+    told = [item.text_content or "" for item in messages if item.role == "system"]
+    assert any("was canceled" in text for text in told)
+    assert booked == []
 
 
 async def test_an_answer_given_outside_an_endpoint_names_no_other_waiting_task(

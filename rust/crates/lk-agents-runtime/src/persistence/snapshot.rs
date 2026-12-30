@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use lk_agents_abi::llm::chat_context::protocol::decode_chat_item;
 use serde_json::Value;
 
-use crate::persistence::session_state::conversation;
+use crate::persistence::session_state::{conversation, snapshot_value};
 use lk_agents_abi::storage::TaskState;
 use lk_agents_abi::storage::thread::TaskPatch;
 use lk_agents_core::a2a::merged_into;
@@ -366,11 +366,12 @@ impl SessionRun {
     }
 
     /// A task's question is a copy of the one it forwards: the write that closes the original
-    /// completes a task that then waits on no open question, merged into the task whose turn closed it.
-    async fn end_waits(&mut self, state: &Value) -> Result<(), StorageError> {
+    /// completes a task that then waits on no open question, merged into the task whose turn closed
+    /// it. Returns the local questions that the state answers, with the tasks that asked them.
+    async fn end_waits(&mut self, state: &Value) -> Result<Waits, StorageError> {
         // a run without the lease writes no state
         let Some(saved) = self.run.lease().and_then(|_| conversation(state)) else {
-            return Ok(());
+            return Ok(Waits::new());
         };
         let waits = input::waits(&saved);
         for (task_id, closed_by) in input::ended_waits(&self.waits, &waits, &saved) {
@@ -388,23 +389,48 @@ impl SessionRun {
             }
             self.run.tasks().write(&task_id, TaskState::Completed, patch).await?;
         }
+        let answered = input::answered(&self.waits, &saved);
         self.waits = waits;
-        Ok(())
+        Ok(answered)
     }
 
-    /// The history and the routing state, durable without ending the run.
+    /// The history and the routing state, durable without ending the run. Returns the state as
+    /// saved: a local question that it answers is closed instead when its task was canceled.
     pub async fn checkpoint(
         &mut self,
-        state: Value,
+        mut state: Value,
         history: Vec<livekit_protocol::agent::chat_context::ChatItem>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<Value, StorageError> {
         let rows: Vec<ItemRow> =
             history.iter().cloned().filter_map(|i| i.item.map(ItemRow::new)).collect();
-        self.end_waits(&state).await?;
+        let answered = self.end_waits(&state).await?;
         let packed = self.stage(&state, &rows)?;
         self.run.checkpoint(packed, history).await?;
-        self.state = Some(state);
-        Ok(())
+        // that write completed the task unless a cancel came first: its row tells which one won
+        let mut canceled = Waits::new();
+        for (question, tasks) in answered {
+            let mut asked = false;
+            for task_id in &tasks {
+                let status = self.run.partition().checkpoint(task_id).await?;
+                asked |= status != Some(TaskState::Canceled);
+            }
+            if !asked {
+                canceled.insert(question, tasks);
+            }
+        }
+        if !canceled.is_empty()
+            && let Some(mut saved) = conversation(&state)
+        {
+            input::withdraw(&mut saved, canceled.keys());
+            state = snapshot_value(*saved)?;
+            let packed = self.stage(&state, &rows)?;
+            let history = self.run.history().iter().map(|row| row.payload.clone()).collect();
+            self.run.checkpoint(packed, history).await?;
+            // a caller that still holds the answer is refused again
+            self.waits.extend(canceled);
+        }
+        self.state = Some(state.clone());
+        Ok(state)
     }
 
     pub async fn commit(&mut self, opts: CommitOptions) -> Result<Committed, StorageError> {

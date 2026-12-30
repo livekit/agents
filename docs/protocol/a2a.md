@@ -193,7 +193,8 @@ fabricate a tool invocation. Question wording follows the
 - A reply with the waiting task's `taskId` selects that work, subject to validation.
 - Without a task ID, conversation routing may recognize and dispatch an answer to its
   original waiting task. Unrelated input stays conversational and leaves the waiting task
-  waiting. A delivered answer completes a task that then waits on no open question, as
+  waiting. An answer, once saved for a local question or delivered to a remote task,
+  completes a task that then waits on no open question, as
   described below.
 - Multiple waiting tasks retain separate input-request identities and destinations.
 
@@ -214,7 +215,10 @@ completes,
 also when the turn that closed the last one then fails or is canceled. `livekit/mergedInto` names
 the task that answered it or ended the child agent; an answer given outside the endpoint, as in a
 call, or a question that closed without an answer, names none. A question that no message showed closes when the same call
-asks again. Without a routing model nothing records that a message was
+asks again. When a waiting task is canceled, the question of its own tool or child agent takes no
+answer any more: the next message that answers it approves nothing, and the agent has to ask again.
+A cancel that comes after the answer was saved is refused. The question of a remote task stays open,
+since the remote agent owns it. Without a routing model nothing records that a message was
 an answer, so the task completes without `livekit/mergedInto`. Under every policy, a desk's saved conversation offers a
 delegated message only the pending questions of the task it names. On `batch`,
 messages share a turn only when they name the same task, or when none names a task; a delegated

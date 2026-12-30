@@ -215,15 +215,7 @@ pub fn route(
             let selected = apply(state, commands);
             match selected {
                 Ok(()) => {
-                    let observation = format!(
-                        "This human message responds to these presented input requests: {}. \
-                     The responses are reserved; they are not proof of remote delivery. \
-                     Use the matching remote tool to forward a reserved remote response \
-                     through its existing task; do not start it again as separate work. \
-                     Continue handling the entire message, including any other topic. \
-                     Recognition is not approval for a business operation.",
-                        serde_json::to_string(&requests).expect("input references serialize"),
-                    );
+                    let observation = responds_to(&requests);
                     accepted = requests;
                     InputObservation::Note(observation)
                 }
@@ -546,8 +538,69 @@ pub fn ended_waits(
     ended
 }
 
-/// What became of a question, and the human message that answered it. A reserved
-/// answer can still be lost, so only its delivery, or the end of the remote task, closes one.
+/// The local questions of `before` that the state answers, each with the executions that asked it.
+pub fn answered(before: &Waits, state: &SessionSnapshot) -> Waits {
+    let mut answered = before.clone();
+    answered.retain(|question, _| {
+        question.remote().is_none()
+            && matches!(occurrence(state, question), Some((InputRequestState::Responded, _)))
+    });
+    answered
+}
+
+/// Closes local questions whatever answer they hold: no agent is given it any more.
+pub fn withdraw<'a>(
+    state: &mut SessionSnapshot,
+    questions: impl IntoIterator<Item = &'a InputRequestRef>,
+) {
+    for question in questions {
+        if let Ok(Target::Agent(input)) = target(state, question) {
+            input.state = InputRequestState::Closed;
+        }
+    }
+}
+
+/// What the current agent is told of the questions its message answers.
+fn responds_to(requests: &[InputRequestRef]) -> String {
+    format!(
+        "This human message responds to these presented input requests: {}. \
+        The responses are reserved; they are not proof of remote delivery. \
+        Use the matching remote tool to forward a reserved remote response \
+        through its existing task; do not start it again as separate work. \
+        Continue handling the entire message, including any other topic. \
+        Recognition is not approval for a business operation.",
+        serde_json::to_string(requests).expect("input references serialize"),
+    )
+}
+
+/// Takes out of an admission the local questions that its save closed, and returns them.
+pub fn take_withdrawn(
+    admission: &mut InputAdmission,
+    saved: &SessionSnapshot,
+) -> Vec<InputRequestRef> {
+    let (withdrawn, kept): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut admission.requests).into_iter().partition(|question| {
+            question.remote().is_none()
+                && matches!(occurrence(saved, question), Some((InputRequestState::Closed, _)))
+        });
+    admission.requests = kept;
+    if !withdrawn.is_empty() {
+        let mut note = format!(
+            "The work behind these input requests was canceled before this message answered \
+            them: {}. This message approves none of it. If the person still wants it, ask again.",
+            serde_json::to_string(&withdrawn).expect("input references serialize"),
+        );
+        if !admission.requests.is_empty() {
+            note = format!("{} {note}", responds_to(&admission.requests));
+        }
+        admission.observation = InputObservation::Note(note);
+    }
+    withdrawn
+}
+
+/// What became of a question, and the human message that answered it. A local agent takes a
+/// reserved answer when it next runs. One for a remote task can still be lost, so only its
+/// delivery, or the end of that task, closes the question.
 fn occurrence<'a>(
     state: &'a SessionSnapshot,
     question: &InputRequestRef,
@@ -556,7 +609,9 @@ fn occurrence<'a>(
         InputRequestRef::Agent { agent_id, request_id } => {
             let id = lk_agents_abi::text_session::FrameId { value: agent_id.clone() };
             let input = state.frames.get(&id)?.input_requests.get(request_id)?;
-            Some((input.state, input.response_message.as_ref().map(|said| said.id.as_str())))
+            let reserved = input.state == InputRequestState::Responding;
+            let state = if reserved { InputRequestState::Responded } else { input.state };
+            Some((state, input.response_message.as_ref().map(|said| said.id.as_str())))
         }
         InputRequestRef::RemoteTask { remote_id, task, request_id } => {
             let task = state.remote_agents.get(remote_id)?.tasks.get(&task.task_id)?;

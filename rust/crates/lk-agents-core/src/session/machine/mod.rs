@@ -272,6 +272,7 @@ impl Session {
             SessionEvent::InputRouted { request_id, result, usage } => {
                 self.input_routed(request_id, result, usage, now, &mut effects);
             }
+            SessionEvent::InputSaved(saved) => self.input_saved(&saved, now, &mut effects),
             SessionEvent::Run { invocation_id, event }
                 if self.detached_live_event(&invocation_id, &event) =>
             {
