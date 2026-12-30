@@ -547,10 +547,11 @@ def _resolve_wrapped_tool(tool: Any) -> FunctionTool | RawFunctionTool | None:
     if resolved_tool:
         tool_name = resolved_tool.info.name
         logger.warning(
-            f"function tool {tool_name} is wrapped, this may cause unexpected behavior and not be supported in future versions, "
-            "please wrap the original function before converting to a function tool.",
+            "function tool is already wrapped; this may change its behavior",
             extra={
                 "function_tool": tool_name,
+                "function": tool_name,
+                "hint": "wrap the original function before converting it to a tool",
             },
         )
 

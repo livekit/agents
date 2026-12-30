@@ -33,7 +33,11 @@ def test_deprecated_parameter_warning_includes_removal_notice(
     with caplog.at_level(logging.WARNING, logger="livekit.agents"):
         assert fn(42) == 42
 
-    assert caplog.messages == [f"old is deprecated{removal}. Use new instead."]
+    [record] = caplog.records
+    assert record.getMessage() == "configuration options are deprecated"
+    assert record.options == "old"
+    assert record.removal == removal
+    assert record.hint == "Use new instead."
 
 
 def test_omitted_parameters_do_not_warn_even_with_none_defaults(
@@ -62,4 +66,7 @@ def test_only_given_parameters_are_grouped_by_suggestion(caplog: pytest.LogCaptu
     with caplog.at_level(logging.WARNING, logger="livekit.agents"):
         assert fn(None, second=2, third=NOT_GIVEN) == (None, 2, NOT_GIVEN)
 
-    assert caplog.messages == ["first, second are deprecated. Use new."]
+    [record] = caplog.records
+    assert record.getMessage() == "configuration options are deprecated"
+    assert record.options == "first, second"
+    assert record.hint == "Use new."

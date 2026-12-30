@@ -101,6 +101,26 @@ def test_v4_rejects_v3_speaker_names() -> None:
     assert tts._opts.speaker == "ritu_hi_medical"
 
 
+@pytest.mark.parametrize(
+    "speaker",
+    ["anand", "tarun", "sunny", "mani", "gokul", "vijay", "mohit", "rehan", "soham"],
+)
+def test_v3_accepts_speakers_the_api_serves(speaker: str) -> None:
+    assert _make_tts(model="bulbul:v3", speaker=speaker)._opts.speaker == speaker
+
+
+@pytest.mark.parametrize("speaker", ["amelia", "sophia"])
+def test_v3_rejects_speakers_the_api_refuses(speaker: str) -> None:
+    with pytest.raises(ValueError, match="not compatible"):
+        _make_tts(model="bulbul:v3", speaker=speaker)
+
+
+def test_v3_speaker_lists_agree() -> None:
+    v3 = sarvam_models.MODEL_SPEAKER_COMPATIBILITY["bulbul:v3"]
+    assert sorted(v3["female"] + v3["male"]) == sorted(v3["all"])
+    assert set(v3["all"]) == set(get_args(sarvam_models.SarvamTTSSpeakers))
+
+
 def test_v4_request_fields() -> None:
     tts = _make_tts(model="bulbul:v4-flash", dict_id="dict-1")
 
@@ -133,9 +153,23 @@ def test_v4_parameter_bounds() -> None:
     with pytest.raises(ValueError, match="temperature"):
         _make_tts(model="bulbul:v4-flash", temperature=1.5)
 
-    # v3 keeps the wider ranges
-    v3 = _make_tts(model="bulbul:v3", pace=0.3, temperature=1.5)
-    assert (v3._opts.pace, v3._opts.temperature) == (0.3, 1.5)
+
+@pytest.mark.parametrize(
+    ("param", "low", "high", "below", "above"),
+    [("pace", 0.5, 2.0, 0.49, 2.01), ("temperature", 0.01, 1.0, 0.0, 1.01)],
+)
+def test_v3_parameter_bounds(
+    param: str, low: float, high: float, below: float, above: float
+) -> None:
+    for value in (low, high):
+        assert getattr(_make_tts(model="bulbul:v3", **{param: value})._opts, param) == value
+
+    tts = _make_tts(model="bulbul:v3")
+    for value in (below, above):
+        with pytest.raises(ValueError, match=param):
+            _make_tts(model="bulbul:v3", **{param: value})
+        with pytest.raises(ValueError, match=param):
+            tts.update_options(**{param: value})  # type: ignore[arg-type]
 
 
 def test_v4_streaming_sample_rate_limits() -> None:
@@ -189,14 +223,14 @@ def test_rejected_update_options_leaves_live_options_untouched() -> None:
 
 
 def test_update_options_revalidates_stored_params_against_the_new_model() -> None:
-    # pace 0.3 and temperature 1.5 are valid on v3 but out of range on v4-flash
-    tts = _make_tts(model="bulbul:v3", pace=0.3, temperature=1.5)
+    # v3 ignores loudness, so it stores a value that is out of range on v4-flash
+    tts = _make_tts(model="bulbul:v3", loudness=3.0)
 
-    with pytest.raises(ValueError, match="pace"):
+    with pytest.raises(ValueError, match="loudness"):
         tts.update_options(model="bulbul:v4-flash", speaker="ritu_hi_medical")
     assert tts._opts.model == "bulbul:v3"
 
-    tts.update_options(pace=1.0, temperature=0.6)
+    tts.update_options(loudness=1.0)
     tts.update_options(model="bulbul:v4-flash", speaker="ritu_hi_medical")
     assert tts._opts.model == "bulbul:v4-flash"
 
@@ -532,7 +566,10 @@ def test_removed_model_warns_with_its_replacement(
     with caplog.at_level("WARNING", logger=sarvam_tts.logger.name):
         tts = _make_tts(model=model)
 
-    assert any(model in w and f"'{replacement}'" in w for w in _warnings(caplog))
+    assert any(
+        getattr(r, "model", None) == model and getattr(r, "replacement_model", None) == replacement
+        for r in caplog.records
+    )
     # sent as given rather than swapped for the replacement; the Sarvam API has the last word
     assert tts._opts.model == model
 
@@ -543,7 +580,7 @@ def test_update_options_to_removed_model_warns(caplog: pytest.LogCaptureFixture)
     with caplog.at_level("WARNING", logger=sarvam_tts.logger.name):
         tts.update_options(model="bulbul:v2")
 
-    assert any("'bulbul:v4-flash'" in w for w in _warnings(caplog))
+    assert any(getattr(r, "replacement_model", None) == "bulbul:v4-flash" for r in caplog.records)
     assert tts._opts.model == "bulbul:v2"
 
 
@@ -558,7 +595,10 @@ def test_v4_flash_only_arg_on_v3_warns_instead_of_failing(
     with caplog.at_level("WARNING", logger=sarvam_tts.logger.name):
         tts = _make_tts(model="bulbul:v3", **{name: value})
 
-    assert any(f"`{name}`" in w and "bulbul:v4-flash" in w for w in _warnings(caplog))
+    assert any(
+        getattr(r, "option", None) == name and "bulbul:v4-flash" in r.getMessage()
+        for r in caplog.records
+    )
     assert name not in sarvam_tts._model_extra_fields(tts._opts)
 
 
@@ -568,7 +608,7 @@ def test_update_options_v4_flash_only_arg_on_v3_warns(caplog: pytest.LogCaptureF
     with caplog.at_level("WARNING", logger=sarvam_tts.logger.name):
         tts.update_options(loudness=1.5)
 
-    assert any("`loudness`" in w for w in _warnings(caplog))
+    assert any(getattr(r, "option", None) == "loudness" for r in caplog.records)
 
 
 def test_v3_defaults_do_not_warn(caplog: pytest.LogCaptureFixture) -> None:
@@ -605,7 +645,7 @@ def test_enable_cached_responses_warns_instead_of_raising(
     with caplog.at_level("WARNING", logger=sarvam_tts.logger.name):
         call()
 
-    assert any("`enable_cached_responses`" in w for w in _warnings(caplog))
+    assert any(getattr(r, "option", None) == "enable_cached_responses" for r in caplog.records)
 
 
 @pytest.mark.parametrize(

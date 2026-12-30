@@ -318,12 +318,12 @@ def test_warn_voice_model_compat(caplog: pytest.LogCaptureFixture) -> None:
         for model in ("simba-english", "simba-multilingual", "simba-3.0"):
             caplog.clear()
             sfy_tts._warn_voice_model_compat("dominic_32", model)
-            assert any("dominic_32" in r.message for r in caplog.records), model
+            assert any(getattr(r, "voice_id", None) == "dominic_32" for r in caplog.records), model
 
         caplog.clear()
         # NOT_GIVEN defaults the server to simba-3.0 -> still a mismatch
         sfy_tts._warn_voice_model_compat("dominic_32", NOT_GIVEN)
-        assert any("dominic_32" in r.message for r in caplog.records)
+        assert any(getattr(r, "voice_id", None) == "dominic_32" for r in caplog.records)
 
         caplog.clear()
         # simba-3.2 and every later model, including unreleased ones, are silent

@@ -238,12 +238,16 @@ async def test_server_log_frames_are_logged_at_their_level(monkeypatch, caplog):
         await stream.aclose()
         await provider.aclose()
 
-    logged = [(r.levelno, r.getMessage()) for r in caplog.records]
-    assert (logging.WARNING, "Gradium warning: delay_in_tokens is deprecated") in logged
-    assert (logging.INFO, "Gradium info: fyi") in logged
+    diagnostics = [
+        (r.levelno, getattr(r, "lk.pii.message"))
+        for r in caplog.records
+        if r.getMessage() == "received a Gradium diagnostic"
+    ]
+    assert (logging.WARNING, "delay_in_tokens is deprecated") in diagnostics
+    assert (logging.INFO, "fyi") in diagnostics
     # a level this plugin does not know is still surfaced, as a warning
-    assert (logging.WARNING, "Gradium warning: odd") in logged
-    assert not any("Unknown message type" in message for _, message in logged)
+    assert (logging.WARNING, "odd") in diagnostics
+    assert not any("unknown Gradium message" in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.parametrize(
@@ -275,6 +279,30 @@ def test_stt_default_language():
     stt = STT(api_key="test-key")
 
     assert stt._opts.language == "en"
+
+
+async def test_processed_audio_is_reported_as_usage():
+    """The audio the server processed is reported every few seconds and at the end."""
+    listening = (0.01,) * len(VAD_HORIZONS)
+    # steps up to 6.32 s of processed audio
+    frames = [READY] + [_vad_step(i, listening) for i in range(80)]
+    stt, _, _ = _make_stt(frames)
+
+    stream = stt.stream(conn_options=CONN_OPTS)
+    stream.push_frame(_audio_frame())
+    stream.end_input()
+    try:
+        events = await _collect_until(stream, lambda ev: False, timeout=5.0)
+    finally:
+        await stream.aclose()
+
+    usage = [
+        ev.recognition_usage.audio_duration
+        for ev in events
+        if ev.type == SpeechEventType.RECOGNITION_USAGE and ev.recognition_usage
+    ]
+    assert len(usage) == 2  # one at 5 s, the remainder when the session ends
+    assert sum(usage) == pytest.approx(79 * 0.08)
 
 
 def test_stt_custom_language():
@@ -670,7 +698,7 @@ async def test_vad_flush_without_a_reply_ends_the_turn_at_the_connection_timeout
         assert _final_texts(collector.events) == []
         await _keep_alive(ws, 2)
         assert _final_texts(collector.events) == ["hello"]
-        assert "did not answer a flush" in caplog.text
+        assert "Gradium flush timed out, ending the turn" in caplog.text
 
         ws.incoming.put_nowait(_text("again", 5.0))
         ws.incoming.put_nowait(_step(0.95))
@@ -710,7 +738,7 @@ async def test_answered_flush_waits_for_the_confirmations_past_the_connection_ti
         ws.incoming.put_nowait(_step(0.95))
         await _keep_alive(ws, int(timeout) + 2, inactivity_prob=0.85)
         assert _final_texts(collector.events) == []
-        assert "did not answer a flush" not in caplog.text
+        assert "Gradium flush timed out, ending the turn" not in caplog.text
 
         ws.incoming.put_nowait(_step(0.95))
         await collector.drain(ws)
@@ -825,7 +853,7 @@ async def test_caller_flush_without_a_reply_does_not_hold_back_later_turns(caplo
         ws.incoming.put_nowait({"type": "flushed", "flush_id": 1})
         await _keep_alive(ws, int(timeout) + 1)
         assert _final_texts(collector.events) == ["hello"]
-        assert "did not answer a flush" in caplog.text
+        assert "Gradium flush timed out, ending the turn" in caplog.text
 
         ws.incoming.put_nowait(_text("again", 15.0))
         ws.incoming.put_nowait(_step(0.95))
@@ -875,7 +903,7 @@ async def test_commit_during_the_pause_confirmation_without_a_reply_ends_at_the_
         assert _final_texts(collector.events) == []
         await _keep_alive(ws, 2)
         assert _final_texts(collector.events) == ["book"]
-        assert "did not answer a flush" in caplog.text
+        assert "Gradium flush timed out, ending the turn" in caplog.text
 
 
 async def test_caller_flush_still_queued_holds_back_the_vad_flush_final():

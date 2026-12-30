@@ -2,21 +2,32 @@ from typing import TYPE_CHECKING, Any
 
 from ._realtime_models import (
     DuplexModels,
+    FishAudioRealtimeModels,
+    GoogleDuplexModels,
+    MetaRealtimeModels,
     OpenAIRealtimeModels,
     RealtimeModels,
     RimeRealtimeModels,
+    TranslationModels,
     XAIRealtimeModels,
     is_duplex_model,
     is_realtime_model,
+    is_translation_model,
 )
-from ._utils import InferenceClass
+from ._utils import InferenceClass, RegionRestriction
 from .decision_model import DecisionModel, DecisionModels
 from .eot import TurnDetector, TurnDetectorModels, TurnDetectorVersions
 from .interruption import (
     AdaptiveInterruptionDetector,
+    AgentSpeechEndedEvent,
+    AgentSpeechStartedEvent,
     InterruptionDataFrameType,
     InterruptionDetectionError,
+    InterruptionDetector,
+    InterruptionStream,
     OverlappingSpeechEvent,
+    OverlapSpeechEndedEvent,
+    OverlapSpeechStartedEvent,
 )
 from .llm import LLM, LLMModels, LLMStream, llm_from_model_string
 
@@ -27,7 +38,16 @@ from .vad import VAD, VADModels
 
 if TYPE_CHECKING:
     from .avatar import AvatarSession, LemonSliceOptions
-    from .realtime import DuplexModel, DuplexSession, RealtimeModel, RealtimeSession
+    from .realtime import (
+        DuplexModel,
+        DuplexSession,
+        GeminiLiveDuplexModel,
+        GeminiLiveDuplexSession,
+        RealtimeModel,
+        RealtimeSession,
+        TranslationModel,
+        TranslationModelSession,
+    )
 
 
 # AvatarSession subclasses voice.avatar.AvatarSession. Because this package is
@@ -40,7 +60,16 @@ def __getattr__(name: str) -> Any:
         from . import avatar
 
         return getattr(avatar, name)
-    if name in ("RealtimeModel", "RealtimeSession", "DuplexModel", "DuplexSession"):
+    if name in (
+        "RealtimeModel",
+        "RealtimeSession",
+        "DuplexModel",
+        "DuplexSession",
+        "GeminiLiveDuplexModel",
+        "GeminiLiveDuplexSession",
+        "TranslationModel",
+        "TranslationModelSession",
+    ):
         from . import realtime
 
         return getattr(realtime, name)
@@ -62,11 +91,18 @@ __all__ = [
     "FallbackActivatedEvent",
     "LLMModels",
     "InferenceClass",
+    "RegionRestriction",
     "VADModels",
     "AdaptiveInterruptionDetector",
+    "InterruptionDetector",
+    "InterruptionStream",
     "InterruptionDetectionError",
     "OverlappingSpeechEvent",
     "InterruptionDataFrameType",
+    "AgentSpeechStartedEvent",
+    "AgentSpeechEndedEvent",
+    "OverlapSpeechStartedEvent",
+    "OverlapSpeechEndedEvent",
     "TurnDetector",
     "TurnDetectorModels",
     "TurnDetectorVersions",
@@ -74,13 +110,22 @@ __all__ = [
     "RealtimeSession",
     "DuplexModel",
     "DuplexSession",
+    "GeminiLiveDuplexModel",
+    "GeminiLiveDuplexSession",
+    "TranslationModel",
+    "TranslationModelSession",
     "RealtimeModels",
     "OpenAIRealtimeModels",
     "XAIRealtimeModels",
     "RimeRealtimeModels",
+    "FishAudioRealtimeModels",
     "DuplexModels",
+    "GoogleDuplexModels",
+    "TranslationModels",
+    "MetaRealtimeModels",
     "is_realtime_model",
     "is_duplex_model",
+    "is_translation_model",
     "llm_from_model_string",
     "responses",
 ]

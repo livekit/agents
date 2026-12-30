@@ -42,6 +42,7 @@ def _make_full_recognition_for_eou() -> AudioRecognition:
     ar._audio_preflight_transcript = ""
     ar._turn_backchannel_over_agent = False
     ar._transcription_timeout_handle = None
+    ar._active_vad_speech_started_at = None
     ar._audio_transcript = ""
     ar._turn_detection_mode = "vad"
 
@@ -83,6 +84,8 @@ def _make_full_recognition_for_eou() -> AudioRecognition:
         return_value=MagicMock(is_recording=MagicMock(return_value=False))
     )
     ar._user_turn_span = None
+    ar._held_user_turns = []
+    ar._realtime_transcription = False
     ar._user_turn_start = None
     ar._eou_wait_span = None
     ar._eou_wait_started_at_ns = None

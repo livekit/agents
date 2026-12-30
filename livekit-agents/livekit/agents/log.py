@@ -4,6 +4,8 @@ import logging
 import os
 from typing import Any
 
+from ._exceptions import APIConnectionError, APIError, APIStatusError
+
 DEV_LEVEL = 23
 TRACE_LEVEL = 5
 logging.addLevelName(DEV_LEVEL, "DEV")
@@ -24,6 +26,24 @@ _logger_class = logging.getLoggerClass()
 logging.setLoggerClass(Logger)
 logger: Logger = logging.getLogger("livekit.agents")  # type: ignore[assignment]
 logging.setLoggerClass(_logger_class)
+
+
+def _exception_log_fields(error: BaseException) -> dict[str, str]:
+    """Keep the exception type visible and the exception text redactable."""
+    from .telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
+
+    return {ATTR_LK_ERROR: str(error), ATTR_ERROR_TYPE: type(error).__name__}
+
+
+def _api_error_log_fields(error: APIError) -> dict[str, str | int | bool]:
+    """Keep retry metadata available without rendering the exception."""
+    fields: dict[str, str | int | bool] = {"retryable": error.retryable}
+    status_error = error.__cause__ if isinstance(error, APIConnectionError) else error
+    if isinstance(status_error, APIStatusError):
+        fields["status_code"] = status_error.status_code
+        if status_error.request_id is not None:
+            fields["request_id"] = status_error.request_id
+    return fields
 
 
 # LiveKit Cloud injects LIVEKIT_REGION_NAME into deployed agents (e.g. "ca-central").

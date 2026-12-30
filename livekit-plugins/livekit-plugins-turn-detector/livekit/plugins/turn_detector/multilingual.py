@@ -56,7 +56,11 @@ class MultilingualModel(EOUModelBase):
                             # cache by base language so the base class lookup finds it
                             self._languages[language.language] = {"threshold": threshold}
             except Exception as e:
-                logger.warning("Error fetching threshold for language %s", language, exc_info=e)
+                logger.warning(
+                    "could not load the turn detection threshold",
+                    exc_info=e,
+                    extra={"language": language},
+                )
 
         return threshold
 

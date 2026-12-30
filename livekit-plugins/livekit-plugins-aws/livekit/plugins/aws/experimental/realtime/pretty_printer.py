@@ -39,12 +39,14 @@ EVENT_COLOR_MAP = {
 
 def log_event_data(event_data: dict) -> None:
     event_type = SonicEventBuilder.get_event_type(event_data)
-    color = EVENT_COLOR_MAP[event_type]
     logger.debug(
-        f"{color}{event_type.upper()}{AnsiColors.ENDC}",
-        extra={"lk.pii.event_data": json.dumps(event_data, indent=2)},
+        "received Nova Sonic realtime event",
+        extra={
+            "lk.pii.event_data": json.dumps(event_data, indent=2),
+            "event_type": event_type.upper(),
+        },
     )
 
 
 def log_message(message: str, color: str) -> None:
-    logger.debug(f"{color}{message}{AnsiColors.ENDC}")
+    logger.debug("received Nova Sonic realtime message", extra={"lk.pii.message": message})

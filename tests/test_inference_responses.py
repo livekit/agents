@@ -45,8 +45,12 @@ async def test_provider_pinning_warns_only_when_explicitly_passed(
     try:
         if kwargs:
             assert len(caplog.messages) == 1
-            assert "provider is deprecated and will be removed on March 1, 2027" in caplog.text
-            assert "Omit this argument" in caplog.text
+            assert any(
+                getattr(record, "options", None) == "provider"
+                and "March 1, 2027" in record.removal
+                and "Omit this argument" in record.hint
+                for record in caplog.records
+            )
         else:
             assert not caplog.messages
     finally:
@@ -214,6 +218,7 @@ async def test_text_and_usage_streamed(monkeypatch: pytest.MonkeyPatch) -> None:
         ({}, "user-agent", "LiveKit Agents/"),
         ({"provider": "azure"}, "x-livekit-inference-provider", "azure"),
         ({"inference_class": "priority"}, "x-livekit-inference-priority", "priority"),
+        ({"region_restrictions": "eu"}, "x-livekit-deployment-tags", "eu"),
     ],
 )
 async def test_rest_headers(
@@ -248,8 +253,8 @@ async def test_token_minted_per_chat(monkeypatch: pytest.MonkeyPatch) -> None:
     await _drain(model)
     await _drain(model)
 
-    assert calls == 3
-    assert transport.requests[-1].headers["authorization"] == "Bearer token-3"
+    assert calls == 2
+    assert transport.requests[-1].headers["authorization"] == "Bearer token-2"
 
 
 @pytest.mark.parametrize(
@@ -800,6 +805,7 @@ async def test_ws_dial_url_and_fresh_token(monkeypatch: pytest.MonkeyPatch) -> N
     [
         ({"provider": "azure"}, "X-LiveKit-Inference-Provider", "azure"),
         ({"inference_class": "priority"}, "X-LiveKit-Inference-Priority", "priority"),
+        ({"region_restrictions": "eu"}, "X-LiveKit-Deployment-Tags", "eu"),
         ({"extra_kwargs": {"extra_headers": {"X-Deployment": "blue"}}}, "X-Deployment", "blue"),
     ],
 )

@@ -55,13 +55,14 @@ print(event.alternatives[0].text)
 
 ## Model
 
-Use `rumble-2`, Reson8's latest model:
+`STT` uses `rumble-2`, Reson8's latest model, by default. Pass `model=None` to send no
+model and use Reson8's default, `resonant-1`:
 
 ```python
-reson8.STT(model="rumble-2")
+reson8.STT(model=None)
 ```
 
-Leave `model` unset for Reson8's default. See [Models](https://docs.reson8.dev/speech-to-text/models/).
+See [Models](https://docs.reson8.dev/speech-to-text/models/).
 
 ## Turn detection
 
@@ -121,9 +122,9 @@ When Reson8 ends a turn. `None` leaves the model's default.
 ### `AudioOptions`
 
 Describes the audio sent to Reson8; it does not convert it. Streaming input is
-resampled to `sample_rate`, but nothing remixes channels or transcodes samples,
-so a pushed frame whose channel count disagrees with `num_channels` raises
-rather than being relabelled.
+resampled to `sample_rate` and, when `num_channels` is 1, mixed to mono; any
+other pushed frame whose channel count disagrees with `num_channels` is
+rejected.
 
 | Field | Default | |
 |---|---|---|

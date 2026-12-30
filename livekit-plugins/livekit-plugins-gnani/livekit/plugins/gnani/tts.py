@@ -83,7 +83,7 @@ def _check_deprecated_tts_args(kwargs: dict[str, Any], *, caller: str = "TTS.__i
     """Warn about deprecated kwargs and raise on truly unknown ones."""
     for name in _DEPRECATED_TTS_KWARGS:
         if name in kwargs:
-            logger.warning(f"`{name}` is deprecated and no longer used")
+            logger.warning("ignoring a deprecated option", extra={"option": name})
 
     unknown = set(kwargs) - _DEPRECATED_TTS_KWARGS
     if unknown:
@@ -424,7 +424,6 @@ class RESTChunkedStream(tts.ChunkedStream):
             ) as res:
                 if res.status != 200:
                     error_text = await res.text()
-                    logger.error("Gnani TTS REST error: %s - %s", res.status, error_text)
                     raise APIStatusError(
                         message=f"Gnani TTS API Error ({res.status}): {error_text}",
                         status_code=res.status,
@@ -485,7 +484,6 @@ class SSEChunkedStream(tts.ChunkedStream):
             ) as res:
                 if res.status != 200:
                     error_text = await res.text()
-                    logger.error("Gnani TTS SSE error: %s - %s", res.status, error_text)
                     raise APIStatusError(
                         message=f"Gnani TTS SSE Error ({res.status}): {error_text}",
                         status_code=res.status,
@@ -625,7 +623,6 @@ class WebSocketChunkedStream(tts.ChunkedStream):
 
                     elif msg_type == "error":
                         error_msg = payload.get("message", "Unknown error")
-                        logger.error("Gnani TTS WS error: %s", error_msg)
                         raise _ws_error(error_msg)
 
                 output_emitter.flush()
@@ -729,7 +726,6 @@ class SynthesizeStream(tts.SynthesizeStream):
 
                     elif msg_type == "error":
                         error_msg = payload.get("message", "Unknown error")
-                        logger.error("Gnani TTS WS error: %s", error_msg)
                         raise _ws_error(error_msg)
 
         except websockets.exceptions.InvalidStatus as e:

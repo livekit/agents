@@ -660,7 +660,7 @@ async def _receive_context(
             continue
 
         if msg.type != aiohttp.WSMsgType.TEXT:
-            logger.warning("unexpected Finesse message type %s", msg.type)
+            logger.debug("ignored an unexpected Finesse message", extra={"message_type": msg.type})
             continue
 
         data = json.loads(msg.data)
@@ -694,7 +694,7 @@ async def _receive_context(
         elif kind == "task_failed":
             raise _event_error(data, context_id, direct=direct)
         elif kind != "sentence_done":
-            logger.debug("ignoring Finesse message type %s", kind)
+            logger.debug("ignored an unsupported Finesse message", extra={"message_type": kind})
 
 
 class ChunkedStream(tts.ChunkedStream):
