@@ -284,8 +284,10 @@ bypasses the hold, and it is created through an internal origin, since `say()` a
    handles), cancel every speech with no playout yet, including an authorized reply
    still generating, an unplayed opening and the preemptive generation. Keep a speech
    that is playing or paused, as `_cancel_pending_speeches` does: a voicemail message
-   keeps playing when the box hangs up. Otherwise keep the preemptive generation;
-   adoption decides whether it still matches (spec §12.3 cancels it).
+   keeps playing when the box hangs up. Unlike Python, also cancel a speech whose
+   tools still run: their results land with no follow-up. Otherwise keep the
+   preemptive generation; adoption decides whether it still matches (spec §12.3
+   cancels it).
 2. Restore interruption settings and clear the rules of
    [Session rules while attached](#session-rules-while-attached).
 3. Settle turns: `pending` replaces any decision the session has not applied yet,

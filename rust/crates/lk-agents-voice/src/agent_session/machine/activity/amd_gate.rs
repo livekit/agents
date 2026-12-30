@@ -438,8 +438,9 @@ impl VoiceDriver {
         self.amd_detach(now, ReplyDecision::deny(), DetachCancel::Keep);
     }
 
-    /// `_cancel_pending_speeches`: the preemptive generation, every queued or held speech, and
-    /// the current one unless it plays or is paused.
+    /// The preemptive generation, every queued or held speech, and the current one unless it
+    /// plays or is paused, as `_cancel_pending_speeches` does. Unlike it, also a speech whose
+    /// tools run: their results land with no follow-up.
     fn cancel_unplayed_speeches(&mut self, now: Ts) {
         self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
         let paused = self.activity.paused_speech.paused_handle();
@@ -451,7 +452,7 @@ impl VoiceDriver {
                 !handle.done()
                     && !handle.interrupted()
                     && match s.status(*id) {
-                        Some(Status::Queued) => true,
+                        Some(Status::Queued | Status::Working) => true,
                         Some(Status::Current) => !speaking && paused != Some(*id),
                         _ => false,
                     }
