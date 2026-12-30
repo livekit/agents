@@ -742,6 +742,8 @@ pub struct Method {
     /// A getter that provably takes no lock runs with the GIL held; every other synchronous
     /// entry releases it for the native call, except a mutable class's methods.
     pub attached: bool,
+    /// A synchronous call that can invoke a proxy created before the host loop started.
+    pub in_entry: bool,
     /// Override the class or function group fork guard for this entry.
     pub pid: Option<bool>,
     /// `function, path = "livekit.agents.x"`: the public module re-exporting it.

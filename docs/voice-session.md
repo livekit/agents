@@ -519,8 +519,9 @@ capture holds nothing the output must report, so the output, and every link of
 its chain, stays usable for the next speech.
 
 Playback completion waits are bounded by the delivered audio duration and a
-transport allowance. A missing completion report cannot hold the speech or
-session open indefinitely, and a timeout does not count unreported audio as heard.
+transport allowance, not counting time the session holds the output paused. A
+missing completion report cannot hold the speech or session open indefinitely,
+and a timeout does not count unreported audio as heard.
 
 After `clear_buffer`, the output keeps the cut segment until its sink reports
 `on_playback_finished` for it, since the old audio may still be playing. A sink
@@ -558,6 +559,36 @@ another output is selected. Buffered audio is not silently replayed on the
 replacement, and generated or accepted audio is not counted as heard audio.
 Recording and transcript accounting retain the same session timeline across
 the change.
+
+## Decision guardrails
+
+Attach one `beta.DecisionGuardrail(session, model=...)` to a `VoiceSession`.
+Choose a model that accepts text. Attach the guardrail before startup to cover
+the first turn. You can also attach or close it during a session. Each handler
+registers a batch of [decisions](models.md#decision-models).
+Handlers are synchronous. The model can check the current turn or the conversation history.
+
+| Hook | When it runs | What the handler can do |
+| --- | --- | --- |
+| `on_user_turn` | After turn edits, before a typed or spoken reply | Return `BlockResponse` to suppress the reply or `SteerResponse` to add instructions, run tools or require a tool for the first model step. |
+| `on_agent_sentence` | Before each sentence reaches synthesis and history | Return `BlockResponse` to stop the reply. Approved sentences still play. |
+| `on_agent_turn` | When the assistant message enters history | Observe only. |
+
+A block can supply replacement speech with `say=`. By default a failed check
+allows the turn. Set `on_error="block"` to withhold it on failure or timeout.
+
+Eager checks start on final transcripts and reuse a result only for matching input.
+A late transcript correction can run the handler again for the same turn.
+Return direct tool calls in `SteerResponse(tool_calls=...)` so the session can
+reuse the result when the tool name and arguments match.
+
+The session drains observers on close. It closes models constructed from strings.
+The caller owns any model passed as an object.
+
+For realtime voice, use local turn detection and an STT to check spoken input.
+Server-side turn detection can start an answer before a transcript is available.
+A manual turn without a transcript follows `on_error`. Realtime replies cannot
+run direct guardrail tool calls or check sentences before audio arrives.
 
 ## Answering machine detection
 
@@ -746,10 +777,12 @@ the thread, before what was said since. The thread saves the call's items in the
 session holds them, its opening handoff first: every saved item stores its position in the
 conversation, and the thread reads items back in that order, whenever each was written.
 
-The history matches what the person heard: what was said is kept in the order it was heard,
-with only the words heard. An item the person never heard, a tool call, its output or a
-handoff, sits with the turn it belongs to. A tool that awaited a `VoiceTask` records its output
-after the task's conversation, since the task's answers produced it.
+The history matches what the person heard: what the agent said is kept in the order it was
+heard, with only the words heard, and a user turn recognized by the session's STT is kept where
+it was accepted, after everything the agent said before that. An item the person never heard, a
+tool call, its output or a handoff, sits with the turn it belongs to. A tool that awaited a
+`VoiceTask` records its output after the task's conversation, since the task's answers produced
+it.
 
 A failure to acquire, restore or persist bound state closes the session with a storage error;
 it never silently switches to in-memory execution. `start()` failures propagate to the entrypoint:
@@ -797,8 +830,9 @@ places expert progress, questions, and outcomes in the conversation-owned inbox.
 The live session schedules frontend presentation around speech and interruptions.
 The fast brain phrases questions while the live session correlates replies with the
 remote task. Rephrasing keeps the same native input occurrence. A question counts as presented
-when its actual words reach the output boundary. An output failure before the first word leaves
-it available for another presentation; interrupted delivery records the delivered prefix.
+when the reply that was told to ask it is heard to its end, in any words. An output failure
+before the first word leaves it available for another presentation. An interrupted reply records
+the delivered prefix, and its questions are asked again.
 Queued wording alone never makes a question eligible for response recognition. Completion
 supplies the parent's tool result; a failed remote task becomes a tool error.
 Connection lifecycle and delegation metadata are managed internally. See
@@ -844,7 +878,7 @@ Applications use the session APIs; they do not construct an inbox or poll a dequ
 
 | Mechanism | Scope | Contents | Delivery |
 | --- | --- | --- | --- |
-| Frontend event queue | One frontend conversation | Tool progress, input requests, results and failures | In-process push and wake-up |
+| Frontend event queue | One frontend conversation | Tool progress, input requests, exact output and verbatim results | In-process push and wake-up |
 | Backend request inbox | One transport partition | Incoming messages admitted by endpoint policy | Managed request scheduling and storage |
 
 The presentation queue is transient. Bound SessionState retains communication evidence and
@@ -869,9 +903,12 @@ replace the original final result. A local tool's progress follows the same orde
 
 Enqueueing alone does not invoke the model or start competing speech. The session serializes
 presentation with speech, interruption and VoiceTask scheduling. Progress, questions and
-results use presentation-only replies with business tools withheld. They do not resume an
-unresolved parent tool loop or mark its work complete. Normal human turns and held-response
-wake-ups retain their ordinary planning tools.
+results use presentation-only replies with business tools withheld. A result is written on its
+call when it arrives and told in the deferred reply that local tool results get, which may be
+empty when an earlier reply already told it. For a realtime model that reply's instructions
+also carry the text of each result, local or a backend's, since its server may not hold it.
+Presentations do not resume an unresolved parent tool loop or mark its work complete. Normal
+human turns and held-response wake-ups retain their ordinary planning tools.
 
 Remote latency does not delay interruption handling. A new human turn can reach the frontend
 while the remote body runs. The frontend decides whether acknowledgement is useful; there is
@@ -896,7 +933,7 @@ In voice, the session applies these presentation rules:
 - A ready follow-up can lead the next prompt under the
   [follow-up priority rule](delegation.md#q5-the-answered-task-asks-a-follow-up). Its window
   does not hold the floor or delay another ready question.
-- Results ready together are presented in one reply; each still resolves its own call.
+- Results ready together are told in one reply; each still resolves its own call.
 - A progress announcement not yet heard when its task asks or finishes is withdrawn; the other
   tasks' updates it carried are presented later.
 
@@ -935,8 +972,8 @@ controls its business authorization.
 
 ### Agent replacement and persistence
 
-Queued events are eligible when the active agent exposes the matching configured remote ID
-and the conversational floor is available. The original Agent object need not be active.
+Queued events and results are eligible when the active agent exposes the matching configured
+remote ID and the conversational floor is available. The original Agent object need not be active.
 A similar model-facing tool name does not grant access; replacing an agent never reassigns
 a result to another tool call.
 
@@ -1048,8 +1085,8 @@ for the exact inbox-processing boundaries and a task called from a frontend tool
 ## Structured results in voice
 
 A voice turn delivers conversational speech. `VoiceSession` owns frontend
-remote-tool calls and their pending results; it presents completion after
-resolving the originating tool call. `VoiceTask` returns its typed result to
+remote-tool calls and their pending results; it records a completion when
+it arrives, then presents it. `VoiceTask` returns its typed result to
 the waiting frontend tool. Neither frontend path requires `TextSession`.
 
 The remote backend may use plain `Agent.run()` or a backend

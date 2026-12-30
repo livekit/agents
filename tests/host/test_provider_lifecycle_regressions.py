@@ -20,7 +20,7 @@ from livekit.agents import (
     stt,
 )
 from livekit.agents.metrics import LLMMetrics
-from livekit.agents.types import FlushSentinel
+from livekit.agents.types import NOT_GIVEN, FlushSentinel, NotGivenOr
 from tests.fakes import FakeLLM, FakeSTT, Hang, audio_frame, until
 
 
@@ -95,6 +95,29 @@ async def test_a_custom_llm_node_sees_the_sessions_configured_provider() -> None
 
     assert seen == [provider]
     await provider.aclose()
+
+
+@pytest.mark.parametrize("session_llm", [NOT_GIVEN, FakeLLM(["the session's"])])
+async def test_the_default_llm_node_runs_the_agents_own_model(
+    session_llm: NotGivenOr[FakeLLM],
+) -> None:
+    """`Agent(llm=)` is the model of its replies, else the session's, also through a node."""
+    async with VoiceSession(llm=session_llm) as session:
+
+        @session.llm_node
+        def node(
+            ctx: RunContext,
+            chat_ctx: llm.ChatContext,
+            tools: list[llm.Tool],
+            model_settings: ModelSettings,
+        ) -> AsyncIterable[llm.ChatChunk | str | FlushSentinel]:
+            return session.default.llm_node(ctx, chat_ctx, tools, model_settings)
+
+        await session.start(Agent(instructions="Help.", llm=FakeLLM(["the agent's"])))
+        await session.generate_reply(user_input="hello")
+        replies = [m.text_content for m in session.history.messages() if m.role == "assistant"]
+
+    assert replies == ["the agent's"]
 
 
 @pytest.mark.xfail(

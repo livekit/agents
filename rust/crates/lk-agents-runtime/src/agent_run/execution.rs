@@ -5,8 +5,54 @@ use lk_agents_abi::agent::run::{RunInputRequirement, RunOutcome, RunResult};
 use lk_agents_abi::agent::{FunctionToolInfo, OutputCandidate, ToolArgumentError, ToolTemplate};
 use lk_agents_abi::errors::{ApiError, HostError};
 use lk_agents_abi::llm::tool_executor::ToolOutcome;
-use lk_agents_abi::{ChatContext, SpawnerExt, ToolSpec};
+use lk_agents_abi::{ChatContext, ChatItem, ChatMessage, Role, SpawnerExt, ToolSpec};
 use serde_json::{Map, Value};
+
+/// Only the model copy gets caller context. Keep it at user priority and leave
+/// the current message intact so an answer cannot include earlier caller words.
+fn add_caller_context(
+    items: &mut Vec<ChatItem>,
+    port: Option<&dyn lk_agents_abi::a2a::turn::HandlerPort>,
+) {
+    for index in (0..items.len()).rev() {
+        let Some(message) = items[index].as_message_mut() else { continue };
+        if message.role != Role::User {
+            continue;
+        }
+        let Some(notes) = port.and_then(|port| port.caller_transcript(&message.id)) else {
+            lk_agents_core::a2a::caller_history::label_history(message);
+            continue;
+        };
+        if notes.is_empty() {
+            continue;
+        }
+        let id = &message.id;
+        let time = message.created_at;
+        let mut before = Vec::new();
+        let mut start = 0;
+        for &(offset, ref text) in notes {
+            if offset >= message.content.len() {
+                continue;
+            }
+            // A batch may have another request before this one.
+            if start < offset {
+                let parts = message.content[start..offset].to_vec();
+                let request =
+                    ChatMessage::new(format!("{id}/request/{start}"), Role::User, parts, time);
+                before.push(request.into());
+            }
+            let note = ChatMessage::text(format!("{id}/caller/{offset}"), Role::User, text, time);
+            before.push(note.into());
+            start = offset;
+        }
+        message.content.drain(..start);
+        // Keep turn-specific instructions (including approval notices) next to
+        // the answer, and keep leading agent instructions at the front.
+        let at =
+            items[..index].iter().rposition(|item| !item.is_instruction()).map_or(index, |i| i + 1);
+        items.splice(at..at, before);
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Reporter {
@@ -159,6 +205,13 @@ impl Execution {
         }
         (event, serialized)
     }
+    /// A shared text driver can run several requests. Its task's log scope belongs to the
+    /// opener, while each effect and the tasks it starts belong to the invocation.
+    pub(crate) async fn execute_scoped(&mut self, effect: AgentRunEffect) -> Option<RunUpdate> {
+        let scope = crate::net::task::LogScope::of(&self.cx);
+        crate::net::task::in_log_scope(scope, self.execute(effect)).await
+    }
+
     pub(crate) async fn execute(&mut self, effect: AgentRunEffect) -> Option<RunUpdate> {
         match effect {
             // A direct run opens on its message: it plans and decides its own steps.
@@ -253,6 +306,12 @@ impl Execution {
     ) {
         let cancelled = CancellationToken::new();
         self.descriptions = tools.iter().map(|t| (t.name.clone(), t.description.clone())).collect();
+        let mut chat_ctx = chat_ctx;
+        let port = match &self.output {
+            Some(super::output::Target::Handler(port)) => Some(port.as_ref()),
+            _ => None,
+        };
+        add_caller_context(&mut chat_ctx.items, port);
         let req = ChatRequest {
             tools_host: self.setup.tools_host.clone(),
             chat_ctx,

@@ -1,10 +1,12 @@
 use crate::agent_session::ToolUpdate;
 use crate::agent_session::machine::activity::scheduling::SpeechId;
-use crate::tool_executor::{HostedTool, Running, ToolOutcome};
+use crate::tool_executor::{HostedTool, Running, ToolOutcome, answer, pair_for};
 use lk_agents_abi::agent::{AgentCallbacks, Invocation};
 use lk_agents_abi::errors::HostError;
-use lk_agents_abi::{BoxFuture, HostRef, Ts};
+use lk_agents_abi::{BoxFuture, ChatItem, ChatMessage, HostRef, Role, Ts};
+use lk_agents_core::llm::provider_format::group_tool_calls;
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 #[test]
 fn a_tool_result_replacing_a_reloaded_output_notifies_history_observers() {
@@ -207,6 +209,35 @@ fn detached_tool_updates_get_distinct_provider_safe_call_ids() {
     assert!(calls.iter().all(|id| provider_safe(id)), "{calls:?}");
 }
 
+/// The provider formats group the calls whose ids share the part before `/`, as a call and its
+/// later pairs do. A later pair is still sent where it arrived, not beside its first call.
+#[test]
+fn a_later_pair_is_sent_where_it_arrived() {
+    let mut run = running("run", 1);
+    run.call.id = "item_1/fnc_0".into();
+    let value = |text: &str| ToolOutcome::Value {
+        text: text.into(),
+        reply_required: true,
+        verbatim: false,
+        more: None,
+    };
+    let first = answer(&run.call, value("still running").into(), UNIX_EPOCH);
+    let words = ChatMessage::text("newer", Role::User, "Hello?", UNIX_EPOCH);
+    let last =
+        pair_for(&run, "item_1/fnc_0_final", value("done").into(), UNIX_EPOCH, || "item_2".into());
+    let items: [ChatItem; 5] = [
+        first.call.into(),
+        first.output.into(),
+        words.into(),
+        last.call.into(),
+        last.output.into(),
+    ];
+    let groups = group_tool_calls(&items).unwrap().groups;
+    let outputs = |i: usize| groups[i].tool_outputs.iter().map(|o| &*o.output).collect::<Vec<_>>();
+    assert_eq!(groups.len(), 3, "{groups:?}");
+    assert_eq!((outputs(0), outputs(2)), (vec!["still running"], vec!["done"]));
+}
+
 #[test]
 fn queued_progress_and_final_reports_cannot_target_a_reused_call_id() {
     let mut driver = crate::agent_session::tests::driver();
@@ -279,7 +310,7 @@ fn an_experts_question_keeps_the_exact_body_live_for_answer_progress_and_outcome
     let mut body = running("expert-run", 4);
     body.updates = 1;
     driver.activity.tools.running.push(body);
-    let tools = [ExpertTool::remote("https://expert.invalid/agent", "lookup")];
+    let tools = [ExpertTool::remote("https://expert.invalid/agent", "lookup", Some(0))];
     driver.session.experts.open("new-call-item_out", tools[0].clone());
     driver.session.experts.recorded("new-call-item_out");
     driver.on_tool_update(
@@ -326,11 +357,32 @@ fn an_experts_question_keeps_the_exact_body_live_for_answer_progress_and_outcome
         ToolUpdate::Final { report: ToolOutcome::Nothing.into() },
     );
     assert!(driver.activity.tools.running.is_empty());
-    assert!(matches!(
-        driver.session.experts.next(floor()),
-        Some(Presentation::Outcomes(resolved))
-            if matches!(resolved.as_slice(), [r] if r.outcome == ToolOutcome::Nothing)
+    assert_eq!(driver.session.experts.next(floor()), None, "a silent end is not told");
+}
+
+#[test]
+fn a_live_tool_can_take_the_floor_after_its_speech_releases_playout() {
+    use crate::agent_session::machine::activity::scheduling::{SpeechKind, VoiceRunParticipation};
+    let mut driver = crate::agent_session::tests::driver();
+    let tool = running("lookup", 1);
+    let (speech, state) = driver.new_speech(Some(tool.speech), true);
+    assert!(driver.schedule_speech(
+        Ts::ZERO,
+        speech,
+        state,
+        SpeechKind::GenerateReply,
+        true,
+        false,
+        VoiceRunParticipation::Outside,
+        None,
     ));
+    driver.advance_scheduling(Ts::ZERO);
+    driver.activity.tools.running.push(tool);
+    assert!(!driver.is_idle(), "playout still owns the floor");
+    driver.activity.speech_scheduler.spoken(speech, Ts::ZERO);
+    assert!(driver.is_idle(), "foreground must not wait for its own tool");
+    driver.activity.tools.running[0].updates = 1;
+    assert!(!driver.is_idle(), "a detached tool cannot excuse a winding-down speech");
 }
 
 #[test]
@@ -501,4 +553,42 @@ fn a_detached_result_past_the_close_edge_is_told_ended() {
         .collect();
     assert_eq!(ended, [("reused".to_owned(), ToolEndStatus::Done, Some("shipped".to_owned()))]);
     assert!(driver.activity.tools.running.is_empty(), "the told call no longer runs");
+}
+
+/// Neither form of waiting for idle is answered before the reply to a finished tool starts.
+#[test]
+fn idle_is_not_reached_before_a_result_is_told() {
+    use crate::agent_session::SpeechCommand;
+    use crate::agent_session::effects::VoiceEffect;
+    let now = crate::agent_session::Now { at: Ts::ZERO, wall: std::time::UNIX_EPOCH };
+    for wait in [
+        SpeechCommand::WaitForIdle { hold: None, call: None },
+        SpeechCommand::WaitForIdleAndHold { call: None },
+    ] {
+        let mut driver = crate::agent_session::tests::driver();
+        let mut tool = running("local", 1);
+        tool.updates = 1;
+        driver.activity.tools.running.push(tool);
+        driver.on_speech(Ts::ZERO, wait);
+        let done = ToolOutcome::Value {
+            text: "Rain at noon.".into(),
+            reply_required: true,
+            verbatim: false,
+            more: None,
+        };
+        let update = ToolUpdate::Final { report: done.into() };
+        driver.on_tool_update(Ts::ZERO, "local".into(), 1, "reused".into(), update);
+        let render = driver.handle(None, now).into_iter().find_map(|effect| match effect {
+            VoiceEffect::RenderToolHandlingTemplate {
+                rendering: crate::tool_executor::Rendering::ToolReply { render },
+                ..
+            } => Some(render),
+            _ => None,
+        });
+        assert!(driver.session.idle.has_waiters(), "answered while the instructions render");
+        driver.tool_reply_rendered(Ts::ZERO, render.expect("the result is told"), None);
+        let effects = driver.handle(None, now);
+        assert!(effects.iter().any(|e| matches!(e, VoiceEffect::StartSpeech { .. })));
+        assert!(driver.session.idle.has_waiters(), "answered before the reply was said");
+    }
 }

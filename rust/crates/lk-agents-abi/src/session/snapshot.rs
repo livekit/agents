@@ -6,16 +6,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// A stable backend conversation frame, distinct from a call or invocation.
 #[crate::host(record(module = "session_snapshot", emit, extract))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", serde(transparent))]
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(transparent)]
 pub struct FrameId {
     pub value: String,
 }
 
 #[crate::host(record(module = "session_snapshot", emit, extract))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ParentCall {
     pub frame_id: FrameId,
     /// Canonical call item ID; the output retains the provider's separate wire call_id.
@@ -23,9 +23,8 @@ pub struct ParentCall {
 }
 
 #[crate::host(record(module = "session_snapshot", emit, extract))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", serde(tag = "status", rename_all = "snake_case"))]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum ChildCallStatus {
     Approval,
     Ready,
@@ -33,8 +32,7 @@ pub enum ChildCallStatus {
 }
 
 #[crate::host(record(module = "session_snapshot", emit, extract))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct PendingChildCall {
     pub parent: ParentCall,
     pub invocation_id: String,
@@ -49,15 +47,13 @@ pub struct PendingChildCall {
 
 /// A child's fixed policy. Reconfiguring its tool after a restart cannot change this choice.
 #[crate::host(record(module = "session_snapshot", emit, extract))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct FrameOptions {
     pub merge_chat_ctx: bool,
 }
 
 #[crate::host(record(module = "session_snapshot", emit, extract))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct SessionFrame {
     pub id: FrameId,
     pub agent_name: String,
@@ -78,8 +74,7 @@ pub struct SessionFrame {
 }
 
 #[crate::host(record(module = "session_snapshot", name = "_SessionSnapshot", emit, extract))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct SessionSnapshot {
     pub session_id: String,
     pub execution_id: String,

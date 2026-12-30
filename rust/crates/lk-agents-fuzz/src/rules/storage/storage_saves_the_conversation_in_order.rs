@@ -18,8 +18,8 @@ impl Rule for StorageSavesTheConversationInOrder {
     const CONTRACT: Contract = Contract {
         id: "storage_saves_the_conversation_in_order",
         guarantee: "Persisted conversation items have unique IDs. The call's saved items retain their relative conversation order, including when foreign items share the partition or a fault leaves only a saved subset. Tool outputs remain with their call group even when they arrive after a newer turn.",
-        examples: &[a_reloaded_call_keeps_its_late_output, saved_as_held, saved_short, tools_updated_while_they_ran, output_landed_late, shared_with_another_writer, fault_kept_a_prefix],
-        counterexamples: &[a_reloaded_call_does_not_excuse_misplaced_output, handoff_saved_late, output_saved_after_the_next_turn, foreign_item_hides_reordering, duplicate_saved_item],
+        examples: &[private_progress_stays_private, progress_separates_calls, a_reloaded_call_keeps_its_late_output, saved_as_held, saved_short, tools_updated_while_they_ran, output_landed_late, shared_with_another_writer, fault_kept_a_prefix],
+        counterexamples: &[output_crosses_progress, a_reloaded_call_does_not_excuse_misplaced_output, handoff_saved_late, output_saved_after_the_next_turn, foreign_item_hides_reordering, duplicate_saved_item],
         probe: None,
     };
 
@@ -50,8 +50,17 @@ impl Rule for StorageSavesTheConversationInOrder {
 fn conversation(r: &Recording) -> Vec<ChatItem> {
     let mut held: Vec<ChatItem> = Vec::new();
     let through = super::storage_preserves_item_payloads::durable_through(r);
+    let mut submissions = r.host_view().storage().iter().peekable();
+    let mut projected = &[][..];
     for (at, event) in super::storage_preserves_item_payloads::history_events(r) {
         if through.is_some_and(|through| at > through) { break; }
+        // Checkpoints include in-flight assistant messages that have no public event
+        // yet. They separate tool groups even across a reload of the public history.
+        while let Some((_, step)) = submissions.next_if(|(when, _)| *when < at) {
+            if let StorageStep::HistorySubmitted { history, .. } = step {
+                projected = history;
+            }
+        }
         if let SessionEvent::HistoryReloaded { items } = event {
             // The host replaces its ledger on a reload, including calls restored from a
             // checkpoint before their late outputs arrive. The oracle must do the same.
@@ -79,7 +88,21 @@ fn conversation(r: &Recording) -> Vec<ChatItem> {
             _ => None,
         };
         let at = match call {
-            Some(call) => group_end(&held, call),
+            Some(call) => {
+                // A private checkpoint can split a group, but never becomes a public
+                // history item just because a tool finished.
+                let mut end = group_end(&held, call);
+                for gap in projected {
+                    let ChatItem::Message(m) = gap else { continue };
+                    if m.role != Role::Assistant || !m.content.is_empty() { continue; }
+                    if let Some(pos) = held.iter().rposition(|i| i.created_at() <= gap.created_at())
+                        && pos >= call
+                    {
+                        end = end.min(pos + 1);
+                    }
+                }
+                end
+            }
             None => {
                 let at = held
                     .iter()
@@ -262,4 +285,40 @@ fn a_reloaded_call_keeps_its_late_output() -> Recording {
 
 fn a_reloaded_call_does_not_excuse_misplaced_output() -> Recording {
     reloaded_call().storage(saved(&["restored", "newer", "late"])).done()
+}
+
+fn checkpoint(ms: u64) -> StorageStep {
+    let mut progress = ChatMessage::text("pending", Role::Assistant, "", at(ms));
+    progress.content.clear();
+    StorageStep::HistorySubmitted {
+        speech: 1, sequence: 1, history: vec![ChatItem::Message(progress)],
+    }
+}
+
+fn private_progress_stays_private() -> Recording {
+    // Two writers used the same timestamp. Only one item entered the public history.
+    cut_call().storage(checkpoint(100))
+        .session(added(ChatItem::FunctionCallOutput(FunctionCallOutput::new("output", "c1", "done", false, at(200)))))
+        .storage(saved(&["handoff", "pending", "book it", "call", "output"]))
+        .done()
+}
+
+fn calls_separated_by_progress() -> Authored {
+    let earlier = FunctionCall {
+        id: "earlier".into(), call_id: "c2".into(), name: "check".into(),
+        arguments: "{}".into(), created_at: at(125), extra: Default::default(), group_id: None,
+    };
+    cut_call()
+        .storage(checkpoint(150))
+        .session(added(ChatItem::FunctionCallOutput(FunctionCallOutput::new("output", "c1", "done", false, at(200)))))
+        .session(added(ChatItem::FunctionCall(earlier)))
+        .session(added(ChatItem::FunctionCallOutput(FunctionCallOutput::new("result", "c2", "done", false, at(125)))))
+}
+
+fn progress_separates_calls() -> Recording {
+    calls_separated_by_progress().storage(saved(&["earlier", "result", "call", "output"])).done()
+}
+
+fn output_crosses_progress() -> Recording {
+    calls_separated_by_progress().storage(saved(&["earlier", "call", "output", "result"])).done()
 }

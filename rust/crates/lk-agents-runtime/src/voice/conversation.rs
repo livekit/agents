@@ -50,6 +50,7 @@ pub(super) enum ConversationWrite {
         command: Box<lk_agents_abi::delegation::remote::RemoteCommand>,
         done: Receipt<Option<InputRequestRef>>,
         outcome: Result<Option<InputRequestRef>, StorageError>,
+        retired: Option<InputRequestRef>,
     },
     Admission {
         request: Box<InputRoutingRequest>,
@@ -297,14 +298,12 @@ impl VoiceRuntime {
                     );
                 }
                 if saved.is_ok()
-                    && let ConversationWrite::Remote { command, outcome: Ok(_), .. } = &write
-                    && let lk_agents_abi::delegation::remote::RemoteInput::Prepare {
-                        input_request: Some(request),
-                        ..
-                    } = &command.input
+                    && let ConversationWrite::Remote {
+                        retired: Some(request), outcome: Ok(_), ..
+                    } = &write
                 {
                     self.handle(
-                        VoiceEvent::RemoteResponseQueued { request: request.clone() }.into(),
+                        VoiceEvent::RemoteInputRetired { request: request.clone() }.into(),
                         now,
                     );
                 }
@@ -357,7 +356,7 @@ impl VoiceRuntime {
             }
             SessionCommand::AdmitCall { request, verdict, usage, candidate, drivers, done } => {
                 self.driver.routing_usage(&usage);
-                done.resolve(
+                let admitted =
                     lk_agents_core::delegation::remote::routing::admit(&state, &request, verdict)
                         .and_then(|admission| {
                             drivers.admit(
@@ -365,14 +364,33 @@ impl VoiceRuntime {
                                 &request.remote_id,
                                 &request.endpoint,
                                 admission,
-                                candidate,
+                                candidate.clone(),
                             )
-                        }),
-                );
+                        });
+                if let Ok(receipt) = &admitted
+                    && let Some(caller) = candidate.upgrade()
+                    && let Some(output) = caller.output_id()
+                {
+                    // New work owns its output. A continuation belongs to the original call.
+                    let target = receipt.driver.as_ref().and_then(|driver| driver.output_id());
+                    self.driver.remote_call_admitted(output, target.unwrap_or(output));
+                }
+                done.resolve(admitted);
                 return;
             }
-            SessionCommand::RemoteDriver { remote_id, endpoint, task, drivers, done } => {
-                done.resolve(drivers.get(&state, &remote_id, &endpoint, &task));
+            SessionCommand::RemoteDriver { remote_id, endpoint, task, claimant, drivers, done } => {
+                let owner = drivers.get(&state, &remote_id, &endpoint, &task);
+                // The peer can merge new work into a live task. Record the actual destination
+                // before the tool returns and the reply plans its next model request.
+                if let Ok(Some(driver)) = &owner
+                    && let Some(caller) = claimant.and_then(|weak| weak.upgrade())
+                    && !Arc::ptr_eq(driver, &caller)
+                    && driver.same_configuration(caller.as_ref())
+                    && let (Some(output), Some(target)) = (caller.output_id(), driver.output_id())
+                {
+                    self.driver.remote_call_admitted(output, target);
+                }
+                done.resolve(owner);
                 return;
             }
             SessionCommand::CancelRemote {
@@ -417,9 +435,16 @@ impl VoiceRuntime {
                 done.resolve(crate::session::cancel_outcome(&state, &target));
                 return;
             }
-            SessionCommand::DefaultContext { remote_id, endpoint, done } => {
-                let result = remote::state(&state, &remote_id, &endpoint)
-                    .map(|remote| remote.and_then(|remote| remote.default_context_id.clone()));
+            SessionCommand::SendContext { remote_id, endpoint, task_id, answer, done } => {
+                let result = remote::state(&state, &remote_id, &endpoint).map(|remote| {
+                    lk_agents_core::delegation::remote::transcript::context(
+                        &state,
+                        &remote_id,
+                        remote,
+                        task_id.as_deref(),
+                        answer.as_ref(),
+                    )
+                });
                 done.resolve(result);
                 return;
             }
@@ -438,11 +463,21 @@ impl VoiceRuntime {
                 ConversationWrite::Input { command, done, outcome }
             }
             SessionCommand::Apply { command, done } => {
+                let previous = remote::open_question(&state, &command);
                 let outcome = self
                     .driver
                     .admit_remote(&command.input)
                     .and_then(|()| remote::apply(&mut state, *command.clone()));
-                ConversationWrite::Remote { command, done, outcome }
+                let retired = match &command.input {
+                    lk_agents_abi::delegation::remote::RemoteInput::Prepare {
+                        input_request,
+                        ..
+                    } => input_request.clone(),
+                    _ => previous.filter(|question| {
+                        remote::open_question(&state, &command).as_ref() != Some(question)
+                    }),
+                };
+                ConversationWrite::Remote { command, done, outcome, retired }
             }
             SessionCommand::AdmitInput { request, verdict, done } => {
                 let outcome = input::route(

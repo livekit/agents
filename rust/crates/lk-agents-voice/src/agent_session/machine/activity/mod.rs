@@ -49,6 +49,8 @@ struct SpeechRecord {
     origin: Option<(String, SpeechKind)>,
     finished: bool,
     tools_committed: bool,
+    /// Direct tools that declined a reply before any interruption or forced choice.
+    silent_calls: Vec<String>,
 }
 
 impl SpeechHistory {
@@ -125,6 +127,7 @@ pub(crate) struct AgentActivity {
         Vec<crate::agent_session::machine::activity::false_interruption::InterruptWaiter>,
     /// How long a hook whose answer is needed is waited on; `None` when no host runs hooks.
     hook_bound: Option<Duration>,
+    checks_user_turn: bool,
     hooks: crate::agent_session::machine::activity::hooks::Hooks,
     handoff: crate::agent_session::machine::activity::handoff::Handoff,
     on_exit: crate::agent_session::machine::activity::hooks::OnExit,
@@ -629,10 +632,12 @@ impl VoiceDriver {
             .and_then(|s| self.activity.speech_agent(s).map(str::to_owned))
             .unwrap_or_else(|| self.activity.agent.clone());
         self.reply_recorded(&item, &source);
-        // A delegated call's pending output: its expert's outcome may now replace it.
-        if let ChatItem::FunctionCallOutput(output) = &item {
-            self.session.experts.recorded(&output.id);
-        }
+        let expert = match &item {
+            ChatItem::FunctionCallOutput(o) if self.session.experts.recorded(&o.id) => {
+                Some(o.id.clone())
+            }
+            _ => None,
+        };
         let user_turn = match (&item, &source) {
             (ChatItem::Message(message), Source::UserTurn { turn }) => {
                 Some((*turn, message.clone()))
@@ -641,6 +646,9 @@ impl VoiceDriver {
         };
         let commit = self.session.chat_ctx.commit(item, source, visibility, &agent);
         self.perform_commit(commit, presents);
+        if let Some(id) = expert {
+            self.record_expert_output(&id);
+        }
         if let Some((turn, message)) = user_turn {
             self.user_turn_message_added(turn, &message);
         }
@@ -800,6 +808,7 @@ impl AgentActivity {
             announced_current_speech: None,
             interrupt_waiters: Vec::new(),
             hook_bound: initial.hook_bound,
+            checks_user_turn: initial.checks_user_turn,
             hooks: Default::default(),
             handoff: Default::default(),
             on_exit: Default::default(),
@@ -928,6 +937,11 @@ impl AgentActivity {
                 self.speech_scheduler.speech(*speech).is_some_and(|h| h.interruptible())
             })
             .collect()
+    }
+
+    /// The speech whose output the session holds paused.
+    pub(crate) fn paused_speech(&self) -> Option<SpeechId> {
+        self.paused_speech.paused_handle()
     }
 }
 

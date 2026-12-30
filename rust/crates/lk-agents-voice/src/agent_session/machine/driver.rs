@@ -92,9 +92,15 @@ pub enum VoiceEvent {
     },
     LocalInputDelivered(Box<crate::agent_session::LocalInputDelivery>),
     LocalInputCandidates(std::collections::BTreeSet<lk_agents_abi::session::InputRequestRef>),
-    /// A checkpointed outgoing response owns this exact occurrence; stop prompting it.
-    RemoteResponseQueued {
+    /// A checkpointed outgoing response or peer update retired this exact question.
+    RemoteInputRetired {
         request: lk_agents_abi::session::InputRequestRef,
+    },
+    /// The session could not deliver an answer it was forwarding: the words it tried, and why.
+    RemoteResponseFailed {
+        request: lk_agents_abi::session::InputRequestRef,
+        message: Box<lk_agents_abi::ChatMessage>,
+        error: String,
     },
     /// The partition storage gave back for a speech, and the request items it was read with.
     StorageReloaded {
@@ -526,8 +532,11 @@ impl VoiceDriver {
             Some(VoiceEvent::LocalInputCandidates(requests)) => {
                 self.local_input_candidates(requests)
             }
-            Some(VoiceEvent::RemoteResponseQueued { request }) => {
+            Some(VoiceEvent::RemoteInputRetired { request }) => {
                 self.expert_response_queued(&request);
+            }
+            Some(VoiceEvent::RemoteResponseFailed { request, message, error }) => {
+                self.remote_response_failed(now, request, *message, &error);
             }
             Some(VoiceEvent::StorageReloaded { read, history }) => {
                 self.storage_reloaded(read, history)
@@ -714,6 +723,7 @@ impl VoiceDriver {
                 Timer::UserTurnTail => {
                     self.route_audio(crate::data_plane::AudioInputRouterCommand::EndTail)
                 }
+                Timer::SttReopen => self.reopen_failed_stt(),
                 Timer::Hook(id) => self.hook_timed_out(now, id),
                 // `PausedSpeech` owns this one.
                 Timer::FalseInterruption => self.on_false_interruption_timeout(now),
@@ -894,6 +904,7 @@ pub struct InitialSession {
     pub output_nodes: crate::agent_session::OutputNodes,
     pub toolset: crate::tool_executor::Toolset,
     pub hook_bound: Option<Duration>,
+    pub checks_user_turn: bool,
     pub expressive: ExpressiveLayers,
     pub sinks: BTreeMap<AudioChannel, ResourceId>,
     pub video_instance: Option<lk_agents_abi::resources::VideoInputRef>,

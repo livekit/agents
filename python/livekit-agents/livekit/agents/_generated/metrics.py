@@ -184,9 +184,21 @@ class AvatarMetrics(_BaseMetrics):
     metadata: Metadata | None = None
 
 
+class DecisionMetrics(_BaseMetrics):
+    type: Literal["decision_metrics"] = "decision_metrics"
+    label: str
+    request_id: str
+    timestamp: float
+    duration: float
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    metadata: Metadata | None = None
+
+
 AgentMetrics: TypeAlias = (
     STTMetrics
     | LLMMetrics
+    | DecisionMetrics
     | TTSMetrics
     | VADMetrics
     | EOUMetrics
@@ -208,3 +220,4 @@ VADMetrics.__module__ = "livekit.agents.metrics"
 EOUMetrics.__module__ = "livekit.agents.metrics"
 RealtimeModelMetrics.__module__ = "livekit.agents.metrics"
 AvatarMetrics.__module__ = "livekit.agents.metrics"
+DecisionMetrics.__module__ = "livekit.agents.metrics"

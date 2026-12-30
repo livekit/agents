@@ -23,8 +23,7 @@ const _: () = ();
 // are the exact `Literal`s.
 #[crate::host(record(module = "chat_items", name = "ChatRole", extract, emit))]
 #[crate::host(wire_strs)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
     Developer,
     System,
@@ -82,8 +81,7 @@ impl ItemKind {
 // refused, never defaulted: it reaches OpenAI's request body verbatim.
 #[crate::host(record(module = "chat_items", extract, emit))]
 #[crate::host(wire_strs)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InferenceDetail {
     #[default]
     Auto,
@@ -94,12 +92,11 @@ pub enum InferenceDetail {
 /// A URL passes through as-is; a frame is encoded first, and the resize fields apply only to it.
 /// The frame is handed back as the host's own frame (callers compare by identity).
 #[crate::host(record(module = "chat_items", extract, emit, transparent))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", serde(tag = "kind", content = "value", rename_all = "snake_case"))]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ImageSource {
     Url(String),
-    #[cfg_attr(feature = "serde", serde(with = "crate::utils::video::live_frame"))]
+    #[serde(with = "crate::utils::video::live_frame")]
     Frame(Arc<dyn RtcVideoFrame>),
 }
 
@@ -142,8 +139,7 @@ pub enum ImageSource {
     emit,
     model_dump,
 ))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ImageContent {
     /// Unique identifier for the image. Use a new id when replacing inline image data
     /// or a video frame; input-delta telemetry uses this id instead of hashing media bytes.
@@ -176,8 +172,7 @@ pub struct ImageContent {
     emit,
     model_dump,
 ))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct AudioContent {
     // One side-table entry for the whole list.
     #[host(annotation = "list[rtc.AudioFrame]")]
@@ -188,9 +183,8 @@ pub struct AudioContent {
 
 // One element of `ChatMessage.content`, in the reference's union order.
 #[crate::host(record(module = "chat_items", transparent, extract, emit))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", serde(tag = "kind", content = "value", rename_all = "snake_case"))]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ChatContent {
     Image(ImageContent),
     Audio(AudioContent),
@@ -199,8 +193,7 @@ pub enum ChatContent {
 
 // A field with no value contributes no key.
 #[crate::host(record(module = "chat_items", typed_dict, extract, emit, model_dump))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct MetricsMetadata {
     #[host(default = None)]
     pub model_name: Option<String>,
@@ -211,8 +204,7 @@ pub struct MetricsMetadata {
 // `total=False`: absent is distinct from null (and an absent list from an
 // empty one), so every field is absent when `None`.
 #[crate::host(record(module = "chat_items", typed_dict, extract, emit, model_dump))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct MetricsReport {
     #[host(default = None)]
     pub started_speaking_at: Option<f64>,
@@ -314,8 +306,7 @@ pub struct MetricsReport {
         doc = "Returns a string of all text content in the message, exactly as generated\n(assistant messages may contain expressive ``<expr/>`` tags).\n\nMultiple text content items will be joined by a newline."
     )
 )]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct ChatMessage {
     #[host(default_factory = "..utils.shortuuid(\"item_\")")]
     pub id: String,
@@ -407,8 +398,7 @@ impl ChatMessage {
     emit,
     model_dump,
 ))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct FunctionCall {
     #[host(default_factory = "..utils.shortuuid(\"item_\")")]
     pub id: String,
@@ -446,8 +436,7 @@ impl FunctionCall {
     emit,
     model_dump,
 ))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct FunctionCallOutput {
     #[host(default_factory = "..utils.shortuuid(\"item_\")")]
     pub id: String,
@@ -500,8 +489,7 @@ impl FunctionCallOutput {
     emit,
     model_dump,
 ))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct AgentHandoffItem {
     #[host(default_factory = "..utils.shortuuid(\"item_\")")]
     pub id: String,
@@ -522,8 +510,7 @@ pub struct AgentHandoffItem {
     emit,
     model_dump,
 ))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct AgentConfigUpdate {
     #[host(default_factory = "..utils.shortuuid(\"item_\")")]
     pub id: String,
@@ -538,7 +525,7 @@ pub struct AgentConfigUpdate {
     /// Full tool definitions (in-memory only, not serialized).
     // The live callables, interned whole: `agent_activity.py:599` mutates the same list later.
     #[host(private, default_factory = "list", annotation = "list[..llm.tool_context.Tool]")]
-    #[cfg_attr(feature = "serde", serde(skip))]
+    #[serde(skip)]
     pub tools: Option<HostRef>,
 }
 
@@ -547,9 +534,8 @@ pub struct AgentConfigUpdate {
     reason = "boxing ChatMessage would cost an allocation per message on the warm read path"
 )]
 #[crate::host(record(module = "chat_items", transparent, discriminator = "type", extract, emit))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", serde(tag = "kind", content = "value", rename_all = "snake_case"))]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ChatItem {
     Message(ChatMessage),
     FunctionCall(FunctionCall),
@@ -818,14 +804,12 @@ pub trait ChatContextDiffs {
 }
 
 // Live SDK media must be made durable before a chat history is persisted.
-#[cfg(feature = "serde")]
 impl serde::Serialize for MediaRef {
     fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
         Err(serde::ser::Error::custom("live media cannot be persisted; supply durable media first"))
     }
 }
 
-#[cfg(feature = "serde")]
 impl<'de> serde::Deserialize<'de> for MediaRef {
     fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
         Err(serde::de::Error::custom("persisted state cannot contain a live media handle"))

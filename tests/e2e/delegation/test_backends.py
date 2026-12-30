@@ -91,8 +91,7 @@ async def test_q1_related_questions_from_two_backends_are_asked_together(
             await hotel.work(0.3)
             await hotel.ask(CHECK_IN)
 
-        assert await call.hear() == "Breakfast is included."
-        assert await call.hear() == f"{DEPART} {CHECK_IN}"
+        assert await call.hear() == f"Breakfast is included. {DEPART} {CHECK_IN}"
         await call.say("Tuesday for both", answers=(flight, hotel))
         assert await flight.received() == [TRIP, "Tuesday for both"]
         assert await hotel.received() == [TRIP, "Tuesday for both"]
@@ -118,8 +117,7 @@ async def test_q1_a_third_backends_question_waits_for_the_persons_next_turn(
             await car.work(0.3)
             await car.ask(PICK_UP)
 
-        assert await call.hear() == "Breakfast is included."
-        assert await call.hear() == f"{DEPART} {CHECK_IN}"
+        assert await call.hear() == f"Breakfast is included. {DEPART} {CHECK_IN}"
         await call.say("Tuesday for both", answers=(flight, hotel))
         assert await call.hear() == PICK_UP
         await call.say("Wednesday", answers=car)
@@ -212,7 +210,6 @@ async def test_c4_a_change_for_one_backends_task_leaves_the_other_backend_workin
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
-        # progress first: a live turn held without it fails worker-lost on its own
         await flight.update("Searching flights to Lisbon.")
         assert await call.hear() == "Searching flights to Lisbon."
         await call.say("Book a hotel in Lisbon", starts=hotels)

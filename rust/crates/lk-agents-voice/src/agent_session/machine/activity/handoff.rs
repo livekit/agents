@@ -46,6 +46,7 @@ enum Phase {
 pub(crate) struct HeldUserTurn {
     pub(crate) info: EndOfTurnInfo,
     pub(crate) edits: Option<Vec<TurnEdit>>,
+    recheck_guardrail: bool,
 }
 
 pub(crate) enum HandoffEvent {
@@ -281,6 +282,12 @@ impl VoiceDriver {
             self.swap_realtime_session(opened);
         }
         self.update_agent(now, *update);
+        if let Some(turn) = &mut self.activity.pending_turn {
+            turn.recheck_guardrail = true;
+        }
+        if let Some(turn) = &mut self.activity.handoff.held_user_turn {
+            turn.recheck_guardrail = true;
+        }
         self.drain_step(DrainEvent::Leaving);
         self.activity.on_exit.swapped();
         self.answer(call, Answer::Handoff(Ok(())));
@@ -300,15 +307,18 @@ impl VoiceDriver {
     }
 
     pub(crate) fn deliver_held_turn(&mut self, now: Ts) {
-        if self.activity.in_window() {
+        if self.activity.in_window() || self.activity.pending_turn.is_some() {
             return;
         }
-        if let Some(HeldUserTurn { info, edits }) = self.activity.handoff.held_user_turn.take() {
+        if let Some(HeldUserTurn { info, edits, recheck_guardrail }) =
+            self.activity.handoff.held_user_turn.take()
+        {
             match edits {
                 None => self.on_end_of_turn(now, info),
-                Some(edits) => self.finish_turn(now, info, edits),
+                Some(edits) => self.finish_turn(now, info, edits, recheck_guardrail),
             }
         }
+        self.next_turn(now);
     }
 
     /// The close: pending handoffs refused; a running callback is abandoned, not cancelled.
@@ -318,8 +328,9 @@ impl VoiceDriver {
         self.dtmf_step(crate::workflows::machine::dtmf::DtmfTaskEvent::Stop);
         self.handoff_step(HandoffEvent::Closing);
         self.activity.on_exit.abandon();
-        self.activity.tools.pending.clear();
         let tools = &mut self.activity.tools;
+        tools.ended.clear();
+        tools.pending.clear();
         tools.reply.take_if(|r| matches!(r, crate::tool_executor::ToolReply::Rendering { .. }));
         self.abandon_hooks();
     }
@@ -331,6 +342,7 @@ impl VoiceDriver {
         now: Ts,
         mut info: EndOfTurnInfo,
         edits: Option<Vec<TurnEdit>>,
+        recheck_guardrail: bool,
     ) -> bool {
         if !self.activity.in_window() {
             return false;
@@ -345,7 +357,7 @@ impl VoiceDriver {
             self.apply_recognition_effects(eff);
         }
         let edits = match self.activity.handoff.held_user_turn.take() {
-            Some(HeldUserTurn { info: earlier, edits: earlier_edits }) => {
+            Some(HeldUserTurn { info: earlier, edits: earlier_edits, .. }) => {
                 // The merged park is the undecided turn; the fresh park's id stays.
                 if edits.is_some() && earlier_edits.is_none() {
                     self.user_turn_renamed(info.turn_id, earlier.turn_id);
@@ -367,7 +379,8 @@ impl VoiceDriver {
             }
             None => edits,
         };
-        self.activity.handoff.held_user_turn = Some(HeldUserTurn { info, edits });
+        self.activity.handoff.held_user_turn =
+            Some(HeldUserTurn { info, edits, recheck_guardrail });
         true
     }
 

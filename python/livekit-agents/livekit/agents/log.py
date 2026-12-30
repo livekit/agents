@@ -75,16 +75,26 @@ logging.setLoggerClass(_logger_class)
 _deployed_region = os.environ.get("LIVEKIT_REGION_NAME") or None
 
 
-def _add_thread(record: logging.LogRecord, fallback: str | None = None) -> None:
-    # `lk.thread_id` is the SDK's: the running code's thread replaces a caller's value. Without
-    # one (a line of the core, forwarded from its own thread with the thread it was logged in),
-    # `fallback` fills only a missing value.
-    from .telemetry import _thread
+def _add_log_scope(
+    record: logging.LogRecord,
+    *,
+    fallback_thread: str | None = None,
+    fallback_channel: str | None = None,
+) -> None:
+    # `lk.thread_id` and `lk.channel` are the SDK's: the running code's value replaces a
+    # caller's. Without one (a line of the core, forwarded from its own thread with the fields it
+    # was logged with), the fallback fills only a missing value.
+    from .telemetry import _log_scope
 
-    if (thread := _thread()) is not None:
-        record.__dict__[semconv.LK_THREAD_ID] = thread
-    elif fallback is not None:
-        record.__dict__.setdefault(semconv.LK_THREAD_ID, fallback)
+    thread, channel, _ = _log_scope.get()
+    for key, value, fallback in (
+        (semconv.LK_THREAD_ID, thread, fallback_thread),
+        (semconv.LK_CHANNEL, channel, fallback_channel),
+    ):
+        if value is not None:
+            record.__dict__[key] = value
+        elif fallback is not None:
+            record.__dict__.setdefault(key, fallback)
 
 
 class _GlobalLogFieldsFilter(logging.Filter):
@@ -93,7 +103,7 @@ class _GlobalLogFieldsFilter(logging.Filter):
         if _deployed_region is not None and not hasattr(record, "region"):
             record.region = _deployed_region
 
-        _add_thread(record)
+        _add_log_scope(record)
         return True
 
 

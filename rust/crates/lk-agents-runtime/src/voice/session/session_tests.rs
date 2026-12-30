@@ -738,7 +738,10 @@ async fn an_outbound_sip_call_has_no_aec_warmup_unless_the_application_set_one()
         let participant = ParticipantLinked { identity: "callee".into() };
         api.api()
             .unwrap()
-            .send(RoomIoEvent::ParticipantLinked { participant, outbound_sip: true })
+            .send(RoomIoEvent::ParticipantLinked {
+                participant,
+                sip: Some(lk_agents_abi::voice::room_owner::SipCallDirection::Outbound),
+            })
             .unwrap();
         let (call, answer) = api.call(Answer::idle).unwrap();
         let wait = SpeechCommand::WaitForIdle { hold: None, call: Some(call.id) };
@@ -1019,8 +1022,8 @@ async fn missing_playback_progress_and_finish_ends_the_speech_without_inventing_
         .unwrap();
     settle().await;
     assert!(output.1.get().is_some(), "the output never accepted the segment");
-    // Ten milliseconds delivered, the transport's two-second allowance, then one clock tick.
-    api.time().advance(Duration::from_millis(2011));
+    // Ten milliseconds delivered, the five-second margin, then one clock tick.
+    api.time().advance(Duration::from_millis(5011));
     settle().await;
     assert!(speech.done(), "missing progress left the playback finish deadline unarmed");
     assert!(speech.exception().unwrap().is_some(), "missing reports fabricated clean playback");

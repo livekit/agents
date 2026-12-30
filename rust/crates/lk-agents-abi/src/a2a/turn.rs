@@ -33,8 +33,7 @@ pub struct TurnContext {
 
 /// A conversation tool's pending call, the one an `InputRequired` came from.
 #[crate::host(record(module = "storage_turn", extract, emit))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PendingCall {
     /// Canonical originating call item; provider IDs may repeat across model requests.
     pub id: String,
@@ -100,6 +99,12 @@ pub enum TurnEvent {
 /// what it reports, in the order it awaited each report.
 #[crate::host(native(refused = "expected a native handler turn"))]
 pub trait HandlerPort: std::any::Any + Send + Sync {
+    /// Model-only notes at business-part offsets in the current user message.
+    /// Some(empty) is the current request without shared dialogue. None is history.
+    fn caller_transcript(&self, _message_id: &str) -> Option<&[(usize, String)]> {
+        None
+    }
+
     fn inbox_policy(&self) -> crate::a2a::options::Policy {
         crate::a2a::options::Policy::Queue
     }
@@ -273,8 +278,8 @@ pub enum HandlerOutcome {
     NoOutput,
     #[host(host_type = "livekit.agents.llm.tool_context.Completed")]
     Completed(HandlerCompleted),
-    #[host(host_type = "livekit.agents._generated.function_tools.InputRequired", path = "question")]
-    InputRequired(String),
+    #[host(host_type = "livekit.agents._generated.function_tools.InputRequired")]
+    InputRequired(crate::llm::tool_executor::InputRequiredReturn),
     #[host(host_type = "livekit.agents._generated.tool_outcomes.Failed", path = "error")]
     Failed(String),
     #[host(host_type = "livekit.agents._generated.tool_outcomes.Rejected", path = "reason")]

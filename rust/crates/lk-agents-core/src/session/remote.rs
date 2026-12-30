@@ -29,6 +29,27 @@ pub fn admit(
     Ok(())
 }
 
+/// The open question on the task a peer response concerns. Compare before and after
+/// projection: a continuation can ask for clarification without answering the question.
+pub fn open_question(
+    snapshot: &SessionSnapshot,
+    command: &RemoteCommand,
+) -> Option<InputRequestRef> {
+    let RemoteInput::Response { request_id, .. } = &command.input else { return None };
+    let remote = snapshot.remote_agents.get(&command.remote_id)?;
+    let task = remote.requests.get(request_id)?.task.as_ref()?;
+    let saved = remote.tasks.get(&task.task_id)?;
+    let (id, _) = saved
+        .input_requests
+        .iter()
+        .find(|(_, input)| input.state == lk_agents_abi::session::InputRequestState::Open)?;
+    Some(InputRequestRef::RemoteTask {
+        remote_id: command.remote_id.clone(),
+        task: task.clone(),
+        request_id: id.clone(),
+    })
+}
+
 pub fn apply(
     snapshot: &mut SessionSnapshot,
     command: RemoteCommand,
@@ -152,19 +173,24 @@ fn unresolved_calls(
 
 /// A tool can address only work observed on its configured remote in this conversation.
 /// Selecting a task grants no permission to consume an input occurrence or a human response.
-pub fn task(remote: &RemoteAgentState, task_id: &str) -> Result<RemoteTaskRef, StorageError> {
+pub fn known_task(remote: &RemoteAgentState, task_id: &str) -> Result<RemoteTaskRef, StorageError> {
     let saved = remote.tasks.get(task_id).ok_or_else(|| {
         StorageError::Invalid("the task is unknown on this remote in this conversation".into())
     })?;
     if task_id.is_empty() || saved.task.id != task_id || saved.task.context_id.is_empty() {
         return Err(StorageError::Invalid("the saved task identity is invalid".into()));
     }
-    if saved.task.status.state.is_terminal() {
+    Ok(RemoteTaskRef { task_id: task_id.into(), context_id: saved.task.context_id.clone() })
+}
+
+pub fn task(remote: &RemoteAgentState, task_id: &str) -> Result<RemoteTaskRef, StorageError> {
+    let target = known_task(remote, task_id)?;
+    if remote.tasks[task_id].task.status.state.is_terminal() {
         return Err(StorageError::Invalid(
             "the task has ended; start new work without task_id".into(),
         ));
     }
-    Ok(RemoteTaskRef { task_id: task_id.into(), context_id: saved.task.context_id.clone() })
+    Ok(target)
 }
 
 /// An active owner can acknowledge an observed cancellation without another transport call.
