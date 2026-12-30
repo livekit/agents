@@ -1,0 +1,23 @@
+docs/proposals/amd.md
+  s_4fec2c78b33f6d::t_f7f66e18aef1b9 287-290
+rust/crates/lk-agents-fuzz/tests/regressions/amd/detach.rs
+  s_4fec2c78b33f6d::t_adc3f833c27480 4,7-11,40-78
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate.rs
+  s_4fec2c78b33f6d::t_4d18ce5e623d2f 441-443,455
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "02ab32e44d328ef9a1232e4eaf9d70cb1d973b10",
+  "prompts": {},
+  "sessions": {
+    "s_4fec2c78b33f6d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_4fec2c78b33f6d",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
