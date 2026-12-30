@@ -38,7 +38,6 @@ from livekit.plugins import (
     groq,
     hume,
     inworld,
-    lmnt,
     mistralai,
     neuphonic,
     resemble,
@@ -203,13 +202,6 @@ SYNTHESIZE_TTS = [
             "proxy-upstream": "texttospeech.googleapis.com:443",
         },
         id="google",
-    ),
-    pytest.param(
-        lambda: {
-            "tts": lmnt.TTS(),
-            "proxy-upstream": "api.lmnt.com:443",
-        },
-        id="lmnt",
     ),
     pytest.param(
         lambda: {

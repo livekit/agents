@@ -38,12 +38,6 @@ def _inworld():
     return TTS(api_key="test-key")
 
 
-def _lmnt():
-    from livekit.plugins.lmnt import TTS
-
-    return TTS(api_key="test-key")
-
-
 def _smallestai():
     from livekit.plugins.smallestai import TTS
 
@@ -54,7 +48,6 @@ def _smallestai():
     ("factory", "new_rate"),
     [
         pytest.param(_inworld, 16000, id="inworld"),
-        pytest.param(_lmnt, 16000, id="lmnt"),
         pytest.param(_smallestai, 16000, id="smallestai"),
     ],
 )
@@ -76,7 +69,6 @@ def test_update_options_syncs_public_sample_rate(factory, new_rate: int) -> None
     ("factory"),
     [
         pytest.param(_inworld, id="inworld"),
-        pytest.param(_lmnt, id="lmnt"),
         pytest.param(_smallestai, id="smallestai"),
     ],
 )
