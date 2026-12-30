@@ -117,8 +117,8 @@ pub fn response(
     canonical(&state.chat_history, id, Role::User).cloned()
 }
 
-/// Resolve destinations against the tools available for this request. In voice
-/// the originating tool output already contains the question.
+/// Resolve destinations against the tools available for this request. `omit_question` tells
+/// which questions the request already shows.
 pub fn unrouted<'a>(
     offered: &[InputCandidate],
     tools: impl Iterator<Item = &'a lk_agents_abi::agent::FunctionToolInfo> + Clone,
@@ -225,7 +225,7 @@ pub fn route(
                     accepted = requests;
                     InputObservation::Note(observation)
                 }
-                Err(_) => InputObservation::Note(
+                Err(_) => InputObservation::Unclear(
                     "The selected input requests changed. Keep them pending and clarify; \
                     do not guess a destination or forward an answer automatically."
                         .into(),
@@ -239,7 +239,7 @@ pub fn route(
                 .into(),
         ),
         Some(Ok(InputRoute::Unrouted)) => InputObservation::Unrouted,
-        _ => InputObservation::Note(
+        _ => InputObservation::Unclear(
             "Response routing was unclear or unavailable. Handle the message and clarify \
             its intended destination naturally. Keep the input requests pending and do \
             not guess an answer destination."

@@ -379,13 +379,15 @@ fn a_staged_reply_leaves_an_agents_question_for_the_next_reply() {
     g.commit(1, "you have reached the screener");
     g.decide(1, staged());
     let screened = g.only_reply_to("you have reached the screener");
-    assert!(g.request_texts(screened).iter().any(|t| t == STAGE));
+    let asks = |text: &String| text.contains("ask them in this reply");
+    assert!(g.request_texts(screened).iter().any(|t| t.contains(STAGE)));
+    assert!(!g.request_texts(screened).iter().any(asks));
     assert!(g.d.session.experts.presenting_speeches().all(|speech| speech != screened));
 
     g.commit(2, "go ahead");
     g.decide(2, allow());
     let next = g.only_reply_to("go ahead");
-    assert!(g.request_texts(next).iter().any(|t| t.contains("Which day?")));
+    assert!(g.request_texts(next).iter().any(|t| asks(t) && t.contains("Which day?")));
     assert!(g.d.session.experts.presenting_speeches().any(|speech| speech == next));
 }
 
