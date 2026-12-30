@@ -774,6 +774,90 @@ async def test_next_segment_waits_for_playback_start_timeout_clear(
 
 
 @pytest.mark.parametrize("wait_playback_start", [True])
+async def test_next_segment_waits_for_the_earlier_segment_to_finish(
+    sink: tuple[ds.DataStreamAudioOutput, MagicMock],
+) -> None:
+    output, room = sink
+    await output.capture_frame(_frame())
+    output.flush()
+    _started(output)
+
+    capture_task = asyncio.create_task(output.capture_frame(_frame()))
+    try:
+        await asyncio.sleep(1.0)
+        assert not capture_task.done()
+        assert room.local_participant.stream_bytes.await_count == 1
+        assert output._pending_playback_count == 1
+
+        _finish(output)
+        await asyncio.wait_for(capture_task, timeout=1.0)
+        assert room.local_participant.stream_bytes.await_count == 2
+        output.flush()
+
+        # the held segment gets a full deadline of its own
+        await asyncio.sleep(4.0)
+        assert _clear_rpc_count(room) == 0
+        await asyncio.sleep(1.5)
+        assert _clear_rpc_count(room) == 1
+        _finish(output, interrupted=True)
+        event = await asyncio.wait_for(output.wait_for_playout(), timeout=1.0)
+        assert event.interrupted
+    finally:
+        capture_task.cancel()
+        await asyncio.gather(capture_task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("wait_playback_start", [True])
+async def test_cancelled_held_capture_releases_wrapper_and_still_clears(
+    sink: tuple[ds.DataStreamAudioOutput, MagicMock],
+) -> None:
+    leaf, room = sink
+    output = _PassthroughWrapper(next_in_chain=leaf)
+    await output.capture_frame(_frame())
+    output.flush()
+    _started(leaf)
+
+    capture_task = asyncio.create_task(output.capture_frame(_frame()))
+    await asyncio.sleep(0)
+    capture_task.cancel()
+    await asyncio.gather(capture_task, return_exceptions=True)
+    output.flush()
+    output.clear_buffer()
+    await asyncio.sleep(0)
+    # the earlier segment is still cleared
+    assert _clear_rpc_count(room) == 1
+    assert room.local_participant.stream_bytes.await_count == 1
+
+    _finish(leaf, interrupted=True)
+    event = await asyncio.wait_for(output.wait_for_playout(), timeout=1.0)
+    assert event.interrupted
+    assert leaf._pending_playback_count == 0
+
+    await output.capture_frame(_frame())
+    output.flush()
+    _started(leaf)
+    _finish(leaf)
+    event = await asyncio.wait_for(output.wait_for_playout(), timeout=1.0)
+    assert not event.interrupted
+
+
+@pytest.mark.parametrize("wait_playback_start", [True])
+@pytest.mark.parametrize("playback_start_timeout", [None])
+async def test_segments_are_not_held_without_playback_start_timeout(
+    sink: tuple[ds.DataStreamAudioOutput, MagicMock],
+) -> None:
+    output, room = sink
+    await output.capture_frame(_frame())
+    output.flush()
+    await asyncio.wait_for(output.capture_frame(_frame()), timeout=1.0)
+    output.flush()
+    assert room.local_participant.stream_bytes.await_count == 2
+    assert output._pending_playback_count == 2
+    _finish(output)
+    _finish(output)
+
+
+@pytest.mark.parametrize("wait_playback_start", [True])
 async def test_playback_started_before_flush_does_not_arm(
     sink: tuple[ds.DataStreamAudioOutput, MagicMock],
 ) -> None:

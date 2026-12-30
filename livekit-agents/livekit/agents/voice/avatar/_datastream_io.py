@@ -76,6 +76,7 @@ class DataStreamAudioOutput(AudioOutput):
 
         # clear the segment if lk.playback_started doesn't arrive in time (off by default).
         # The timer starts at flush(), once every wrapper has counted the segment.
+        # With it enabled, a new segment is held until the earlier one has finished.
         self._playback_start_timeout = playback_start_timeout if wait_playback_start else None
         self._playback_start_atask: asyncio.Task[None] | None = None
         # lk.playback_started seen for the open segment. Reset when its stream opens.
@@ -174,6 +175,24 @@ class DataStreamAudioOutput(AudioOutput):
                 task.add_done_callback(self._tasks.discard)
                 raise
 
+        if (
+            self._playback_start_timeout is not None
+            and self._stream_writer is None
+            and not self._discard_segment
+            and self._pending_playback_count
+        ):
+            # The start deadline and the avatar's notifications carry no segment identity,
+            # so only one segment may be outstanding: hold a new segment until the earlier
+            # one has finished.
+            playout = asyncio.ensure_future(self.wait_for_playout())
+            try:
+                await asyncio.shield(playout)
+            except asyncio.CancelledError:
+                task = asyncio.create_task(self._finish_cancelled_capture(playout))
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+                raise
+
         await super().capture_frame(frame)
 
         if self._discard_segment:
@@ -202,9 +221,9 @@ class DataStreamAudioOutput(AudioOutput):
         await self._stream_writer.write(bytes(frame.data))
         self._pushed_duration += frame.duration
 
-    async def _finish_cancelled_capture(self, clear_task: asyncio.Task[None]) -> None:
+    async def _finish_cancelled_capture(self, pending: asyncio.Future[Any]) -> None:
         """Finish the zero-audio segment reserved by wrappers for a canceled capture."""
-        await asyncio.shield(clear_task)
+        await asyncio.shield(pending)
         self._dispatch_playback_finished(
             _CaptureCancelledEvent(playback_position=0, interrupted=True)
         )
