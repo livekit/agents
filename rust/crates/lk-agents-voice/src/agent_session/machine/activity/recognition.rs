@@ -128,6 +128,19 @@ impl super::AgentActivity {
     }
 }
 
+// A manual commit can publish an interim as final. Only log provider receipts.
+fn log_transcript(ev: &SpeechEvent) {
+    let message = match ev.kind {
+        SpeechEventType::FinalTranscript => "received user transcript",
+        SpeechEventType::PreflightTranscript => "received user preflight transcript",
+        _ => return,
+    };
+    let Some(data) = ev.best_alternative().filter(|a| !a.text.is_empty()) else { return };
+    log::debug!(target: lk_agents_abi::LOG_TARGET,
+        (telemetry::log_keys::USER_TRANSCRIPT) = data.text.as_str(), language:% = data.language;
+        "{message}");
+}
+
 impl VoiceDriver {
     /// `input_started_at` is stamped on the first recogniser event after a frame was seen;
     /// `wall_anchor` pairs wall and monotonic clocks so server onsets map without reading a clock.
@@ -219,6 +232,7 @@ impl VoiceDriver {
         self.record_effect(crate::agent_session::effects::VoiceEffect::Tap(
             crate::agent_session::SystemTap::Stt(ev.clone()),
         ));
+        log_transcript(&ev);
         if self.hear_promoted(now, stream, &ev) {
             return;
         }
@@ -624,6 +638,11 @@ impl VoiceDriver {
             verdict: decision.verdict,
             committed: decision.committed,
         });
+        if decision.verdict.replies() {
+            log::debug!(target: lk_agents_abi::LOG_TARGET,
+                turn_id = info.turn_id.0, source:? = info.owner, skip_reply = info.skip_reply;
+                "user turn committed");
+        }
         let span = self.decide_user_turn(&info, decision.verdict);
         // Told to the host before the verdict, unconditionally: AMD's release gate waits on it.
         self.publish_event(crate::events::SessionEvent::UserTurnCompleted(

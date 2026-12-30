@@ -41,7 +41,7 @@ pub struct UserTurnEnd {
     #[attr("lk.user_turn.outcome")]
     pub outcome: UserTurnOutcome,
     /// The user's transcript.
-    #[attr("lk.pii.user_transcript")]
+    #[attr(super::common::log_keys::USER_TRANSCRIPT)]
     pub transcript: Content<String>,
     /// The STT's confidence in the transcript.
     #[attr("lk.transcript_confidence")]

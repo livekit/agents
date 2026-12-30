@@ -1064,6 +1064,11 @@ impl VoiceDriver {
         t: lk_agents_abi::llm::realtime::InputTranscription,
         started_at: Option<f64>,
     ) {
+        if t.is_final && !t.transcript.is_empty() {
+            log::debug!(target: lk_agents_abi::LOG_TARGET,
+                (crate::telemetry::log_keys::USER_TRANSCRIPT) = t.transcript.as_str();
+                "received user transcript");
+        }
         let speech = ServerSpeech::Transcription {
             has_onset: started_at.is_some(),
             text: t.transcript.clone(),

@@ -1086,6 +1086,7 @@ impl VoiceDriver {
                 if let Some(turn) = self.activity.speech_scheduler.agent_turn(speech) {
                     turn.scheduled(now);
                 }
+                log::debug!(target: lk_agents_abi::LOG_TARGET, speech_id:% = speech; "using preemptive generation");
                 self.record_trace(TurnStep::PreemptiveReconciled { speech, verdict });
                 Some(speech)
             }
