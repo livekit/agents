@@ -173,17 +173,6 @@ struct Turn {
     no_reply: bool,
 }
 
-/// `AmdObservation::TurnCommitted`, as the machine reads it.
-struct Committed {
-    turn: TurnId,
-    transcript: String,
-    skip_reply: bool,
-    bound: bool,
-    speaking: bool,
-    agent: String,
-    at: Ts,
-}
-
 /// The pending classifier request.
 #[derive(Debug)]
 struct Request {
@@ -395,20 +384,7 @@ impl Amd {
 
     fn observe(&mut self, now: Ts, observation: AmdObservation) {
         match observation {
-            AmdObservation::TurnCommitted {
-                turn,
-                transcript,
-                skip_reply,
-                bound,
-                speaking,
-                agent,
-                at,
-                ..
-            } => {
-                let committed =
-                    Committed { turn, transcript, skip_reply, bound, speaking, agent, at };
-                self.on_commit(now, committed);
-            }
+            commit @ AmdObservation::TurnCommitted { .. } => self.on_commit(now, commit),
             AmdObservation::TurnEnded { turn, how } => self.on_turn_ended(turn, how),
             AmdObservation::ReplyCreated { turn, speech } => self.on_reply_created(turn, speech),
             AmdObservation::Speech { speech, event, at } => self.on_speech(speech, event, at),
@@ -478,23 +454,30 @@ impl Amd {
 
     // Turns.
 
-    fn on_commit(&mut self, now: Ts, commit: Committed) {
-        match self.lifecycle {
-            // `Detach` settles it.
-            Lifecycle::Finished(_) => {}
-            Lifecycle::Active if commit.bound => self.on_bound_commit(now, commit),
-            // Not bound to an AMD turn: the first row of the reply table. The gate tells, since a
-            // commit can reach it before it applies `Activated`.
-            Lifecycle::Pending | Lifecycle::Active => {
-                let decision = self.unbound_decision();
-                let turn = commit.turn;
-                self.answer(AmdAnswer::ReplyDecided { run: self.run, turn, decision });
-            }
+    fn on_commit(&mut self, now: Ts, commit: AmdObservation) {
+        let AmdObservation::TurnCommitted {
+            turn,
+            transcript: committed,
+            skip_reply,
+            bound,
+            speaking,
+            agent,
+            at,
+            ..
+        } = commit
+        else {
+            return;
+        };
+        // `Detach` settles it.
+        if self.finished() {
+            return;
         }
-    }
-
-    fn on_bound_commit(&mut self, now: Ts, commit: Committed) {
-        let Committed { turn, transcript: committed, skip_reply, speaking, agent, at, .. } = commit;
+        // Not bound to an AMD turn: the first row of the reply table. The gate tells, since a
+        // commit can reach it before it applies `Activated`.
+        if !self.active() || !bound {
+            let decision = self.unbound_decision();
+            return self.answer(AmdAnswer::ReplyDecided { run: self.run, turn, decision });
+        }
         // The session cancelled the held reply when it committed this turn.
         self.held = None;
         let (transcript, late) = self.transcripts.end_turn(&committed);
