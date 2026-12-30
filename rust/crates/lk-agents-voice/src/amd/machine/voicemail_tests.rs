@@ -56,6 +56,41 @@ fn test_superseded_voicemail_reply_does_not_consume_the_stage_message() {
     assert!(h.outcome().voicemail_message_played);
 }
 
+/// A newer turn cancels the held message, and its prediction arrives before the cancelled
+/// speech ends: the turn is decided at that end, so the message is not lost.
+fn cancelled_message_ends_after_the_prediction(text: &str) {
+    let mut h = H::started(AmdOptions::default());
+    let first = h.turn(GREETING, Category::MachineVm);
+    let cancelled = h.replied(first);
+    h.silence_held(first);
+
+    let second = h.commit(text);
+    if !text.is_empty() {
+        h.classify(second, Category::MachineVm);
+    }
+    assert_eq!(h.last_prediction().turn_id, 2);
+    assert!(h.decisions(second).is_empty(), "the first message has not ended");
+
+    h.speech(cancelled, SpeechObservation::Done { interrupted: true, failed: false });
+    assert_eq!(h.decision(second), voicemail());
+    h.reply_after_silence(second, MESSAGE);
+    let third = h.turn(GREETING, Category::MachineVm);
+    assert_eq!(h.decision(third), deny());
+    h.step(In::Close);
+    assert!(h.outcome().voicemail_message_played);
+}
+
+#[test]
+fn an_empty_turn_that_cancels_the_voicemail_message_gets_its_own() {
+    // an empty turn reuses the latest prediction, in the same step as its commit
+    cancelled_message_ends_after_the_prediction("");
+}
+
+#[test]
+fn a_turn_with_words_that_cancels_the_voicemail_message_gets_its_own() {
+    cancelled_message_ends_after_the_prediction("Please leave your message.");
+}
+
 #[test]
 fn test_stale_voicemail_handle_does_not_clear_a_newer_reservation() {
     // the reservation belongs to the turn allowed the message; a newer commit releases it
@@ -135,9 +170,9 @@ fn test_voicemail_delivery_guard_survives_transitions_and_allows_retry() {
             if let Some(bridge) = bridge {
                 h.turn("One moment.", bridge);
             }
-            // an attempt that has not finished blocks another
+            // a turn waits for an attempt that has not finished
             let overlapping = h.turn(GREETING, Category::MachineVm);
-            assert_eq!(h.decision(overlapping), deny(), "{case}");
+            assert!(h.decisions(overlapping).is_empty(), "{case}");
 
             if outcome != "no_audio" {
                 h.speech(speech, SpeechObservation::PlayoutAdvanced);
@@ -151,13 +186,14 @@ fn test_voicemail_delivery_guard_survives_transitions_and_allows_retry() {
                 failed: outcome == "failed",
             };
             h.speech(speech, done);
+            let expected = if outcome == "played" { deny() } else { voicemail() };
+            assert_eq!(h.decision(overlapping), expected, "{case}");
 
             if let Some(bridge) = bridge {
                 h.turn("One moment.", bridge);
             }
             // the record survives other stages; only a played message ends the retries
             let retry = h.turn(GREETING, Category::MachineVm);
-            let expected = if outcome == "played" { deny() } else { voicemail() };
             assert_eq!(h.decision(retry), expected, "{case}");
         }
     }
@@ -174,8 +210,9 @@ fn test_a_corrected_voicemail_reply_moves_tracking_to_the_replacement() {
     h.speech(first, SpeechObservation::Done { interrupted: true, failed: false });
 
     let overlapping = h.turn(GREETING, Category::MachineVm);
-    assert_eq!(h.decision(overlapping), deny(), "the replacement is still in flight");
+    assert!(h.decisions(overlapping).is_empty(), "the replacement is still in flight");
     h.play(replacement, MESSAGE);
+    assert_eq!(h.decision(overlapping), deny());
 
     let next = h.turn(GREETING, Category::MachineVm);
     assert_eq!(h.decision(next), deny());

@@ -11,12 +11,21 @@ use crate::{AudioFrame, Clock, Closed, Spawner, VirtualClock};
 use std::any::Any;
 use std::sync::Arc;
 
+/// The direction of a linked SIP participant's call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SipCallDirection {
+    /// A dispatch rule admitted the call.
+    Inbound,
+    /// The agent dialed it: no dispatch rule admitted it.
+    Outbound,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoomIoEvent {
-    /// `outbound_sip`: a SIP participant the agent dialed (no dispatch rule admitted them).
+    /// `sip`: the direction of the participant's call, when it is a SIP participant.
     ParticipantLinked {
         participant: ParticipantLinked,
-        outbound_sip: bool,
+        sip: Option<SipCallDirection>,
     },
     ParticipantUnlinked(ParticipantUnlinked),
     TextInput(TextInput),

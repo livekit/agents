@@ -32,8 +32,8 @@ impl TurnOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[crate::host(record(module = "storage_options", emit, extract))]
 #[crate::host(wire_strs)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Policy {
     #[host(rename = "batch")]
     Batch,

@@ -17,7 +17,7 @@ doctest = false
 # `#[table]` (host-derive `table.rs`): each row record's `COLUMNS`/`SELECT`.
 lk-agents-host-derive = { path = "../../ai_slop/lk-agents-host-derive" }
 # `StorageError` and the host-visible rows, declared with the host vocabulary.
-lk-agents-abi = { path = "../lk-agents-abi", features = ["serde"] }
+lk-agents-abi = { path = "../lk-agents-abi" }
 # Owned renewal tasks, and the HTTP transport, WebSocket and SSE decoder AgentDB reaches the
 # network through.
 lk-agents-net = { path = "../lk-agents-net" }
