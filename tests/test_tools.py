@@ -938,6 +938,25 @@ class TestNullSentinelForDefaults:
         )
         assert args[0] == Search(offset=3, limit=20)
 
+    def test_float_variant_supplies_its_own_default_for_integral_float(self):
+        class IntegerSearch(BaseModel):
+            offset: int = Field(le=2)
+            limit: int = 5
+
+        class FloatSearch(BaseModel):
+            offset: float
+            limit: int = 20
+
+        @function_tool
+        async def search(query: IntegerSearch | FloatSearch) -> int:
+            """Search from the given offset."""
+            return query.limit
+
+        args, _ = prepare_function_arguments(
+            fnc=search, json_arguments='{"query": {"offset": 3.0, "limit": null}}'
+        )
+        assert args[0] == FloatSearch(offset=3.0, limit=20)
+
     def test_sentinel_flag_advertises_null_for_all_defaulted_shapes(self):
         schema = to_strict_json_schema(_DefaultedFieldsModel, null_sentinel_for_defaults=True)
         for field in ("count", "label", "value", "child"):
