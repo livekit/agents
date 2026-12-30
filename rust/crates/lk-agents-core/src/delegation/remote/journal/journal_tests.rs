@@ -192,51 +192,6 @@ fn a_rejected_response_cannot_complete_recovery_just_because_it_is_journaled() {
 }
 
 #[test]
-fn a_call_whose_reply_was_refused_was_not_asked_its_question() {
-    let mut state = RemoteAgentState::new("https://booking.test".into());
-    for (id, task) in [("start", None), ("again", Some(("trip", "booking")))] {
-        let mut input = send(id, "Book a seat", task);
-        let RemoteInput::Prepare { origin, .. } = &mut input else { unreachable!() };
-        *origin = Some(lk_agents_abi::session::ToolCallRef {
-            agent_id: "desk".into(),
-            call_id: id.into(),
-        });
-        dispatched(&mut state, id, input);
-    }
-    observe(&mut state, "start", input_task());
-    let mut changed = input_task();
-    changed["task"]["status"]["message"]["parts"][0]["text"] = json!("Which week?");
-    let refused = RemoteInput::Response {
-        request_id: "again".into(),
-        response: Box::new(A2AResponse::Stream(serde_json::from_value(changed).unwrap())),
-    };
-    assert!(apply(&mut state, refused).is_err());
-    let target = RemoteTaskRef { context_id: "trip".into(), task_id: "booking".into() };
-    assert_eq!(asking_calls("booking", &state, &target, "booking/input_0"), ["start"]);
-}
-
-#[test]
-fn a_call_whose_reply_left_the_question_out_was_not_asked_it() {
-    let mut state = RemoteAgentState::new("https://booking.test".into());
-    let mut status_only = input_task();
-    status_only["task"]["status"].as_object_mut().unwrap().remove("message");
-    for (id, task, reply) in
-        [("start", None, input_task()), ("again", Some(("trip", "booking")), status_only)]
-    {
-        let mut input = send(id, "Book a seat", task);
-        let RemoteInput::Prepare { origin, .. } = &mut input else { unreachable!() };
-        *origin = Some(lk_agents_abi::session::ToolCallRef {
-            agent_id: "desk".into(),
-            call_id: id.into(),
-        });
-        dispatched(&mut state, id, input);
-        observe(&mut state, id, reply);
-    }
-    let target = RemoteTaskRef { context_id: "trip".into(), task_id: "booking".into() };
-    assert_eq!(asking_calls("booking", &state, &target, "booking/input_0"), ["start"]);
-}
-
-#[test]
 fn new_work_cannot_be_retargeted_by_a_task_or_message_from_another_context() {
     for response in [
         json!({"task":{"id":"foreign-task","contextId":"foreign","status":{"state":"TASK_STATE_WORKING"}}}),

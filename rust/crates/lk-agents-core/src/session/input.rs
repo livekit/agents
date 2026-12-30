@@ -3,7 +3,6 @@
 
 use super::{InputAdmission, InputCandidate, InputRoute, SessionSnapshot};
 use crate::agent_run::execution;
-use crate::delegation::remote::journal;
 use lk_agents_abi::delegation::remote::RemoteTaskRef;
 use lk_agents_abi::errors::Invalid;
 use lk_agents_abi::session::{
@@ -453,18 +452,11 @@ pub fn execution_of(state: &SessionSnapshot, item_id: &str) -> Option<String> {
     frames.find_map(|f| execution::recorded_by(&f.history, item_id))
 }
 
-/// The executions a question was asked on; none when no saved item tells. The session records
-/// that when it retains the question, and every task that was asked the same remote question can
-/// answer it: a call without a record counts when its saved reply asked it, not an earlier
-/// question that the peer repeats with the same message. A question no call can be told for
-/// belongs to the turn that presented it, in the message `presented`.
-pub fn asked_by(
-    state: &SessionSnapshot,
-    question: &InputRequestRef,
-    presented: Option<&str>,
-) -> BTreeSet<String> {
-    let items = || state.frames.values().flat_map(|frame| &frame.history);
-    let mut found: BTreeSet<String> = match question {
+/// The executions a question was asked on, as the session records them when it retains the
+/// question; every task that was asked the same remote question can answer it. A question asked
+/// in a call has none, since a call is no task.
+pub fn asked_by(state: &SessionSnapshot, question: &InputRequestRef) -> BTreeSet<String> {
+    match question {
         InputRequestRef::Agent { agent_id, request_id } => state
             .frames
             .get(&lk_agents_abi::text_session::FrameId { value: agent_id.clone() })
@@ -472,7 +464,10 @@ pub fn asked_by(
             .and_then(|input| execution::recorded(&input.source_message.extra))
             .into_iter()
             .collect(),
-        InputRequestRef::RemoteTask { .. } => items()
+        InputRequestRef::RemoteTask { .. } => state
+            .frames
+            .values()
+            .flat_map(|frame| &frame.history)
             .filter_map(|item| match item {
                 ChatItem::FunctionCall(call) => execution::asked(&call.extra, question),
                 _ => None,
@@ -482,97 +477,38 @@ pub fn asked_by(
                 state.chat_history.iter().flat_map(|said| execution::kept(&said.extra, question)),
             )
             .collect(),
-    };
-    let recorded = !found.is_empty();
-    let calls: Vec<&str> = match question {
-        InputRequestRef::Agent { .. } if recorded => Vec::new(),
-        InputRequestRef::Agent { agent_id, request_id } => state
-            .frames
-            .get(&lk_agents_abi::text_session::FrameId { value: agent_id.clone() })
-            .and_then(|agent| agent.input_requests.get(request_id)?.origin.as_ref())
-            .map(|call| call.call_id.as_str())
-            .into_iter()
-            .collect(),
-        InputRequestRef::RemoteTask { remote_id, task, request_id } => {
-            let untold: BTreeSet<&str> = items()
-                .filter_map(|item| match item {
-                    ChatItem::FunctionCall(call) if execution::recorded(&call.extra).is_none() => {
-                        Some(call.id.as_str())
-                    }
-                    _ => None,
-                })
-                .collect();
-            state
-                .remote_agents
-                .get(remote_id)
-                .filter(|remote| {
-                    let saved = remote.tasks.get(&task.task_id);
-                    saved
-                        .and_then(|saved| saved.input_requests.get(request_id))
-                        .is_some_and(|input| input.source_message_id.is_some())
-                })
-                // the replay is costly: records alone answer when every saved call to the task has one
-                .filter(|remote| {
-                    let mut requests = remote.requests.values();
-                    !recorded
-                        || requests.any(|request| {
-                            request.task.as_ref() == Some(task)
-                                && request
-                                    .origin
-                                    .as_ref()
-                                    .is_some_and(|call| untold.contains(call.call_id.as_str()))
-                        })
-                })
-                .map(|remote| journal::asking_calls(remote_id, remote, task, request_id))
-                .unwrap_or_default()
-        }
-    };
-    found.extend(calls.into_iter().filter_map(|id| {
-        let own = items().find_map(|item| match item {
-            ChatItem::FunctionCall(call) if call.id == id => execution::recorded(&call.extra),
-            _ => None,
-        });
-        own.or_else(|| execution_of(state, id))
-    }));
-    if found.is_empty()
-        && let Some(id) = presented
-    {
-        found.extend(execution_of(state, id));
     }
-    found
 }
 
 /// The executions that asked each question which is still open.
 pub type Waits = BTreeMap<InputRequestRef, BTreeSet<String>>;
 
-/// The open questions of a conversation whose executions a saved item tells.
+/// The open questions of a conversation that some execution asked.
 pub fn waits(state: &SessionSnapshot) -> Waits {
     let local = state.frames.iter().flat_map(|(agent_id, frame)| {
-        frame.input_requests.iter().map(|(request_id, input)| {
-            let agent_id = agent_id.value.clone();
-            let question = InputRequestRef::Agent { agent_id, request_id: request_id.clone() };
-            (question, &input.presented_message_id)
+        frame.input_requests.keys().map(|request_id| InputRequestRef::Agent {
+            agent_id: agent_id.value.clone(),
+            request_id: request_id.clone(),
         })
     });
     let forwarded = state.remote_agents.iter().flat_map(|(remote_id, remote)| {
         remote.tasks.iter().flat_map(move |(task_id, saved)| {
-            saved.input_requests.iter().map(move |(request_id, input)| {
-                let task = RemoteTaskRef {
+            saved.input_requests.keys().map(move |request_id| InputRequestRef::RemoteTask {
+                remote_id: remote_id.clone(),
+                task: RemoteTaskRef {
                     context_id: saved.task.context_id.clone(),
                     task_id: task_id.clone(),
-                };
-                let (remote_id, request_id) = (remote_id.clone(), request_id.clone());
-                let question = InputRequestRef::RemoteTask { remote_id, task, request_id };
-                (question, &input.presented_message_id)
+                },
+                request_id: request_id.clone(),
             })
         })
     });
     let mut waits = Waits::new();
-    for (question, presented) in local.chain(forwarded) {
+    for question in local.chain(forwarded) {
         if let Some((InputRequestState::Open | InputRequestState::Responding, _)) =
             occurrence(state, &question)
         {
-            let executions = asked_by(state, &question, presented.as_deref());
+            let executions = asked_by(state, &question);
             if !executions.is_empty() {
                 waits.insert(question, executions);
             }

@@ -16,28 +16,14 @@ impl Session {
     }
 
     /// The questions a turn on `execution` can answer. A delegating caller names the task it
-    /// answers, so its turn is offered only the questions asked on that task, or, when it has
-    /// none, those that no saved item gives to a task.
+    /// answers, so its turn is offered only the questions asked on that task, and never one that
+    /// no task was asked.
     pub(super) fn offered(&self, execution: &str, delegated: bool) -> Vec<InputCandidate> {
-        let offered = crate::delegation::remote::routing::offered(&self.state);
-        if !delegated {
-            return offered;
-        }
-        let (mut own, mut unplaced) = (Vec::new(), Vec::new());
-        for asked in offered {
-            let by = input::asked_by(&self.state, &asked.reference, Some(&asked.presentation.id));
-            if by.contains(execution) {
-                own.push(asked);
-            } else if by.is_empty() {
-                log::warn!(
-                    target: lk_agents_abi::LOG_TARGET,
-                    "no saved item tells the task of the question {:?}",
-                    asked.reference
-                );
-                unplaced.push(asked);
-            }
-        }
-        if own.is_empty() { unplaced } else { own }
+        let mut offered = crate::delegation::remote::routing::offered(&self.state);
+        offered.retain(|asked| {
+            !delegated || input::asked_by(&self.state, &asked.reference).contains(execution)
+        });
+        offered
     }
 
     /// The questions a message can answer as it arrives, and the dialogue to judge it in: a

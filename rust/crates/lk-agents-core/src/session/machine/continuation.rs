@@ -193,7 +193,8 @@ impl Session {
 
     /// Retain input occurrences independently of whether this result ends the human turn.
     /// A recovery observation cannot consume the human input that arrived before it. The asking
-    /// `execution` is recorded with each question.
+    /// `execution` is recorded with each question; a recovered call, which has none here, asks on
+    /// the one its place in the history tells.
     pub(super) fn retain_settled_inputs(
         &mut self,
         result: &RunResult,
@@ -212,6 +213,17 @@ impl Session {
             }
             _ => None,
         };
+        let asking = |call: Option<&lk_agents_abi::a2a::turn::PendingCall>| {
+            execution
+                .map(str::to_owned)
+                .or_else(|| input::execution_of(&self.state, &call?.id))
+        };
+        let pending = asking(result.pending_call.as_ref());
+        let requirements: Vec<_> = result
+            .input_requirements
+            .iter()
+            .map(|requirement| (requirement, asking(Some(&requirement.call))))
+            .collect();
         let mut presentations = Vec::new();
         let frame = self.active_frame_mut();
         let delivered_question = match &result.outcome {
@@ -231,8 +243,8 @@ impl Session {
             }),
             _ => None,
         };
-        for requirement in &result.input_requirements {
-            let reference = retain_input(frame, requirement, execution, stamp);
+        for (requirement, execution) in requirements {
+            let reference = retain_input(frame, requirement, execution.as_deref(), stamp);
             if let Some(message_id) = requirement.presentation_message_id.as_ref().filter(|id| {
                 frame.visible_dialogue.iter().any(|message| {
                     message.id == **id
@@ -257,7 +269,7 @@ impl Session {
                 id.clone(),
                 lk_agents_abi::session::AgentInputRequest {
                     state: lk_agents_abi::session::InputRequestState::Open,
-                    source_message: asked(&id, &question.question, execution, stamp),
+                    source_message: asked(&id, &question.question, pending.as_deref(), stamp),
                     response_message: None,
                     origin: result.pending_call.as_ref().map(|call| {
                         lk_agents_abi::session::ToolCallRef {
@@ -462,18 +474,21 @@ fn asked(
 pub(super) fn retain_input(
     frame: &mut SessionFrame,
     requirement: &lk_agents_abi::agent::run::RunInputRequirement,
-    execution: Option<&str>,
+    asked_on: Option<&str>,
     stamp: std::time::SystemTime,
 ) -> lk_agents_abi::session::InputRequestRef {
     // a remote question is saved with its remote task, so the call that was told it keeps both
-    if let (Some(question), Some(execution)) = (&requirement.input_request, execution) {
+    if let Some(question) = &requirement.input_request {
         let told = (!requirement.question.is_empty()).then_some(question);
         for item in &mut frame.history {
+            // a call observed again keeps its execution, and can have been asked a later question
             if let ChatItem::FunctionCall(call) = item
                 && call.id == requirement.call.id
-                && crate::agent_run::execution::recorded(&call.extra).is_none()
+                && let recorded = execution::recorded(&call.extra)
+                && (told.is_some() || recorded.is_none())
+                && let Some(id) = recorded.or_else(|| asked_on.map(str::to_owned))
             {
-                crate::agent_run::execution::record(&mut call.extra, execution, told);
+                execution::record(&mut call.extra, &id, told);
             }
         }
     }
@@ -482,7 +497,7 @@ pub(super) fn retain_input(
         frame.input_requests.entry(id.clone()).or_insert_with(|| {
             lk_agents_abi::session::AgentInputRequest {
                 state: lk_agents_abi::session::InputRequestState::Open,
-                source_message: asked(&id, &requirement.question, execution, stamp),
+                source_message: asked(&id, &requirement.question, asked_on, stamp),
                 response_message: None,
                 origin: Some(lk_agents_abi::session::ToolCallRef {
                     agent_id: frame.id.value.clone(),

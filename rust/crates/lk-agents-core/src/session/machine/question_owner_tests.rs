@@ -11,16 +11,9 @@ fn a_delegated_message_is_offered_only_the_questions_of_its_own_task() {
     asked.prepare(json!({"nights":2}));
     asked.present_text();
     let waiting = asked.turn().state;
-    let mut older = waiting.clone();
-    for frame in older.frames.values_mut() {
-        frame.input_requests.values_mut().for_each(|asked| asked.source_message.extra.clear());
-    }
-    assert_ne!(waiting, older, "the question records its task");
     let cases = [(true, "task-42", true), (true, "task-43", false), (false, "task-43", true)];
-    for (state, (delegated, task, offered)) in
-        [waiting, older].iter().flat_map(|state| cases.map(|case| (state, case)))
-    {
-        let saved = serde_json::to_value(state).unwrap();
+    for (delegated, task, offered) in cases {
+        let saved = serde_json::to_value(&waiting).unwrap();
         let input = SessionInput {
             task_id: Some(task.into()),
             delegated,
@@ -139,7 +132,7 @@ fn a_remote_question_not_presented_yet_keeps_its_tasks_when_its_child_agent_ends
         input.presented_message_id = None;
     }
     let ended = ended_by_another_task(&asked, waiting);
-    let tasks = crate::session::input::asked_by(&ended.state, &flight, None);
+    let tasks = crate::session::input::asked_by(&ended.state, &flight);
     assert_eq!(tasks, ["task-42".to_owned(), "task-44".to_owned()].into());
 }
 
@@ -176,45 +169,33 @@ fn a_task_keeps_waiting_on_a_shared_remote_question_when_its_next_child_agent_en
     assert!(ended.is_empty(), "task-44 still waits on the remote question");
 }
 
-/// A question that no saved item can place is offered to a task without a question of its own.
+/// A question that no task was asked, as in a call, is offered only to a direct message.
 #[test]
-fn a_question_of_no_known_task_is_not_offered_to_a_task_that_has_its_own() {
+fn a_question_asked_on_no_task_is_offered_to_no_delegated_message() {
     let mut driver = Driver::new(config(false, ChatHistory::Fresh, false), None, "Find flights");
-    let (flight, name) = (question(&mut driver.session), local_question(&mut driver.session));
-    present(&mut driver, vec![flight, name.clone()]);
-    let state = &mut driver.session.state;
-    let root = state.frames.get_mut(&state.root_frame_id).unwrap();
-    root.history.clear();
-    let input = root.input_requests.get_mut("name").unwrap();
-    agent_run::execution::record(&mut input.source_message.extra, "task-42", None);
-    let offered = driver.session.offered("task-42", true);
-    assert_eq!(offered.into_iter().map(|asked| asked.reference).collect::<Vec<_>>(), [name]);
-    assert_eq!(driver.session.offered("task-43", true).len(), 1);
+    let asked = vec![question(&mut driver.session), local_question(&mut driver.session)];
+    present_unasked(&mut driver, asked);
+    assert!(driver.session.offered("task-42", true).is_empty());
+    assert_eq!(driver.session.offered("task-42", false).len(), 2);
 }
 
-/// The waiting task's question went with the child, or another message answered it; the
-/// question may have been saved before questions recorded their task.
+/// The waiting task's question went with the child, or another message answered it.
 #[test]
 fn a_task_whose_child_agent_ends_or_is_answered_waits_no_more() {
     let mut asked = asking_child();
     asked.reply("Which day?", &[]);
     asked.present_text();
-    let recorded = asked.turn().state;
-    let mut unrecorded = recorded.clone();
-    let child = unrecorded.frames.get_mut(&unrecorded.active_frame_id).unwrap();
-    child.input_requests.values_mut().for_each(|input| input.source_message.extra.clear());
-    for waiting in [recorded, unrecorded] {
-        let ended = ended_by_another_task(&asked, waiting.clone());
-        assert_eq!(ended_waits(&waiting, &ended.state), ["task-42"]);
+    let waiting = asked.turn().state;
+    let ended = ended_by_another_task(&asked, waiting.clone());
+    assert_eq!(ended_waits(&waiting, &ended.state), ["task-42"]);
 
-        let mut answered = waiting.clone();
-        let child = answered.frames.get_mut(&answered.active_frame_id).unwrap();
-        for input in child.input_requests.values_mut() {
-            input.state = InputRequestState::Responded;
-            input.response_message = Some(message("day", Role::User, "Friday"));
-        }
-        assert_eq!(ended_waits(&waiting, &answered), ["task-42"]);
+    let mut answered = waiting.clone();
+    let child = answered.frames.get_mut(&answered.active_frame_id).unwrap();
+    for input in child.input_requests.values_mut() {
+        input.state = InputRequestState::Responded;
+        input.response_message = Some(message("day", Role::User, "Friday"));
     }
+    assert_eq!(ended_waits(&waiting, &answered), ["task-42"]);
 }
 
 /// A turn without a message, as after a child agent, is offered only its own task's questions.
@@ -323,122 +304,11 @@ fn a_remote_question_can_be_answered_on_every_task_it_was_asked_on_and_on_no_oth
         crate::session::machine::continuation::retain_input(frame, &requirement, Some(task), stamp);
     }
     let on = |reference: &InputRequestRef, task| {
-        crate::session::input::asked_by(state, reference, Some("heard")).contains(task)
+        crate::session::input::asked_by(state, reference).contains(task)
     };
     assert_eq!(["task-42", "task-43", "task-44"].map(|task| on(&first, task)), [true, true, false]);
     assert_eq!(
         ["task-42", "task-43", "task-44"].map(|task| on(&second, task)),
         [false, true, false]
     );
-}
-
-/// A saved remote question belongs to the tasks whose calls were asked it, with a record or
-/// without, and to the task that presented it when no call can be told.
-#[test]
-fn a_restored_question_belongs_to_the_tasks_whose_calls_were_asked_it() {
-    let said = |task: &str| {
-        let mut message = message(task, Role::User, "Find flights");
-        agent_run::execution::record(&mut message.extra, task, None);
-        ChatItem::from(message)
-    };
-    let call = |id: &str, recorded: Option<&str>| {
-        let mut call = function_call(id);
-        if let Some(task) = recorded {
-            agent_run::execution::record(&mut call.extra, task, None);
-        }
-        ChatItem::from(call)
-    };
-    let tasks = ["task-42", "task-43", "task-44"];
-    let [first, second, third] = tasks;
-    let one = vec![said(first), call("start", None), said(second)];
-    let recorded = vec![said(first), said(second), call("start", Some(first))];
-    let shared =
-        vec![said(first), call("start", None), said(second), call("again", None), said(third)];
-    let cases = [
-        (one, None, true, false, [true, false, false]),
-        (recorded, None, true, false, [true, false, false]),
-        (shared.clone(), Some("question"), true, false, [true, true, false]),
-        (shared.clone(), Some("question"), true, true, [true, true, false]),
-        (shared.clone(), Some("seat"), true, false, [false, true, false]),
-        (shared.clone(), Some("seat"), true, true, [false, true, false]),
-        (shared, Some("seat"), false, false, [false, false, true]),
-    ];
-    for (mut history, again, identified, record_again, offered) in cases {
-        let mut driver =
-            Driver::new(config(false, ChatHistory::Fresh, false), None, "Find flights");
-        let mut reference = question(&mut driver.session);
-        if let Some(source) = again {
-            reference = question_for(&mut driver.session, "again", "flight", source);
-        }
-        present(&mut driver, vec![reference.clone()]);
-        let mut state = driver.session.snapshot();
-        let root = state.root_frame_id.clone();
-        let remote = state.remote_agents.get_mut("flights").unwrap();
-        if !identified {
-            let inputs = &mut remote.tasks.get_mut("flight").unwrap().input_requests;
-            inputs.get_mut(reference.remote().unwrap().2).unwrap().source_message_id = None;
-        }
-        for (id, request) in &mut remote.requests {
-            request.origin = Some(lk_agents_abi::session::ToolCallRef {
-                agent_id: root.value.clone(),
-                call_id: id.clone(),
-            });
-        }
-        for item in &mut history {
-            if let ChatItem::FunctionCall(call) = item
-                && record_again
-                && call.id == "again"
-            {
-                agent_run::execution::record(&mut call.extra, second, Some(&reference));
-            }
-        }
-        let heard = state.chat_history.iter().find(|said| said.id == "heard").unwrap();
-        history.push(heard.clone().into());
-        state.frames.get_mut(&root).unwrap().history = history;
-        let saved = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
-        let restored = Session::new(driver.config.clone(), super::input(Some(saved))).unwrap();
-        let on =
-            |task| restored.offered(task, true).iter().any(|asked| asked.reference == reference);
-        let case = (again, identified, record_again);
-        assert_eq!(tasks.map(on), offered, "asked again, identified, recorded: {case:?}");
-    }
-}
-
-/// Tasks 42 and 43 are asked one question, then 43 answers it and is asked again with the same
-/// message ID: only 43 was asked the new one.
-#[test]
-fn a_question_asked_again_belongs_to_the_task_whose_answer_led_to_it() {
-    let mut driver = Driver::new(config(false, ChatHistory::Fresh, false), None, "Find flights");
-    let session = &mut driver.session;
-    question(session);
-    let first = question_for(session, "again", "flight", "question");
-    let repeated = session.state.remote_agents["flights"].events.last().unwrap().payload.clone();
-    let mut history = Vec::new();
-    for (task, calls) in [("task-42", vec!["start"]), ("task-43", vec!["again", "answer"])] {
-        let mut said = message(task, Role::User, "Find flights");
-        agent_run::execution::record(&mut said.extra, task, None);
-        history.push(ChatItem::from(said));
-        history.extend(calls.into_iter().map(|id| ChatItem::from(function_call(id))));
-    }
-    session.state.frames.values_mut().next().unwrap().history = history;
-    let asked_on = |session: &mut Session, reference: &InputRequestRef| {
-        let agent_id = session.state.root_frame_id.value.clone();
-        for (id, request) in &mut session.state.remote_agents.get_mut("flights").unwrap().requests {
-            let (agent_id, call_id) = (agent_id.clone(), id.clone());
-            request.origin = Some(lk_agents_abi::session::ToolCallRef { agent_id, call_id });
-        }
-        let asked = crate::session::input::asked_by(&session.state, reference, Some("heard"));
-        ["task-42", "task-43"].map(|task| asked.contains(task))
-    };
-    assert_eq!(asked_on(session, &first), [true, true]);
-
-    remote(session, send("answer", "Friday", Some(first.clone())));
-    remote(session, RemoteInput::DispatchStarted { request_id: "answer".into() });
-    let lk_agents_abi::delegation::remote::A2AJournalPayload::Response(response) = repeated else {
-        panic!("the last event is the question")
-    };
-    let response = RemoteInput::Response { request_id: "answer".into(), response };
-    let second = remote(session, response).unwrap();
-    assert_ne!(second, first);
-    assert_eq!(asked_on(session, &second), [false, true]);
 }

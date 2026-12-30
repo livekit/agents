@@ -84,7 +84,26 @@ fn local_question(session: &mut Session) -> InputRequestRef {
     InputRequestRef::Agent { agent_id: agent_id.value, request_id: "name".into() }
 }
 
+/// Presents questions that the current turn asked.
 fn present(driver: &mut Driver, requests: Vec<InputRequestRef>) {
+    let state = &mut driver.session.state;
+    for item in state.frames.values_mut().flat_map(|frame| frame.input_requests.values_mut()) {
+        if agent_run::execution::recorded(&item.source_message.extra).is_none() {
+            let extra = &mut item.source_message.extra;
+            agent_run::execution::record(extra, &state.execution_id, None);
+        }
+    }
+    let execution = state.execution_id.clone();
+    present_unasked(driver, requests.clone());
+    let state = &mut driver.session.state;
+    let heard = state.chat_history.iter_mut().find(|said| said.id == "heard").unwrap();
+    for request in requests.into_iter().filter(|request| request.remote().is_some()) {
+        agent_run::execution::keep(&mut heard.extra, request, [execution.clone()].into());
+    }
+}
+
+/// Presents questions that no task was asked, as a call does.
+fn present_unasked(driver: &mut Driver, requests: Vec<InputRequestRef>) {
     driver.send(SessionEvent::DialogueDelivered {
         invocation_id: driver.invocation(),
         message: message("heard", Role::Assistant, "What is your name, and which day?"),
