@@ -545,7 +545,7 @@ statement! {
     /// and the next turn supplies the outcome, or completion wins and admission
     /// refuses a late follow-up. A picked-up one is no longer submitted: its owner says it is
     /// `changing`, and then no end of another turn counts. Never publish the superseded
-    /// answer, question or failure.
+    /// answer, question or failure, nor a `Working` that would end the exchange.
     /// A follow-up to a task merged into this one is this one's.
     /// A task stored as ended loses its private `caller_transcript`.
     UpsertTask<'a> {
@@ -568,15 +568,15 @@ INSERT INTO tasks
 SELECT :task_id, :partition_key,
   :name, :message_id, CASE WHEN pending THEN 'working' ELSE :status END,
   CASE WHEN pending THEN jsonb_remove(:data, '$.artifacts', '$.status_message', :verbatim_path, :interrupted_path) ELSE jsonb(:data) END,
-  CASE WHEN pending THEN jsonb_remove(:internal, '$.ask')
+  CASE WHEN pending THEN jsonb_remove(:internal, '$.ask', '$.answered')
     WHEN :status IN ('completed', 'failed', 'canceled', 'rejected')
     THEN jsonb(NULLIF(json_remove(:internal, '$.caller_transcript'), '{}'))
     ELSE jsonb(:internal) END,
   CAST(unixepoch('subsec') * 1000 AS INTEGER)
 FROM partitions, (
-  SELECT CASE WHEN :changing AND :status <> 'working' THEN 1
+  SELECT CASE WHEN :changing AND (:status <> 'working' OR json_extract(:internal, '$.answered')) THEN 1
     WHEN (:status = 'completed' AND json_type(:data, '$.artifacts') IS NOT NULL)
-    OR :status IN ('failed', 'input-required') THEN EXISTS (
+    OR :status IN ('failed', 'input-required') OR json_extract(:internal, '$.answered') THEN EXISTS (
     SELECT 1 FROM tasks receipt
     WHERE receipt.partition_key = :partition_key AND receipt.status = 'submitted'
       AND (json_extract(receipt.data, '$.history[0].taskId') = :task_id OR EXISTS (

@@ -505,6 +505,7 @@ async fn a_commit_keeps_a_changing_task_open(backend: Backend) {
         (3, TaskState::InputRequired, TaskPatch { ask, ..TaskPatch::default() }),
         (4, TaskState::Rejected, TaskPatch::default()),
         (5, TaskState::Canceled, TaskPatch { metadata: interrupted, ..TaskPatch::default() }),
+        (6, TaskState::Working, TaskPatch { answered: true, ..TaskPatch::default() }),
     ] {
         let (task_id, run_id) = (format!("AST_{n}"), format!("r{n}"));
         let mut run = partition_key
@@ -517,7 +518,7 @@ async fn a_commit_keeps_a_changing_task_open(backend: Backend) {
 
         let row = partition_key.task(&task_id).await.unwrap().unwrap();
         assert_eq!(row.status, TaskState::Working, "{status:?}");
-        assert!(row.internal.is_none_or(|internal| internal.ask.is_none()));
+        assert!(row.internal.is_none_or(|i| i.ask.is_none() && !i.answered));
         assert!(row.data.metadata.is_empty(), "{:?}", row.data.metadata);
     }
     fx.cleanup(&[&s]).await;

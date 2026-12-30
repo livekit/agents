@@ -640,8 +640,8 @@ the handler gets the outcome when that tool ends.
 The handler whose own turn ended gets that turn's result before the save, also when a newer message
 then replaces it, and its context and application writes are kept.
 The last turn to end gives the outcome: while a picked-up message has not had its turn, no end of
-another turn is sent, whether an answer, a question, a failure, a rejection or a handler's own
-cancellation. A handler that returns or raises without `agent.run` has had its turn; one that never
+another turn is sent, whether an answer, a question, a failure, a rejection, a `Working` or a
+handler's own cancellation. A handler that returns or raises without `agent.run` has had its turn; one that never
 returns keeps the task open until a client cancels the task, which stops all of its handlers.
 A handler keeps all of its context and application writes, or none when another handler saved
 that context after this one loaded it and the two differ: its run then ends `failed` with
