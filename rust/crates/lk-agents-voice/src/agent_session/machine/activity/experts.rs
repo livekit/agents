@@ -616,7 +616,14 @@ impl VoiceDriver {
         let ask = self.ask_instructions(questions, false, &sendable_questions);
         if tasks.is_empty() {
             let status = ended.map(|(_, tool, output, result)| {
+                let (update, _) = entry(tool, result);
                 let (mut entry, _) = entry(tool, output);
+                // the result answers the last message the task took, not only its first request
+                if result.id != output.id
+                    && let Some(request) = update.get("request")
+                {
+                    entry["last_update"] = request.clone();
+                }
                 entry["status"] = if result.is_error { "failed" } else { "ended" }.into();
                 entry["result"] = result.output.as_str().into();
                 format!("{STATUS}{JSON_IS_DATA}[{entry}]\n{ENDED}")

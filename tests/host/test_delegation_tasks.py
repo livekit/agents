@@ -2728,7 +2728,8 @@ async def test_a_question_stays_on_its_call_until_the_task_says_something_newer(
     first, second, last = read["Go on 1"], read["Go on 2"], read["Go on 3"]
     assert [(task["task_id"], task["question"]) for task in first] == [("hotel", questions[0])]
     assert [(task["task_id"], task["question"]) for task in second] == [("hotel", questions[1])]
-    assert [(task["status"], task["result"]) for task in last] == [("ended", "Booked")]
+    ended = {"request": "Book a room", "last_update": "Two nights", "status": "ended"}
+    assert last == [{"tool": "travel", **ended, "result": "Booked"}]
     assert [output.output for output in call_outputs(session)] == [
         ENDED.format("Book a room"),
         FORWARDED,
