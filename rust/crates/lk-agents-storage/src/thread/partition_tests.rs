@@ -254,10 +254,11 @@ async fn a_target_that_ended_before_admission_leaves_no_receipt() {
     assert!(partition.inbox(false).await.unwrap().is_empty());
 }
 
-/// A question or a failure committed while a follow-up waits is that follow-up's to replace.
+/// A question, a failure or a `Working` committed while a follow-up waits is that follow-up's to
+/// replace.
 #[tokio::test(start_paused = true)]
-async fn a_question_or_failure_written_while_a_follow_up_waits_stays_working() {
-    for status in [TaskState::InputRequired, TaskState::Failed] {
+async fn a_question_failure_or_working_written_while_a_follow_up_waits_stays_unanswered() {
+    for status in [TaskState::InputRequired, TaskState::Failed, TaskState::Working] {
         let db = database();
         let thread = handle(&db).await;
         let partition = thread.partition(PARTITION_KEY);
@@ -284,6 +285,7 @@ async fn a_question_or_failure_written_while_a_follow_up_waits_stays_working() {
         let patch = TaskPatch {
             status_message: Some(status_message),
             ask: Some(ask),
+            answered: status == TaskState::Working,
             ..Default::default()
         };
         run.tasks().write("book", status, patch).await.unwrap();
@@ -292,7 +294,8 @@ async fn a_question_or_failure_written_while_a_follow_up_waits_stays_working() {
         let row = partition.task("book").await.unwrap().unwrap();
         assert_eq!(row.status, TaskState::Working, "{status:?}");
         assert!(row.data.status_message.is_none(), "{status:?}");
-        assert!(row.internal.and_then(|internal| internal.ask).is_none(), "{status:?}");
+        let internal = row.internal.unwrap_or_default();
+        assert!(internal.ask.is_none() && !internal.answered, "{status:?}");
     }
 }
 
