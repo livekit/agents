@@ -1079,7 +1079,7 @@ async def test_shutdown_before_entrypoint_sets_failed_only_for_worker_shutdown(
     job_proc._job_task = asyncio.create_task(asyncio.sleep(10))
     job_proc._entrypoint_started_mono = 1.0 if entrypoint_started else 0.0
 
-    cch = aio.Chan[ipc.channel.Message]()
+    cch = utils.aio.Chan[ipc.channel.Message]()
     entry_task = asyncio.create_task(job_proc.entrypoint(cch))
     await asyncio.sleep(0)
 
