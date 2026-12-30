@@ -26295,7 +26295,14 @@ pub mod tool_options {
             |v| v.extract::<bool>(),
             || false,
         )?;
-        let value = ::lk_agents_abi::ToolFlags { ignore_on_enter };
+        let non_strict = crate::py_values::item_or(
+            obj,
+            "ToolFlags",
+            "non_strict",
+            |v| v.extract::<bool>(),
+            || false,
+        )?;
+        let value = ::lk_agents_abi::ToolFlags { ignore_on_enter, non_strict };
         Ok(value)
     }
 

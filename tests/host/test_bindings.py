@@ -12,6 +12,7 @@ import threading
 import weakref
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from a2a.types import a2a_pb2 as pb
@@ -23,6 +24,7 @@ from livekit.agents import (
     APIConnectOptions,
     RunContext,
     VoiceSession,
+    function_tool,
     inference,
     llm,
     tts,
@@ -321,6 +323,42 @@ async def test_a_requests_inference_class_overrides_the_models(
 
     [request] = received
     assert request.headers["x-livekit-inference-priority"] == "low"
+
+
+@pytest.mark.parametrize("strict", [None, False, True])
+async def test_a_raw_tool_is_strict_only_when_it_says_so(
+    gateway: tuple[str, list[web.Request]], strict: bool | None
+) -> None:
+    """OpenAI refuses a strict schema with a free-form object, which a raw or MCP tool can hold."""
+    base_url, received = gateway
+    parameters = {
+        "type": "object",
+        "properties": {"flights": {"type": "array", "items": {"type": "object"}}},
+        "required": ["flights"],
+    }
+    schema: dict[str, Any] = {"name": "book", "description": "Book.", "parameters": parameters}
+    if strict is not None:
+        schema["strict"] = strict
+
+    async def book(raw_arguments: dict[str, object]) -> str:
+        return ""
+
+    @function_tool
+    async def look_up(name: str) -> str:
+        """Look up a person."""
+        return ""
+
+    tools = [function_tool(book, raw_schema=schema), look_up]
+    model = inference.LLM("openai/gpt-4.1-mini", base_url=base_url, api_key="k", api_secret="s")
+
+    await Agent(instructions="Help.", llm=model, tools=tools).run("hi")
+    await model.aclose()
+
+    [request] = received
+    sent = {t["function"]["name"]: t["function"] for t in (await request.json())["tools"]}
+    assert sent["book"].get("strict", False) is bool(strict)
+    assert strict or sent["book"]["parameters"] == parameters
+    assert sent["look_up"]["strict"] is True
 
 
 # -- native media objects Python owns

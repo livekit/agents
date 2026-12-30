@@ -24,6 +24,10 @@ class ToolSpec(TypedDict):
     """Explicit JSON, including JSON null; a missing key raises."""
     ignore_on_enter: NotRequired[bool]
     """Must not fire on the turn its `beta/` task is entered (`dob.py`). Defaults on omission."""
+    non_strict: NotRequired[bool]
+    """The author's own schema (`raw_schema=`, MCP) that does not ask for strict mode. It goes out
+    as written: OpenAI refuses a strict schema that holds a free-form object.
+    """
     provider_tool: NotRequired[ProviderToolDeclaration]
     """Provider-owned wire declaration; absent for a client function. `name` keeps its tool ID."""
 
@@ -42,6 +46,10 @@ class ToolFlags(TypedDict, total=False):
 
     ignore_on_enter: bool
     """Must not fire on the turn its `beta/` task is entered (`dob.py`). Defaults on omission."""
+    non_strict: bool
+    """The author's own schema (`raw_schema=`, MCP) that does not ask for strict mode. It goes out
+    as written: OpenAI refuses a strict schema that holds a free-form object.
+    """
 
 
 class NamedToolChoice(TypedDict):

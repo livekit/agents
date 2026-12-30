@@ -614,7 +614,7 @@ def tool_specs(tools: Sequence[Tool | Toolset]) -> list[ToolSpec]:
 
     specs: list[ToolSpec] = []
     for tool in llm.ToolContext(tools).flatten():
-        ignore_on_enter = False
+        ignore_on_enter = non_strict = False
         provider_tool: ProviderToolDeclaration | None
         if isinstance(tool, ProviderTool):
             name, description, parameters = tool.id, "", None
@@ -622,6 +622,7 @@ def tool_specs(tools: Sequence[Tool | Toolset]) -> list[ToolSpec]:
         elif llm.is_function_tool(tool) or llm.is_raw_function_tool(tool):
             name, description, parameters = tool_schema(tool)
             ignore_on_enter = ToolFlag.IGNORE_ON_ENTER in tool.info.flags
+            non_strict = llm.is_raw_function_tool(tool) and not tool.info.raw_schema.get("strict")
             provider_tool = None
         else:
             continue
@@ -630,6 +631,7 @@ def tool_specs(tools: Sequence[Tool | Toolset]) -> list[ToolSpec]:
             "description": description,
             "json_schema": parameters,
             "ignore_on_enter": ignore_on_enter,
+            "non_strict": non_strict,
         }
         if provider_tool is not None:
             spec["provider_tool"] = provider_tool

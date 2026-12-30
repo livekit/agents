@@ -39,6 +39,10 @@ pub struct ToolFlags {
     /// Must not fire on the turn its `beta/` task is entered (`dob.py`). Defaults on omission.
     #[host(default = false)]
     pub ignore_on_enter: bool,
+    /// The author's own schema (`raw_schema=`, MCP) that does not ask for strict mode. It goes out
+    /// as written: OpenAI refuses a strict schema that holds a free-form object.
+    #[host(default = false)]
+    pub non_strict: bool,
 }
 
 #[crate::host(codec(
