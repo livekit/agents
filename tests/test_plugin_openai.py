@@ -433,11 +433,15 @@ def test_tts_hosted_requires_opt_in(
     host: str, model: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("OPENAI_BASE_URL", f"https://{host}/v1")
-    with pytest.raises(ValueError, match="gpt-realtime-2.1-mini"):
+    with pytest.raises(ValueError, match="gpt-realtime-2.1-mini") as exc:
         if model is None:
             TTS(api_key="test")
         else:
             TTS(api_key="test", model=model)
+    if model is None:
+        assert "requires an explicit model" in str(exc.value)
+    else:
+        assert f"retiring {model!r}" in str(exc.value)
 
 
 async def test_tts_hosted_rejects_legacy_model_update() -> None:

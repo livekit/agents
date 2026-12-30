@@ -50,6 +50,11 @@ REALTIME_MODEL = "gpt-realtime-2.1-mini"
 DEFAULT_MODEL = "gpt-4o-mini-tts"
 DEFAULT_VOICE = "ash"
 
+_REALTIME_HINT = (
+    f'Use openai.TTS(model="{REALTIME_MODEL}") to opt into Realtime. '
+    "Realtime may rephrase the input."
+)
+
 RESPONSE_FORMATS = Literal["mp3", "opus", "aac", "flac", "wav", "pcm"] | str
 
 # Models that use audio stream format (character-based billing)
@@ -92,7 +97,7 @@ class TTS(tts.TTS):
     def __init__(
         self,
         *,
-        model: TTSModels | str = DEFAULT_MODEL,
+        model: NotGivenOr[TTSModels | str] = NOT_GIVEN,
         voice: TTSVoices | str = DEFAULT_VOICE,
         speed: float = 1.0,
         sample_rate: int = SAMPLE_RATE,
@@ -133,6 +138,10 @@ class TTS(tts.TTS):
         self._is_hosted = not self._is_azure and (
             host == "api.openai.com" or host.endswith(".api.openai.com")
         )
+        if not is_given(model):
+            if self._is_hosted:
+                raise ValueError(f"Hosted OpenAI TTS requires an explicit model. {_REALTIME_HINT}")
+            model = DEFAULT_MODEL
         self._validate_model(model)
         super().__init__(
             capabilities=tts.TTSCapabilities(
@@ -186,11 +195,7 @@ class TTS(tts.TTS):
             "gpt-4o-mini-tts-2025-03-20",
             "gpt-4o-mini-tts-2025-12-15",
         }:
-            raise ValueError(
-                f"OpenAI is retiring {model!r} on January 6, 2027. "
-                f'Use openai.TTS(model="{REALTIME_MODEL}") to opt into Realtime. '
-                "Realtime may rephrase the input."
-            )
+            raise ValueError(f"OpenAI is retiring {model!r} on January 6, 2027. {_REALTIME_HINT}")
 
     def update_options(
         self,
