@@ -17,7 +17,7 @@ pub const REPLY_MAYBE_COVERED: &str = "New results arrived from background tool 
 
 /// Added to either template when calls failed: on its own, "new results arrived" makes the model
 /// report a success that never happened.
-pub const REPLY_FAILED: &str = "\nThese calls failed (call_ids: {call_ids}): nothing they were asked to do or find is confirmed.\nTell the user that it did not work, with any reason or option that the error gives.\nNever say or imply that it worked.";
+pub const REPLY_FAILED: &str = "\nThese calls failed (call_ids: {call_ids}): nothing they were asked to do or find is confirmed.\nIf your last replies already said so, reply with an empty response (no text at all). If they did not, say that it did not work, with any reason or option that the error gives.\nNever say or imply that it worked.";
 
 pub const MISSING_TOOL_OUTPUT: &str = "the tool executor did not report a result";
 
