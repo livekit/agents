@@ -119,6 +119,20 @@ async def test_markup_fragments_add_no_pacing_delay(segment) -> None:
     assert time.monotonic() - start < 6.0
 
 
+async def test_interrupted_arabic_reply_keeps_no_unheard_words(segment) -> None:
+    impl, _ = segment
+    # a voice needs about 9 s for these 14 words, and its audio is still arriving
+    impl.push_text(
+        "موعدك غدا في الساعة العاشرة صباحا. أقوم الآن بالتحقق من معلوماتك، انتظر لحظة من فضلك."
+    )
+    impl.end_text_input()
+    impl.on_playback_started(time.time())
+    await asyncio.sleep(3.0)
+
+    # every word used to pace as one syllable, which released 11 words by now
+    assert 3 <= len(impl.synchronized_transcript.split()) <= 6
+
+
 async def test_markup_only_turn_keeps_nonzero_speed(segment) -> None:
     impl, collector = segment
     markup_only = '<expr type="sound" label="laugh"/>'
