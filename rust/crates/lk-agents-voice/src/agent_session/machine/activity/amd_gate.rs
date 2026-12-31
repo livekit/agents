@@ -330,8 +330,14 @@ impl VoiceDriver {
         gate.active = true;
         self.record_trace(GateStep::Activated { run });
         self.route_session_audio();
+        let speaking = self.session.states.user_speaking();
+        if speaking {
+            // Speech already under way counts from here.
+            let started = UserSpeechObservation::Started { at: now };
+            self.observe_amd(AmdObservation::UserSpeech(started));
+        }
         let Some(opening) = opening else { return };
-        if self.session.states.user_speaking() {
+        if speaking {
             return self.record_trace(GateStep::OpeningDropped { why: OpeningDrop::UserSpeaking });
         }
         let spec = match opening {
@@ -536,6 +542,7 @@ impl VoiceDriver {
             transcript: info.new_transcript.clone(),
             eot_delay: info.metrics.end_of_turn_delay,
             skip_reply: info.skip_reply,
+            bound,
             speaking,
             agent: self.activity.agent.clone(),
             at: now,

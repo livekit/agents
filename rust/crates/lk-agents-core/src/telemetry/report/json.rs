@@ -38,10 +38,15 @@ pub fn console_json(report: &SessionReport) -> Result<String, ToDictError> {
         "usage": usage,
         "sdk_version": report.sdk_version,
     });
+    Ok(python_json(&data))
+}
+
+/// `value` as Python's `json.dumps` writes it by default. The value must serialize to JSON.
+pub fn python_json(value: &impl Serialize) -> String {
     let mut out = Vec::new();
-    // Writing a `Value` to memory cannot fail.
-    let _ = data.serialize(&mut serde_json::Serializer::with_formatter(&mut out, PythonJson));
-    Ok(String::from_utf8(out).unwrap_or_default())
+    // Writing to memory cannot fail.
+    let _ = value.serialize(&mut serde_json::Serializer::with_formatter(&mut out, PythonJson));
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// A model dump without its absent fields (`exclude_none=True`).

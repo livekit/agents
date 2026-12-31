@@ -12,6 +12,15 @@
 //!   changes.
 //!
 //! Attaching a run is a session command, [`AmdCommand::Attach`].
+//!
+//! The run's own policy is the pure [`machine::Amd`]: observations, leg results and deadlines in,
+//! [`effects::AmdEffect`]s out. Its public notifications are in [`events`], its options in
+//! [`options`].
+
+pub mod effects;
+pub mod events;
+pub mod machine;
+pub mod options;
 
 use crate::agent_session::RequestId;
 pub use crate::agent_session::machine::activity::amd_gate::Hold;
@@ -32,8 +41,13 @@ pub enum AmdObservation {
     TurnCommitted {
         turn: TurnId,
         transcript: String,
+        /// The endpointing delay.
         eot_delay: Option<Duration>,
+        /// The turn asked for no reply.
         skip_reply: bool,
+        /// The gate was active at commit, so this turn's decision moves the hold. An unbound turn
+        /// gets the first row of the reply table.
+        bound: bool,
         /// The participant was still speaking at commit (spec §7.1 speech duration).
         speaking: bool,
         /// The agent that was running when the turn committed.
@@ -98,7 +112,8 @@ pub enum SpeechObservation {
 /// Participant speech, dated to its boundary rather than to when the session saw it.
 #[derive(Debug, Clone, PartialEq, lk_agents_abi::Vocabulary)]
 pub enum UserSpeechObservation {
-    /// The VAD (or STT) onset, back-dated as the session's user state is.
+    /// The VAD (or STT) onset, back-dated as the session's user state is; the activation for
+    /// speech already under way then.
     Started { at: Ts },
     /// The end of speech, back-dated by the silence already elapsed.
     Ended { at: Ts },
