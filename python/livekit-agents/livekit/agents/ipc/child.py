@@ -25,6 +25,7 @@ from livekit import rtc
 
 from .. import _core, telemetry
 from .._generated.cli import LogLevel, LogStyle
+from .._generated.events import CloseReason
 from .._generated.worker_ipc import StartJob
 from ..http import client as http_client
 from ..job import (
@@ -215,7 +216,8 @@ class _JobProc:
 
     async def _core_close_session(self) -> None:
         if sessions := self._job_ctx._sessions:
-            await self._in_job(asyncio.gather(*(s.aclose() for s in sessions)), "job_close_session")
+            closing = (s._native.aclose(reason=CloseReason.JOB_SHUTDOWN) for s in sessions)
+            await self._in_job(asyncio.gather(*closing), "job_close_session")
             await self._in_job(self._job_ctx._snapshot_session(), "job_snapshot_session")
 
     async def _core_session_end(self) -> None:
