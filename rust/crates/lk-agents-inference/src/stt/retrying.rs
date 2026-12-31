@@ -420,6 +420,8 @@ impl RetrySource {
             wake_attempts(&mut self.attempts, self.clock.now(), report)?;
             match self.read_current().await {
                 Ok(event) => return Ok(event),
+                // The chain takes the live input back before it closes this stream.
+                Err(error) if matches!(self.give_up, GiveUp::ByChain) => return Err(error),
                 Err(error) => {
                     if self.reopen_after(error).await?.is_break() {
                         return Ok(None);

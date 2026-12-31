@@ -24,146 +24,6 @@ pub struct VoiceTaskRun {
     pub dtmf: Option<crate::workflows::machine::dtmf::DtmfCollector>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::agent_session::effects::VoiceEffect;
-    use crate::workflows::machine::dtmf::{DtmfCollector, DtmfEvent, DtmfTaskEvent};
-    use std::time::Duration;
-
-    #[test]
-    fn keypad_completion_restores_the_parent_and_stops_collection_before_answering() {
-        let mut driver = crate::agent_session::tests::driver();
-        let parent = AgentUpdate {
-            agent: "parent".into(),
-            instructions: Default::default(),
-            dynamic_instructions: None,
-            toolset: Default::default(),
-            chat_ctx: None,
-            llm: Maybe::NotGiven,
-            realtime: None,
-            tts: Maybe::NotGiven,
-            stt: Maybe::NotGiven,
-            vad: Maybe::NotGiven,
-            options: Default::default(),
-            expressive: None,
-            output_nodes: Default::default(),
-            call: None,
-            activation: None,
-        };
-        driver.activity.voice_tasks.stack.push(Suspended {
-            id: VoiceTaskId(1),
-            call: RequestId(77),
-            awaiting: SpeechId(1),
-            agent: "agent".into(),
-            parent: Box::new(parent),
-            dtmf: true,
-        });
-        let collector =
-            DtmfCollector::new(2, false, Duration::from_secs(1), DtmfEvent::Pound).unwrap();
-        driver.dtmf_step(DtmfTaskEvent::Start { collector, call: None });
-        for digit in ["1", "2", "#"] {
-            driver.dtmf_step(DtmfTaskEvent::Digit(digit.into()));
-        }
-        let effects = driver.settle_step();
-        assert_eq!(driver.activity.agent, "parent");
-        assert!(!driver.activity.voice_tasks.running());
-        assert!(effects.iter().any(|effect| matches!(effect,
-            VoiceEffect::Answer(RequestId(77), Answer::VoiceTask(Ok(VoiceTaskValue::Digits(digits)))) if digits == "1 2"
-        )));
-        driver.dtmf_step(DtmfTaskEvent::Digit("3".into()));
-        let effects = driver.settle_step();
-        assert!(!effects.iter().any(|effect| matches!(effect, VoiceEffect::Answer(..))));
-        assert!(
-            !driver.timers.deadline(crate::agent_session::effects::Timer::DtmfDebounce).is_some()
-        );
-    }
-
-    /// A task's end restores the parent's calls and results, those landed meanwhile included,
-    /// in causal order.
-    /// https://github.com/livekit/agents/issues/8307 https://github.com/livekit/agents/issues/5284
-    /// https://github.com/livekit/agents/issues/4792 https://github.com/livekit/agents/pull/6084
-    #[test]
-    fn task_restoration_preserves_causal_history() {
-        use crate::agent::{Source, Visibility};
-        use crate::agent_session::tests::agent_update;
-        use crate::agent_session::{SayText, SpeechCommand};
-        use lk_agents_abi::{ChatItem, FunctionCall, FunctionCallOutput};
-        let at = std::time::UNIX_EPOCH;
-        let call = |id: &str| -> ChatItem {
-            FunctionCall {
-                id: format!("{id}-item"),
-                call_id: id.into(),
-                name: id.into(),
-                arguments: "{}".into(),
-                created_at: at,
-                extra: Default::default(),
-                group_id: None,
-            }
-            .into()
-        };
-        let output = |id: &str| -> ChatItem {
-            let mut o = FunctionCallOutput::new(format!("{id}-out"), id, "done", false, at);
-            o.name = id.into();
-            o.into()
-        };
-        let view = |driver: &VoiceDriver| -> Vec<String> {
-            let ctx = driver.session.chat_ctx.agent_chat_ctx();
-            ctx.items.iter().map(|i| i.id().to_owned()).collect()
-        };
-
-        let mut driver = crate::agent_session::tests::driver();
-        driver.on_speech(
-            Ts::ZERO,
-            SpeechCommand::Say {
-                text: SayText::Text("One moment.".into()),
-                allow_interruptions: None,
-                add_to_chat_ctx: false,
-                call: None,
-            },
-        );
-        driver.settle_step();
-        let parent_speech = driver.activity.speeches().next().expect("the parent's speech");
-        let (tool_call, tool_output) = (
-            Source::ToolCall { speech: parent_speech, step: 1 },
-            Source::ToolOutput { speech: parent_speech, step: 1 },
-        );
-        // The parent's step calls `collect` (which awaits the task) and `lookup` in parallel.
-        driver.commit_item(call("collect"), tool_call.clone(), Visibility::Both);
-        driver.commit_item(call("lookup"), tool_call, Visibility::Both);
-
-        driver.activity.voice_tasks.stack.push(Suspended {
-            id: VoiceTaskId(1),
-            call: RequestId(77),
-            awaiting: parent_speech,
-            agent: "task".into(),
-            parent: Box::new(agent_update("agent", None)),
-            dtmf: false,
-        });
-        driver.update_agent(Ts::ZERO, agent_update("task", None));
-        driver.settle_step();
-        // While the task drives, its own pair is recorded and the parent's sibling finishes.
-        driver.commit_item(call("task-done"), Source::HostCtx, Visibility::Both);
-        driver.commit_item(output("task-done"), Source::HostCtx, Visibility::Both);
-        driver.commit_item(output("lookup"), tool_output.clone(), Visibility::Both);
-        assert_eq!(
-            view(&driver),
-            ["task-done-item", "task-done-out"],
-            "the task sees its own pair"
-        );
-
-        driver.end_voice_tasks(Ts::ZERO, 0, None, Ok(VoiceTaskValue::Digits("1".into())));
-        driver.settle_step();
-        assert_eq!(driver.activity.agent, "agent");
-        driver.commit_item(output("collect"), tool_output, Visibility::Both);
-        assert_eq!(
-            view(&driver),
-            ["collect-item", "lookup-item", "lookup-out", "collect-out"],
-            "the parent's calls and results, each once, in the order they happened"
-        );
-    }
-}
-
 #[derive(Debug, lk_agents_abi::Vocabulary)]
 #[vocabulary(kind = VoiceTaskCommandKind)]
 pub enum VoiceTaskCommand {
@@ -427,5 +287,145 @@ impl VoiceDriver {
             DtmfOutcome::Stopped => return,
         };
         self.end_voice_tasks(now, index, None, result);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_session::effects::VoiceEffect;
+    use crate::workflows::machine::dtmf::{DtmfCollector, DtmfEvent, DtmfTaskEvent};
+    use std::time::Duration;
+
+    #[test]
+    fn keypad_completion_restores_the_parent_and_stops_collection_before_answering() {
+        let mut driver = crate::agent_session::tests::driver();
+        let parent = AgentUpdate {
+            agent: "parent".into(),
+            instructions: Default::default(),
+            dynamic_instructions: None,
+            toolset: Default::default(),
+            chat_ctx: None,
+            llm: Maybe::NotGiven,
+            realtime: None,
+            tts: Maybe::NotGiven,
+            stt: Maybe::NotGiven,
+            vad: Maybe::NotGiven,
+            options: Default::default(),
+            expressive: None,
+            output_nodes: Default::default(),
+            call: None,
+            activation: None,
+        };
+        driver.activity.voice_tasks.stack.push(Suspended {
+            id: VoiceTaskId(1),
+            call: RequestId(77),
+            awaiting: SpeechId(1),
+            agent: "agent".into(),
+            parent: Box::new(parent),
+            dtmf: true,
+        });
+        let collector =
+            DtmfCollector::new(2, false, Duration::from_secs(1), DtmfEvent::Pound).unwrap();
+        driver.dtmf_step(DtmfTaskEvent::Start { collector, call: None });
+        for digit in ["1", "2", "#"] {
+            driver.dtmf_step(DtmfTaskEvent::Digit(digit.into()));
+        }
+        let effects = driver.settle_step();
+        assert_eq!(driver.activity.agent, "parent");
+        assert!(!driver.activity.voice_tasks.running());
+        assert!(effects.iter().any(|effect| matches!(effect,
+            VoiceEffect::Answer(RequestId(77), Answer::VoiceTask(Ok(VoiceTaskValue::Digits(digits)))) if digits == "1 2"
+        )));
+        driver.dtmf_step(DtmfTaskEvent::Digit("3".into()));
+        let effects = driver.settle_step();
+        assert!(!effects.iter().any(|effect| matches!(effect, VoiceEffect::Answer(..))));
+        assert!(
+            !driver.timers.deadline(crate::agent_session::effects::Timer::DtmfDebounce).is_some()
+        );
+    }
+
+    /// A task's end restores the parent's calls and results, those landed meanwhile included,
+    /// in causal order.
+    /// https://github.com/livekit/agents/issues/8307 https://github.com/livekit/agents/issues/5284
+    /// https://github.com/livekit/agents/issues/4792 https://github.com/livekit/agents/pull/6084
+    #[test]
+    fn task_restoration_preserves_causal_history() {
+        use crate::agent::{Source, Visibility};
+        use crate::agent_session::tests::agent_update;
+        use crate::agent_session::{SayText, SpeechCommand};
+        use lk_agents_abi::{ChatItem, FunctionCall, FunctionCallOutput};
+        let at = std::time::UNIX_EPOCH;
+        let call = |id: &str| -> ChatItem {
+            FunctionCall {
+                id: format!("{id}-item"),
+                call_id: id.into(),
+                name: id.into(),
+                arguments: "{}".into(),
+                created_at: at,
+                extra: Default::default(),
+                group_id: None,
+            }
+            .into()
+        };
+        let output = |id: &str| -> ChatItem {
+            let mut o = FunctionCallOutput::new(format!("{id}-out"), id, "done", false, at);
+            o.name = id.into();
+            o.into()
+        };
+        let view = |driver: &VoiceDriver| -> Vec<String> {
+            let ctx = driver.session.chat_ctx.agent_chat_ctx();
+            ctx.items.iter().map(|i| i.id().to_owned()).collect()
+        };
+
+        let mut driver = crate::agent_session::tests::driver();
+        driver.on_speech(
+            Ts::ZERO,
+            SpeechCommand::Say {
+                text: SayText::Text("One moment.".into()),
+                allow_interruptions: None,
+                add_to_chat_ctx: false,
+                call: None,
+            },
+        );
+        driver.settle_step();
+        let parent_speech = driver.activity.speeches().next().expect("the parent's speech");
+        let (tool_call, tool_output) = (
+            Source::ToolCall { speech: parent_speech, step: 1 },
+            Source::ToolOutput { speech: parent_speech, step: 1 },
+        );
+        // The parent's step calls `collect` (which awaits the task) and `lookup` in parallel.
+        driver.commit_item(call("collect"), tool_call.clone(), Visibility::Both);
+        driver.commit_item(call("lookup"), tool_call, Visibility::Both);
+
+        driver.activity.voice_tasks.stack.push(Suspended {
+            id: VoiceTaskId(1),
+            call: RequestId(77),
+            awaiting: parent_speech,
+            agent: "task".into(),
+            parent: Box::new(agent_update("agent", None)),
+            dtmf: false,
+        });
+        driver.update_agent(Ts::ZERO, agent_update("task", None));
+        driver.settle_step();
+        // While the task drives, its own pair is recorded and the parent's sibling finishes.
+        driver.commit_item(call("task-done"), Source::HostCtx, Visibility::Both);
+        driver.commit_item(output("task-done"), Source::HostCtx, Visibility::Both);
+        driver.commit_item(output("lookup"), tool_output.clone(), Visibility::Both);
+        assert_eq!(
+            view(&driver),
+            ["task-done-item", "task-done-out"],
+            "the task sees its own pair"
+        );
+
+        driver.end_voice_tasks(Ts::ZERO, 0, None, Ok(VoiceTaskValue::Digits("1".into())));
+        driver.settle_step();
+        assert_eq!(driver.activity.agent, "agent");
+        driver.commit_item(output("collect"), tool_output, Visibility::Both);
+        assert_eq!(
+            view(&driver),
+            ["collect-item", "lookup-item", "lookup-out", "collect-out"],
+            "the parent's calls and results, each once, in the order they happened"
+        );
     }
 }

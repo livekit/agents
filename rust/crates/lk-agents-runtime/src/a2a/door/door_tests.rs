@@ -231,7 +231,8 @@ async fn streaming_acceptance_precedes_the_partition_wait(backend: Backend) {
         .unwrap();
     let door = door(&store, Arc::new(Host));
     let response = Arc::new(door.dispatch(body("SendStreamingMessage", json!({"message": {"contextId": created.thread_id, "messageId": "queued", "role": "ROLE_USER", "parts": [{"text": "hello"}]}})), principal(true), None, None, None, None, None).await);
-    let first = tokio::time::timeout(std::time::Duration::from_secs(1), response.next())
+    // The held run proves the ordering. Allow time for the remote acceptance writes.
+    let first = tokio::time::timeout(Duration::from_secs(10), response.next())
         .await
         .expect("durable acceptance must not wait for the active run")
         .unwrap()

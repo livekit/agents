@@ -133,6 +133,18 @@ fn aliases_generics_reexports_and_declared_kinds_resolve() {
     assert_eq!(c.methods[3].kind, MethodKind::Await);
 }
 
+#[test]
+fn only_calls_requesting_the_host_context_capture_it() {
+    let decls =
+        read(&class("#[host(call, in_entry)] fn warm(&self); #[host(call)] fn stop(&self);"))
+            .unwrap();
+    let adapter = crate::adapter::emit(&decls).unwrap();
+    let text = adapter.iter().map(|o| o.text.as_str()).collect::<String>();
+    assert_eq!(text.matches("::detach_in_entry(py,").count(), 1);
+    assert!(text.contains("::detached(py,"));
+    assert!(refuse("#[host(getter, in_entry)] fn size(&self) -> u32;").contains("in_entry"));
+}
+
 // Catches: a `-> BoxFuture<'static, T>` method started only when awaited (reordering its
 // command) or outside its entry's host context, or a refusal in a `Result` raising only once
 // awaited.
