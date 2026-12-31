@@ -17,6 +17,7 @@ class Voxtral(Protocol):
         }
         self.emitted = ""
         self.turn_open = False
+        self._flush_now = False
         self.flushed = asyncio.Event()
         self.connection.send({"type": "session.created", "session": self.session})
 
@@ -46,7 +47,8 @@ class Voxtral(Protocol):
             peer.server.final_requested.set()
             peer.close()
         else:
-            assert kind == "input_audio.flush"
+            assert kind in ("input_audio.flush", "input_audio.flush_now")
+            self._flush_now = kind == "input_audio.flush_now"
             await peer.finalize()
             self.flushed.set()
 
@@ -70,9 +72,17 @@ class Voxtral(Protocol):
 
     async def send_transcript(self, result):
         if result.final:
-            self.connection.send(self.done_message(result.text, result), final=True)
+            if self._flush_now:
+                assert result.text.startswith(self.emitted)
+                delta = result.text[len(self.emitted) :]
+                if delta:
+                    self.connection.send({"type": "transcription.text.delta", "text": delta})
+                self.connection.send({"type": "transcription.flush_done"}, final=True)
+            else:
+                self.connection.send(self.done_message(result.text, result), final=True)
             self.emitted = ""
             self.turn_open = False
+            self._flush_now = False
         else:
             assert result.text.startswith(self.emitted)
             delta = result.text[len(self.emitted) :]

@@ -17,6 +17,15 @@ HOP_BY_HOP_HEADERS = frozenset(
 
 DEPRECATED_MODELS: dict[str, tuple[str, str]] = {
     "voxtral-mini-tts-2603": ("voxtral-mini-tts-3", "2027-04-30"),
+    "voxtral-mini-tts-latest": ("voxtral-mini-tts-3", "2027-04-30"),
+    "voxtral-mini-transcribe-realtime-2602": ("voxtral-mini-transcribe-realtime-3", "2027-04-30"),
+    "voxtral-mini-realtime-2602": ("voxtral-mini-transcribe-realtime-3", "2027-04-30"),
+    "voxtral-mini-realtime-latest": ("voxtral-mini-transcribe-realtime-3", "2027-04-30"),
+    "voxtral-mini-2602": ("voxtral-mini-transcribe-3", "2027-04-30"),
+    "voxtral-mini-latest": ("voxtral-mini-transcribe-3", "2027-04-30"),
+    "mistral-medium-3-5": ("mistral-5-flash", "2027-04-30"),
+    "mistral-medium-latest": ("mistral-5-flash", "2027-04-30"),
+    "mistral-large-2512": ("mistral-large-4", "2027-04-30"),
 }
 
 
@@ -35,28 +44,24 @@ def warn_if_deprecated_model(model: str) -> None:
 
 
 ChatModels = Literal[
-    "mistral-large-latest",
+    "mistral-5-nano",
+    "mistral-5-flash",
     "mistral-large-4",
-    "mistral-large-2512",
-    "mistral-medium-latest",
-    "mistral-medium-3-5",
-    "mistral-small-latest",
     "mistral-small-2603",
 ]
 
 STTModels = Literal[
     "voxtral-mini-transcribe-realtime-3",
+    "voxtral-mini-transcribe-realtime-3-1",
     "voxtral-mini-transcribe-3",
+    "voxtral-mini-transcribe-3-1",
     "voxtral-small-transcribe-3",
-    "voxtral-mini-transcribe-realtime-2602",
-    "voxtral-mini-2602",
+    "voxtral-small-transcribe-3-1",
 ]
 
 TTSModels = Literal[
     "voxtral-mini-tts-3",
     "voxtral-mini-tts-3-1",
-    "voxtral-mini-tts-latest",
-    "voxtral-mini-tts-2603",
 ]
 
 TTSVoices = Literal[

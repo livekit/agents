@@ -47,16 +47,22 @@ server tells the plugin when the user starts and stops speaking and the plugin f
 transcript of each turn. It is enabled by default, and can be tuned with `turn_detection`.
 
 ```python
-from livekit.plugins import mistralai
+from livekit.plugins import mistralai, silero
 
 # server-side turn detection with the server defaults (the default model)
 stt = mistralai.STT(language="en")
 
 # tuned turn detection
 stt = mistralai.STT(
-    model="voxtral-mini-transcribe-realtime-3",
+    model="voxtral-mini-transcribe-realtime-3-1",
     turn_detection={"min_silence_ms": 400, "end_timeout_ms": 1500},
 )
+
+# without server-side turn detection (driven by AgentSession VAD or manual flush())
+stt = mistralai.STT(turn_detection=None)
+
+# with a user-supplied VAD run by the plugin (automatically disables server-side turn detection; no default VAD is bundled)
+stt = mistralai.STT(vad=silero.VAD.load())
 ```
 
 To let the voice pipeline decide when a turn ends instead of the server, pass `turn_detection=None`.
@@ -187,7 +193,7 @@ llm = mistralai.LLM()
 
 # With all available options
 llm = mistralai.LLM(
-    model="mistral-large-latest",
+    model="mistral-5-flash",
     temperature=0.7,
     top_p=0.9,
     max_completion_tokens=150,
@@ -195,18 +201,6 @@ llm = mistralai.LLM(
     frequency_penalty=0.1,
     random_seed=42,
     tool_choice="auto",
-    store=False,
-    reasoning_effort="none",
-)
-
-# With provider tools
-agent = Agent(
-    llm=llm,
-    tools=[
-        mistralai.tools.WebSearch(),
-        mistralai.tools.CodeInterpreter(),
-        mistralai.tools.DocumentLibrary(library_ids=["<your-library-id>"]),
-        mistralai.tools.Connector(connector_id="<your_connector_id>")
-    ]
+    reasoning_effort="low",
 )
 ```
