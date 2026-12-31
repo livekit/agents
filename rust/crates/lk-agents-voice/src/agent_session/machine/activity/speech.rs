@@ -1172,18 +1172,6 @@ impl VoiceDriver {
         self.realtime_replay(now, Some(speech));
     }
 
-    /// The planned step of `speech` ended with `text` heard; a discarded preemptive reply never
-    /// was one.
-    fn step_heard(&mut self, speech: SpeechId, text: &str, cut: bool) {
-        let state = self.activity.speech_scheduler.speech(speech);
-        let unheard = &mut self.activity.tools.unheard;
-        if state.is_some_and(|s| s.scheduled()) {
-            unheard.reply_ended(speech, text, cut);
-        } else {
-            unheard.forget(speech);
-        }
-    }
-
     fn release_reply_run(&mut self, speech: SpeechId) {
         for (request, answer) in self.activity.reply_released(speech) {
             self.answer(Some(request), answer);

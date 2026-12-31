@@ -121,6 +121,18 @@ impl VoiceDriver {
         }
     }
 
+    /// The planned step of `speech` ended with `text` heard; a discarded preemptive reply never
+    /// was one.
+    pub(super) fn step_heard(&mut self, speech: SpeechId, text: &str, cut: bool) {
+        let state = self.activity.speech_scheduler.speech(speech);
+        let unheard = &mut self.activity.tools.unheard;
+        if state.is_some_and(|s| s.scheduled()) {
+            unheard.reply_ended(speech, text, cut);
+        } else {
+            unheard.forget(speech);
+        }
+    }
+
     fn finish_tool_results(&mut self, handling: Handling, hosted: bool) {
         let Handling { speech, step, end, mut items, terminal_call, mut event } = handling;
         // Host tool-executed handlers may have awaited while the user cut this speech.
