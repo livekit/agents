@@ -504,8 +504,7 @@ impl VoiceDriver {
                 // Publish the resulting record as a whole: replacing a model view can remove
                 // its private items while retaining other agents' and accepted history items.
                 let agent = self.activity.agent.clone();
-                self.session.chat_ctx.update_agent_chat_ctx(items, &agent);
-                self.local_history_observed(&agent);
+                self.replace_history(items, &agent);
                 if self.journalled {
                     self.record_trace(GenerationStep::ChatCtxUpdated {
                         history: self

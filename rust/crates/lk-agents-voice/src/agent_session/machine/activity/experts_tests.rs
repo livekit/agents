@@ -661,6 +661,32 @@ fn a_handoff_keeps_the_unheard_results() {
     assert!(note.contains("\"Table at seven.\""), "{note}");
 }
 
+/// When the application replaces the history, the note leaves out a result it removed and quotes
+/// one it edited as it is now.
+#[test]
+fn a_replaced_history_decides_what_the_note_quotes() {
+    for handoff in [false, true] {
+        let mut driver = cut_deferred_reply(Cut::Person);
+        let mut items = driver.session.chat_ctx.agent_chat_ctx().items;
+        items.retain_mut(|item| {
+            let ChatItem::FunctionCallOutput(output) = item else { return true };
+            if output.output == "Table at seven." {
+                output.output = "Table at [hidden].".into();
+            }
+            output.output != "Rain at noon."
+        });
+        if handoff {
+            let update = crate::agent_session::tests::agent_update("billing", None);
+            let update = crate::agent_session::AgentUpdate { chat_ctx: Some(items), ..update };
+            driver.update_agent(Ts::ZERO, update);
+        } else {
+            driver.on_frame(Ts::ZERO, crate::agent_session::ActivityCommand::UpdateChatCtx(items));
+        }
+        let note = note_in_next_request(&mut driver);
+        assert!(note.contains("1. \"Table at [hidden].\"\nThey heard"), "{handoff}: {note}");
+    }
+}
+
 /// A new reply's first step ended with one tool's result.
 fn tool_step(driver: &mut VoiceDriver, outcome: ToolOutcome) -> SpeechId {
     let call = running("inline", 1).call;

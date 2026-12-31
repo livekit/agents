@@ -2,7 +2,7 @@
 
 use crate::agent_session::machine::activity::scheduling::SpeechId;
 use crate::generation::{INSTRUCTIONS_MESSAGE_ID, PlanSpec, Request};
-use lk_agents_abi::{ChatMessage, FunctionCallOutput, Role};
+use lk_agents_abi::{ChatItem, ChatMessage, FunctionCallOutput, Role};
 use std::collections::BTreeMap;
 use std::time::SystemTime;
 
@@ -51,6 +51,26 @@ impl UnheardResults {
             arrived_at: output.created_at,
             turns: 0,
         });
+    }
+
+    /// The application replaced the history `was` with `now`: a result it removed goes, and one it
+    /// edited has its new text.
+    pub(crate) fn history_replaced(&mut self, was: &[ChatItem], now: &[ChatItem]) {
+        self.results.retain_mut(|r| {
+            if !was.iter().any(|item| item.id() == r.output_id) {
+                return true;
+            }
+            let Some(ChatItem::FunctionCallOutput(output)) =
+                now.iter().find(|item| item.id() == r.output_id)
+            else {
+                return false;
+            };
+            r.text.clone_from(&output.output);
+            true
+        });
+        if self.results.is_empty() {
+            self.heard = None;
+        }
     }
 
     /// The person said something: each result goes after its own fourth turn.

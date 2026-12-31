@@ -199,6 +199,28 @@ async def test_a_running_tools_progress_is_not_a_result() -> None:
     assert '1. "Table at seven."' in note and "2." not in note
 
 
+async def test_a_result_left_out_of_a_replaced_history_is_not_quoted() -> None:
+    model = FakeLLM([tool_call("book"), "Your table is booked for seven.", "Sorry."])
+    tts, output = FakeTTS(seconds=30), FakeAudioOutput()
+    async with VoiceSession(llm=model, tts=tts, vad=None) as session:
+        session.output.audio = output
+        await session.start(booking_agent())
+        await cut_first_words(session, output)
+        kept = [item for item in session.history.items if item.type == "message"]
+        billing, entered = Agent(instructions="Bill.", name="billing"), asyncio.Event()
+
+        @billing.on_enter
+        async def arrived(session: VoiceSession) -> None:
+            entered.set()
+
+        session.update_agent(billing, chat_ctx=ChatContext(kept))
+        await until(entered.is_set, "billing never took over")
+        await ask_again(session, tts)
+
+    assert len(model.requests) == 3, "the person's next words were never answered"
+    assert note_of(model.requests[-1]) == ""
+
+
 async def test_a_backends_running_output_is_not_a_result(peer: Peer) -> None:
     held = asyncio.Event()
 
