@@ -40,12 +40,15 @@ __all__ = [
 # A hint is an opening tag, untagged content and the closing tag of the same
 # name. Any other tag (unclosed, mismatched or nested) is stray.
 _STAG = r"<STAG_(?P<stag>[A-Z]+)>(?P<body>(?:(?!</?STAG_).)*?)</STAG_(?P=stag)>"
-_STAG_BLOCK = re.compile(_STAG, re.DOTALL)
 _MARKUP = re.compile(rf"{_STAG}|</?STAG_[A-Z]+>", re.DOTALL)
+
+# SILMA's SSML pause, e.g. <break time="500ms"/>, which must not be split either.
+_BREAK = r"<break\b[^<>]*/>"
+_TAG = re.compile(rf"{_STAG}|{_BREAK}", re.DOTALL)
 
 # A run of text with no whitespace to break on. Whitespace inside a tag does not
 # count, so a tag and any punctuation touching it stay in one unit.
-_UNIT = re.compile(rf"(?:{_STAG}|\S)+", re.DOTALL)
+_UNIT = re.compile(rf"(?:{_STAG}|{_BREAK}|\S)+", re.DOTALL)
 
 # A provider error code such as `invalid_api_key`, as opposed to a prose message
 # that may quote the text being synthesized.
@@ -153,9 +156,9 @@ def _split_unit(text: str, start: int, end: int, max_characters: int) -> list[tu
             spans.append((span_start, span_start + max_characters))
             span_start += max_characters
 
-    for match in _STAG_BLOCK.finditer(text, start, end):
+    for match in _TAG.finditer(text, start, end):
         take_plain(match.start())
-        if match.end() - span_start > max_characters:
+        if span_start < match.start() and match.end() - span_start > max_characters:
             # The tag does not fit after what is already in this span.
             spans.append((span_start, match.start()))
             span_start = match.start()

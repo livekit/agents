@@ -364,6 +364,22 @@ def test_split_text_keeps_pronunciation_tags_intact() -> None:
         assert chunk.count("<STAG_") == chunk.count("</STAG_")
 
 
+@pytest.mark.parametrize(
+    ("text", "chunks"),
+    [
+        (
+            "word " * 6 + 'ok <break time="500ms"/> rest',
+            ["word word word word word word ok", '<break time="500ms"/> rest'],
+        ),
+        ("a" * 35 + "<break/>" + "b" * 5, ["a" * 35, "<break/>" + "b" * 5]),
+    ],
+)
+def test_split_text_keeps_break_tags_intact(text: str, chunks: list[str]) -> None:
+    from livekit.plugins.silma._utils import split_text
+
+    assert split_text(text, max_characters=40) == chunks
+
+
 def test_split_text_unwraps_tag_that_cannot_fit() -> None:
     from livekit.plugins.silma._utils import split_text
 
