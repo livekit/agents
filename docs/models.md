@@ -14,6 +14,8 @@ LiveKit Inference model string: `"provider/model"`, with an optional
 `livekit.agents.inference`; an `llm=` string naming a realtime model is its
 realtime model. Construct the class directly for its other options. Provider
 plugins (`livekit.plugins.<provider>`) supply the same interfaces.
+The OpenAI plugin defaults to `gpt-6-luna` for both `openai.LLM()` and
+`openai.responses.LLM()`. Set `model=` to select a different model.
 
 ```python
 agent = Agent(instructions="...", llm="google/gemma-4-31b-it")
@@ -562,6 +564,8 @@ model = openai.realtime.RealtimeModel(
 )
 ```
 
+OpenAI Realtime defaults to `gpt-realtime-2.1`. Azure OpenAI selects the model by
+deployment and keeps `gpt-realtime` as the default session label.
 Selecting Azure (`azure_deployment=` or `entra_token=`) reads `AZURE_OPENAI_API_KEY` and
 `AZURE_OPENAI_ENDPOINT` and defaults to `whisper-1` transcription and server VAD.
 

@@ -70,12 +70,12 @@ async fn opening_a_session_connects_and_configures_it() {
 
     let sent = frames(&ws, 1).await;
     assert_eq!(sent[0]["type"], json!("session.update"));
-    assert_eq!(sent[0]["session"]["model"], json!("gpt-realtime"));
+    assert_eq!(sent[0]["session"]["model"], json!("gpt-realtime-2.1"));
     assert_eq!(sent[0]["session"]["audio"]["output"]["voice"], json!("marin"));
     assert_eq!(sent[0]["session"]["audio"]["input"]["format"]["rate"], json!(24000));
 
     let (url, headers) = ws.last_connect().expect("connected");
-    assert_eq!(url, "wss://api.openai.com/v1/realtime?model=gpt-realtime");
+    assert_eq!(url, "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1");
     assert_eq!(headers.get("Authorization"), Some("Bearer sk-test"));
     assert_eq!(headers.get("User-Agent"), Some(lk_agents_net::job_identity::user_agent().as_str()));
 
@@ -468,7 +468,7 @@ async fn update_options_sends_only_what_changed_to_the_live_session() {
         json!({"type": "realtime", "audio": {"output": {"voice": "cedar"}}}),
         "speed did not change, transcription and noise reduction are the model's own"
     );
-    assert_eq!(realtime.model(), "gpt-realtime");
+    assert_eq!(realtime.model(), "gpt-realtime-2.1");
     session.aclose().await;
 }
 

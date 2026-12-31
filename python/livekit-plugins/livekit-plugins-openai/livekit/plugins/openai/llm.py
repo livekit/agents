@@ -65,6 +65,7 @@ _REASONING_NONE = (
     "gpt-5.6-luna",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
+    "gpt-6-luna",
 )
 
 
@@ -86,7 +87,7 @@ class LLM(inference.LLM):
     def __init__(
         self,
         *,
-        model: str | ChatModels = "gpt-4.1",
+        model: str | ChatModels = "gpt-6-luna",
         api_key: NotGivenOr[str] = NOT_GIVEN,
         base_url: NotGivenOr[str] = NOT_GIVEN,
         user: NotGivenOr[str] = NOT_GIVEN,

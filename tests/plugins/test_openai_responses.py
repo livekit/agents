@@ -56,6 +56,7 @@ Frame = dict[str, object] | str  # a JSON event, or DROP
 class _Request(TypedDict, total=False):
     """The parts of a Responses request the tests read."""
 
+    model: str
     reasoning: dict[str, object]
     previous_response_id: str
     input: list[dict[str, object]]
@@ -184,6 +185,21 @@ def _kept(
     return make_and_keep
 
 
+@pytest.mark.parametrize("websocket", [True, False])
+async def test_default_model_and_reasoning(websocket: bool) -> None:
+    peer = _Peer()
+    async with _serve(peer) as base_url:
+        url = f"{base_url}/responses" if websocket else base_url
+        model = responses.LLM(api_key="test", base_url=url, use_websocket=websocket)
+        try:
+            await _reply(model, _hi())
+        finally:
+            await model.aclose()
+
+    assert peer.requests[0]["model"] == "gpt-6-luna"
+    assert peer.requests[0]["reasoning"] == {"effort": "none"}
+
+
 @pytest.mark.parametrize("transport", ["websocket", "http"])
 async def test_reasoning_is_sent_without_null_fields(transport: str) -> None:
     """A reasoning setting goes out with only the fields set; the API rejects explicit nulls.
@@ -198,6 +214,7 @@ async def test_reasoning_is_sent_without_null_fields(transport: str) -> None:
         finally:
             await model.aclose()
 
+    assert peer.requests[0]["model"] == "gpt-5.4"
     assert peer.requests[0]["reasoning"] == {"effort": "none"}
 
 

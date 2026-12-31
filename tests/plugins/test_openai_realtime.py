@@ -23,6 +23,7 @@ class _Peer:
 
     def __init__(self) -> None:
         self.sessions: list[dict[str, object]] = []
+        self.models: list[str | None] = []
         self.authorizations: list[str | None] = []
         self._tail: str | None = None
         self._ids = 0
@@ -33,6 +34,7 @@ class _Peer:
         return f"{prefix}_{self._ids}"
 
     async def handle(self, request: web.Request) -> web.WebSocketResponse:
+        self.models.append(request.query.get("model"))
         self.authorizations.append(request.headers.get("Authorization"))
         socket = web.WebSocketResponse()
         await socket.prepare(request)
@@ -108,16 +110,54 @@ class _Peer:
 
 
 @asynccontextmanager
-async def _voice(peer: _Peer, *, voice: Voice | None = None) -> AsyncIterator[VoiceSession]:
+async def _voice(
+    peer: _Peer,
+    *,
+    voice: Voice | None = None,
+    model_name: str | None = None,
+    deployment: str | None = None,
+) -> AsyncIterator[VoiceSession]:
     app = web.Application()
     app.router.add_get("/v1/realtime", peer.handle)
     async with TestServer(app) as server:
-        model = RealtimeModel(api_key="sk-local", base_url=str(server.make_url("/v1")), voice=voice)
+        url = str(server.make_url("/v1/realtime" if deployment else "/v1"))
+        if deployment and model_name is None:
+            model = RealtimeModel.with_azure(
+                api_key="sk-local", base_url=url, azure_deployment=deployment
+            )
+        else:
+            model = RealtimeModel(
+                api_key="sk-local",
+                base_url=url,
+                voice=voice,
+                model=model_name,
+                azure_deployment=deployment,
+            )
         session = VoiceSession(llm=model, vad=None)
         session.output.audio = FakeAudioOutput()
         async with session:
             await session.start(Agent(instructions="Answer."))
             yield session
+
+
+@pytest.mark.parametrize(
+    ("model_name", "deployment", "expected"),
+    [
+        (None, None, "gpt-realtime-2.1"),
+        ("gpt-realtime", None, "gpt-realtime"),
+        (None, "my-deployment", "gpt-realtime"),
+        ("custom", "my-deployment", "custom"),
+    ],
+)
+async def test_session_model_and_deployment(
+    model_name: str | None, deployment: str | None, expected: str
+) -> None:
+    peer = _Peer()
+    async with _voice(peer, model_name=model_name, deployment=deployment) as session:
+        await session.generate_reply(instructions="greet the user")
+
+    assert peer.models == [deployment or expected]
+    assert peer.sessions[0]["model"] == expected
 
 
 async def test_a_spoken_reply_is_recorded_with_its_transcript() -> None:

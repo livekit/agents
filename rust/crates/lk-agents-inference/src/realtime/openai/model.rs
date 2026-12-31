@@ -119,6 +119,9 @@ fn build(env: &ProcessEnv, config: Config) -> Result<OpenAIRealtime, RealtimeCon
     let mut opts = SessionOptions::from_dialect(&dialect, false);
     if let Some(model) = config.model {
         opts.model = model;
+    } else if azure_openai {
+        // Azure selects the model by deployment. Keep the existing session label.
+        opts.model = "gpt-realtime".into();
     }
     let model_provider = opts
         .model

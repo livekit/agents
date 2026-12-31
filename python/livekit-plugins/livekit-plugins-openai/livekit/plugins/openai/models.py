@@ -21,6 +21,7 @@ TTSVoices = Literal[
 ]
 DalleModels = Literal["dall-e-2", "dall-e-3"]
 ChatModels = Literal[
+    "gpt-6-luna",
     "gpt-5.6-luna",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
@@ -278,6 +279,7 @@ SambaNovaChatModels = Literal[
 
 def supports_reasoning_effort(model: ChatModels | str) -> bool:
     return model in [
+        "gpt-6-luna",
         "gpt-5.6-luna",
         "gpt-5.6-sol",
         "gpt-5.6-terra",

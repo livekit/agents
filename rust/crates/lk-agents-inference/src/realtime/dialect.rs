@@ -198,7 +198,7 @@ pub const OPENAI: Dialect = Dialect {
     vendor: "openai",
     default_base_url: lk_agents_abi::llm::realtime::OPENAI_BASE_URL,
     api_key_env: "OPENAI_API_KEY",
-    default_model: "gpt-realtime",
+    default_model: "gpt-realtime-2.1",
     default_voice: lk_agents_abi::llm::realtime::DEFAULT_VOICE,
     default_transcription_model: Some("gpt-4o-mini-transcribe"),
     // `DEFAULT_TURN_DETECTION`, "got from a default session from their API".
@@ -230,6 +230,7 @@ pub const OPENAI: Dialect = Dialect {
 /// route with one of three codes no retry fixes.
 pub const INFERENCE: Dialect = Dialect {
     provider: RealtimeProvider::Inference,
+    default_model: "gpt-realtime",
     provider_label: "LiveKit Inference Realtime",
     vendor: "livekit",
     extra_fatal_codes: &[
@@ -280,6 +281,7 @@ pub const XAI: Dialect = Dialect {
 /// endpoint. The plugin supplies the endpoint and the voice object.
 pub const VOICE_LIVE: Dialect = Dialect {
     provider: RealtimeProvider::VoiceLive,
+    default_model: "gpt-realtime",
     provider_label: "Azure Voice Live",
     vendor: AZURE_VENDOR,
     default_base_url: "",
