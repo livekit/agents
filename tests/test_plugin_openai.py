@@ -47,7 +47,7 @@ _SSE = (
 
 def test_responses_default_model_is_current() -> None:
     llm = responses.LLM(api_key="k", use_websocket=False)
-    assert llm.model == "gpt-6-luna"
+    assert llm.model == "gpt-5.4"
 
 
 def _chat_ctx() -> ChatContext:
@@ -121,8 +121,9 @@ async def _chat_wire_body(
     client = openai.AsyncClient(
         api_key="k", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
+    extra_kwargs = kwargs.pop("extra_kwargs", {})
     llm = LLM(client=client, **kwargs)
-    stream = llm.chat(chat_ctx=_chat_ctx(), tools=tools)
+    stream = llm.chat(chat_ctx=_chat_ctx(), tools=tools, extra_kwargs=extra_kwargs)
     try:
         async for _ in stream:
             pass
@@ -133,12 +134,46 @@ async def _chat_wire_body(
     return captured
 
 
+async def test_chat_wire_default_model() -> None:
+    body = await _chat_wire_body()
+
+    assert body["model"] == "gpt-5.4"
+    assert body["reasoning_effort"] == "none"
+
+
 async def test_chat_wire_default_model_accepts_function_tools() -> None:
     body = await _chat_wire_body(tools=[ping])
 
-    assert body["model"] == "gpt-6-luna"
-    assert body["reasoning_effort"] == "none"
+    assert body["model"] == "gpt-5.4"
+    assert "reasoning_effort" not in body
     assert [tool["function"]["name"] for tool in body["tools"]] == ["ping"]
+
+
+@pytest.mark.parametrize(
+    ("with_tools", "options", "expected_effort", "keep_sampling"),
+    [
+        (True, {}, None, True),
+        (True, {"reasoning_effort": "low"}, None, True),
+        (False, {"reasoning_effort": "low"}, "low", False),
+        (True, {"extra_body": {"reasoning_effort": "low"}}, "low", False),
+        (False, {"extra_body": {"reasoning_effort": "low"}}, "low", False),
+        (True, {"extra_body": {"model": "gpt-5"}}, None, False),
+    ],
+)
+async def test_chat_wire_sampling_follows_effective_effort(
+    with_tools: bool, options: dict[str, Any], expected_effort: str | None, keep_sampling: bool
+) -> None:
+    body = await _chat_wire_body(
+        tools=[ping] if with_tools else [], temperature=0.2, top_p=0.9, **options
+    )
+
+    assert body.get("reasoning_effort") == expected_effort
+    if keep_sampling:
+        assert body["temperature"] == 0.2
+        assert body["top_p"] == 0.9
+    else:
+        assert "temperature" not in body
+        assert "top_p" not in body
 
 
 async def test_chat_wire_carries_breakpoint_and_cache_options_for_gpt_5_6() -> None:
@@ -223,8 +258,13 @@ async def _responses_body(
         max_retries=0,
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
+    extra_kwargs = kwargs.pop("extra_kwargs", {})
     llm = responses.LLM(client=client, use_websocket=False, **kwargs)
-    stream = llm.chat(chat_ctx=ctx or _responses_ctx(), conn_options=APIConnectOptions(max_retry=0))
+    stream = llm.chat(
+        chat_ctx=ctx or _responses_ctx(),
+        conn_options=APIConnectOptions(max_retry=0),
+        extra_kwargs=extra_kwargs,
+    )
     try:
         with pytest.raises(APIStatusError):
             async for _ in stream:
@@ -249,8 +289,30 @@ def _tagged_parts(body: dict[str, Any]) -> list[dict[str, Any]]:
 async def test_responses_wire_default_model() -> None:
     body = await _responses_body()
 
-    assert body["model"] == "gpt-6-luna"
+    assert body["model"] == "gpt-5.4"
     assert body["reasoning"] == {"effort": "none"}
+
+
+async def test_explicit_llm_model_overrides_both_defaults() -> None:
+    chat = await _chat_wire_body("gpt-6-luna", tools=[ping])
+    response = await _responses_body("gpt-6-luna")
+
+    assert chat["model"] == response["model"] == "gpt-6-luna"
+
+
+@pytest.mark.parametrize("request_body", [_chat_wire_body, _responses_body])
+@pytest.mark.parametrize("model", [None, "gpt-4.1", "gpt-5.4", "gpt-5.5", "gpt-5.6-luna"])
+@pytest.mark.parametrize("per_call", [False, True])
+async def test_cache_options_follow_model(request_body, model, per_call, caplog) -> None:
+    options = {"ttl": "30m"}
+    kwargs = {"prompt_cache_options": options}
+    body = await request_body(model, **({"extra_kwargs": kwargs} if per_call else kwargs))
+    if model == "gpt-5.6-luna":
+        assert body["prompt_cache_options"] == options
+        assert "Ignoring prompt_cache_options" not in caplog.text
+    else:
+        assert "prompt_cache_options" not in body
+        assert "Ignoring prompt_cache_options" in caplog.text
 
 
 async def test_responses_wire_tags_the_instructions_for_gpt_5_6() -> None:
