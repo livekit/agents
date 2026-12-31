@@ -915,7 +915,7 @@ A tool output that asks for a reply, a local tool's or a backend's result, stays
 
 - The note lists the unheard results, quotes the last 200 characters the person heard of the cut reply, and asks the model to tell the rest in its own words without making the calls again. History never holds it.
 - A hand-off keeps the unheard results. The person's fourth turn after a result arrived drops it.
-- A backend's question is asked in an ordinary reply, which gets the note and can tell the results. A reply that only presents progress or a local tool's question gets no note and tells no result.
+- A backend's question is asked in an ordinary reply, which gets the note and can tell the results. A reply that only presents progress or a local tool's question gets no note and tells no result, and neither does a guardrail's spoken refusal.
 - Three outputs are never unheard results: a verbatim result, which is said as written; the running output a backend's call first returns, or the receipt of a message to a running task; and the output of a tool that its reply was still waiting for when it was cut.
 - When the model fails in the middle of a reply, the reply counts as played to its end: if the person heard any of its words, its results count as told.
 - A realtime model gets no note.

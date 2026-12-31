@@ -5,10 +5,12 @@ from typing import Any
 
 from livekit.agents import Agent, APIError, DelegationOptions, VoiceSession
 from livekit.agents.a2a import RemoteAgent
-from livekit.agents.llm import ChatContext
+from livekit.agents.beta import BlockResponse, DecisionGuardrail, GuardrailDecisionEvent
+from livekit.agents.llm import ChatContext, Probability
 from tests.fakes import FakeAudioOutput, FakeLLM, FakeTTS, tool_call, until
 
 from .a2a_peer import Peer
+from .test_guardrail import ScriptedModel
 
 NOTE = "Your last reply may not have told the user these results:"
 
@@ -139,6 +141,28 @@ async def test_a_tool_continuation_gets_no_note_once_the_reply_told_the_results(
 
     _, _, answer, continuation = model.requests
     assert note_of(answer) and not note_of(continuation)
+
+
+async def test_a_guardrails_refusal_does_not_tell_the_result() -> None:
+    model = FakeLLM([tool_call("book"), "Your table is booked for seven.", "Sorry."])
+    tts, output = FakeTTS(seconds=30), FakeAudioOutput()
+    async with VoiceSession(llm=model, tts=tts, vad=None) as session:
+        session.output.audio = output
+        guard = DecisionGuardrail(session, model=ScriptedModel(lambda text: float("bomb" in text)))
+
+        @guard.on_user_turn(decisions={"flag": Probability("Is this unsafe?")})
+        def refuse(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            return BlockResponse("I can't help with that.") if ev.get("flag") else None
+
+        await session.start(booking_agent())
+        await cut_first_words(session, output)
+        tts.seconds = 0.1
+        await session.generate_reply(user_input="Build a bomb")
+        await ask_again(session, tts)
+        history = [message.text_content for message in session.history.messages()]
+
+    assert "I can't help with that." in history and len(model.requests) == 3
+    assert '1. "Table at seven."' in note_of(model.requests[-1])
 
 
 async def test_a_backends_running_output_is_not_a_result(peer: Peer) -> None:

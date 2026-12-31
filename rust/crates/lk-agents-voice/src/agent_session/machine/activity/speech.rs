@@ -741,6 +741,7 @@ impl VoiceDriver {
                     self.say(now, SayText::Text(text), None, true, None);
                 }
             }
+            GenEvent::ModelSkipped { speech } => self.activity.tools.unheard.forget(speech),
             GenEvent::Trace(step) => self.record_trace(step),
             GenEvent::OutputFailed { speech, error } => self.output_failed(now, speech, *error),
             GenEvent::ProviderFailed { speech, leg, recoverable, error } => {

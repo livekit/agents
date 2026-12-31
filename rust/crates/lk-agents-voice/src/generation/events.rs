@@ -39,6 +39,10 @@ pub enum GenEvent {
         speech: SpeechId,
         text: String,
     },
+    /// A guardrail put fixed words in the place of the planned request, so no model sees it.
+    ModelSkipped {
+        speech: SpeechId,
+    },
     DeliveredProgress {
         speech: SpeechId,
         item: Box<lk_agents_abi::ChatMessage>,

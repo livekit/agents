@@ -117,6 +117,9 @@ async fn run(
         } else if action.tool_choice.is_some() {
             ctx.plan.tool_choice = action.tool_choice.clone();
         }
+        if matches!(ctx.plan.source, ReplySource::Text(_)) {
+            shared.report(GenEvent::ModelSkipped { speech: handle.id() });
+        }
     }
     // The last step spoken on the realtime path, kept in case its follow-up never arrives.
     let mut last: Option<Finished> = None;
