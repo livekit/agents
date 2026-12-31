@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from livekit.agents import stt
+from livekit.agents import NOT_GIVEN, stt
 from livekit.plugins.sarvam.stt import SpeechStream
 
 pytestmark = pytest.mark.unit
@@ -28,14 +28,25 @@ def _make_stream_under_test(
     instance._opts = SimpleNamespace(language="en-IN", sample_rate=16000)  # type: ignore[attr-defined]
     instance._speaking = False  # type: ignore[attr-defined]
     instance._should_flush = False  # type: ignore[attr-defined]
-    instance._start_time_offset = 0.0  # type: ignore[attr-defined]
+    instance._input_ch = SimpleNamespace(start_time_offset=0.0)  # type: ignore[attr-defined]
     instance._utterance_speech_start_wall = None  # type: ignore[attr-defined]
+    instance._utterance_speech_end_wall = None  # type: ignore[attr-defined]
     instance._pending_final_data = None  # type: ignore[attr-defined]
     instance._pending_eos = False  # type: ignore[attr-defined]
     instance._eos_fallback_task = None  # type: ignore[attr-defined]
     instance._eos_fallback_timeout = eos_fallback_timeout  # type: ignore[attr-defined]
     instance._final_received_for_utterance = False  # type: ignore[attr-defined]
     instance._eos_emitted_for_utterance = False  # type: ignore[attr-defined]
+    instance._utterance_settled = asyncio.Event()  # type: ignore[attr-defined]
+    instance._utterance_settled.set()
+    instance._utterance_resolved = asyncio.Event()  # type: ignore[attr-defined]
+    instance._pending_keyterms = NOT_GIVEN  # type: ignore[attr-defined]
+    instance._settling_for_reconnect = False  # type: ignore[attr-defined]
+    instance._sent_samples = 0  # type: ignore[attr-defined]
+    instance._end_speech_sample = None  # type: ignore[attr-defined]
+    instance._release_at_end_speech = False  # type: ignore[attr-defined]
+    instance._connection_offset = None  # type: ignore[attr-defined]
+    instance._recent_audio = bytearray()  # type: ignore[attr-defined]
     return instance, captured
 
 
@@ -88,6 +99,39 @@ async def test_end_speech_emits_bare_end_of_speech() -> None:
     assert end_events[0].request_id == "req-session"
 
 
+async def test_end_of_speech_carries_speech_end_wall_clock() -> None:
+    # speech_end_time is the wall-clock moment the plugin received END_SPEECH, not
+    # the later moment the EOS fallback task emits the event.
+    instance, captured = _make_stream_under_test()
+
+    await instance._handle_events(_event("START_SPEECH"))
+    await instance._handle_events(_event("END_SPEECH"))
+    await asyncio.sleep(0.05)
+
+    end_events = _events_of_type(captured, stt.SpeechEventType.END_OF_SPEECH)
+    assert len(end_events) == 1
+    speech_end = end_events[0].speech_end_time
+    assert speech_end is not None
+    # The fallback task emits EOS one timeout after END_SPEECH; an anchor taken at
+    # emission would match created_at instead.
+    assert end_events[0].created_at - speech_end >= instance._eos_fallback_timeout
+
+
+async def test_speech_end_wall_clock_resets_on_new_utterance() -> None:
+    # A stale anchor from the previous utterance must not leak into the next
+    # turn: _reset_utterance_state clears it on START_SPEECH.
+    instance, captured = _make_stream_under_test()
+
+    await instance._handle_events(_event("START_SPEECH"))
+    await instance._handle_events(_event("END_SPEECH"))
+    await asyncio.sleep(0.05)  # let the EOS fallback task fire
+    first_end = _events_of_type(captured, stt.SpeechEventType.END_OF_SPEECH)[0]
+    assert first_end.speech_end_time is not None
+
+    await instance._handle_events(_event("START_SPEECH"))
+    assert instance._utterance_speech_end_wall is None  # type: ignore[attr-defined]
+
+
 async def test_final_end_time_is_zero_when_provider_omits_timing() -> None:
     # Sarvam streaming exposes no word timestamps and a null speech_end, so the
     # canonical fallback is 0.0 (the voice pipeline then uses wall-clock), never a
@@ -120,7 +164,7 @@ async def test_final_timing_includes_start_time_offset() -> None:
     # Provider times are stream-relative; the base class accrues start_time_offset
     # across reconnects, so present speech_start/speech_end must be shifted by it.
     instance, captured = _make_stream_under_test()
-    instance._start_time_offset = 2.0  # type: ignore[attr-defined]
+    instance._input_ch = SimpleNamespace(start_time_offset=2.0)  # type: ignore[attr-defined]
 
     await instance._handle_events(_event("START_SPEECH"))
     await instance._handle_transcript_data(_ws_message(speech_start=0.5, speech_end=1.7))
@@ -231,6 +275,7 @@ async def test_aclose_cancels_pending_eos_fallback(monkeypatch: pytest.MonkeyPat
     instance._ws = None  # type: ignore[attr-defined]
     instance._session = SimpleNamespace(closed=True)  # type: ignore[attr-defined]
     instance._client_request_id = "client"  # type: ignore[attr-defined]
+    instance._stt = SimpleNamespace(_streams={instance})
 
     await instance._handle_events(_event("START_SPEECH"))
     await instance._handle_events(_event("END_SPEECH"))
@@ -258,3 +303,5 @@ async def test_occured_at_is_ignored() -> None:
     end = _events_of_type(captured, stt.SpeechEventType.END_OF_SPEECH)[0]
     assert final.alternatives[0].end_time == 0.0
     assert end.alternatives == []
+    # The wall-clock anchor still rides on the EOS event itself.
+    assert end.speech_end_time is not None

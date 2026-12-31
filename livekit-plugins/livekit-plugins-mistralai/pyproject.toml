@@ -22,8 +22,9 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
 ]
 dependencies = [
-    "livekit-agents>=1.8.9",
-    "mistralai[realtime]>=2.0.0,<3.0.0",
+    "livekit-agents>=1.9.7",
+    "mistralai[realtime]>=3.14.0,<4.0.0",
+    "websockets>=14.0",
 ]
 
 [project.urls]

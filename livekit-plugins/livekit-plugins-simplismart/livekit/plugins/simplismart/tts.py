@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import traceback
 from dataclasses import dataclass, replace
 from typing import cast
 
@@ -194,7 +193,10 @@ class ChunkedStream(tts.ChunkedStream):
                 "Content-Type": "application/json",
             }
 
-        logger.debug("TTS request to %s (model: %s)", self._tts._base_url, self._opts.model)
+        logger.debug(
+            "sending a Simplismart TTS request",
+            extra={"lk.pii.url": self._tts._base_url, "model": self._opts.model},
+        )
 
         try:
             async with self._tts._ensure_session().post(
@@ -208,7 +210,6 @@ class ChunkedStream(tts.ChunkedStream):
             ) as resp:
                 if resp.status != 200:
                     error_text = await resp.text()
-                    logger.error("Simplismart TTS API error: %s - %s", resp.status, error_text)
                     raise APIStatusError(
                         message=f"Simplismart TTS API Error: {error_text}",
                         status_code=resp.status,
@@ -230,13 +231,10 @@ class ChunkedStream(tts.ChunkedStream):
                 output_emitter.flush()
 
         except asyncio.TimeoutError as e:
-            logger.error("Simplismart TTS API timeout: %s", e)
             raise APITimeoutError("Simplismart TTS API request timed out") from e
         except aiohttp.ClientError as e:
-            logger.error("Simplismart TTS API client error: %s", e)
             raise APIConnectionError(f"Simplismart TTS API connection error: {e}") from e
         except APIStatusError:
             raise
         except Exception as e:
-            logger.error("Error during Simplismart TTS processing: %s", traceback.format_exc())
             raise APIConnectionError(f"Unexpected error in Simplismart TTS: {e}") from e

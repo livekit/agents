@@ -315,7 +315,7 @@ class BackgroundAudioPlayer:
                 job_ctx = get_job_context()
                 if job_ctx.is_fake_job():
                     logger.warning(
-                        "Background audio is not supported in console mode. Audio will not be played."
+                        "background audio is not supported in console mode. Audio will not be played"
                     )
             except RuntimeError:
                 pass

@@ -100,7 +100,7 @@ def log_metrics(metrics: AgentMetrics, *, logger: logging.Logger | None = None) 
         )
     elif isinstance(metrics, InterruptionMetrics):
         logger.info(
-            "Interruption metrics",
+            "interruption metrics",
             extra=metadata
             | {
                 "total_duration": round(metrics.total_duration, 2),
@@ -119,4 +119,4 @@ def log_metrics(metrics: AgentMetrics, *, logger: logging.Logger | None = None) 
             )
         if metrics.playback_latency:
             extra["playback_latency"] = round(metrics.playback_latency, 3)
-        logger.info("Avatar metrics", extra=metadata | extra)
+        logger.info("avatar metrics", extra=metadata | extra)

@@ -31,9 +31,9 @@ def _resolve_session(session: object | None) -> AioSession:
 
     if aioboto3 is not None and isinstance(session, aioboto3.Session):
         logger.warning(
-            "Passing an aioboto3.Session is deprecated; pass an "
+            "passing an aioboto3.Session is deprecated; pass an "
             "aiobotocore.session.AioSession instead. The AWS plugin no longer depends "
-            "on aioboto3."
+            "on aioboto3"
         )
         return session._session
 

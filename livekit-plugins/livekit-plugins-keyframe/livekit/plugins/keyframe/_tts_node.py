@@ -120,12 +120,12 @@ def _warn_brackets_in_transcript(session: AgentSession[Any], *, aligned: bool) -
     _warned_sessions.add(session)
     if aligned:
         logger.warning(
-            "[tag] markers show in the agent transcript: set use_tts_aligned_transcript=True "
+            "bracketed speech cues appear in the agent transcript; set use_tts_aligned_transcript=True "
             "on the AgentSession or Agent to keep them out"
         )
     else:
         logger.warning(
-            "[tag] markers show in the agent transcript: keeping them out needs word "
+            "bracketed speech cues appear in the agent transcript; keeping them out needs word "
             "timings, which this TTS does not report (the ElevenLabs plugin reports them; "
             "ElevenLabs through LiveKit Inference does not)"
         )
@@ -248,7 +248,8 @@ class _CuePlanner:
                 self._attach(out[-1], self._received_end - out[-1].duration, include_all=True)
             else:
                 logger.debug(
-                    "dropping %d emotion cues: no audio left to carry them", len(self._resolved)
+                    "dropped emotion cues because no audio remains",
+                    extra={"dropped_cue_count": len(self._resolved)},
                 )
             self._resolved.clear()
 

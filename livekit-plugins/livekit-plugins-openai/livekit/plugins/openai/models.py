@@ -6,7 +6,7 @@ from openai.types import AudioModel
 
 # AudioModel covers the transcriptions endpoint; these two are served only over realtime
 STTModels = AudioModel | Literal["gpt-live-transcribe", "gpt-realtime-whisper"]
-TTSModels = Literal["tts-1", "tts-1-hd", "gpt-4o-mini-tts"]
+TTSModels = Literal["gpt-realtime-2.1-mini", "tts-1", "tts-1-hd", "gpt-4o-mini-tts"]
 TTSVoices = Literal[
     "alloy",
     "ash",
@@ -18,15 +18,28 @@ TTSVoices = Literal[
     "nova",
     "sage",
     "shimmer",
+    "verse",
+    "marin",
+    "cedar",
 ]
 DalleModels = Literal["dall-e-2", "dall-e-3"]
 ChatModels = Literal[
+    "gpt-6.3-astra",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-6-astra",
+    "gpt-6-luna",
+    "gpt-6-sol",
+    "gpt-5.6",
     "gpt-5.6-luna",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.5",
     "gpt-5.4",
     "gpt-5.4-mini",
+    "gpt-5.4-nano",
     "gpt-5.3-chat-latest",
     "gpt-5.2",
     "gpt-5.2-chat-latest",
@@ -68,7 +81,7 @@ EmbeddingModels = Literal[
 ]
 
 AssistantTools = Literal["code_interpreter", "file_search", "function"]
-DecisionModels = Literal["gpt-6-luna-decisions"]
+DecisionModels = Literal["gpt-6-luna"]
 
 # adapters for OpenAI-compatible LLMs
 
@@ -261,6 +274,17 @@ XAIChatModels = Literal[
     "grok-2-1212",
 ]
 
+# The VLM Run gateway's chat models that accept text-only requests
+# (GET https://gateway.vlm.run/openai/models: task "chat" and capabilities.supports_text_only)
+VLMRunChatModels = Literal[
+    "qwen/qwen3.8-27b",
+    "qwen/qwen4-35b-a3b",
+    "qwen/qwen3.5-0.8b",
+    "google/gemma4-26b-a4b-it",
+    "google/diffusiongemma-26b-a4b-it",
+    "thinkingmachines/inkling-2-mini",
+]
+
 SambaNovaChatModels = Literal[
     "DeepSeek-R1-0528",
     "DeepSeek-V3-0324",
@@ -279,18 +303,75 @@ SambaNovaChatModels = Literal[
 
 def _supports_reasoning_effort(model: ChatModels | str) -> bool:
     return model in [
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6-astra",
+        "gpt-6-luna",
+        "gpt-6-sol",
+        "gpt-5.6",
         "gpt-5.6-luna",
         "gpt-5.6-sol",
         "gpt-5.6-terra",
         "gpt-5.5",
         "gpt-5.4",
         "gpt-5.4-mini",
+        "gpt-5.4-nano",
         "gpt-5.2",
         "gpt-5.1",
         "gpt-5",
         "gpt-5-mini",
         "gpt-5-nano",
     ]
+
+
+# Lowest tier these accept is "none"; everything else in _supports_reasoning_effort falls back
+# to "minimal", which the gpt-5.6 family rejects outright.
+_REASONING_EFFORT_NONE_MODELS: frozenset[str] = frozenset(
+    {
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+        "gpt-6-sol",
+        "gpt-5.6",
+        "gpt-5.6-luna",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.5",
+        "gpt-5.4",
+        "gpt-5.4-mini",
+        "gpt-5.4-nano",
+        "gpt-5.2",
+        "gpt-5.1",
+    }
+)
+
+# Lowest tier these accept is "low": they reject both "none" and "minimal".
+_REASONING_EFFORT_LOW_MODELS: frozenset[str] = frozenset(
+    {"gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"}
+)
+
+# models that reject any reasoning_effort value but "none" once function tools are attached on
+# /v1/chat/completions; docs list only gpt-6-luna/sol, but gpt-5.5/5.6 still 400 (probed 2026-11-26)
+_REASONING_EFFORT_TOOL_REQUIRES_NONE_MODELS: frozenset[str] = frozenset(
+    {
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+        "gpt-6-sol",
+        "gpt-5.6",
+        "gpt-5.6-luna",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.5",
+    }
+)
+
+# models that reject function tools on /v1/chat/completions at every reasoning_effort ("none" is
+# not a supported value for them); they only take tools through the Responses API
+_TOOLS_REQUIRE_RESPONSES_API_MODELS: frozenset[str] = frozenset(
+    {"gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"}
+)
 
 
 @dataclass

@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterable, AsyncIterator, Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from types import TracebackType
-from typing import TYPE_CHECKING, ClassVar, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
 
 from opentelemetry import trace
 from pydantic import BaseModel, ConfigDict, Field
@@ -17,7 +19,7 @@ from livekit import rtc
 from livekit.agents.metrics.base import Metadata
 
 from .._exceptions import APIError, APIStatusError
-from ..log import logger
+from ..log import _api_error_log_fields, logger
 from ..metrics import TTSMetrics
 from ..telemetry import gen_ai as gen_ai_telemetry, trace_types, tracer
 from ..types import (
@@ -56,6 +58,25 @@ class TTSCapabilities:
     """Whether this TTS supports streaming (generally using websockets)"""
     aligned_transcript: bool = False
     """Whether this TTS supports aligned transcripts with word timestamps"""
+
+
+# set inside a FallbackAdapter's recovery probes and inherited by what they start, so a probe's
+# failure is not emitted on the instance; TTS.emit clears it while listeners run
+_in_recovery_probe: ContextVar[bool] = ContextVar("tts_fallback_in_recovery_probe", default=False)
+
+
+class _ProbeDispatch(threading.local):
+    # while TTS.emit runs listeners: whether the event came from a recovery probe (plain state,
+    # so a wrapper re-emitting synchronously keeps it and a task a listener starts does not)
+    from_probe: bool = False
+
+
+_probe_dispatch = _ProbeDispatch()
+
+
+def _event_from_probe() -> bool:
+    """Whether the event whose listeners are running came from a recovery probe."""
+    return _probe_dispatch.from_probe
 
 
 @dataclass
@@ -162,6 +183,32 @@ class TTS(
         # read this to batch into larger chunks (continuous prosody); False (the
         # default) means per-sentence chunking. See `_set_expressive`.
         self._expressive: bool = False
+
+    def emit(self, event: Literal["metrics_collected", "error"] | TEvent, *args: Any) -> None:
+        # listeners never run as part of a recovery probe (see `_in_recovery_probe`); they can
+        # still tell a probe's events apart through `_event_from_probe`
+        outer_from_probe = _probe_dispatch.from_probe
+        probe_token = _in_recovery_probe.set(False)
+        _probe_dispatch.from_probe = probe_token.old_value is True or outer_from_probe
+        try:
+            super().emit(event, *args)
+        finally:
+            _probe_dispatch.from_probe = outer_from_probe
+            _in_recovery_probe.reset(probe_token)
+
+    @property
+    def _supports_synthesize(self) -> bool:
+        """Whether ``synthesize()`` works. A streaming-only TTS returns False, and a
+        FallbackAdapter then checks its recovery with ``stream()``."""
+        return True
+
+    def _recovery_text(self) -> str:
+        """The text a FallbackAdapter synthesizes to check whether this TTS has recovered.
+
+        A short fixed phrase. A TTS that only accepts input in a specific format (such as
+        SSML) overrides this to return the phrase in that format.
+        """
+        return "Hello world, this is a recovery test."
 
     @property
     def markup(self) -> Markup:
@@ -299,6 +346,9 @@ class ChunkedStream(ABC):
         self._input_text = input_text
         self._tts = tts
         self._conn_options = conn_options
+        # created inside a FallbackAdapter recovery check: never retried, whatever the
+        # options a TTS built this stream with
+        self._in_recovery_check = _in_recovery_probe.get()
         # the full text is submitted to the provider at creation time
         self._started_time: float = time.perf_counter()
         self._event_ch = aio.Chan[SynthesizedAudio]()
@@ -407,7 +457,8 @@ class ChunkedStream(ABC):
             current_span, operation=None, provider=self._tts.provider, model=self._tts.model
         )
 
-        for i in range(self._conn_options.max_retry + 1):
+        max_retry = 0 if self._in_recovery_check else self._conn_options.max_retry
+        for i in range(max_retry + 1):
             output_emitter = AudioEmitter(label=self._tts.label, dst_ch=self._event_ch)
             try:
                 with _attempt_span(self._tts_attempt_span_name, self._tts) as attempt_span:
@@ -433,11 +484,7 @@ class ChunkedStream(ABC):
                 # request_id, signaling downstream that any partial audio is stale
                 await output_emitter.aclose()
 
-                should_retry = (
-                    e.retryable
-                    and self._conn_options.max_retry > 0
-                    and i < self._conn_options.max_retry
-                )
+                should_retry = e.retryable and max_retry > 0 and i < max_retry
 
                 if not should_retry:
                     self._emit_error(e, recoverable=False)
@@ -446,10 +493,15 @@ class ChunkedStream(ABC):
                 retry_interval = self._conn_options._interval_for_retry(i)
                 self._emit_error(e, recoverable=True)
                 logger.warning(
-                    "failed to synthesize speech: %s, retrying in %ss",
-                    e,
-                    retry_interval,
-                    extra={"tts": self._tts._label, "attempt": i + 1, "streamed": False},
+                    "failed to synthesize speech; retrying",
+                    extra={
+                        "tts": self._tts._label,
+                        "attempt": i + 1,
+                        "streamed": False,
+                        "retry_interval_s": retry_interval,
+                        **_api_error_log_fields(e),
+                    },
+                    exc_info=e,
                 )
 
                 await asyncio.sleep(retry_interval)
@@ -460,6 +512,8 @@ class ChunkedStream(ABC):
 
     def _emit_error(self, api_error: Exception, recoverable: bool) -> None:
         self._current_attempt_has_error = True
+        if _in_recovery_probe.get():
+            return
         self._tts.emit(
             "error",
             TTSError(
@@ -547,6 +601,11 @@ class _ChunkedStreamFromStream(ChunkedStream):
 
         output_emitter.flush()
 
+    async def _metrics_monitor_task(self, event_aiter: AsyncIterable[SynthesizedAudio]) -> None:
+        # the inner stream reports this request's usage
+        async for _ in event_aiter:
+            pass
+
 
 class SynthesizeStream(ABC):
     _tts_request_span_name: ClassVar[str] = "tts_request"
@@ -559,6 +618,9 @@ class SynthesizeStream(ABC):
         super().__init__()
         self._tts = tts
         self._conn_options = conn_options
+        # created inside a FallbackAdapter recovery check: never retried, whatever the
+        # options a TTS built this stream with
+        self._in_recovery_check = _in_recovery_probe.get()
         self._input_ch = aio.Chan[str | SynthesizeStream._FlushSentinel]()
         self._event_ch = aio.Chan[SynthesizedAudio]()
         self._tee = aio.itertools.tee(self._event_ch, 2)
@@ -610,7 +672,8 @@ class SynthesizeStream(ABC):
             current_span, operation=None, provider=self._tts.provider, model=self._tts.model
         )
 
-        for i in range(self._conn_options.max_retry + 1):
+        max_retry = 0 if self._in_recovery_check else self._conn_options.max_retry
+        for i in range(max_retry + 1):
             output_emitter = AudioEmitter(label=self._tts.label, dst_ch=self._event_ch)
             try:
                 with _attempt_span(self._tts_attempt_span_name, self._tts) as attempt_span:
@@ -640,16 +703,13 @@ class SynthesizeStream(ABC):
 
                 pushed_duration = output_emitter.pushed_duration()
                 should_retry = (
-                    e.retryable
-                    and pushed_duration == 0.0
-                    and self._conn_options.max_retry > 0
-                    and i < self._conn_options.max_retry
+                    e.retryable and pushed_duration == 0.0 and max_retry > 0 and i < max_retry
                 )
 
                 if not should_retry:
                     if pushed_duration > 0.0:
                         logger.error(
-                            "TTS failed after partial audio was already sent to the user, skip retrying.",
+                            "TTS failed after partial audio was already sent to the user, skip retrying",
                             extra={
                                 "tts": self._tts._label,
                                 "streamed": True,
@@ -662,10 +722,15 @@ class SynthesizeStream(ABC):
                 retry_interval = self._conn_options._interval_for_retry(i)
                 self._emit_error(e, recoverable=True)
                 logger.warning(
-                    "failed to synthesize speech: %s, retrying in %ss",
-                    e,
-                    retry_interval,
-                    extra={"tts": self._tts._label, "attempt": i + 1, "streamed": True},
+                    "failed to synthesize speech; retrying",
+                    extra={
+                        "tts": self._tts._label,
+                        "attempt": i + 1,
+                        "streamed": True,
+                        "retry_interval_s": retry_interval,
+                        **_api_error_log_fields(e),
+                    },
+                    exc_info=e,
                 )
 
                 await asyncio.sleep(retry_interval)
@@ -684,6 +749,8 @@ class SynthesizeStream(ABC):
 
     def _emit_error(self, api_error: Exception, recoverable: bool) -> None:
         self._current_attempt_has_error = True
+        if _in_recovery_probe.get():
+            return
         self._tts.emit(
             "error",
             TTSError(
@@ -760,6 +827,13 @@ class SynthesizeStream(ABC):
             if ev.is_final:
                 _emit_metrics()
 
+        # the stream ended before the final audio of the pushed text
+        if self._started_time and self._mtc_text:
+            self._mtc_pending_texts.append(self._mtc_text)
+            self._mtc_text = ""
+        if self._mtc_pending_texts:
+            _emit_metrics()
+
     def push_text(self, token: str) -> None:
         """Push some text to be synthesized"""
         if not token or self._input_ch.closed:
@@ -777,7 +851,7 @@ class SynthesizeStream(ABC):
                 logger.warning(
                     "SynthesizeStream: handling multiple segments in a single instance is "
                     "deprecated. Please create a new SynthesizeStream instance for each segment. "
-                    "Most TTS plugins now use pooled WebSocket connections via ConnectionPool."
+                    "Most TTS plugins now use pooled WebSocket connections via ConnectionPool"
                 )
                 return
 
@@ -913,7 +987,7 @@ class AudioEmitter:
         self._mime_type = mime_type
 
         if not request_id:
-            logger.warning("no request_id provided for TTS %s", self._label)
+            logger.warning("TTS did not provide a request ID", extra={"tts": self._label})
             request_id = "unknown"
 
         self._started = True
@@ -1337,7 +1411,10 @@ class AudioEmitter:
                         dump_segment()
                         segment_ctx = audio_byte_stream = last_frame = None
                     else:
-                        logger.warning("unknown data type: %s", type(data))
+                        logger.debug(
+                            "ignored an unsupported TTS data type",
+                            extra={"data_type": type(data).__name__},
+                        )
                 else:
                     if isinstance(data, bytes):
                         if not audio_decoder:
@@ -1370,7 +1447,10 @@ class AudioEmitter:
                             dump_segment()
                             audio_decoder = segment_ctx = audio_byte_stream = last_frame = None
                         else:
-                            logger.warning("unknown data type: %s", type(data))
+                            logger.debug(
+                                "ignored an unsupported TTS data type",
+                                extra={"data_type": type(data).__name__},
+                            )
 
         finally:
             if flush_timer is not None:

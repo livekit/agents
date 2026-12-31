@@ -18,6 +18,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from livekit.agents import APIStatusError
+from livekit.agents._hosted_logs import _redact
 from livekit.agents.inference import avatar as avatar_mod
 from livekit.agents.inference._utils import HEADER_INFERENCE_PROVIDER
 from livekit.agents.inference.avatar import AvatarSession, _parse_avatar_model
@@ -30,7 +31,7 @@ def _make_avatar(**kwargs: Any) -> AvatarSession:
     defaults: dict[str, Any] = {
         "model": "lemonslice",
         "api_key": "test-key",
-        "api_secret": "test-secret",
+        "api_secret": "test-secret-long-enough-for-hs256-signing",
         "base_url": "https://example.livekit.cloud/v1",
     }
     defaults.update(kwargs)
@@ -142,6 +143,12 @@ async def _gateway(handler, path: str = "/v1/avatar/sessions"):  # type: ignore[
         await server.close()
 
 
+@pytest.fixture
+def _instant_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    # the first retry otherwise waits a fixed 0.1s, whatever retry_interval says
+    monkeypatch.setattr(APIConnectOptions, "_interval_for_retry", lambda self, n: 0.0)
+
+
 async def _call_create(av: AvatarSession) -> dict[str, Any]:
     return await av._create_session(
         room_name="my-room",
@@ -211,6 +218,7 @@ async def test_avatar_id_from_model_string() -> None:
     assert "image_url" not in captured["body"]
 
 
+@pytest.mark.usefixtures("_instant_retries")
 async def test_idempotency_key_stable_across_retries() -> None:
     keys: list[str] = []
 
@@ -233,7 +241,7 @@ async def test_idempotency_key_stable_across_retries() -> None:
     assert len(set(keys)) == 1, "idempotency key must be stable across retries"
 
 
-async def test_non_retryable_error_not_retried() -> None:
+async def test_non_retryable_error_not_retried(caplog: pytest.LogCaptureFixture) -> None:
     calls = {"n": 0}
 
     async def handler(request: web.Request) -> web.Response:
@@ -251,9 +259,11 @@ async def test_non_retryable_error_not_retried() -> None:
 
     assert exc.value.status_code == 403
     assert calls["n"] == 1, "a 403 is non-retryable and must not be retried"
+    assert "avatar gateway request failed; retrying" not in caplog.messages
 
 
-async def test_server_error_retried_then_raised() -> None:
+@pytest.mark.usefixtures("_instant_retries")
+async def test_server_error_retried_then_raised(caplog: pytest.LogCaptureFixture) -> None:
     calls = {"n": 0}
 
     async def handler(request: web.Request) -> web.Response:
@@ -271,6 +281,14 @@ async def test_server_error_retried_then_raised() -> None:
 
     assert exc.value.status_code == 502
     assert calls["n"] == 3, "502 is retryable: initial try + 2 retries"
+    retry_logs = [
+        _redact(record)
+        for record in caplog.records
+        if record.getMessage() == "avatar gateway request failed; retrying"
+    ]
+    assert [record.__dict__["attempt"] for record in retry_logs] == [1, 2]
+    assert all(record.__dict__["status_code"] == 502 for record in retry_logs)
+    assert all(record.exc_info is None for record in retry_logs)
 
 
 class _FakeSink:
