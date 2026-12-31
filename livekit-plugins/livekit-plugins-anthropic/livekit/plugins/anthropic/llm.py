@@ -509,8 +509,9 @@ class LLMStream(llm.LLMStream):
                     id=self._request_id,
                     delta=llm.ChoiceDelta(content=text, role="assistant"),
                 )
-            elif delta.type == "input_json_delta":
-                assert self._fnc_raw_arguments is not None
+            elif delta.type == "input_json_delta" and self._fnc_raw_arguments is not None:
+                # server tools (server_tool_use) stream their input too, but they
+                # run on Anthropic's side and are not ours to call
                 self._fnc_raw_arguments += delta.partial_json
 
         elif event.type == "content_block_stop":
