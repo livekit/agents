@@ -212,7 +212,7 @@ class VoiceSession:
 
     async def wait_for_idle(self) -> None:
         """`VoiceSession.wait_for_idle()`: answers when the session is idle (no hold but `hold`)."""
-        await self._running.wait_for_idle()
+        await self._running.wait_for_idle(origin=_origin())
 
     def _commit_user_turn(
         self,

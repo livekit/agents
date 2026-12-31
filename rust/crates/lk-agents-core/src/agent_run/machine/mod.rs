@@ -265,6 +265,8 @@ pub struct AgentRun {
     input_answers: BTreeSet<String>,
     /// Only these owner-captured occurrences were offered to this frontend invocation.
     input_offers: FrozenInputOffers,
+    /// A realtime provider can propose these before the session finishes routing.
+    forwarded_tools: BTreeSet<String>,
     /// The surrounding native owner retains identified bodies after their first update.
     live_tools: bool,
     /// Native saved-origin reconciliation prepares only those original remote calls.
@@ -408,6 +410,7 @@ impl AgentRun {
             approval_answers: BTreeSet::new(),
             input_answers: BTreeSet::new(),
             input_offers: FrozenInputOffers::Captured(Vec::new()),
+            forwarded_tools: BTreeSet::new(),
             live_tools: false,
             reconciliation: None,
             tool_outputs: BTreeMap::new(),
@@ -603,12 +606,17 @@ impl AgentRun {
                 if let Some(a) = self.phase.acting() {
                     a.calls.progress(call, message.clone(), silent, &mut fx);
                 }
-                if self.live_tools {
+                if self.live_tools
+                    && let Some(item) = self.phase.acting().and_then(|a| a.calls.running_call(call))
+                {
+                    let rendered = lk_agents_abi::llm::provider_format::tools::UPDATE_TEMPLATE
+                        .replace("{function_name}", &item.name)
+                        .replace("{message}", &message);
                     self.tool_settled(
                         call,
                         ToolOutcome::Update {
-                            raw: message.clone(),
-                            message,
+                            raw: message,
+                            message: rendered,
                             reply_required: !silent,
                         }
                         .into(),
@@ -831,8 +839,9 @@ impl AgentRun {
         let Some(acting) = self.phase.acting() else {
             return;
         };
+        let forwarded = self.forwarded_tools.contains(&call.name);
         let Some(FinalCandidate { call, value }) =
-            acting.calls.add_step_call(id, call, &self.agent, offered, fx)
+            acting.calls.add_step_call(id, call, &self.agent, offered, forwarded, fx)
         else {
             return;
         };

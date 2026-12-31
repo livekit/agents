@@ -2,8 +2,12 @@ use super::{
     ChildCallStatus, PendingChildCall, RoutingError, Session, SessionEffect, SessionFrame,
     TextSessionError, TextSessionTurn, transfer,
 };
+use crate::agent_run::execution;
+use crate::approval;
+use crate::session::input;
 use lk_agents_abi::agent::run::{RunOutcome, RunResult};
-use lk_agents_abi::{ChatItem, FunctionCallOutput, Ts};
+use lk_agents_abi::session::InputRequestState;
+use lk_agents_abi::{ChatItem, ChatMessage, FunctionCallOutput, Role, Ts};
 use serde_json::Value;
 
 // A parent is invoked only after every child call in its checkpoint has a result.
@@ -143,7 +147,8 @@ impl Session {
             frame.output = accepted;
         }
         frame.error = None;
-        if let Err(error) = self.retain_settled_inputs(&result, now) {
+        let execution = self.state.execution_id.clone();
+        if let Err(error) = self.retain_settled_inputs(&result, Some(&execution), now) {
             self.finish(Err(TextSessionError::Storage(error)), effects);
             return;
         }
@@ -189,10 +194,13 @@ impl Session {
     }
 
     /// Retain input occurrences independently of whether this result ends the human turn.
-    /// A recovery observation cannot consume the human input that arrived before it.
+    /// A recovery observation cannot consume the human input that arrived before it. The asking
+    /// `execution` is recorded with each question; for a recovered call, which has none here, its
+    /// place in the history is the best guess.
     pub(super) fn retain_settled_inputs(
         &mut self,
         result: &RunResult,
+        execution: Option<&str>,
         now: Ts,
     ) -> Result<(), lk_agents_abi::storage::StorageError> {
         let active_id = self.state.active_frame_id.clone();
@@ -207,6 +215,15 @@ impl Session {
             }
             _ => None,
         };
+        let asking = |call: Option<&lk_agents_abi::a2a::turn::PendingCall>| {
+            execution.map(str::to_owned).or_else(|| input::execution_of(&self.state, &call?.id))
+        };
+        let pending = asking(result.pending_call.as_ref());
+        let requirements: Vec<_> = result
+            .input_requirements
+            .iter()
+            .map(|requirement| (requirement, asking(Some(&requirement.call))))
+            .collect();
         let mut presentations = Vec::new();
         let frame = self.active_frame_mut();
         let delivered_question = match &result.outcome {
@@ -226,8 +243,8 @@ impl Session {
             }),
             _ => None,
         };
-        for requirement in &result.input_requirements {
-            let reference = retain_input(frame, requirement, stamp);
+        for (requirement, execution) in requirements {
+            let reference = retain_input(frame, requirement, execution.as_deref(), stamp);
             if let Some(message_id) = requirement.presentation_message_id.as_ref().filter(|id| {
                 frame.visible_dialogue.iter().any(|message| {
                     message.id == **id
@@ -252,12 +269,7 @@ impl Session {
                 id.clone(),
                 lk_agents_abi::session::AgentInputRequest {
                     state: lk_agents_abi::session::InputRequestState::Open,
-                    source_message: lk_agents_abi::ChatMessage::text(
-                        &id,
-                        lk_agents_abi::Role::Assistant,
-                        &question.question,
-                        stamp,
-                    ),
+                    source_message: asked(&id, &question.question, pending.as_deref(), stamp),
                     response_message: None,
                     origin: result.pending_call.as_ref().map(|call| {
                         lk_agents_abi::session::ToolCallRef {
@@ -354,6 +366,8 @@ impl Session {
             value => value.to_string(),
         };
         self.resolve_call(&pending, text, false, now, effects)?;
+        // a remote question outlives the child's records of the tasks that were asked it
+        let waits = input::waits(&self.state);
         // Move, rather than alias, the two frames while transferring dialogue.
         let mut child = self.state.frames.remove(&active_id).expect("the active frame exists");
         child.completed = true;
@@ -364,6 +378,19 @@ impl Session {
         // completed child would grow a long-lived conversation without bound.
         self.state.active_frame_id = parent_call.frame_id;
         self.state.ancestors.pop();
+        for (question, tasks) in waits {
+            let Some((remote_id, task, request_id)) = question.remote() else { continue };
+            let saved = &self.state.remote_agents[remote_id].tasks[&task.task_id];
+            let presented = &saved.input_requests[request_id].presented_message_id;
+            // a question that was not presented yet is still owed: the latest reply keeps its tasks
+            let keeps = |said: &&mut ChatMessage| match presented {
+                Some(id) => said.id == *id,
+                None => said.role == Role::Assistant,
+            };
+            if let Some(said) = self.state.chat_history.iter_mut().rev().find(keeps) {
+                execution::keep(&mut said.extra, question, tasks);
+            }
+        }
         Ok(())
     }
 
@@ -428,23 +455,81 @@ impl Session {
     }
 }
 
+/// A question as the session retains it, with the execution that asked it.
+fn asked(
+    id: &str,
+    question: &str,
+    execution: Option<&str>,
+    stamp: std::time::SystemTime,
+) -> lk_agents_abi::ChatMessage {
+    let role = lk_agents_abi::Role::Assistant;
+    let mut message = lk_agents_abi::ChatMessage::text(id, role, question, stamp);
+    if let Some(execution) = execution {
+        crate::agent_run::execution::record(&mut message.extra, execution, None);
+    }
+    message
+}
+
 /// Retain the source even when phrasing or delivery fails. Presentation requires its own receipt.
 pub(super) fn retain_input(
     frame: &mut SessionFrame,
     requirement: &lk_agents_abi::agent::run::RunInputRequirement,
+    asked_on: Option<&str>,
     stamp: std::time::SystemTime,
 ) -> lk_agents_abi::session::InputRequestRef {
+    // a remote question is saved with its remote task, so the call that was told it keeps both
+    if let Some(question) = &requirement.input_request {
+        let told = (!requirement.question.is_empty()).then_some(question);
+        for item in &mut frame.history {
+            // a call observed again keeps its execution, and can have been asked a later question
+            if let ChatItem::FunctionCall(call) = item
+                && call.id == requirement.call.id
+                && let recorded = execution::recorded(&call.extra)
+                && (told.is_some() || recorded.is_none())
+                && let Some(id) = recorded.or_else(|| asked_on.map(str::to_owned))
+            {
+                execution::record(&mut call.extra, &id, told);
+            }
+        }
+    }
     requirement.input_request.clone().unwrap_or_else(|| {
         let id = format!("{}/input/{}", requirement.invocation_id, requirement.call.id);
+        let asking = frame.history.iter().position(|item| item.id() == requirement.call.id);
+        if !frame.input_requests.contains_key(&id)
+            && let Some(at) = asking
+            && let (earlier, ChatItem::FunctionCall(again)) =
+                (&frame.history[..at], &frame.history[at])
+        {
+            // the same call asking again replaces its question that no message showed; the calls of
+            // one step come before all of its outputs, so each keeps its own
+            let repeated: Vec<&str> = earlier
+                .iter()
+                .filter_map(|item| match item {
+                    ChatItem::FunctionCall(call) => Some(call),
+                    _ => None,
+                })
+                .filter(|call| {
+                    call.name == again.name
+                        && approval::identity(call) == approval::identity(again)
+                        && earlier.iter().any(|item| item.id() == call.output_id())
+                })
+                .map(|call| call.id.as_str())
+                .collect();
+            if let Some(unshown) = frame.input_requests.values_mut().find(|input| {
+                input.state == InputRequestState::Open
+                    && input.presented_message_id.is_none()
+                    && input
+                        .origin
+                        .as_ref()
+                        .is_some_and(|origin| repeated.contains(&origin.call_id.as_str()))
+            }) {
+                unshown.state = InputRequestState::Superseded;
+            }
+        }
         frame.input_requests.entry(id.clone()).or_insert_with(|| {
             lk_agents_abi::session::AgentInputRequest {
                 state: lk_agents_abi::session::InputRequestState::Open,
-                source_message: lk_agents_abi::ChatMessage::text(
-                    id.clone(),
-                    lk_agents_abi::Role::Assistant,
-                    &requirement.question,
-                    stamp,
-                ),
+                source_message: asked(&id, &requirement.question, asked_on, stamp),
                 response_message: None,
                 origin: Some(lk_agents_abi::session::ToolCallRef {
                     agent_id: frame.id.value.clone(),

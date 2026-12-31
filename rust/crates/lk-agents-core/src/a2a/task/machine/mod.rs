@@ -102,9 +102,8 @@ pub enum Operation {
         reason: TaskReason,
         failed: Vec<(String, a2a::Message)>,
     },
-    /// The pending question a turn answers, in the open run: the task `named` while it still
-    /// waits, else the partition's newest one.
-    ReadPending(Option<String>),
+    /// The task the message names, in the open run, while it still waits on its question.
+    ReadPending(String),
     /// Applies history edits, task rows, journal entries and, once the turn settled, how it
     /// ended to the open run; nothing is committed.
     Stage(Box<Stage>),
@@ -182,6 +181,8 @@ pub struct Handle {
     /// The batch as one user chat message.
     pub message: ItemRow,
     pub batch: Vec<Message>,
+    /// Model-only transcript notes indexed by the first business part of each request.
+    pub caller_transcript: Vec<(usize, String)>,
     /// The task that carries the reply.
     pub task_id: String,
     /// Without the partition's lease (`concurrent`) context fields are not written.

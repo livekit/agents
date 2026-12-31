@@ -98,12 +98,12 @@ impl VoiceStore {
                 Some(routing),
             )?;
             let rows: Vec<_> = merged.iter().map(encode_chat_item).collect();
-            state
+            let routing = state
                 .active
                 .as_mut()
                 .expect("the reconciled checkpoint retains its run")
                 .run
-                .checkpoint(routing.clone(), rows.clone())
+                .checkpoint(routing, rows.clone())
                 .await?;
             state.wrote(&rows)?;
             state.version =

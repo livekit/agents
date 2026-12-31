@@ -252,6 +252,7 @@ impl Turn {
             self.thread.id().to_owned(),
             None,
             Some(sender),
+            None,
         )));
         self
     }
@@ -430,7 +431,7 @@ impl Turn {
                 self.fail_orphans(&call.partition_key, reason, failed).await?
             }
             Operation::ReadPending(named) => {
-                Completion::Task(call.run()?.tasks().pending_ask(named.as_deref()).await?)
+                Completion::Task(call.run()?.tasks().pending_ask(&named).await?)
             }
             Operation::Stage(staged) => call.stage(*staged).await?,
             Operation::Handle(handle) => self.open_handler(call, *handle).await?,
@@ -635,6 +636,7 @@ impl Turn {
                 policy,
                 call.managed.clone(),
                 call.spawner.clone(),
+                handle.caller_transcript,
             ),
         );
         call.handler_id = Some(id);

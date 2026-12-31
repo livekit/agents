@@ -54,6 +54,10 @@ fn a_live_tool_keeps_its_original_result_while_an_independent_turn_completes() {
         message: "Checking availability.".into(),
         silent: false,
     });
+    assert!(driver.request().1.items.iter().any(|item| matches!(item,
+        ChatItem::FunctionCallOutput(output)
+            if output.output.contains("The tool `book` has updated, message: Checking availability.")
+                && output.output.contains("The task is still running"))));
     driver.reply("I'm checking availability.", &[]);
     let (first, original, working) = last_turn(&driver);
     assert_eq!(original.task_ids, ["AST_booking"]);
@@ -65,6 +69,7 @@ fn a_live_tool_keeps_its_original_result_while_an_independent_turn_completes() {
         .admit_live(
             origin("question"),
             message("human_B", Role::User, "When is check-in?"),
+            true,
             Ts::ZERO,
         )
         .unwrap();
@@ -315,7 +320,12 @@ fn a_completed_child_keeps_its_accepted_output_until_all_owned_bodies_report() {
     );
     let queued = driver
         .session
-        .admit_live(origin("side"), message("side", Role::User, "When is check-in?"), Ts::ZERO)
+        .admit_live(
+            origin("side"),
+            message("side", Role::User, "When is check-in?"),
+            true,
+            Ts::ZERO,
+        )
         .unwrap();
     driver.effects.extend(queued);
     let (turn, _, working) = last_turn(&driver);
@@ -406,13 +416,51 @@ fn losing_a_detached_local_body_retains_unknown_progress_and_refuses_resume() {
     driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
     let effects = driver
         .session
-        .admit_live(origin("retry"), message("retry", Role::User, "Any news?"), Ts::ZERO)
+        .admit_live(origin("retry"), message("retry", Role::User, "Any news?"), true, Ts::ZERO)
         .unwrap();
     assert!(effects.iter().any(|effect| matches!(effect,
         SessionEffect::LiveTurnFinished {result,..} if result.is_err())));
     assert!(
         !effects.iter().any(|effect| matches!(effect, SessionEffect::InvocationStarted { .. }))
     );
+}
+
+#[test]
+fn two_receipts_from_a_detached_tool_survive_provider_grouping_in_order() {
+    use crate::llm::provider_format::group_tool_calls;
+    use lk_agents_abi::agent::run::SayOutcome;
+
+    let (mut driver, owner, call, _) = root_body();
+    for (id, text) in [(1, "Room reserved."), (2, "Reference ABC.")] {
+        let output = agent_run::ToolOutputId(id);
+        driver.send(SessionEvent::Run {
+            invocation_id: owner.clone(),
+            event: agent_run::AgentRunEvent::ToolOutputRequested {
+                output,
+                call: Some(call),
+                text: text.into(),
+                stream: false,
+            },
+        });
+        driver.send(SessionEvent::Run {
+            invocation_id: owner.clone(),
+            event: agent_run::AgentRunEvent::ToolOutputDelivered {
+                output,
+                outcome: SayOutcome::Delivered,
+            },
+        });
+    }
+
+    let state = &driver.session.state;
+    let grouped = group_tool_calls(&state.frames[&state.active_frame_id].history).unwrap();
+    let replies: Vec<_> = grouped
+        .groups
+        .iter()
+        .filter_map(|group| group.message)
+        .filter(|message| message.role == Role::Assistant)
+        .filter_map(|message| message.raw_text_content())
+        .collect();
+    assert_eq!(replies, ["I'm checking.", "Room reserved.", "Reference ABC."]);
 }
 
 #[test]
@@ -452,6 +500,7 @@ fn detached_exact_output_is_minted_recorded_and_committed_under_its_original_sou
         .admit_live(
             origin("question"),
             message("human_B", Role::User, "When is check-in?"),
+            true,
             Ts::ZERO,
         )
         .unwrap();
@@ -544,7 +593,12 @@ fn canceling_a_held_task_keeps_an_independent_foreground_reply_alive() {
     let side = origin("independent");
     let effects = driver
         .session
-        .admit_live(side.clone(), message("independent", Role::User, "When is check-in?"), Ts::ZERO)
+        .admit_live(
+            side.clone(),
+            message("independent", Role::User, "When is check-in?"),
+            true,
+            Ts::ZERO,
+        )
         .unwrap();
     driver.effects.extend(effects);
     let foreground = driver.invocation();

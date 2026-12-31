@@ -16,6 +16,15 @@ pub trait SessionCheckpoint: Send + Sync {
     fn commit(&self) -> crate::BoxFuture<'_, Result<Value, crate::storage::StorageError>>;
 }
 
+/// One outbound delegation's address and recent dialogue, read from the same snapshot.
+#[derive(Default, Clone)]
+pub struct RemoteSendContext {
+    pub default_context: Option<String>,
+    pub transcript: Vec<crate::ChatItem>,
+    /// The first line sent ahead of older lines, so that the answer comes with its question.
+    pub answer_context_id: Option<String>,
+}
+
 /// Owner-qualified input occurrence. Local continuation and remote transport remain distinct.
 #[crate::host(record(module = "session_input", emit, extract))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
@@ -59,16 +68,17 @@ pub enum InputRoute {
     NoMatch,
     Matched(Vec<InputRequestRef>),
     Unclear,
+    /// No routing model judged the message.
+    Unrouted,
 }
 
 /// Ephemeral detector input, resolved from canonical content and actual presentation evidence.
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct InputCandidate {
     pub reference: InputRequestRef,
     pub question: String,
     pub presentation: crate::ChatMessage,
-    /// A held response can be corrected only before its dispatch starts.
+    /// A held response can be corrected until local delivery or remote send preparation.
     pub response: Option<crate::ChatMessage>,
 }
 
@@ -81,11 +91,22 @@ pub struct InputRoutingRequest {
     pub candidates: Vec<InputCandidate>,
 }
 
+/// Private context for the frontend model. An unrouted turn needs the receiving
+/// agent's installed tools before its note can name any destinations.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum InputObservation {
+    #[default]
+    None,
+    Note(String),
+    /// The note asks to clarify: the message must not be sent on as it is.
+    Unclear(String),
+    Unrouted,
+}
+
 /// Accepted correlation, distinct from the detector's untrusted verdict. Not serialized.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct InputAdmission {
-    /// Private context for the frontend model; never parsed to decide whether to send.
-    pub observation: String,
+    pub observation: InputObservation,
     /// Atomically reserved occurrences; delivery still requires a checkpoint and eligibility.
     pub requests: Vec<InputRequestRef>,
     /// Frozen post-admission occurrences for the frontend model turn this response releases.
@@ -155,11 +176,13 @@ pub trait SessionCommands: std::any::Any + Send + Sync {
     );
 
     /// Resolve through the saved operation-to-task association under the conversation owner.
+    /// A claimant is the call whose peer just named this task. A lookup alone has none.
     fn remote_driver<'a>(
         &'a self,
         remote_id: &'a str,
         endpoint: &'a str,
         task: &'a crate::delegation::remote::RemoteTaskRef,
+        claimant: Option<std::sync::Weak<dyn crate::a2a::remote::RemoteTaskDriver>>,
     ) -> crate::BoxFuture<
         'a,
         Result<
@@ -229,11 +252,13 @@ pub trait SessionCommands: std::any::Any + Send + Sync {
         Result<Option<crate::delegation::remote::RemoteRecovery>, crate::storage::StorageError>,
     >;
 
-    fn default_context<'a>(
+    fn send_context<'a>(
         &'a self,
         remote_id: &'a str,
         endpoint: &'a str,
-    ) -> crate::BoxFuture<'a, Result<Option<String>, crate::storage::StorageError>>;
+        task_id: Option<&'a str>,
+        answer: Option<&'a InputRequestRef>,
+    ) -> crate::BoxFuture<'a, Result<RemoteSendContext, crate::storage::StorageError>>;
 
     /// Returns an open input observation's exact occurrence only after its checkpoint.
     fn remote<'a>(
@@ -329,8 +354,7 @@ pub enum InputRequestState {
     kw_only,
     slots
 ))]
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AgentInputRequest {
     /// This occurrence's response lifecycle, independent of its asking tool's completion.
     pub state: InputRequestState,

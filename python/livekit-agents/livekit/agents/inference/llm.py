@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast, get_args
+from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 from .. import _core, llm
 from .._bindings import APIConnectionError, APIStatusError, APITimeoutError
@@ -16,8 +16,11 @@ if TYPE_CHECKING:
 __all__ = [
     "LLM",
     "LLMStream",
+    "DuplexModels",
 ]
 __all__ += _public.__all__
+
+DuplexModels = Literal["openai/gpt-live-1"]
 
 _REALTIME_MODEL_IDS: frozenset[str] = frozenset(
     model for literal in get_args(RealtimeModels) for model in get_args(literal)
@@ -143,7 +146,11 @@ class LLMStream(llm.LLMStream):
 
 
 def llm_from_model_string(model: str) -> llm.LLM | llm.RealtimeModel:
-    """The inference model a ``llm=`` string names: a realtime model or an LLM."""
+    """Resolve a voice model string to its inference client."""
+    if model in get_args(DuplexModels):
+        from .realtime import DuplexModel
+
+        return llm.DuplexRealtimeAdapter(DuplexModel.from_model_string(model))
     if is_realtime_model(model):
         from .realtime import RealtimeModel
 

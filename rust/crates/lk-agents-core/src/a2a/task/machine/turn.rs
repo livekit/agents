@@ -18,10 +18,8 @@ use crate::a2a::{
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Step {
-    /// Reading the pending question; `named` while it is the one the message continues.
-    Pending {
-        named: bool,
-    },
+    /// Reading the question of the task the message names.
+    Pending,
     Prepare,
     Handle,
     Next,
@@ -44,6 +42,7 @@ pub(super) struct Turning {
     pub(super) answer_task: String,
     /// The question of the task the message continues.
     continued: Option<Ask>,
+    caller_transcript: Vec<lk_agents_abi::storage::CallerLine>,
     /// The pending question's settlement, staged before the handler runs.
     staged: Stage,
     pub(super) user_message: Option<ItemRow>,
@@ -52,10 +51,10 @@ pub(super) struct Turning {
 }
 
 impl TaskMachine {
-    /// Starts the turn over `batch`. A `concurrent` run answers no pending question: it holds no
-    /// lease to claim one and may only append to the history. Under `live` only an explicit
-    /// `taskId` continues a task: an unaddressed message is new work with its own task, and a
-    /// waiting question stays pending.
+    /// Starts the turn over `batch`. Only an explicit `taskId` continues a task: an unaddressed
+    /// message is new work with its own task, and a waiting question stays pending. A
+    /// `concurrent` run answers no pending question: it holds no lease to claim one and may only
+    /// append to the history.
     pub(super) fn start_turn(
         &mut self,
         batch: Vec<Message>,
@@ -77,16 +76,19 @@ impl TaskMachine {
             at,
             answer_task,
             continued: None,
+            caller_transcript: Vec::new(),
             staged: Stage::default(),
             user_message: None,
             stop: None,
             output: None,
         });
-        if self.policy == Policy::Concurrent || (self.policy == Policy::Live && named.is_none()) {
-            return self.prepare(None);
+        match named {
+            Some(named) if self.policy != Policy::Concurrent => {
+                self.phase = Phase::Turn(Step::Pending);
+                Operation::ReadPending(named)
+            }
+            _ => self.prepare(None),
         }
-        self.phase = Phase::Turn(Step::Pending { named: named.is_some() });
-        Operation::ReadPending(named)
     }
 
     fn turning(&mut self) -> &mut Turning {
@@ -105,18 +107,7 @@ impl TaskMachine {
             {
                 return self.managed_turn(*report, now);
             }
-            // under live a message continues only the task it names, never another question
-            (Step::Pending { named: true }, Completion::Task(None))
-                if self.policy == Policy::Live =>
-            {
-                self.prepare(None)
-            }
-            // the named question was answered meanwhile: the message answers the one waiting now
-            (Step::Pending { named: true }, Completion::Task(None)) => {
-                self.phase = Phase::Turn(Step::Pending { named: false });
-                Operation::ReadPending(None)
-            }
-            (Step::Pending { .. }, Completion::Task(pending)) => self.prepare(pending.as_ref()),
+            (Step::Pending, Completion::Task(pending)) => self.prepare(pending.as_ref()),
             (Step::Prepare, Completion::Done) => self.open_handler(),
             (Step::Handle, Completion::Done) => {
                 self.phase = Phase::Turn(Step::Next);
@@ -224,6 +215,9 @@ impl TaskMachine {
         let answer = answer_pending(pending, last, &received);
         turn.answer_task = answer.answer_task.clone();
         turn.continued = answer.continued;
+        if let Some(internal) = pending.and_then(|task| task.internal.as_ref()) {
+            turn.caller_transcript.clone_from(&internal.caller_transcript);
+        }
         turn.staged = Stage { transitions: answer.transitions, ..Stage::default() };
         if turn.staged == Stage::default() {
             return self.open_handler();
@@ -246,6 +240,8 @@ impl TaskMachine {
         let turn = self.turning();
         let message = batch_to_chat_message(&turn.batch, turn.at, id);
         turn.user_message = Some(message.clone());
+        let caller_transcript =
+            crate::a2a::caller_history::model_context(&turn.batch, &mut turn.caller_transcript);
         let saved = live.then(|| (message.id.clone(), turn.clone()));
         let handle = Handle {
             endpoint,
@@ -255,6 +251,7 @@ impl TaskMachine {
             recent_tasks: TASKS_IN_CONTEXT,
             message,
             batch: turn.batch.clone(),
+            caller_transcript,
             task_id: turn.answer_task.clone(),
             policy: self.policy,
         };
@@ -300,10 +297,16 @@ impl TaskMachine {
             now: turn.at,
             ids,
         });
-        let settled = match settled {
+        let mut settled = match settled {
             Ok(settled) => settled,
             Err(error) => return self.fail(error, now),
         };
+        if !settled.interrupted
+            && let Some(answer) =
+                settled.transitions.iter_mut().find(|t| t.task_id == turn.answer_task)
+        {
+            answer.patch.caller_transcript = Some(std::mem::take(&mut turn.caller_transcript));
+        }
         // A live continuation answers with the task it continues, even when this request
         // drained its own message: the receipt only points there.
         let own_continuation =

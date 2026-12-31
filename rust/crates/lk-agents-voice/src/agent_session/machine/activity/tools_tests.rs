@@ -1,10 +1,12 @@
 use crate::agent_session::ToolUpdate;
 use crate::agent_session::machine::activity::scheduling::SpeechId;
-use crate::tool_executor::{HostedTool, Running, ToolOutcome};
+use crate::tool_executor::{HostedTool, Running, ToolOutcome, answer, pair_for};
 use lk_agents_abi::agent::{AgentCallbacks, Invocation};
 use lk_agents_abi::errors::HostError;
-use lk_agents_abi::{BoxFuture, HostRef, Ts};
+use lk_agents_abi::{BoxFuture, ChatItem, ChatMessage, HostRef, Role, Ts};
+use lk_agents_core::llm::provider_format::group_tool_calls;
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 #[test]
 fn a_tool_result_replacing_a_reloaded_output_notifies_history_observers() {
@@ -207,6 +209,35 @@ fn detached_tool_updates_get_distinct_provider_safe_call_ids() {
     assert!(calls.iter().all(|id| provider_safe(id)), "{calls:?}");
 }
 
+/// The provider formats group the calls whose ids share the part before `/`, as a call and its
+/// later pairs do. A later pair is still sent where it arrived, not beside its first call.
+#[test]
+fn a_later_pair_is_sent_where_it_arrived() {
+    let mut run = running("run", 1);
+    run.call.id = "item_1/fnc_0".into();
+    let value = |text: &str| ToolOutcome::Value {
+        text: text.into(),
+        reply_required: true,
+        verbatim: false,
+        more: None,
+    };
+    let first = answer(&run.call, value("still running").into(), UNIX_EPOCH);
+    let words = ChatMessage::text("newer", Role::User, "Hello?", UNIX_EPOCH);
+    let last =
+        pair_for(&run, "item_1/fnc_0_final", value("done").into(), UNIX_EPOCH, || "item_2".into());
+    let items: [ChatItem; 5] = [
+        first.call.into(),
+        first.output.into(),
+        words.into(),
+        last.call.into(),
+        last.output.into(),
+    ];
+    let groups = group_tool_calls(&items).unwrap().groups;
+    let outputs = |i: usize| groups[i].tool_outputs.iter().map(|o| &*o.output).collect::<Vec<_>>();
+    assert_eq!(groups.len(), 3, "{groups:?}");
+    assert_eq!((outputs(0), outputs(2)), (vec!["still running"], vec!["done"]));
+}
+
 #[test]
 fn queued_progress_and_final_reports_cannot_target_a_reused_call_id() {
     let mut driver = crate::agent_session::tests::driver();
@@ -279,7 +310,7 @@ fn an_experts_question_keeps_the_exact_body_live_for_answer_progress_and_outcome
     let mut body = running("expert-run", 4);
     body.updates = 1;
     driver.activity.tools.running.push(body);
-    let tools = [ExpertTool::remote("https://expert.invalid/agent", "lookup")];
+    let tools = [ExpertTool::remote("https://expert.invalid/agent", "lookup", Some(0))];
     driver.session.experts.open("new-call-item_out", tools[0].clone());
     driver.session.experts.recorded("new-call-item_out");
     driver.on_tool_update(
@@ -327,6 +358,31 @@ fn an_experts_question_keeps_the_exact_body_live_for_answer_progress_and_outcome
     );
     assert!(driver.activity.tools.running.is_empty());
     assert_eq!(driver.session.experts.next(floor()), None, "a silent end is not told");
+}
+
+#[test]
+fn a_live_tool_can_take_the_floor_after_its_speech_releases_playout() {
+    use crate::agent_session::machine::activity::scheduling::{SpeechKind, VoiceRunParticipation};
+    let mut driver = crate::agent_session::tests::driver();
+    let tool = running("lookup", 1);
+    let (speech, state) = driver.new_speech(Some(tool.speech), true);
+    assert!(driver.schedule_speech(
+        Ts::ZERO,
+        speech,
+        state,
+        SpeechKind::GenerateReply,
+        true,
+        false,
+        VoiceRunParticipation::Outside,
+        None,
+    ));
+    driver.advance_scheduling(Ts::ZERO);
+    driver.activity.tools.running.push(tool);
+    assert!(!driver.is_idle(), "playout still owns the floor");
+    driver.activity.speech_scheduler.spoken(speech, Ts::ZERO);
+    assert!(driver.is_idle(), "foreground must not wait for its own tool");
+    driver.activity.tools.running[0].updates = 1;
+    assert!(!driver.is_idle(), "a detached tool cannot excuse a winding-down speech");
 }
 
 #[test]

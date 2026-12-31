@@ -55,7 +55,7 @@ impl ContextStore {
         &self,
         state: Value,
         history: Vec<lk_agents_abi::ChatItem>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<Value, StorageError> {
         let mut owned = self.owned_session.lock().await;
         let active = owned.as_mut().ok_or_else(|| {
             StorageError::Invalid("durable session checkpoints require an active binding".into())

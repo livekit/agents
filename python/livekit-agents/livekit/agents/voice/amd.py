@@ -10,7 +10,7 @@ from .._generated.amd import DEFAULT_LLM_MODEL, DEFAULT_STT_MODEL, AMDConfig, AM
 from .._generated.public_voice_amd import *  # noqa: F403
 from ..inference import default_api_key, default_api_secret
 from ..job import _server_credentials
-from ..llm import LLM as _LLM
+from ..llm import LLM as _LLM, DecisionModel
 from ..llm.tool_context import function_tool
 from ..log import logger
 from ..stt import STT as _STT
@@ -93,6 +93,8 @@ class AMD(EventEmitter[Literal["amd_prediction"]]):
         wait_until_finished: bool = True,
     ) -> None:
         super().__init__()
+        if isinstance(llm, DecisionModel):
+            raise TypeError("AMD does not yet support DecisionModel. Pass an LLM or model string.")
         if not is_given(llm) or not is_given(stt):
             auto_select = _core.amd_auto_select_models(
                 _server_credentials()[0],

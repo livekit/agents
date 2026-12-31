@@ -593,7 +593,7 @@ impl VoiceDriver {
 
     /// Commit the pair to the record at once, so an earlier reply still sees it, deliver what it
     /// owes the person, and batch it for the deferred reply when it asks for one.
-    fn commit_pair(&mut self, running: &Running, id: String, pair: ToolExecution) {
+    pub(super) fn commit_pair(&mut self, running: &Running, id: String, pair: ToolExecution) {
         let ToolExecution { call, output, delivery, .. } = pair;
         let reply_required = output.reply_required;
         let source = Source::ToolUpdate { speech: running.speech, step: running.step };
@@ -792,10 +792,14 @@ impl VoiceDriver {
             let results: Vec<_> = batch
                 .0
                 .iter()
-                .filter_map(|pending| match pending.items.last() {
-                    Some(ChatItem::FunctionCallOutput(o)) => Some(json!({
-                        "tool": o.name, "call_id": o.call_id, "is_error": o.is_error, "output": o.output,
-                    })),
+                .filter_map(|pending| match pending.items.as_slice() {
+                    // The server never saw the call of an answer the session sent itself.
+                    [ChatItem::FunctionCall(call), ChatItem::FunctionCallOutput(o)] => {
+                        Some(json!({
+                            "tool": o.name, "arguments": call.arguments, "call_id": o.call_id,
+                            "is_error": o.is_error, "output": o.output,
+                        }))
+                    }
                     _ => None,
                 })
                 .collect();
@@ -1083,6 +1087,11 @@ impl VoiceDriver {
 }
 
 impl super::AgentActivity {
+    /// An interrupted step can clear its in-flight flag while a blocking tool is still running.
+    pub(super) fn has_running_tools(&self, speech: SpeechId) -> bool {
+        self.tools_in_flight.contains(&speech) || self.tools.live(speech).next().is_some()
+    }
+
     /// The tool step is on the record; it no longer holds the activity in `thinking`.
     pub(super) fn tool_step_committed(&mut self, speech: SpeechId) {
         self.speech_history.commit_tools(speech);

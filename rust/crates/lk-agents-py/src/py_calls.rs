@@ -702,6 +702,14 @@ impl HostEntry for Entry {
             if cancel.is_cancelled() {
                 return Err(pyo3::exceptions::asyncio::CancelledError::new_err(()));
             }
+            // The loop can dequeue the call before this future polls cancellation again.
+            let queued = cancel.clone();
+            let call: HostCall = Box::new(move |py| {
+                if queued.is_cancelled() {
+                    return Err(pyo3::exceptions::asyncio::CancelledError::new_err(()));
+                }
+                call(py)
+            });
             let (mut started, ran_in) = start_call(&context, span, &scope, call)?;
             let value = tokio::select! {
                 biased;
@@ -886,8 +894,8 @@ where
     boxed_future_into_py(py, Box::pin(fut))
 }
 
-/// The synchronous half of an awaited `_core` entry, [`detached`] in the running loop's context:
-/// the tasks it spawns are driven by the entry, as its future's are.
+/// Run a synchronous call or the synchronous part of an awaited call in the caller's
+/// context so that proxies built before the loop started can deliver callbacks.
 pub fn detach_in_entry<R: Send>(py: Python<'_>, call: impl FnOnce() -> R + Send) -> R {
     let context = capture_context(py).ok();
     detached(py, || match context {

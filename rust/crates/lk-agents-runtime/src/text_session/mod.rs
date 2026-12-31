@@ -261,7 +261,7 @@ impl Driver {
                 );
                 return;
             }
-            SessionCommand::RemoteDriver { remote_id, endpoint, task, drivers, done } => {
+            SessionCommand::RemoteDriver { remote_id, endpoint, task, drivers, done, .. } => {
                 done.resolve(drivers.get(&self.session.snapshot(), &remote_id, &endpoint, &task));
                 return;
             }
@@ -352,8 +352,13 @@ impl Driver {
                 );
                 return;
             }
-            SessionCommand::DefaultContext { remote_id, endpoint, done } => {
-                done.resolve(self.session.remote_context(&remote_id, &endpoint));
+            SessionCommand::SendContext { remote_id, endpoint, task_id, answer, done } => {
+                done.resolve(self.session.remote_context(
+                    &remote_id,
+                    &endpoint,
+                    task_id.as_deref(),
+                    answer.as_ref(),
+                ));
                 return;
             }
             SessionCommand::Apply { command, done } => (command, done),
@@ -450,6 +455,18 @@ impl Driver {
                     SessionEvent::ToolOutputCommitted { invocation_id, output, result },
                     self.clock.now(),
                 );
+            }
+            SessionEffect::SaveInput(state) => {
+                let saved = self.publish_snapshot(*state).await.and_then(|saved| {
+                    crate::persistence::session_state::conversation(&saved).ok_or_else(|| {
+                        lk_agents_abi::storage::StorageError::Invalid(
+                            "the save of an answer returned no conversation".into(),
+                        )
+                    })
+                });
+                let event =
+                    saved.map_or_else(SessionEvent::PersistenceFailed, SessionEvent::InputSaved);
+                return self.session.handle(event, self.clock.now());
             }
             SessionEffect::RouteInput(input) => self.route(input),
             SessionEffect::InvocationStarted {

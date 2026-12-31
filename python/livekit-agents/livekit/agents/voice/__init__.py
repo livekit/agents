@@ -605,6 +605,14 @@ class Agent(Generic[Context_T, Output_T]):
         return binding.session
 
     @property
+    def duplex_session(self) -> llm.DuplexSession:
+        """The active provider session for duplex APIs such as GPT-Live Decisions."""
+        ref = self._get_session_or_raise()._duplex_session
+        if ref is None or (live := ref()) is None or live._closing:
+            raise RuntimeError("no duplex session, this agent is not running a DuplexModel")
+        return live
+
+    @property
     def llm(self) -> NotGivenOr[llm.LLM | llm.RealtimeModel | None]:
         """The agent's LLM or RealtimeModel; when not given, the session's model is used."""
         return self._llm

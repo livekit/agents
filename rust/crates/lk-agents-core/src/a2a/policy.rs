@@ -31,6 +31,12 @@ pub const DEFAULT_DEBOUNCE: [(&str, Duration); 5] = [
 pub const A2A_CHANNEL: &str = "a2a";
 pub const DELEGATION_CHANNEL: &str = "delegation";
 
+/// Whether a message on `channel` comes from a delegating caller, which routes its own messages
+/// and names every task it answers.
+pub fn caller_routes(channel: &str) -> bool {
+    channel == DELEGATION_CHANNEL
+}
+
 /// `livekit/channel` of an A2A message; `livekit/kind = delegation` counts as `delegation`, and a
 /// message with no channel counts as `a2a`.
 pub fn channel_of(message: &a2a::Message) -> String {

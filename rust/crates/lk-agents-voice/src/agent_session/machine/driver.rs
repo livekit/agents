@@ -96,6 +96,12 @@ pub enum VoiceEvent {
     RemoteInputRetired {
         request: lk_agents_abi::session::InputRequestRef,
     },
+    /// The session could not deliver an answer it was forwarding: the words it tried, and why.
+    RemoteResponseFailed {
+        request: lk_agents_abi::session::InputRequestRef,
+        message: Box<lk_agents_abi::ChatMessage>,
+        error: String,
+    },
     /// The partition storage gave back for a speech, and the request items it was read with.
     StorageReloaded {
         read: Vec<lk_agents_abi::ChatItem>,
@@ -529,6 +535,9 @@ impl VoiceDriver {
             Some(VoiceEvent::RemoteInputRetired { request }) => {
                 self.expert_response_queued(&request);
             }
+            Some(VoiceEvent::RemoteResponseFailed { request, message, error }) => {
+                self.remote_response_failed(now, request, *message, &error);
+            }
             Some(VoiceEvent::StorageReloaded { read, history }) => {
                 self.storage_reloaded(read, history)
             }
@@ -895,6 +904,7 @@ pub struct InitialSession {
     pub output_nodes: crate::agent_session::OutputNodes,
     pub toolset: crate::tool_executor::Toolset,
     pub hook_bound: Option<Duration>,
+    pub checks_user_turn: bool,
     pub expressive: ExpressiveLayers,
     pub sinks: BTreeMap<AudioChannel, ResourceId>,
     pub video_instance: Option<lk_agents_abi::resources::VideoInputRef>,

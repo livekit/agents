@@ -21,17 +21,22 @@ use crate::{
 
 pub struct FakeLlm {
     registry: Arc<Registry>,
+    routing: bool,
     reused_call_ids: bool,
 }
 
 impl FakeLlm {
     pub fn new(registry: Arc<Registry>) -> Arc<Self> {
-        Arc::new(FakeLlm { registry, reused_call_ids: false })
+        Arc::new(FakeLlm { registry, routing: false, reused_call_ids: false })
+    }
+
+    pub fn routing(registry: Arc<Registry>) -> Arc<Self> {
+        Arc::new(FakeLlm { registry, routing: true, reused_call_ids: false })
     }
 
     /// A provider whose call IDs are unique within each reply, rather than the conversation.
     pub fn reusing_call_ids(registry: Arc<Registry>) -> Arc<Self> {
-        Arc::new(FakeLlm { registry, reused_call_ids: true })
+        Arc::new(FakeLlm { registry, routing: false, reused_call_ids: true })
     }
 }
 
@@ -51,7 +56,11 @@ impl Llm for FakeLlm {
     }
 
     fn failed(&self, _error: ProviderError, recoverable: bool) {
-        self.registry.record_failed(Kind::Chat, recoverable);
+        // The router owns its retries outside the speech generation machine.
+        // Only speech providers correspond to GenerationStep::RetryArmed.
+        if !self.routing {
+            self.registry.record_failed(Kind::Chat, recoverable);
+        }
     }
 
     fn chat<'a>(

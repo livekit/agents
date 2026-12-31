@@ -162,8 +162,7 @@ fn an_unaddressed_message_opens_its_own_task_without_answering_a_waiting_questio
         Duration::ZERO,
     );
 
-    // A queue or batch message would read the waiting question and complete it `mergedInto`
-    // this one; under live only an explicit taskId continues a task.
+    // under live only an explicit taskId continues a task
     let Operation::Handle(handle) = first else {
         panic!("the unaddressed message opens its own handler, got {first:?}")
     };
@@ -184,7 +183,7 @@ fn an_explicit_task_id_still_reads_the_question_it_continues() {
         Duration::ZERO,
     );
 
-    assert_eq!(first, Operation::ReadPending(Some("task_asked".into())));
+    assert_eq!(first, Operation::ReadPending("task_asked".into()));
 }
 
 #[test]
@@ -200,9 +199,8 @@ fn a_task_id_that_names_no_waiting_question_answers_no_other_question() {
         Duration::ZERO,
     );
 
-    let next = machine
-        .turn_step(Step::Pending { named: true }, Completion::Task(None), Duration::ZERO)
-        .unwrap();
+    let Phase::Turn(step) = machine.phase else { panic!("the turn reads the named question") };
+    let next = machine.turn_step(step, Completion::Task(None), Duration::ZERO).unwrap();
 
     let Some(Operation::Handle(handle)) = next else {
         panic!("the message opens its own handler, got {next:?}")

@@ -1230,3 +1230,6 @@ fn token_mode_stops_on_a_server_without_job_tokens_and_a_key_pair_does_not() {
     let (outcome, _) = run_against(token_cfg("APIkey", "thiskeyistotallyunsafe"), 0, false);
     assert!(outcome.is_none(), "a key pair stays registered: {outcome:?}");
 }
+
+#[path = "jobs_thread_tests.rs"]
+mod resolved_thread;

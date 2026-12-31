@@ -136,10 +136,16 @@ impl SessionHooks for Hooks {
         _: &'a HostRef,
         _: Vec<lk_agents_abi::ChatItem>,
         _: &'a str,
-        _: f64,
+        _: Option<u64>,
+        _: Option<f64>,
     ) -> BoxFuture<'a, Result<CompletedUserTurn, HostError>> {
         Box::pin(async {
-            Ok(CompletedUserTurn { user_text: None, items: None, stop_response: false })
+            Ok(CompletedUserTurn {
+                user_text: None,
+                items: None,
+                stop_response: false,
+                guardrail: None,
+            })
         })
     }
     fn on_user_turn_exceeded<'a>(

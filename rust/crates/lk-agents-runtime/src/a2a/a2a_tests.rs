@@ -655,10 +655,8 @@ async fn input_required_task_correlation_does_not_fabricate_a_tools_output(backe
         "the handler sees the previous items without a fabricated tool result"
     );
     assert_eq!(host.calls()[0].message, vec!["here it is"]);
-    let answered = s.partition(PARTITION_KEY).task(&first.task.task_id).await.unwrap().unwrap();
-    assert_eq!(answered.status, TaskState::Completed);
-    assert_eq!(answered.data.metadata.get(MERGED_INTO_KEY), Some(&json!(second.task.task_id)));
-    assert!(answered.internal.is_none(), "a completed row holds no pending transition");
+    let waiting = s.partition(PARTITION_KEY).task(&first.task.task_id).await.unwrap().unwrap();
+    assert_eq!(waiting, first.task, "a message that names no task leaves the question waiting");
     fx.cleanup(&[&s]).await;
 }
 
