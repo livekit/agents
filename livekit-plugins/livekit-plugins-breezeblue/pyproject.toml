@@ -19,7 +19,7 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
 ]
 dependencies = [
-    "livekit-agents>=1.9.7",
+    "livekit-agents>=1.9.8",
     "aiohttp>=3.11",
     "async-timeout>=5",
 ]
