@@ -668,7 +668,7 @@ impl FakeConnection {
             let token = SqlValue::Text(token.clone());
             statements.iter().any(|s| s.params().contains(&token))
         });
-        let plan = db.plan(true, !takes.is_empty(), carried.as_deref());
+        let mut plan = db.plan(true, !takes.is_empty(), carried.as_deref());
         let layer = db.layer(true, !takes.is_empty());
         if let Some(steal) = layer.intrude {
             db.registry.world.spawn_detached(db.clone().intrude(steal));
@@ -687,6 +687,9 @@ impl FakeConnection {
             db.dying.die_next_poll();
         }
         let commits = statements.iter().any(|s| s.kind() == Some(StatementKind::Commit));
+        if commits && let Some(ms) = db.setup.commit_answer_ms {
+            plan.after = Duration::from_millis(ms);
+        }
         let sent = statements.clone();
         let result = if db.carries_stolen(&statements) {
             db.fenced(self.inner.batch(statements)).await

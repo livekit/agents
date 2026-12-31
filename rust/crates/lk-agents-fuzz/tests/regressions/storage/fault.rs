@@ -281,8 +281,13 @@ fn a_realtime_reply_plays_while_its_partition_reloads() {
 #[test]
 fn an_interruption_after_the_turn_is_reported_waits_for_its_receipt() {
     let recording = simulate(async {
-        // The database goes down after the reply's acquire, past its commit and the watchdog.
-        let storage = StorageSetup { outage: Some((1_000, 10_000)), ..StorageSetup::default() };
+        // Refuse the first commit, then hold its receipt past the watchdog. Retry jitter
+        // alone can exhaust the retry budget before the watchdog fires.
+        let storage = StorageSetup {
+            outage: Some((1_000, 1_500)),
+            commit_answer_ms: Some(6_000),
+            ..StorageSetup::default()
+        };
         let setup = Setup { tts: false, storage: Some(storage), ..Setup::default() };
         let mut run = Run::start(&setup, 0, Default::default()).await;
         for input in [
@@ -312,7 +317,7 @@ fn an_interruption_after_the_turn_is_reported_waits_for_its_receipt() {
     // The interruption lands at 2.5 s, the commit already sent; its watchdog would fire at 7.5 s.
     let (committed, received) = (settle(false), settle(true));
     assert!(
-        committed.is_some_and(|c| c < 2_500) && received.is_none_or(|r| r > 7_500),
+        committed.is_some_and(|c| c < 2_500) && received.is_some_and(|r| r > 7_500),
         "the commit did not straddle the watchdog: sent {committed:?}, answered {received:?}"
     );
     let (failures, _) = lk_agents_fuzz::check::check_all(&recording);
