@@ -1,0 +1,31 @@
+docs/internals/telemetry-reference.md
+  s_a5c1a18a41e3d7::t_d344028a1760cd 124,255
+docs/internals/telemetry.md
+  s_a5c1a18a41e3d7::t_c31d61c89d5148 473,747
+rust/crates/lk-agents-abi/src/telemetry/spans/user_turn.rs
+  s_a5c1a18a41e3d7::t_c77d20c3277c78 7-9,125
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/spans_tests.rs
+  s_a5c1a18a41e3d7::t_82639d255c3cf5 413-414,416,449
+rust/crates/lk-agents-voice/src/telemetry/user_turn.rs
+  s_a5c1a18a41e3d7::t_d60b5111531dde 4,406
+rust/otel/registry/attributes.yaml
+  s_a5c1a18a41e3d7::t_c65f5b6e439438 429
+rust/otel/schema.json
+  s_a5c1a18a41e3d7::t_a23c00f47bfc60 3892-3894
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4947bc77252344ca82270a995ab7f263dced6887",
+  "prompts": {},
+  "sessions": {
+    "s_a5c1a18a41e3d7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c7d1-3335-78c1-8431-df9b76acde20",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
