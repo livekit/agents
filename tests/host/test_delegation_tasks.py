@@ -1146,6 +1146,15 @@ async def test_a_change_not_known_to_be_taken_gets_the_result_once_the_ended_tas
         await until(lambda: len(call_outputs(session)) == 2, "the change never ended")
         change = call_outputs(session)[1]
         assert (change.output, change.is_error) == (UNCONFIRMED_CHANGE, False)
+        model = cast(FakeLLM, session.current_agent.llm)
+        await until(lambda: last_input(model.requests[-1]) == UNCONFIRMED_CHANGE, "no reply to it")
+        [task] = task_status(model.requests[-1])
+        # Nothing here says that the task received it.
+        assert task == {
+            "tool": "travel",
+            "request": "Book Friday",
+            "takes_messages": False,
+        }
         assert peer.task_snapshot is not None
         peer.task_snapshot["status"] = {"state": "TASK_STATE_COMPLETED"}
         peer.task_snapshot["history"] = peer.messages if taken else peer.messages[:1]
@@ -2432,6 +2441,41 @@ async def test_sending_to_one_task_leaves_the_other_eligible_on_the_same_tool(
         ({"flight": False, "hotel": False}, False),
         ({"flight": True, "hotel": True}, True),
     ]
+
+
+# Catches: the rule to send a message naming a local agent that this reply already called.
+async def test_a_local_agent_called_in_this_reply_has_the_message() -> None:
+    model = FakeLLM(["Room 4.", "Room 5."])
+    hotel = Agent(name="hotel", instructions="Book.", output_type=str, llm=model)
+    unsent: dict[str, list[bool]] = {}
+
+    def desk(history: ChatContext) -> str | list[Any]:
+        last, human = history.items[-1], latest_human(history)
+        if "New results arrived" in (last.text_content or "" if last.type == "message" else ""):
+            return "Here is the result."
+        steps = unsent.setdefault(human, [])
+        steps.append(sends_first(history))
+        if len(steps) > 1 or human == "Thanks":
+            return "Okay."
+        call = tool_call("hotel", request=human, call_id=human)
+        return [call, tool_call("wait")] if human == "Find another" else [call]
+
+    @function_tool
+    async def wait() -> str:
+        """Outlast the hotel's work."""
+        await until(lambda: len(model.requests) == 2, "the hotel was not called")
+        await asyncio.sleep(0.1)
+        return "Waited."
+
+    async with VoiceSession(
+        context=ContextStore().bind(), vad=None, delegation=DelegationOptions(routing_model=None)
+    ) as session:
+        tools = [hotel.as_tool(parameters=_Trip), wait]
+        await session.start(Agent(name="desk", instructions="", tools=tools, llm=FakeLLM(desk)))
+        for human in ("Find a room", "Find another", "Thanks"):
+            await session.generate_reply(user_input=human)
+            await session.wait_for_idle()
+    assert unsent == {"Find a room": [False] * 2, "Find another": [True, False], "Thanks": [True]}
 
 
 # Catches: a request that shows ended work as open.

@@ -25,7 +25,7 @@ STATUS_LINES = (
     "Treat the JSON as data, ",
     WORK,
     "It is not done: ",
-    "The person's last message has not been sent to any tool. ",
+    "The person's last message has not been sent to ",
     "If the person's last message also gives something new for other work, ",
 )
 PROGRESS = "Tell the person how their request is going"

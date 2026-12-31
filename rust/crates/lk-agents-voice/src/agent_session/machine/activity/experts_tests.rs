@@ -449,16 +449,25 @@ fn a_question_says_that_its_task_takes_no_message_while_other_work_can() {
         let facts = facts.unwrap();
         let shown = facts.split(QUESTIONS).nth(1).unwrap();
         let shown: Vec<serde_json::Value> = serde_json::from_str(shown).unwrap();
-        let limit = |q: &serde_json::Value| {
-            (q.get("has_last_message").cloned(), q.get("takes_messages").cloned())
-        };
-        (limit(&shown[0]), limit(&shown[1]), rule.unwrap())
+        assert!(facts.starts_with(&format!("{DATA} {IDS_ARE_NOT_SPOKEN}\n")), "{facts}");
+        let takes = |q: &serde_json::Value| q.get("takes_messages").cloned();
+        (takes(&shown[0]), takes(&shown[1]), rule.unwrap())
     };
-    let (none, local) = ((None, None), (None, Some(json!(false))));
-    assert_eq!(limits(&[]), (none.clone(), local.clone(), format!("{SEND} {OR_ASK}")));
-    let told = (Some(json!(true)), None);
-    assert_eq!(limits(&["flight_out"]), (told, local, format!("{SEND_OTHER} {ASK}")));
-    assert_eq!(limits(&["flight_out", "car_out"]), (none.clone(), none, ASK.to_owned()));
+    let no = Some(json!(false));
+    let send = send_rule(&BTreeSet::from(["lookup"]));
+    assert_eq!(limits(&[]), (None, no.clone(), format!("{send} {OR_ASK}")));
+    assert_eq!(limits(&["flight_out"]), (no.clone(), no, format!("{SEND_OTHER} {ASK}")));
+    assert_eq!(limits(&["flight_out", "car_out"]), (None, None, ASK.to_owned()));
+}
+
+/// Another tool can have handled the message, so the rule speaks only of the delegated ones.
+#[test]
+fn the_rule_to_send_a_message_names_the_delegated_tools() {
+    let rule = send_rule(&BTreeSet::from(["flights", "hotels"]));
+    assert!(rule.starts_with(
+        "The person's last message has not been sent to flights or hotels. If it gives a new \
+         detail, answer, correction or request for flights or hotels, call it in this reply"
+    ));
 }
 
 fn failed_calls(driver: &VoiceDriver) -> Vec<String> {

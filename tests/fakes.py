@@ -140,7 +140,7 @@ async def until(done: Callable[[], object], what: str, timeout: float = 2) -> No
 
 _WORK = "Work in progress: "
 _QUESTIONS = "Work waits for answers to these questions: "
-_SEND = "The person's last message has not been sent to any tool. "
+_SEND = "The person's last message has not been sent to "
 _SEND_OTHER = "If the person's last message also gives something new for other work, "
 # How each line that ends a request without input for the model starts: the status of delegated
 # tasks, but for the questions it asks, and which questions the person's message answers.
@@ -176,7 +176,7 @@ def task_status(chat_ctx: llm.ChatContext) -> list[dict[str, Any]]:
 
 def takes_message(task: dict[str, Any]) -> bool:
     """Whether the model can still send the person's last message to this open task."""
-    return not task.get("has_last_message") and task.get("takes_messages", True)
+    return task.get("takes_messages", True)
 
 
 def sends_first(chat_ctx: llm.ChatContext) -> bool:
