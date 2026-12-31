@@ -6,6 +6,7 @@ import functools
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, TypeVar
+from unittest.mock import Mock
 from urllib.parse import parse_qsl, urlsplit
 
 import aiohttp
@@ -26,7 +27,7 @@ from livekit.agents.metrics import TTSMetrics
 from livekit.agents.utils import http_context
 from livekit.plugins.sprag import LLM, STT, TTS, __version__, tts as sprag_tts
 
-pytestmark = pytest.mark.plugin("sprag")
+pytestmark = pytest.mark.unit
 
 ATTRIBUTION = f"livekit-agents/{__version__}"
 NO_RETRY = APIConnectOptions(max_retry=0, timeout=5)
@@ -339,9 +340,16 @@ class _SpeechServer:
         "untagged",
     }
 
-    def __init__(self, *, reject_voice: bool = False, script: dict[int, str] | None = None):
+    def __init__(
+        self,
+        *,
+        reject_voice: bool = False,
+        script: dict[int, str] | None = None,
+        setup_failures: dict[int, str] | None = None,
+    ):
         self.reject_voice = reject_voice
         self.script = script or {}
+        self.setup_failures = setup_failures or {}
         self.connections: list[dict[str, str]] = []
         self.received: list[dict[str, Any]] = []
         self.spoken: list[tuple[int, str]] = []
@@ -390,6 +398,10 @@ class _SpeechServer:
                 if self.reject_voice:
                     error = {"code": "unknown_voice", "message": "unknown voice 'nobody'"}
                     await ws.send_json({"type": "error", "error": error})
+                elif code := self.setup_failures.get(index):
+                    if code == "stall":
+                        continue
+                    await ws.send_json({"type": "error", "error": {"code": code, "message": code}})
                 else:
                     await ws.send_json({"type": "session.updated", "session": event["session"]})
             elif event["type"] == "conversation.item.create":
@@ -528,14 +540,28 @@ class _MemorySocket:
 class _MemorySession:
     """Stands in for the aiohttp session: each ws_connect opens a socket to the fake server."""
 
-    def __init__(self, server: _SpeechServer, *, answers: bool = True) -> None:
+    def __init__(
+        self,
+        server: _SpeechServer,
+        *,
+        answers: bool = True,
+        handshake_statuses: dict[int, int] | None = None,
+    ) -> None:
         self._server = server
         self._answers = answers
+        self._handshake_statuses = handshake_statuses or {}
+        self.handshakes = 0
         self._serving: set[asyncio.Task[None]] = set()
 
     async def ws_connect(
         self, url: str, *, headers: Mapping[str, str], **kwargs: Any
     ) -> _MemorySocket:
+        status = self._handshake_statuses.get(self.handshakes)
+        self.handshakes += 1
+        if status is not None:
+            raise aiohttp.WSServerHandshakeError(
+                Mock(), (), status=status, message="handshake refused"
+            )
         if not self._answers:
             await asyncio.Event().wait()
         client, server = _MemorySocket.pair()
@@ -556,9 +582,13 @@ class _MemorySession:
 async def speech() -> AsyncIterator[Callable[..., tuple[_SpeechServer, Any]]]:
     sessions: list[_MemorySession] = []
 
-    def start(*, answers: bool = True, **kwargs: Any) -> tuple[_SpeechServer, Any]:
+    def start(
+        *, answers: bool = True, handshake_statuses: dict[int, int] | None = None, **kwargs: Any
+    ) -> tuple[_SpeechServer, Any]:
         server = _SpeechServer(**kwargs)
-        sessions.append(_MemorySession(server, answers=answers))
+        sessions.append(
+            _MemorySession(server, answers=answers, handshake_statuses=handshake_statuses)
+        )
         return server, sessions[-1]
 
     yield start
@@ -1204,6 +1234,54 @@ async def test_tts_drop_mid_sentence_resends_only_the_unspoken_sentences(speech:
 
 @pytest.mark.virtual_time
 @bounded
+@pytest.mark.parametrize("failure", ["handshake", "session", "timeout"])
+async def test_tts_retries_failed_reconnect_with_queued_sentences(
+    speech: Any, failure: str
+) -> None:
+    server, session = speech(
+        script={0: "cut:1011"},
+        handshake_statuses={1: 503} if failure == "handshake" else None,
+        setup_failures={"session": {1: "backend_error"}, "timeout": {1: "stall"}}.get(failure),
+    )
+    tts = TTS(http_session=session)
+    try:
+        duration = await _speak(
+            tts,
+            *THREE_SENTENCES,
+            conn_options=APIConnectOptions(max_retry=2, retry_interval=0, timeout=0.3),
+        )
+    finally:
+        await tts.aclose()
+
+    assert session.handshakes == 3
+    assert _texts_on(server, len(server.connections) - 1) == [
+        "The second sentence follows it.",
+        "The third sentence ends the reply.",
+    ]
+    assert duration == pytest.approx(0.25, abs=0.01)
+
+
+@pytest.mark.virtual_time
+@bounded
+async def test_tts_does_not_retry_a_permanent_reconnect_failure(speech: Any) -> None:
+    server, session = speech(script={0: "cut:1011"}, handshake_statuses={1: 403})
+    tts = TTS(http_session=session)
+    try:
+        with pytest.raises(APIStatusError) as exc_info:
+            await _speak(
+                tts, *THREE_SENTENCES, conn_options=APIConnectOptions(max_retry=2, retry_interval=0)
+            )
+    finally:
+        await tts.aclose()
+
+    assert exc_info.value.status_code == 403
+    assert not exc_info.value.retryable
+    assert session.handshakes == 2
+    assert len(server.connections) == 1
+
+
+@pytest.mark.virtual_time
+@bounded
 async def test_tts_drop_before_a_sentence_plays_resends_it(speech: Any) -> None:
     server, session = speech(script={1: "close:1011"})
     tts = TTS(http_session=session)
@@ -1232,6 +1310,28 @@ async def test_tts_drop_on_the_last_sentence_reports_the_failure(speech: Any) ->
         await tts.aclose()
 
     assert len(server.connections) == 1
+
+
+@pytest.mark.virtual_time
+@bounded
+async def test_tts_drop_on_the_last_sentence_before_input_ends_reports_failure(speech: Any) -> None:
+    server, session = speech(script={0: "cut:1011"})
+    tts = TTS(tokenizer=_ChunkTokenizer(), http_session=session)
+    stream = tts.stream(conn_options=ONE_RETRY)
+    try:
+        stream.push_text("Only one sentence here.")
+        await anext(aiter(stream))
+        await _until(lambda: server.closed_count == 1)
+        stream.end_input()
+        with pytest.raises(APIStatusError) as exc_info:
+            async for _ in stream:
+                pass
+    finally:
+        await stream.aclose()
+        await tts.aclose()
+
+    assert exc_info.value.status_code == 1011
+    assert session.handshakes == 1
 
 
 @pytest.mark.virtual_time
@@ -1286,7 +1386,7 @@ async def test_tts_drop_while_waiting_for_text_keeps_later_sentences(speech: Any
     try:
         stream.push_text("The first sentence arrives at once. ")
         stream.push_text("The second ")
-        await _until(lambda: len(server.connections) == 2)
+        await _until(lambda: server.closed_count == 1)
         stream.push_text("sentence comes after the drop.")
         stream.end_input()
         duration = sum([audio.frame.duration async for audio in stream])
@@ -1330,6 +1430,39 @@ async def test_tts_failures_before_any_audio_do_not_multiply_retries(speech: Any
         await tts.aclose()
 
     assert len(server.connections) == 2
+
+
+@pytest.mark.virtual_time
+@bounded
+async def test_tts_framework_retry_and_reconnect_share_the_retry_limit(speech: Any) -> None:
+    server, session = speech(script={0: "cut:1011"}, handshake_statuses={0: 503})
+    tts = TTS(http_session=session)
+    try:
+        with pytest.raises(APIStatusError) as exc_info:
+            await _speak(tts, *THREE_SENTENCES, conn_options=ONE_RETRY)
+    finally:
+        await tts.aclose()
+
+    assert exc_info.value.status_code == 1011
+    assert session.handshakes == 2
+    assert len(server.connections) == 1
+
+
+@pytest.mark.virtual_time
+@bounded
+async def test_tts_framework_retry_leaves_remaining_reconnect_attempts(speech: Any) -> None:
+    server, session = speech(script={0: "cut:1011"}, handshake_statuses={0: 503})
+    tts = TTS(http_session=session)
+    try:
+        duration = await _speak(
+            tts, *THREE_SENTENCES, conn_options=APIConnectOptions(max_retry=2, retry_interval=0)
+        )
+    finally:
+        await tts.aclose()
+
+    assert session.handshakes == 3
+    assert _texts_on(server, 1) == [s.strip() for s in THREE_SENTENCES[1:]]
+    assert duration == pytest.approx(0.25, abs=0.01)
 
 
 @pytest.mark.virtual_time

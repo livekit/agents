@@ -236,8 +236,15 @@ class SynthesizeStream(tts.SynthesizeStream):
         super().__init__(tts=tts, conn_options=conn_options)
         self._tts: TTS = tts
         self._tokenizer = tts._opts.tokenizer
+        self._remaining_attempts = 1 if self._in_recovery_check else conn_options.max_retry + 1
+        self._last_error: APIConnectionError | APIStatusError | None = None
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
+        if self._remaining_attempts == 0:
+            assert self._last_error is not None
+            raise self._last_error
+        self._remaining_attempts -= 1
+
         request_id = utils.shortuuid()
         output_emitter.initialize(
             request_id=request_id,
@@ -277,11 +284,14 @@ class SynthesizeStream(tts.SynthesizeStream):
         try:
             await asyncio.gather(*tasks)
         except asyncio.TimeoutError:
-            raise APITimeoutError() from None
-        except (APIStatusError, APIConnectionError):
+            self._last_error = APITimeoutError()
+            raise self._last_error from None
+        except (APIStatusError, APIConnectionError) as e:
+            self._last_error = e
             raise
         except Exception as e:
-            raise APIConnectionError() from e
+            self._last_error = APIConnectionError()
+            raise self._last_error from e
         finally:
             await utils.aio.gracefully_cancel(*tasks)
 
@@ -324,25 +334,32 @@ class SynthesizeStream(tts.SynthesizeStream):
                 output_emitter.end_segment()
                 return
             state = _SegmentState(pending=[first])
-            attempt = 0
             while state.pending or not state.exhausted:
                 try:
                     await self._speak(segment_id, state, queue, output_emitter)
                     break
                 except _Dropped as dropped:
+                    self._last_error = dropped.error
                     if (
                         not dropped.error.retryable
                         or not state.spoke
-                        or attempt >= self._conn_options.max_retry
+                        or self._remaining_attempts == 0
                         or (not state.pending and state.exhausted)
                     ):
                         raise dropped.error from None
+                    if not state.pending:
+                        sentence = await queue.get()
+                        if sentence is None:
+                            raise dropped.error from None
+                        state.pending.append(sentence)
+
+                    attempt = self._conn_options.max_retry - self._remaining_attempts
+                    self._remaining_attempts -= 1
                     logger.warning(
                         "Sprag speech connection dropped; resending unspoken sentences",
                         extra={"attempt": attempt + 1, "sentences": len(state.pending)},
                     )
                     await asyncio.sleep(self._conn_options._interval_for_retry(attempt))
-                    attempt += 1
         finally:
             await utils.aio.gracefully_cancel(pump)
         output_emitter.end_segment()
@@ -360,7 +377,17 @@ class SynthesizeStream(tts.SynthesizeStream):
             _Dropped: The socket failed; ``state.pending`` then holds every sentence that
                 produced no audio, in order.
         """
-        ws = await self._acquire()
+        try:
+            ws = await self._acquire()
+        except (APIStatusError, APIConnectionError) as e:
+            raise _Dropped(e) from None
+        except asyncio.TimeoutError:
+            raise _Dropped(APITimeoutError()) from None
+        except (aiohttp.ClientError, ConnectionError) as e:
+            raise _Dropped(
+                APIConnectionError(f"Sprag connection failed ({type(e).__name__})")
+            ) from None
+
         pending = state.pending
         unstarted: deque[str] = deque()
         current: str | None = None
