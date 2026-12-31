@@ -23,4 +23,5 @@ class CartesiaRecognizeStream(stt.RecognizeStream):
         *,
         language: NotGivenOr[STTLanguages | str] = NOT_GIVEN,
         model: NotGivenOr[str] = NOT_GIVEN,
+        language_hint: NotGivenOr[list[str]] = NOT_GIVEN,
     ) -> None: ...
