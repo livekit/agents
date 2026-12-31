@@ -537,5 +537,48 @@ def _get_hyphenator() -> Hyphenator:
     return Hyphenator(PATTERNS, EXCEPTIONS)
 
 
+_ARABIC_LETTER = re.compile(r"[\u0621-\u063a\u0641-\u064a\u0671]")
+# letters that Urdu, Persian and others add to the Arabic ones, e.g. "\u06cc" and "\u06a9"
+_OTHER_ARABIC_SCRIPT_LETTER = re.compile(r"[\u066e\u066f\u0672-\u06d3\u06d5\u0750-\u077f]")
+# a run of Arabic letters with their vowel marks and the tatweel that stretches a word
+_ARABIC_RUN = re.compile(r"[\u0621-\u065f\u0670\u0671]+")
+
+
+def _split_arabic(run: str) -> list[str]:
+    # short vowels aren't written, so the syllables can only be estimated from the letters:
+    # 1 for up to three letters, 2 for four, 3 for five or six, 4 for seven
+    letters = [m.start() for m in _ARABIC_LETTER.finditer(run)]
+    count = (2 * len(letters) - 1) // 3
+    cuts = [0, *(letters[len(letters) * i // count] for i in range(1, count)), len(run)]
+    return [run[start:end] for start, end in zip(cuts, cuts[1:], strict=False)]
+
+
 def hyphenate_word(word: str) -> list[str]:
-    return _get_hyphenator().hyphenate_word(word)
+    # the estimate fits Arabic speech, not Urdu or Persian, so a word with one of their
+    # letters is left whole. A word they spell with Arabic letters only can't be told apart
+    if not _ARABIC_LETTER.search(word) or _OTHER_ARABIC_SCRIPT_LETTER.search(word):
+        return _get_hyphenator().hyphenate_word(word)
+
+    # a piece without letters or digits, like punctuation, is not a syllable: it stays on
+    # the piece next to it
+    pieces: list[str] = []
+    prefix = ""
+    pos = 0
+    while pos < len(word):
+        if run := _ARABIC_RUN.match(word, pos):
+            end = run.end()
+            run_pieces = _split_arabic(run.group())
+        else:
+            following = _ARABIC_RUN.search(word, pos)
+            end = following.start() if following else len(word)
+            run_pieces = _get_hyphenator().hyphenate_word(word[pos:end])
+        pos = end
+        for piece in run_pieces:
+            if any(c.isalnum() for c in piece):
+                pieces.append(prefix + piece)
+                prefix = ""
+            elif pieces:
+                pieces[-1] += piece
+            else:
+                prefix += piece
+    return pieces

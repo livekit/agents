@@ -400,6 +400,44 @@ def test_hyphenate_word():
         assert hyphenated == HYPHENATOR_EXPECTED[i]
 
 
+@pytest.mark.parametrize(
+    ("word", "pieces"),
+    [
+        ("من", ["من"]),
+        ("كتاب", ["كت", "اب"]),
+        ("مدرسة", ["م", "در", "سة"]),
+        ("المعلومات", ["ا", "لم", "عل", "وم", "ات"]),
+        # vowel marks and the tatweel aren't letters
+        ("كِتَاب", ["كِتَ", "اب"]),
+        ("كتـــاب", ["كتـــ", "اب"]),
+        ("ٱلْعَٰلَمِينَ", ["ٱ", "لْعَٰ", "لَمِ", "ينَ"]),
+        # punctuation and spaces are no syllable of their own
+        (" كتاب،", [" كت", "اب،"]),
+        ("«كتاب»؟", ["«كت", "اب»؟"]),
+        # the text around the Arabic letters is split as before
+        ("الـcommunication", ["الـ", "com", "mu", "ni", "ca", "tion"]),
+        ("5دقائق", ["5", "د", "قا", "ئق"]),
+        # Urdu and Persian words are left whole
+        ("پاکستان", ["پاکستان"]),
+        ("سلامتی", ["سلامتی"]),
+        # and so are words with a Uyghur or Jawi letter
+        ("مەكتەپ", ["مەكتەپ"]),
+        ("كەلدى", ["كەلدى"]),
+        ("ݢولا", ["ݢولا"]),
+    ],
+)
+def test_hyphenate_arabic_word_by_estimated_syllables(word: str, pieces: list[str]):
+    # the English patterns don't know Arabic letters and left every word whole, so it
+    # paced as a single syllable
+    assert basic.hyphenate_word(word) == pieces
+
+
+def test_arabic_reply_has_about_as_many_syllables_as_spoken():
+    # "maw-ʿi-du-ka gha-dan fis-sā-ʿa-til-ʿā-shi-ra-ti ṣa-bā-ḥan": 17 syllables
+    words = "موعدك غدا في الساعة العاشرة صباحا.".split()
+    assert abs(sum(len(basic.hyphenate_word(word)) for word in words) - 17) <= 2
+
+
 REPLACE_TEXT = (
     "This is a test. Hello world, I'm creating this agents..     framework. Once again "
     "framework.  A.B.C"
