@@ -66,6 +66,7 @@ dependencies = [
 
 [project.optional-dependencies]
 mcp = ["mcp>=2.2, <3"]
+webrtc = ["aiortc>=1.18.0"]
 codecs = ["numpy>=1.26.0"]
 images = [
     "pillow>=10.3.0; python_version < '3.11'",

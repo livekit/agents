@@ -21,6 +21,8 @@ ServiceTier = Literal["auto", "default", "flex", "priority", "ultrafast"]
 """Processing tier the session asks the service for, sent as the ``OpenAI-Service-Tier`` header."""
 SpeechEagerness = Literal["low", "medium", "high"]
 """How readily the model starts to reply when the caller pauses."""
+Transport = Literal["websocket", "webrtc"]
+"""What carries the session between the agent and the service."""
 
 # shared parts
 
@@ -109,6 +111,13 @@ class Delegation(BaseModel):
     decisions: DecisionsConfig | None = None
 
 
+class WakePolicy(BaseModel):
+    """What starts inference in a WebRTC session that waits on standby."""
+
+    type: Literal["speech"] = "speech"
+    vad_threshold: float | None = None
+
+
 class SessionConfig(BaseModel):
     """The whole startup configuration; ``model`` is the only required field."""
 
@@ -119,6 +128,8 @@ class SessionConfig(BaseModel):
     speech_eagerness: SpeechEagerness | None = None
     delegation: Delegation | None = None
     triggers: list[DecisionsTrigger] | None = None
+    wake_policy: WakePolicy | None = None
+    idle_timeout_s: int | None = None
 
 
 class SessionUpdateConfig(BaseModel):
