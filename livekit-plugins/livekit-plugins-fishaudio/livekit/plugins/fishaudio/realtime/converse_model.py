@@ -372,6 +372,8 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         self._held_asides: list[tuple[str, float]] = []
         self._last_backchannel = ""
         self._caller_heard_at: float | None = None
+        # the framework was told that the caller started speaking, and not yet that they stopped
+        self._caller_speaking = False
         self._aside_task: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
 
@@ -568,6 +570,9 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
                     self._was_connected = False
                     self._reconnecting = True
                     self._reset_replies("the connection to Fish Audio was lost")
+                    if self._caller_speaking:
+                        # the next connection knows nothing of this speech and never ends it
+                        self._on_caller_stopped()
 
                 self._emit_error(e, recoverable=recoverable)
                 if not recoverable:
@@ -913,12 +918,10 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
             self._turn_started_at[str(event.get("turn_id"))] = time.time()
             self._caller_heard_at = time.time()
             self._ambient_muted_at = None
+            self._caller_speaking = True
             self.emit("input_speech_started", llm.InputSpeechStartedEvent())
         elif event_type == "turn.speech_ended":
-            self.emit(
-                "input_speech_stopped",
-                llm.InputSpeechStoppedEvent(user_transcription_enabled=True),
-            )
+            self._on_caller_stopped()
         elif event_type == "turn.interim":
             self._on_turn_interim(event)
         elif event_type == "turn.eager":
@@ -941,6 +944,13 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
             self._on_reply_done(event)
         elif event_type == "error":
             self._on_error(event)
+
+    def _on_caller_stopped(self) -> None:
+        self._caller_speaking = False
+        self.emit(
+            "input_speech_stopped",
+            llm.InputSpeechStoppedEvent(user_transcription_enabled=True),
+        )
 
     def _on_session_started(self, event: dict[str, Any]) -> None:
         self._session_id = event.get("session_id")

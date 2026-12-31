@@ -1133,6 +1133,30 @@ async def test_session_survives_any_number_of_dropped_connections(monkeypatch):
     await session.aclose()
 
 
+async def test_caller_does_not_keep_speaking_across_connections(monkeypatch):
+    connections = 0
+
+    async def _run_connection(self: ConverseSession) -> None:
+        nonlocal connections
+        connections += 1
+        self._handle_event({"type": "session.started", "session_id": f"s{connections}"})
+        await asyncio.sleep(6)
+        if connections == 1:
+            self._handle_event({"type": "turn.speech_started", "turn_id": "t0"})
+        raise APIConnectionError("Fish Audio closed the session")
+
+    session = _connecting_session(monkeypatch, _run_connection)
+    heard: list[str] = []
+    session.on("input_speech_started", lambda _: heard.append("started"))
+    session.on("input_speech_stopped", lambda _: heard.append("stopped"))
+
+    # the first connection is lost while the caller speaks, the second while they are silent
+    await asyncio.sleep(15)
+    await session.aclose()
+    assert connections == 3
+    assert heard == ["started", "stopped"]
+
+
 async def test_session_ended_as_soon_as_it_starts_is_not_retried_forever(monkeypatch):
     connections = 0
 
