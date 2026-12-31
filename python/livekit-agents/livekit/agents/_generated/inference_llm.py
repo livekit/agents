@@ -1,15 +1,13 @@
 # GENERATED FILE -- DO NOT EDIT.
-#
-# Written by `cargo run -p lk-agents-codegen -- --write` (in `rust/`) from the `#[host(record)]`
-# declarations in:
+# From ABI declarations and authored plugin bases:
 #     rust/crates/lk-agents-abi/src/inference/models.rs
-#
-# Edit the Rust declaration and re-run `cargo run -p lk-agents-codegen -- --write`. CI regenerates and fails on a
-# non-empty diff, so a hand edit here is reverted rather than merged.
 
 from __future__ import annotations
 
-from typing import Literal, TypeAlias
+from typing import Final, Literal, TypeAlias
+
+# Record declarations:
+
 
 ReasoningEffort: TypeAlias = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
@@ -44,3 +42,7 @@ LLMModels: TypeAlias = (
 
 
 RealtimeModels: TypeAlias = OpenAIRealtimeModels | XAIRealtimeModels
+
+
+OPENAI_DEFAULT_MODEL: Final = "gpt-6-luna"
+"""Default for OpenAI Chat Completions and Responses when the caller omits the model."""
