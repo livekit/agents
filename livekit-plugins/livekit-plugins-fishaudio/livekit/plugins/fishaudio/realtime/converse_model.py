@@ -74,6 +74,20 @@ _CUT_RESUME_WINDOW = 6.0
 _CALLER_COMMIT_WAIT = 1.5
 _ASIDE_POLL_INTERVAL = 0.1
 _DEFAULT_MAX_TEXT_BYTES = 4096
+# What Fish Audio asks of a session in these languages, for a reply written before
+# session.started says so.
+_KNOWN_TEXT_RULES: dict[str, dict[str, Any]] = {
+    "en": {
+        "numbers": "written",
+        "ack_in_t": False,
+        "avoid": ["colon", "semicolon", "spaced_dash"],
+    },
+    "zh": {
+        "numbers": "written",
+        "ack_in_t": True,
+        "avoid": ["colon", "semicolon", "spaced_dash"],
+    },
+}
 # The session.start was refused; a new attempt would be refused too.
 _INVALID_REQUEST_CLOSE_CODE = 4400
 _HAS_WORDS = re.compile(r"\w")
@@ -344,7 +358,9 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         self._failed = False
         self._closing = False
         self._session_id: str | None = None
-        self._text_rules: dict[str, Any] = {}
+        # Fish Audio's default is English
+        language = self._opts.language if is_given(self._opts.language) else "en"
+        self._text_rules = _KNOWN_TEXT_RULES.get(language, {})
         self._max_text_bytes = _DEFAULT_MAX_TEXT_BYTES
         self._send_ch: utils.aio.Chan[dict[str, Any]] | None = None
         # reply frames written before session.started
