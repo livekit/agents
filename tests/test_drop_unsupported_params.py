@@ -27,6 +27,7 @@ _GPT6_SAMPLING = {
     [
         "gpt-3.5-turbo",
         "gpt-4o-mini",
+        "OpenAI/GPT-5.5-Pro",
         "openai/gpt-4.1",
         "gpt-5",
         "gpt-5.2-chat-latest",
@@ -53,6 +54,8 @@ def test_pre_56_cache_options(model: str, tools: list[Any] | None) -> None:
         "chat-latest",
         "custom",
         "gpt-50",
+        "gpt-5custom",
+        "azure/gpt-4.1",
     ],
 )
 def test_other_models_keep_cache_options(model: str) -> None:

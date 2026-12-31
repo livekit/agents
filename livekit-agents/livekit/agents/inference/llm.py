@@ -123,11 +123,6 @@ _KEPT_AT_EFFORT_NONE: dict[str, set[str]] = {
 # models that don't support reasoning_effort when function tools are present
 _REASONING_EFFORT_TOOL_INCOMPATIBLE_PREFIXES: set[str] = {"gpt-5.2", "gpt-5.4"}
 
-# Match older OpenAI families without guessing the capabilities of unversioned aliases.
-_PRE_56_OPENAI_MODEL = re.compile(
-    r"^(?:openai/)?(?:gpt-(?:3\.5|4o?|4\.[15]|5(?:\.[0-5])?|oss-(?:20|120)b)|o[134])(?:-|$)"
-)
-
 _MODEL_THINK_TAGS = {
     "google/gemma-4-31b-it": ("<|channel>thought", "<channel|>"),
 }
@@ -143,7 +138,7 @@ def drop_unsupported_params(
     (possibly empty). Responses omits it and uses the nested reasoning object.
     """
     model_name = model.split("/")[-1] if "/" in model else model
-    if "prompt_cache_options" in params and _PRE_56_OPENAI_MODEL.match(model):
+    if "prompt_cache_options" in params and _rejects_prompt_cache_options(model):
         logger.warning("Ignoring prompt_cache_options because %s does not support them.", model)
         params = {k: v for k, v in params.items() if k != "prompt_cache_options"}
     if tools and any(
@@ -215,8 +210,25 @@ _MIN_REASONING_EFFORT: dict[str, ReasoningEffort] = {
 }
 
 
-_GPT_VERSION = re.compile(r"^gpt-(\d+)(?:\.(\d+))?")
+_GPT_VERSION = re.compile(r"^(?:openai/)?gpt-(\d+)(?:\.(\d+))?(?:-|$)", re.I)
 _BREAKPOINT_FORMATS = ("openai", "openai.responses")
+
+
+def _openai_model_version(model: str) -> tuple[int, int] | None:
+    if re.match(r"^(?:openai/)?gpt-4o(?:-|$)", model, re.I):
+        return (4, 0)
+    match = _GPT_VERSION.match(model)
+    if not match:
+        return None
+    return int(match[1]), int(match[2] or 0)
+
+
+def _rejects_prompt_cache_options(model: str) -> bool:
+    version = _openai_model_version(model)
+    if version is not None:
+        return version < (5, 6)
+    # Unversioned aliases and other providers pass through.
+    return bool(re.match(r"^(?:openai/)?(?:gpt-oss-(?:20|120)b|o[134])(?:-|$)", model, re.I))
 
 
 def supports_prompt_cache_breakpoints(model: str) -> bool:
@@ -227,13 +239,8 @@ def supports_prompt_cache_breakpoints(model: str) -> bool:
     name is out: gpt-oss, the o-series, the chat-latest aliases, and models from
     other providers (``google/...``). Older models answer HTTP 400 to the field.
     """
-    provider, _, name = model.lower().rpartition("/")
-    if provider not in ("", "openai"):
-        return False
-    version = _GPT_VERSION.match(name)
-    if version is None:
-        return False
-    return (int(version.group(1)), int(version.group(2) or 0)) >= (5, 6)
+    version = _openai_model_version(model)
+    return version is not None and version >= (5, 6)
 
 
 def min_reasoning_effort(model: str) -> ReasoningEffort | None:
