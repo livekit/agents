@@ -217,6 +217,22 @@ class TestKeywordSpecific:
         assert len(results) == 1
         assert results[0].name == "get_weather"
 
+    def test_regex_quantifier_applies_to_whole_letter(self):
+        """Unicode normalization splits Hindi qa (U+0958) into two code points, which
+        would leave the ``?`` on the second one only."""
+        items = [SearchItem(name="write", description="\u0932\u092e", source=stock_tool)]
+        strategy = KeywordSearchStrategy()
+        strategy.build_index(items)
+        assert strategy.search("^\u0958?\u0932\u092e$", items, 1) == items
+
+    def test_indic_query_drops_trailing_punctuation(self):
+        """A word with vowel signs is still a plain word, so its sentence
+        punctuation is dropped instead of being read as regex syntax."""
+        items = [SearchItem(name="play_song", description="பாட்டு", source=stock_tool)]
+        strategy = KeywordSearchStrategy()
+        strategy.build_index(items)
+        assert strategy.search("பாட்டு.", items, 1) == items
+
 
 class TestBM25Specific:
     """Tests specific to BM25 behavior."""
@@ -258,6 +274,43 @@ class TestBM25Specific:
         results = strategy.search(query, items, 1)
         assert len(results) == 1
         assert results[0].name == expected
+
+    @pytest.mark.parametrize(
+        ("query", "expected"),
+        [
+            ("பாட்டு", "play_song"),
+            ("பூட்டு", "lock_door"),
+            ("दिन", "get_day"),
+            ("दान", "donate"),
+        ],
+    )
+    def test_indic_vowel_signs_keep_words_distinct(self, query: str, expected: str):
+        """Tamil song/lock and Hindi day/donation differ only in their vowel
+        signs. Each word must match its own tool and not the other one."""
+        items = [
+            SearchItem(name="lock_door", description="பூட்டு", source=calculator),
+            SearchItem(name="play_song", description="பாட்டு", source=stock_tool),
+            SearchItem(name="donate", description="दान", source=weather_tool),
+            SearchItem(name="get_day", description="दिन", source=forecast_tool),
+        ]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(items)
+        results = strategy.search(query, items, 5)
+        assert [item.name for item in results] == [expected]
+
+    @pytest.mark.parametrize(
+        ("description", "query"),
+        [
+            ("\u0baa\u0bcb", "\u0baa\u0bc7\u0bbe"),
+            ("\u0baa\u0bc7\u0bbe", "\u0baa\u0bcb"),
+        ],
+    )
+    def test_equivalent_encodings_match(self, description: str, query: str):
+        """Tamil "po" (go) can spell its vowel sign as one code point or two."""
+        items = [SearchItem(name="navigate", description=description, source=calculator)]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(items)
+        assert strategy.search(query, items, 1) == items
 
     def test_cleanup_clears_state(self):
         strategy = BM25SearchStrategy()
