@@ -121,11 +121,9 @@ impl lk_agents_abi::inference::InferenceCredentials for Credentials {
         let key = key.or_else(|| server("LIVEKIT_API_KEY")).unwrap_or_default();
         let secret = secret.or_else(|| server("LIVEKIT_API_SECRET")).unwrap_or_default();
         lk_agents_net::token::uses_job_token(&key, &secret)
-            || crate::amd::auto_select_models(
-                &server("LIVEKIT_URL").unwrap_or_default(),
-                &key,
-                &secret,
-            )
+            || lk_agents_net::strings::is_cloud_url(&server("LIVEKIT_URL").unwrap_or_default())
+                && !key.is_empty()
+                && !secret.is_empty()
     }
 
     fn identify_host(user_agent: String) {

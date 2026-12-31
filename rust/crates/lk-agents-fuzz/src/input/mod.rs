@@ -435,16 +435,6 @@ plain_enum! {
     TurnMode { Default, Stt, Manual }
 }
 plain_enum! {
-    /// What the IVR navigator is told.
-    IvrInput { Start, SeedTranscript, Close }
-}
-plain_enum! {
-    /// What happens to `AMD` past its attach: the SIP callee answers (`sip.callStatus` goes
-    /// `active`), the developer runs `execute()` on its verdict (the IVR hand-off included), or
-    /// closes it (`async with` left).
-    AmdInput { Answer, Execute, Close }
-}
-plain_enum! {
     /// What the console's CLI asks the session (`SessionRequest`), one of each kind.
     ConsoleAsk { Ping, History, AgentInfo, RunInput, State, RtcStats, Usage, Framework, Mute, Finalize }
 }
@@ -661,8 +651,6 @@ inputs! {
     }
         opens [Filler] leaf speech::FillerStart;
     FillerStop { filler: Ref<Filler> } leaf speech::FillerStop;
-    PauseAuthorization { } leaf speech::PauseAuthorization;
-    ResumeAuthorization { } leaf speech::ResumeAuthorization;
     CommitTurn { skip_reply: bool } leaf turn::Commit;
     /// `start_user_turn()`: a turn opens; the driver keeps its handle.
     StartUserTurn { } leaf turn::StartUser;
@@ -712,9 +700,6 @@ inputs! {
     HostMetrics { } leaf command::HostMetrics;
     /// The avatar lifecycle's report that the avatar did not join in time.
     AvatarError { } leaf command::AvatarError;
-    Ivr { input: IvrInput, silence: Millis => sampling::ivr_silence, text: UserText } leaf command::Ivr;
-    /// Host calls to the detector after attachment.
-    Amd { input: AmdInput };
     SetStaticKeyterms { terms: Vec<String> => sampling::keyterms } leaf command::SetStaticKeyterms;
     /// `GetDtmfTask`'s event half: `Start` a collection of `num_digits` keys (`#` stops,
     /// `confirm` reads the sequence back, `timeout` is the per-digit debounce), forward the SIP
@@ -849,8 +834,6 @@ not_sent! {
     command::Speech => "a family, not a leaf: its leaves are in the table";
     command::Turn => "a family, not a leaf: its leaves are in the table";
     command::Activity => "a family, not a leaf: its leaves are in the table";
-    turn::SkipReplies => "the answering-machine detector's own, on its verdict and close (`Amd`)";
-    command::AmdSpan => "the answering-machine detector's own, on its attach and verdict (`Amd`)";
     command::DelegateUsage => "an agent tool's in-process child reports its usage; no fake runs one";
 }
 

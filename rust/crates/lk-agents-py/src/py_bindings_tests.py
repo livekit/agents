@@ -748,129 +748,6 @@ async def test_realtime_generation_preserves_plain_text_and_transcript_chunk_sta
     assert [event.start_time for event in deltas] == [None, 0.25]
 
 
-async def test_refused_amd_handle_cannot_replace_or_close_the_attached_detector() -> None:
-    from livekit.agents import Agent, VoiceSession
-    from livekit.agents.voice.amd import AMD
-    from tests.fakes import FakeLLM
-
-    async with VoiceSession(llm=FakeLLM(), vad=None, turn_detection="manual") as session:
-        await session.start(Agent(instructions="Welcome the caller.", name="desk"))
-        first, second = AMD(session, llm=None, stt=None), AMD(session, llm=None, stt=None)
-        try:
-            await first.__aenter__()
-            assert first.enabled
-            await second.__aenter__()
-            assert not second.enabled and session._amd is first
-            await second.aclose()
-            assert first.enabled and session._amd is first
-            await first.aclose()
-            await second.__aenter__()
-            assert second.enabled and session._amd is second
-        finally:
-            await first.aclose()
-            await second.aclose()
-
-
-async def test_reentering_amd_waits_for_a_new_verdict() -> None:
-    import asyncio
-
-    from livekit.agents import Agent, VoiceSession
-    from livekit.agents.voice.amd import AMD
-    from tests.fakes import FakeLLM
-
-    async with VoiceSession(llm=FakeLLM(), vad=None, turn_detection="manual") as session:
-        await session.start(Agent(instructions="Welcome the caller.", name="desk"))
-        detector = AMD(session, llm=None, stt=None, detection_options={"no_speech_threshold": 0.05})
-        async with detector:
-            first = await asyncio.wait_for(detector.execute(), 2)
-        async with detector:
-            second = await asyncio.wait_for(detector.execute(), 2)
-        assert second is not first
-        assert first.reason == second.reason == "no_speech_timeout"
-        async with AMD(session, llm=None, stt=None) as replacement:
-            assert await asyncio.wait_for(detector.execute(), 1) is second
-            assert replacement.pending
-
-
-async def test_ivr_keeps_dtmf_local_to_the_session() -> None:
-    from livekit.agents import Agent, VoiceSession, llm
-    from livekit.agents.beta import send_dtmf_events
-    from tests.fakes import FakeLLM
-
-    tools: list[llm.Tool | llm.Toolset] = []
-    async with VoiceSession(
-        llm=FakeLLM(), tools=tools, vad=None, turn_detection="manual"
-    ) as session:
-        await session.start(Agent(instructions="Welcome the caller.", name="desk"))
-        await session._start_ivr_detection()
-        await session._start_ivr_detection()
-        assert session.tools == [send_dtmf_events]
-        assert tools == []
-
-
-@pytest.mark.parametrize("interrupt", [True, False])
-async def test_amd_interrupt_only_applies_to_the_greeting(interrupt: bool) -> None:
-    import asyncio
-
-    from livekit.agents import Agent, VoiceSession
-    from livekit.agents.voice.amd import AMD, AMDCategory
-    from tests.fakes import (
-        FakeAudioInput,
-        FakeAudioOutput,
-        FakeLLM,
-        FakeSTT,
-        FakeTTS,
-        FakeVAD,
-        Hang,
-        tool_call,
-        until,
-    )
-
-    audio = FakeAudioInput()
-    async with VoiceSession(
-        vad=FakeVAD(),
-        stt=FakeSTT(["Please leave a message after the tone."]),
-        tts=FakeTTS(),
-        llm=FakeLLM(),
-        turn_detection="manual",
-        aec_warmup_duration=None,
-    ) as session:
-        session.input.audio = audio
-        output = FakeAudioOutput()
-        session.output.audio = output
-        await session.start(Agent(instructions="Welcome the caller.", name="desk"))
-        # Closing a pending detector must leave the replacement in control of playout.
-        async with AMD(session, llm=None, stt=None) as first:
-            assert first.pending
-        gate = Hang()
-        classifier = FakeLLM([[gate, tool_call("save_prediction", label="machine-vm")]])
-        async with AMD(
-            session,
-            llm=classifier,
-            stt=None,
-            interrupt_on_machine=interrupt,
-            detection_options={
-                "max_endpointing_delay": 0.2,
-                "machine_silence_threshold": 0.1,
-                "human_speech_threshold": 0.0,
-            },
-        ) as detector:
-            await until(lambda: detector.started, "AMD is listening")
-            greeting = session.say("Hello.", allow_interruptions=False)
-            audio.speak()
-            await asyncio.wait_for(gate.started.wait(), 3)
-            assert not output.captured.is_set()
-            callers = asyncio.gather(detector.execute(), detector.execute())
-            gate.release()
-            verdict, other = await asyncio.wait_for(callers, 5)
-            assert verdict is other
-            assert verdict.category == AMDCategory.MACHINE_VM
-            assert greeting.interrupted is interrupt
-            voicemail = session.say("Please call us back.")
-            await asyncio.wait_for(voicemail, 3)
-            assert not voicemail.interrupted
-
-
 def test_generated_grant_preserves_sequence_authoring_and_frozen_public_identity() -> None:
     from dataclasses import FrozenInstanceError
 
@@ -982,23 +859,17 @@ async def test_the_end_of_the_core_events_settles_what_only_they_would() -> None
     import asyncio
 
     from livekit.agents import Agent, VoiceSession
-    from livekit.agents.voice.amd import AMD
     from tests.fakes import FakeLLM
 
     async with VoiceSession(llm=FakeLLM(), vad=None, turn_detection="manual") as session:
         await session.start(Agent(instructions="Welcome the caller.", name="desk"))
-        amd = AMD(session, llm=None, stt=None)
-        await amd.__aenter__()
-        verdict = asyncio.ensure_future(amd.execute())
-        # what `_run` and an expert's question register
+        # what an expert's question registers
         answer: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         session._settled_by_events(answer)
         await asyncio.sleep(0)
-        assert not verdict.done()
 
         session._core_events_ended()
-        with pytest.raises(RuntimeError, match="amd closed before a result"):
-            await verdict
         with pytest.raises(RuntimeError, match="the voice session ended"):
             await answer
-        assert not session._event_settled and session._amd is None
+        await asyncio.sleep(0)  # the done callback that forgets it
+        assert not session._event_settled

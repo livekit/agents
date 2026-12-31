@@ -95,7 +95,6 @@ if TYPE_CHECKING:
     from ..storage.context import ContextStore, _SessionBinding
     from ..storage.session_state import BoundContext
     from ._session_bindings import SessionHost
-    from .amd import AMD
     from .io import TurnHandlingOptions
 
 # The session and the state of the event its callbacks are handling.
@@ -130,7 +129,6 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
     _guardrail: DecisionGuardrail | None
     _floor_speech_id: str | None
     _rt_turn_detection_enabled: bool
-    _amd: AMD | None
     _duplex_session: weakref.ref[llm.DuplexSession] | None
     # what only the core's events settle: failed if they end first
     _event_settled: set[asyncio.Future[Any]]
@@ -260,11 +258,6 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
     def guardrail(self) -> DecisionGuardrail | None:
         """The decision guardrail attached to this session, if any."""
         return self._guardrail
-
-    @property
-    def amd(self) -> AMD | None:
-        """The Answering Machine Detection (AMD) instance, or ``None`` if AMD is disabled."""
-        return self._amd
 
     @property
     def agent_state(self) -> AgentState:
@@ -401,9 +394,6 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
             otel_context.attach(self._root_span_context)
         _activate(None, host.storage.thread_id, self._native.channel)
 
-    async def _start_ivr_detection(self, transcript: str | None = None) -> None:
-        await self._adapter._start_ivr_detection(transcript)
-
     async def __aenter__(self) -> VoiceSession[Context_T]:
         return self
 
@@ -497,8 +487,6 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
         for future in list(self._event_settled):
             if not future.done():
                 future.set_exception(ended)
-        if self._amd is not None:
-            self._amd._release()
 
     def _settled_by_events(self, future: asyncio.Future[Any]) -> None:
         """Fails ``future`` when the core's events end before one settles it."""
