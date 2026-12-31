@@ -949,6 +949,22 @@ mod tests {
         assert_eq!(exit, Ok(Exit { code: 3, killed: false }));
     }
 
+    #[tokio::test]
+    async fn forkserver_eof_after_os_exit_is_not_a_reaping_receipt() {
+        let child = OwnedChild(Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap());
+        let (runner, receipt) = forkserver_runner(&child);
+        drop(receipt);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !runner.process.lock().failed {
+                tokio::time::sleep(POLL).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(runner.process.lock().exited);
+        assert!(pending(&runner).await);
+    }
+
     // Catches: a reaping receipt releasing a process the OS has not seen exit.
     #[tokio::test]
     async fn a_receipt_without_an_os_exit_keeps_the_process_owned() {

@@ -324,6 +324,25 @@ async fn a_cancelled_launch_releases_its_wait_and_its_process() {
     pool.aclose().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn cancelled_launch_waits_for_its_own_reaping_receipt() {
+    let reaped = watch::channel(false).0;
+    let host =
+        Arc::new(Host { slow_launch: true, reap_gate: Some(reaped.clone()), ..Host::default() });
+    let pool = pool(&host, 1);
+    pool.start().await.unwrap();
+    let mut launch = Box::pin(pool.launch_job(job("cancelled"), telemetry::Cx::NONE));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut launch).await.is_err());
+    drop(launch);
+    assert!(pool.wait_for_retiring_job("other").await.is_none());
+    let mut cleanup = Box::pin(pool.wait_for_retiring_job("cancelled"));
+    assert!(tokio::time::timeout(Duration::from_secs(1), &mut cleanup).await.is_err());
+    assert!(host.closed.lock().contains(&0));
+    reaped.send_replace(true);
+    assert!(matches!(cleanup.await, Some(LaunchCleanup::Finished)));
+    pool.aclose().await;
+}
+
 // Catches: the drain returning while a job's process still runs, or waiting on the idle ones.
 
 #[tokio::test]

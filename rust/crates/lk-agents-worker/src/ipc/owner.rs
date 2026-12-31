@@ -78,6 +78,10 @@ impl JobSupervisor {
         }
     }
 
+    pub(super) fn cleanup_incomplete(&self) -> bool {
+        self.sup().is_some_and(|sup| sup.cleanup_incomplete())
+    }
+
     pub(crate) fn logger(&self) -> &JobLogger {
         &self.logger
     }

@@ -306,6 +306,7 @@ pub struct Worker {
     next_slot: u32,
     draining: bool,
     drain_reported: bool,
+    outstanding_reaps: Vec<signal::Cell<bool>>,
     previous_status: Option<crate::WorkerStatus>,
     /// Places the dispatch timeline in unix time.
     wall: WallAnchor,
@@ -729,6 +730,7 @@ enum Completion {
     Load(Option<Result<f32, crate::load::LoadError>>),
     CpuSample(load_driver::CpuSampleResult),
     Done,
+    LaunchCancelled(Slot, LaunchCleanup),
     EndpointDone(u64),
 }
 
@@ -831,6 +833,7 @@ impl Worker {
 
             draining: false,
             drain_reported: false,
+            outstanding_reaps: Vec::new(),
             previous_status: None,
 
             job_token_requests: HashMap::new(),
@@ -1103,6 +1106,13 @@ impl Worker {
             Completion::Load(load) => self.complete_user_load(load, outbox),
             Completion::CpuSample(result) => self.complete_cpu_sample(result, outbox),
             Completion::Done => {}
+            Completion::LaunchCancelled(slot, outcome) => {
+                if let LaunchCleanup::TimedOut { reaped } = outcome {
+                    self.outstanding_reaps.retain(|receipt| !receipt.get());
+                    self.outstanding_reaps.push(reaped);
+                }
+                self.drop_pending(slot);
+            }
             Completion::EndpointDone(id) => {
                 self.endpoints.remove(&id);
             }
@@ -1117,6 +1127,13 @@ pub type JobId = String;
 
 pub use lk_agents_abi::errors::{HostError, HostResult};
 
+/// A cleanup deadline ends the cancellation wait, but the pool still owns the child.
+#[derive(Debug)]
+pub enum LaunchCleanup {
+    Finished,
+    TimedOut { reaped: signal::Cell<bool> },
+}
+
 #[async_trait]
 pub trait WorkerHost: Send + Sync {
     /// Whether this worker takes the job.
@@ -1124,6 +1141,12 @@ pub trait WorkerHost: Send + Sync {
 
     /// Returns the LiveKit job ID.
     async fn launch_job(&self, info: RunningJobInfo) -> HostResult<JobId>;
+
+    /// A dropped launch may still own a child that has not acknowledged startup.
+    async fn cancel_launch(&self, id: JobId) -> HostResult<LaunchCleanup> {
+        self.terminate_job(id).await?;
+        Ok(LaunchCleanup::Finished)
+    }
 
     /// Unknown jobs are ignored by the state machine.
     async fn terminate_job(&self, id: JobId) -> HostResult;

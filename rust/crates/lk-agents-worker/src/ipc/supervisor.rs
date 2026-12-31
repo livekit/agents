@@ -313,6 +313,10 @@ impl RunnerSupervisor {
         })
     }
 
+    pub(super) fn cleanup_incomplete(&self) -> bool {
+        self.status.with(|s| s.incomplete && !s.cleaned)
+    }
+
     /// Until the supervision is over, or its cleanup was reported incomplete.
     async fn settled(&self) {
         self.status.until(|s| s.cleaned || s.incomplete).await;

@@ -171,6 +171,10 @@ pub trait JobPool: Send + Sync {
     async fn start(&self) -> Result<(), HostError>;
     async fn launch(&self, info: RunningJobInfo) -> Result<(), HostError>;
     async fn terminate(&self, job_id: &str);
+    async fn cancel_launch(&self, job_id: &str) -> crate::LaunchCleanup {
+        self.terminate(job_id).await;
+        crate::LaunchCleanup::Finished
+    }
     fn set_target_idle(&self, target: usize);
     /// The jobs whose process runs them now.
     fn active_jobs(&self) -> Vec<RunningJobInfo>;
@@ -405,6 +409,13 @@ impl WorkerHost for ServerCallbacks {
         let job_id = info.job.id.clone();
         pool.launch(info).await?;
         Ok(job_id)
+    }
+
+    async fn cancel_launch(&self, id: JobId) -> HostResult<crate::LaunchCleanup> {
+        match self.pool() {
+            Some(pool) => Ok(pool.cancel_launch(&id).await),
+            None => Ok(crate::LaunchCleanup::Finished),
+        }
     }
 
     async fn terminate_job(&self, id: JobId) -> Result<(), HostError> {

@@ -8,6 +8,7 @@ use lk_agents_abi::{OwnedTask, SpawnerExt, Ts};
 use lk_agents_net::owned::Background;
 use lk_agents_net::signal;
 
+use crate::LaunchCleanup;
 use crate::ipc::telemetry;
 use lk_agents_abi::errors::HostError;
 use lk_agents_abi::worker::job::RunningJobInfo;
@@ -154,16 +155,22 @@ enum ReservationState {
     Failed(LaunchError),
 }
 
+enum CloseState {
+    Pending,
+    Closed,
+    Incomplete(signal::Producer<bool>),
+}
+
 struct Process<P> {
     executor: Option<Executor<P>>,
     phase: Phase,
     spawned: Ts,
     /// The reservation this process is created, initialized or reserved for.
     request: Option<ReservationId>,
-    /// The job it was reserved for, released when it retires.
+    /// The assigned job and reservation. A process retired while reserved keeps both until reaped.
     job: Option<(String, ReservationId)>,
-    /// The host's close returned.
-    closed: bool,
+    /// Close may report incomplete cleanup while the pool still owns the join.
+    close: CloseState,
     /// A join returned the reaping receipt.
     receipt: bool,
     /// A join is running or scheduled.
@@ -548,7 +555,7 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
                 spawned: self.now(),
                 request,
                 job: None,
-                closed: false,
+                close: CloseState::Pending,
                 receipt: false,
                 joining: false,
             },
@@ -677,8 +684,9 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
                     }
                 }
             }
-        } else if let Some((job_id, request_id)) =
-            st.processes.get_mut(&id).and_then(|process| process.job.take())
+        } else if !reserved
+            && let Some((job_id, request_id)) =
+                st.processes.get_mut(&id).and_then(|process| process.job.take())
         {
             st.release_job(&job_id, request_id);
         }
@@ -690,13 +698,16 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
         let Some(executor) = st.executor(id) else { return };
         let pool = self.clone();
         self.own(st, async move {
-            if let Err(error) = pool.0.host.close(&executor).await {
+            let result = if let Err(error) = pool.0.host.close(&executor).await {
                 pool.0.host.emit(ProcessEvent::CleanupIncomplete, &executor);
                 pool.0.host.failed(&executor, "error closing process", error);
-            }
+                CloseState::Incomplete(signal::signal(false).0)
+            } else {
+                CloseState::Closed
+            };
             pool.update(|pool, st| {
                 let Some(process) = st.processes.get_mut(&id) else { return };
-                process.closed = true;
+                process.close = result;
                 if process.receipt {
                     pool.release(st, id);
                 } else if !process.joining {
@@ -726,7 +737,11 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
         process.joining = false;
         process.receipt = true;
         self.retire(st, id);
-        if st.processes.get(&id).is_some_and(|process| process.closed) {
+        if st
+            .processes
+            .get(&id)
+            .is_some_and(|process| !matches!(process.close, CloseState::Pending))
+        {
             self.release(st, id);
         }
     }
@@ -775,6 +790,9 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
         if let Some(process) = st.processes.remove(&id)
             && let Some(executor) = process.executor
         {
+            if let CloseState::Incomplete(reaped) = process.close {
+                reaped.finish(true);
+            }
             st.released.push(executor);
         }
     }
@@ -832,6 +850,30 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
         if st.reservation(request) == Some(ReservationState::Reserved(id)) {
             self.retire(st, id);
         }
+    }
+
+    /// A cancelled launch can retire its process before the child reports a running job.
+    pub(super) async fn wait_for_retiring_job(&self, job_id: &str) -> Option<LaunchCleanup> {
+        let id = self.0.state.with(|st| {
+            st.processes.iter().find_map(|(&id, process)| {
+                (process.phase == Phase::Retiring
+                    && process.job.as_ref().is_some_and(|(job, _)| job == job_id))
+                .then_some(id)
+            })
+        })?;
+        // A successful close still needs the join receipt. A timeout ends only this wait.
+        let outcome = self
+            .0
+            .state
+            .wait_until(|st| match st.processes.get(&id) {
+                None => Some(LaunchCleanup::Finished),
+                Some(Process { close: CloseState::Incomplete(reaped), .. }) => {
+                    Some(LaunchCleanup::TimedOut { reaped: reaped.cell() })
+                }
+                Some(_) => None,
+            })
+            .await;
+        Some(outcome)
     }
 
     pub async fn join_jobs(&self) {
