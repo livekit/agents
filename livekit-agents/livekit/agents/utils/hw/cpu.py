@@ -70,6 +70,10 @@ class CGroupV2CPUMonitor(CPUMonitor):
         return min(capacity_limits) if capacity_limits else 1.0
 
     def _cgroup_cpu_capacity(self) -> float:
+        env_cpus = _cpu_count_from_env()
+        if env_cpus is not None and env_cpus > 0:
+            return env_cpus
+
         quota, period = self._read_cpu_max()
         capacity_limits: list[float] = []
 

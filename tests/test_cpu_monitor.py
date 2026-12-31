@@ -234,3 +234,15 @@ def test_cgroup_capacity_falls_back_to_host(
     monkeypatch.setattr(monitor, "_read_cpuset_cpu_count", lambda: None)
 
     assert monitor._cgroup_cpu_capacity() == float(HOST_CPUS)
+
+
+def test_num_cpus_env_overrides_cgroup_capacity(
+    monitor: CGroupV2CPUMonitor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NUM_CPUS", "2")
+    monkeypatch.setattr(monitor, "_read_cpuset_cpu_count", lambda: 8)
+
+    # 0.8 CPU-seconds over 0.5 seconds, normalized against 2 CPUs.
+    pct = sample(monitor, monkeypatch, 5_000_000_000, 5_000_800_000)
+
+    assert pct == pytest.approx(0.8)
