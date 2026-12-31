@@ -86,7 +86,6 @@ impl Session {
         // Transport admission already selected this task. A delivery restores its original
         // identity instead of borrowing whichever newer request most recently had the floor.
         self.state.execution_id = turn.origin.execution_id.clone();
-        self.state.ended_waits.clear();
         self.delegated = turn.delegated;
         match turn.input {
             TurnInput::Cancelled => {
@@ -325,7 +324,6 @@ impl Session {
             origin,
             result: Box::new(result),
             working,
-            ended_waits: self.state.ended_waits.clone(),
         });
     }
 }

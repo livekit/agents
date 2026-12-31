@@ -443,8 +443,8 @@ impl Driver {
 
     async fn execute(&mut self, effect: SessionEffect) -> Vec<SessionEffect> {
         match effect {
-            SessionEffect::LiveTurnFinished { turn, origin, result, working, ended_waits } => {
-                return self.live_finished(turn, origin, result, working, ended_waits).await;
+            SessionEffect::LiveTurnFinished { turn, origin, result, working } => {
+                return self.live_finished(turn, origin, result, working).await;
             }
             SessionEffect::Checkpoint(_) => {
                 unreachable!("checkpoints execute before dependent effects")
@@ -455,6 +455,18 @@ impl Driver {
                     SessionEvent::ToolOutputCommitted { invocation_id, output, result },
                     self.clock.now(),
                 );
+            }
+            SessionEffect::SaveInput(state) => {
+                let saved = self.publish_snapshot(*state).await.and_then(|saved| {
+                    crate::persistence::session_state::conversation(&saved).ok_or_else(|| {
+                        lk_agents_abi::storage::StorageError::Invalid(
+                            "the save of an answer returned no conversation".into(),
+                        )
+                    })
+                });
+                let event =
+                    saved.map_or_else(SessionEvent::PersistenceFailed, SessionEvent::InputSaved);
+                return self.session.handle(event, self.clock.now());
             }
             SessionEffect::RouteInput(input) => self.route(input),
             SessionEffect::InvocationStarted {

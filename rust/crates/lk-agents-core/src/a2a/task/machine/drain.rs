@@ -13,8 +13,8 @@ impl TaskMachine {
     /// The rows of the next turn, from the head of the inbox, in arrival order: the drain cursor
     /// only moves forward. One endpoint's rows share a turn. A live owner serves a live-channel
     /// row alone, its own task and result source, and a burst of other channels' rows as one
-    /// merged turn, as `batch` would; any other run merges every row. A delegating caller's row
-    /// shares a turn only with the caller's rows that name the same task, or like it none.
+    /// merged turn, as `batch` would; any other run merges every row. Rows share a turn only when
+    /// they name the same task or all name none, and a delegating caller's share none with others.
     pub(super) fn next_drain(
         &mut self,
         routed: Vec<lk_agents_abi::storage::thread::RoutedInbox>,
@@ -26,8 +26,8 @@ impl TaskMachine {
         };
         let head_live = self.policy == Policy::Live && routed.first().is_some_and(|e| live(&e.row));
         let target = |row: &lk_agents_abi::storage::thread::InboxRow| {
-            crate::a2a::caller_routes(&crate::a2a::channel_of(&row.message))
-                .then(|| row.message.task_id.clone())
+            let delegated = crate::a2a::caller_routes(&crate::a2a::channel_of(&row.message));
+            (delegated, row.message.task_id.clone())
         };
         let head_target = routed.first().map(|entry| target(&entry.row));
         let mut rows = Vec::new();

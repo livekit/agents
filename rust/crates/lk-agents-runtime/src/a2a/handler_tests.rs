@@ -189,7 +189,6 @@ async fn admitted_native_report_outlives_its_commit_waiter_and_precedes_handler_
                     state,
                 })),
                 working: false,
-                ended_waits: Default::default(),
             };
             let committed = turn.live_turn(report).await.unwrap();
             // Admission belongs to the endpoint owner, even if this waiter goes away.

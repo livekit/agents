@@ -12,7 +12,6 @@ pub enum SessionEffect {
         origin: lk_agents_abi::text_session::LiveTurnOrigin,
         result: Box<Result<TextSessionTurn, TextSessionError>>,
         working: bool,
-        ended_waits: std::collections::BTreeSet<String>,
     },
     /// This exact source's canonical delivered message must be checkpointed before its
     /// private reader is acknowledged. A failed write returns through ToolOutputCommitted.
@@ -23,6 +22,8 @@ pub enum SessionEffect {
     },
     /// A consistent accepted state before subsequent model/tool work.
     Checkpoint(Box<super::SessionSnapshot>),
+    /// Saves an admitted answer before its agent is given it; `InputSaved` tells what was saved.
+    SaveInput(Box<super::SessionSnapshot>),
     /// Classify presented questions before starting the current agent's turn. The runtime
     /// calls the configured separate model; the core admits its result against current state.
     RouteInput(super::InputRoutingRequest),

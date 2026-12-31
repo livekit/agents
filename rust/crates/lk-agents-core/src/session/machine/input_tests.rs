@@ -921,5 +921,6 @@ fn an_interrupted_prompt_is_recorded_only_for_the_request_the_caller_answered() 
     let admission = input::route(state, &user, &offered, Some(Ok(verdict))).unwrap();
     assert_eq!(admission.requests, [reference]);
     assert_eq!(admission.offered[0].presentation, heard);
-    assert_eq!(admission.offered[0].response.as_ref(), Some(&user));
+    let response = admission.offered[0].response.as_ref().unwrap();
+    assert!(input::same_human_version(response, &user));
 }

@@ -43,6 +43,12 @@ fn ended_by_another_task(asked: &Driver, waiting: SessionSnapshot) -> Session {
     other.session
 }
 
+/// The tasks that no longer wait on an open question of `before`.
+fn ended_waits(before: &SessionSnapshot, now: &SessionSnapshot) -> Vec<String> {
+    use crate::session::input;
+    input::ended_waits(&input::waits(before), &input::waits(now), now).into_keys().collect()
+}
+
 fn asking_child() -> Driver {
     let mut asked = Driver::new(config(false, ChatHistory::Fresh, false), None, "Book");
     asked.auto_release = false;
@@ -95,7 +101,7 @@ fn a_remote_question_keeps_every_task_when_a_child_agent_that_asked_it_ends() {
         (&hotel, "task-46", true),
     ];
     let waiting = waiting_on_remote(&mut asked, &calls);
-    let ended = ended_by_another_task(&asked, waiting);
+    let ended = ended_by_another_task(&asked, waiting.clone());
     let saved = serde_json::to_value(&ended.state).unwrap();
     let input = super::input(Some(serde_json::from_value(saved).unwrap()));
     let restored = Session::new(asked.config.clone(), input).unwrap();
@@ -110,7 +116,8 @@ fn a_remote_question_keeps_every_task_when_a_child_agent_that_asked_it_ends() {
         assert_eq!(offered.iter().map(|asked| &asked.reference).next(), question, "{task}");
         assert_eq!(offered.len(), usize::from(question.is_some()), "{task}");
     }
-    assert!(ended.state.ended_waits.is_empty(), "every task still waits on its remote question");
+    let ended = ended_waits(&waiting, &ended.state);
+    assert!(ended.is_empty(), "every task still waits on its remote question");
 }
 
 /// A remote question that no message presented is still owed to the tasks it was asked on.
@@ -173,8 +180,9 @@ fn a_task_keeps_waiting_on_a_shared_remote_question_when_its_next_child_agent_en
     next.reply("Which hotel?", &[]);
     next.present_text();
     let waiting = next.turn().state;
-    let ended = ended_by_another_task(&next, waiting);
-    assert!(ended.state.ended_waits.is_empty(), "task-44 still waits on the remote question");
+    let ended = ended_by_another_task(&next, waiting.clone());
+    let ended = ended_waits(&waiting, &ended.state);
+    assert!(ended.is_empty(), "task-44 still waits on the remote question");
 }
 
 /// A question that no task was asked, as in a call, is offered only to a direct message.
@@ -187,28 +195,23 @@ fn a_question_asked_on_no_task_is_offered_to_no_delegated_message() {
     assert_eq!(driver.session.offered("task-42", false).len(), 2);
 }
 
-/// The waiting task's question went with the child, also when another message answered it.
+/// The waiting task's question went with the child, or another message answered it.
 #[test]
-fn a_child_agent_that_ends_ends_every_wait_on_its_questions() {
+fn a_task_whose_child_agent_ends_or_is_answered_waits_no_more() {
     let mut asked = asking_child();
     asked.reply("Which day?", &[]);
     asked.present_text();
     let waiting = asked.turn().state;
-    for case in ["open", "answered"] {
-        let mut state = waiting.clone();
-        let child = state.frames.get_mut(&state.active_frame_id).unwrap();
-        for input in child.input_requests.values_mut() {
-            if case == "answered" {
-                input.state = InputRequestState::Responded;
-                input.response_message = Some(message("day", Role::User, "Friday"));
-            }
-        }
-        if case == "answered" {
-            state.chat_history.push(message("day", Role::User, "Friday"));
-        }
-        let ended = ended_by_another_task(&asked, state);
-        assert_eq!(ended.state.ended_waits, ["task-42".to_owned()].into(), "{case}");
+    let ended = ended_by_another_task(&asked, waiting.clone());
+    assert_eq!(ended_waits(&waiting, &ended.state), ["task-42"]);
+
+    let mut answered = waiting.clone();
+    let child = answered.frames.get_mut(&answered.active_frame_id).unwrap();
+    for input in child.input_requests.values_mut() {
+        input.state = InputRequestState::Responded;
+        input.response_message = Some(message("day", Role::User, "Friday"));
     }
+    assert_eq!(ended_waits(&waiting, &answered), ["task-42"]);
 }
 
 /// A turn without a message, as after a child agent, is offered only its own task's questions.

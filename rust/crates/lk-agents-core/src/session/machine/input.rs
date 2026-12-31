@@ -120,6 +120,39 @@ impl Session {
                 return;
             }
         };
+        let asked_by_task = admission.requests.iter().any(|question| {
+            question.remote().is_none() && !input::asked_by(&self.state, question).is_empty()
+        });
+        if self.recording && asked_by_task {
+            effects.push(super::SessionEffect::SaveInput(Box::new(self.state.clone())));
+            self.phase = Phase::Admitted { message, admission, offered };
+        } else {
+            self.invoke_admitted(message, admission, &offered, now, effects);
+        }
+    }
+
+    pub(super) fn input_saved(
+        &mut self,
+        saved: &super::SessionSnapshot,
+        now: lk_agents_abi::Ts,
+        effects: &mut Vec<super::SessionEffect>,
+    ) {
+        let Phase::Admitted { message, admission, offered } = &self.phase else { return };
+        let (message, offered) = (message.clone(), offered.clone());
+        let mut admission = admission.clone();
+        let withdrawn = input::take_withdrawn(&mut admission, saved);
+        input::withdraw(&mut self.state, &withdrawn);
+        self.invoke_admitted(message, admission, &offered, now, effects);
+    }
+
+    fn invoke_admitted(
+        &mut self,
+        message: ChatMessage,
+        admission: super::InputAdmission,
+        offered: &[InputCandidate],
+        now: lk_agents_abi::Ts,
+        effects: &mut Vec<super::SessionEffect>,
+    ) {
         // The current agent receives the same human message exactly once and a private
         // framework observation. It does not lose the conversational floor to the detector.
         let note = match admission.observation {
@@ -137,7 +170,7 @@ impl Session {
             self.active_frame_mut().history.push(observation.into());
         }
         self.phase = Phase::NotStarted;
-        let offered = crate::delegation::remote::routing::refresh_offered(&self.state, &offered);
+        let offered = crate::delegation::remote::routing::refresh_offered(&self.state, offered);
         self.invoke_offered(Some(message), Some(offered), Vec::new(), now, effects);
     }
 

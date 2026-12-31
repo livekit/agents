@@ -190,7 +190,6 @@ impl Driver {
         origin: LiveTurnOrigin,
         result: Box<Result<TextSessionTurn, TextSessionError>>,
         working: bool,
-        ended_waits: std::collections::BTreeSet<String>,
     ) -> Vec<SessionEffect> {
         // The failed invocation keeps its provider's original error, as outside live. A request
         // served by several invocations takes the one that kept a failure.
@@ -240,7 +239,7 @@ impl Driver {
         // Admission captures this source's authority and queues its native report before the
         // handler can observe Finished, close its binding, or return an older state snapshot.
         let committed = match sink
-            .live_turn(&self.cx, LiveTurnReport { turn, origin, result, working, ended_waits })
+            .live_turn(&self.cx, LiveTurnReport { turn, origin, result, working })
             .await
         {
             Ok(committed) => committed,

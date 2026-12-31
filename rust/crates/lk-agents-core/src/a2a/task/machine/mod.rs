@@ -102,9 +102,8 @@ pub enum Operation {
         reason: TaskReason,
         failed: Vec<(String, a2a::Message)>,
     },
-    /// The pending question a turn answers, in the open run: the task `named` while it still
-    /// waits, else the partition's newest one.
-    ReadPending(Option<String>),
+    /// The task the message names, in the open run, while it still waits on its question.
+    ReadPending(String),
     /// Applies history edits, task rows, journal entries and, once the turn settled, how it
     /// ended to the open run; nothing is committed.
     Stage(Box<Stage>),
@@ -155,8 +154,6 @@ pub enum Access {
 pub struct Stage {
     pub edits: Vec<HistoryEdit>,
     pub transitions: Vec<TaskTransition>,
-    /// Applied only to a task that still waits on a question.
-    pub ended_waits: Vec<TaskTransition>,
     /// Journal entries.
     pub events: Vec<lk_agents_abi::storage::journal::JournalEvent>,
     /// How the run ends, once the turn settled.
