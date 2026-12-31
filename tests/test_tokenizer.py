@@ -567,6 +567,23 @@ def test_basic_sent_still_splits_after_a_number() -> None:
         assert text[start:end].strip() == sent
 
 
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("We have twelve ATMs. One is nearby.", ["We have twelve ATMs.", "One is nearby."]),
+        ("Agents run on LLMs. They call tools.", ["Agents run on LLMs.", "They call tools."]),
+        # titles are kept, also after an opening quote or text written without spaces
+        ("Ask Ms. Lee. She knows.", ["Ask Ms. Lee.", "She knows."]),
+        ('Ask "Ms. Lee" first. She knows.', ['Ask "Ms. Lee" first.', "She knows."]),
+        ("我是Ms. Lee。你好。", ["我是Ms. Lee。", "你好。"]),
+        # Czech and Slovak titles end in "Dr."
+        ("To je MUDr. Novák. Pracuje zde.", ["To je MUDr. Novák.", "Pracuje zde."]),
+    ],
+)
+def test_basic_sent_tells_the_title_ms_from_a_plural(text: str, expected: list[str]) -> None:
+    assert basic.SentenceTokenizer(min_sentence_len=1).tokenize(text) == expected
+
+
 def test_basic_sent_xml_wrapper_keeps_last_char() -> None:
     wrapped = token_stream._xml_wrap_tokenizer(
         functools.partial(split_sentences, min_sentence_len=20)
