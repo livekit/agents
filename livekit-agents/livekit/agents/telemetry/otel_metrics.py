@@ -64,6 +64,8 @@ _llm_session_duration = _meter.create_counter(
     "lk.agents.usage.llm_session_duration",
     unit="s",
 )
+_tts_input_tokens = _meter.create_counter("lk.agents.usage.tts_input_tokens")
+_tts_output_tokens = _meter.create_counter("lk.agents.usage.tts_output_tokens")
 _tts_characters = _meter.create_counter("lk.agents.usage.tts_characters")
 _tts_audio_duration = _meter.create_counter(
     "lk.agents.usage.tts_audio_duration",
@@ -284,6 +286,10 @@ def collect_usage(ev: AgentMetrics) -> None:
 
     elif isinstance(ev, TTSMetrics):
         attrs = _model_attrs(ev.metadata)
+        if ev.input_tokens:
+            _tts_input_tokens.add(ev.input_tokens, attributes=attrs)
+        if ev.output_tokens:
+            _tts_output_tokens.add(ev.output_tokens, attributes=attrs)
         if ev.characters_count:
             _tts_characters.add(ev.characters_count, attributes=attrs)
         if ev.audio_duration:
