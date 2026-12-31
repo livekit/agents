@@ -46,7 +46,7 @@ from ..models import (
     _supports_reasoning_effort,
 )
 from ..tools import OpenAITool
-from ..utils import resolve_llm_defaults
+from ..utils import drop_unsupported_cache_options
 
 ServiceTier = Literal["auto", "default", "flex", "scale", "priority", "ultrafast"]
 Verbosity = Literal["low", "medium", "high"]
@@ -78,7 +78,7 @@ class LLM(llm.LLM):
     def __init__(
         self,
         *,
-        model: NotGivenOr[str | ResponsesModel] = NOT_GIVEN,
+        model: str | ResponsesModel = "gpt-5.4",
         api_key: NotGivenOr[str] = NOT_GIVEN,
         base_url: NotGivenOr[str] = NOT_GIVEN,
         client: openai.AsyncClient | None = None,
@@ -104,8 +104,8 @@ class LLM(llm.LLM):
         ``api_key`` must be set to your OpenAI API key, either using the argument or by setting the
         ``OPENAI_API_KEY`` environmental variable.
 
-        If you omit ``model``, the SDK uses GPT-5.4. It ignores ``prompt_cache_options``
-        with a warning. If you specify a model, the SDK forwards the options unchanged.
+        The default model is GPT-5.4. For GPT-5.4, the SDK warns and ignores
+        ``prompt_cache_options``.
 
         ``prompt_cache_breakpoints`` sends each :class:`livekit.agents.llm.CacheBreakpoint` in the
         chat context as an OpenAI ``prompt_cache_breakpoint``. ``"auto"`` sends them only against
@@ -119,8 +119,6 @@ class LLM(llm.LLM):
         stretches without emitting events.
         """
         super().__init__()
-
-        model, prompt_cache_options = resolve_llm_defaults(model, prompt_cache_options)
 
         if not is_given(reasoning) and _supports_reasoning_effort(model):
             if model in _REASONING_EFFORT_NONE_MODELS:
@@ -262,6 +260,7 @@ class LLM(llm.LLM):
 
         if is_given(self._opts.prompt_cache_options):
             extra["prompt_cache_options"] = self._opts.prompt_cache_options
+        drop_unsupported_cache_options(self._opts.model, extra)
 
         parallel_tool_calls = (
             parallel_tool_calls if is_given(parallel_tool_calls) else self._opts.parallel_tool_calls
