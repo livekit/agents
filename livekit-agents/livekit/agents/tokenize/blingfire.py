@@ -17,6 +17,42 @@ _DANDA_BOUNDARY_RE = re.compile(r"[।॥][\"'”’»)]*(?=\s)")
 # a line break ends a sentence (e.g. bulleted/numbered lists without trailing punctuation)
 _NEWLINE_BOUNDARY_RE = re.compile(r"\r?\n")
 
+# German writes the day of a date with a period and the month with a capital letter ("am 3.
+# Dezember"), which looks like the end of a sentence to blingfire
+_GERMAN_MONTHS = (
+    *("Januar", "Jänner", "Februar", "März", "April", "Mai", "Juni", "Juli", "August"),
+    *("September", "Oktober", "November", "Dezember"),
+)
+_MIN_SHORT_FORM_LEN = 3  # "Dez." or "Okt 2026", but not the initial in "5. J. Weber"
+_DAY_RE = re.compile(r"(?<![\w.,:])\d{1,2}\.$")
+_NEXT_WORD_RE = re.compile(r"\s*([^\W\d_]*)")
+# the year can still be incomplete in a stream ("5. Jan 20")
+_PERIOD_OR_YEAR_RE = re.compile(r"\.|\s+(?:\d{4}\b|\d{0,4}$)")
+
+
+def _is_inside_german_date(text: str, end: int) -> bool:
+    if not _DAY_RE.search(text, max(0, end - 3), end):
+        return False
+
+    next_word = _NEXT_WORD_RE.match(text, end)
+    if next_word is None or not any(m.startswith(next_word[1]) for m in _GERMAN_MONTHS):
+        return False
+
+    # a stream can stop in the middle of the month ("3. De"): wait for the rest of it
+    if next_word.end() == len(text):
+        return True
+
+    month = next_word[1]
+    if month in _GERMAN_MONTHS:
+        return True
+
+    # "Jan" is also a first name and "Dez" is ten in Portuguese, so a short form needs a period
+    # or a year after it: "5. Jan. um zehn" and "3. Okt 2026" are dates, "5. Jan kommt" isn't
+    return (
+        len(month) >= _MIN_SHORT_FORM_LEN
+        and _PERIOD_OR_YEAR_RE.match(text, next_word.end()) is not None
+    )
+
 
 def _split_sentences(
     text: str, min_sentence_len: int, *, retain_format: bool = False
@@ -29,7 +65,7 @@ def _split_sentences(
     # blingfire doesn't treat the danda ("।", "॥") used by Hindi, Bengali, etc. or bare
     # line breaks (e.g. unpunctuated lists) as sentence terminators, so include both
     ends = sorted(
-        {end for _, end in offsets}
+        {end for _, end in offsets if not _is_inside_german_date(text, end)}
         | {m.end() for m in _DANDA_BOUNDARY_RE.finditer(text)}
         | {m.end() for m in _NEWLINE_BOUNDARY_RE.finditer(text)}
     )

@@ -173,6 +173,70 @@ def test_sent_tokenizer_terminator_runs(
     assert tokenizer.tokenize(text=text) == expected
 
 
+GERMAN_DATE_CASES = [
+    "Ihr Termin ist am 3. Dezember um zehn Uhr.",
+    "Wir haben vom 24. Dezember bis zum 2. Januar geschlossen.",
+    "Am 3. und 4. März ist die Praxis zu.",
+    "Sie sind am 07. August 1990 geboren, richtig?",
+    "In Wien sehen wir uns am 6. Jänner wieder.",
+    "Der Vertrag endet am 31. Dez. um Mitternacht.",
+    "Kommen Sie am 5. Jan. um zehn Uhr.",
+    "Kommen Sie am 5. Jan 2027 um zehn Uhr.",
+    "Ihr Termin ist am 3. Okt 2026 um zehn Uhr.",
+]
+
+
+@pytest.mark.parametrize("text", GERMAN_DATE_CASES)
+def test_blingfire_sent_tokenizer_keeps_german_dates(text: str):
+    assert blingfire.SentenceTokenizer(min_sentence_len=1).tokenize(text=text) == [text]
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        # a number can still end a sentence
+        ("Ich nehme 3. Danach ist Schluss.", ["Ich nehme 3.", "Danach ist Schluss."]),
+        ("Es sind noch 5. Magst du eins?", ["Es sind noch 5.", "Magst du eins?"]),
+        ("You have 3. May I add one?", ["You have 3.", "May I add one?"]),
+        # not the day of a month
+        ("Wir kommen am 24.12. Mai passt auch.", ["Wir kommen am 24.12.", "Mai passt auch."]),
+        ("Das Zimmer ist die 312. Mai ist frei.", ["Das Zimmer ist die 312.", "Mai ist frei."]),
+        # a name, not the short form of a month
+        ("Das ist die Nummer 5. Jan übernimmt.", ["Das ist die Nummer 5.", "Jan übernimmt."]),
+        # "Dez" is ten in Portuguese
+        ("Já temos 5. Dez pessoas faltam.", ["Já temos 5.", "Dez pessoas faltam."]),
+    ],
+)
+def test_blingfire_sent_tokenizer_still_splits_after_other_numbers(text: str, expected: list[str]):
+    assert blingfire.SentenceTokenizer(min_sentence_len=1).tokenize(text=text) == expected
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2, 3, 5, 8])
+async def test_streamed_blingfire_sent_tokenizer_keeps_german_dates(chunk_size: int):
+    # as Agent.tts_node streams an LLM reply: the month can arrive in pieces ("3. De", "zember")
+    text = "Ihr nächster Termin ist am 3. Dezember um zehn Uhr. Passt Ihnen das?"
+    stream = blingfire.SentenceTokenizer(retain_format=True).stream()
+    for i in range(0, len(text), chunk_size):
+        stream.push_text(text[i : i + chunk_size])
+    stream.end_input()
+
+    assert [ev.token.strip() async for ev in stream] == [
+        "Ihr nächster Termin ist am 3. Dezember um zehn Uhr.",
+        "Passt Ihnen das?",
+    ]
+
+
+async def test_streamed_blingfire_sent_tokenizer_emits_after_a_number_before_end_of_input():
+    # one more letter is enough to see that no month follows
+    stream = blingfire.SentenceTokenizer(retain_format=True).stream()
+    for chunk in ("Heute haben wir leider nur noch 5.", " ", "M", "ö"):
+        stream.push_text(chunk)
+
+    ev = await asyncio.wait_for(stream.__anext__(), timeout=1.0)
+    assert ev.token == "Heute haben wir leider nur noch 5."
+    await stream.aclose()
+
+
 def test_basic_sent_tokenizer_keeps_terminator_runs_unspaced():
     # with the default min_sentence_len the pieces were merged back with spaces
     text = "That is amazing!!! I cannot believe it happened today."
