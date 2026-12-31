@@ -134,6 +134,13 @@ impl UnheardResults {
         self.replies.remove(&speech);
     }
 
+    /// No model sees the request of `speech`: its step tells no result, and still ends the turn.
+    pub(crate) fn model_skipped(&mut self, speech: SpeechId) {
+        if let Some(about) = self.replies.get_mut(&speech) {
+            about.clear();
+        }
+    }
+
     /// The planned step of `speech` ended, having played `text`.
     pub(crate) fn reply_ended(&mut self, speech: SpeechId, text: &str, cut: bool) {
         let Some(about) = self.replies.remove(&speech) else { return };
@@ -232,6 +239,22 @@ mod tests {
         plan(&mut results);
         results.reply_ended(SPEECH, "It failed.", false);
         assert_eq!(results.note(), None);
+        assert!(results.is_empty());
+    }
+
+    /// A reply no model saw tells nothing, and the person's next words are a new turn.
+    #[test]
+    fn a_skipped_model_tells_nothing_and_ends_the_turn() {
+        let mut results = UnheardResults::default();
+        failed(&mut results);
+        let note = cut(&mut results, "The");
+        for turn in 1..=4 {
+            assert_eq!(results.note(), note, "turn {turn}");
+            user(&mut results, &format!("Turn {turn}."), 10 * turn);
+            plan(&mut results);
+            results.model_skipped(SPEECH);
+            results.reply_ended(SPEECH, "I can't help with that.", false);
+        }
         assert!(results.is_empty());
     }
 
