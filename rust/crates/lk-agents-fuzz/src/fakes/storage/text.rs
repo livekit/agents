@@ -34,6 +34,7 @@ pub struct Store {
 
 struct Faults {
     rng: Mutex<fastrand::Rng>,
+    jitter: Mutex<fastrand::Rng>,
     enabled: AtomicBool,
     /// An authored fault at the next write, independent of the random campaign.
     forced_write: Mutex<Option<Plan>>,
@@ -58,6 +59,7 @@ impl Store {
             fastrand::Rng::with_seed((seed ^ 0x7465_7874).wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let faults = Arc::new(Faults {
             rng: Mutex::new(rng),
+            jitter: Mutex::new(fastrand::Rng::with_seed(seed)),
             enabled: AtomicBool::new(faults),
             forced_write: Mutex::new(None),
             down_until: Mutex::new(Ts::ZERO),
@@ -230,6 +232,10 @@ struct FaultyConnection {
 
 #[async_trait::async_trait]
 impl ThreadDbConnection for FaultyConnection {
+    fn retry_seed(&self) -> u64 {
+        self.faults.jitter.lock().u64(..)
+    }
+
     async fn query(&self, statement: Statement) -> Result<Vec<Row>, StorageError> {
         let plan = self.faults.plan(false);
         if !self.faults.wait(plan.before).await {

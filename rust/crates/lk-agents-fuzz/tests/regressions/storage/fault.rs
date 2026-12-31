@@ -4,6 +4,46 @@ use lk_agents_fuzz::{
     record::{Recording, StorageOperation, StorageStep},
 };
 
+// Seed 1154: after one checkpoint failed, each queued checkpoint spent another retry
+// budget on the same outage, outliving session cleanup.
+#[test]
+fn queued_checkpoints_return_the_first_write_error_without_retrying() {
+    use lk_agents_abi::{Clock, storage::StorageError, voice::store::VoiceHistory};
+    use lk_agents_fuzz::{
+        fakes::{FakeStore, Registry},
+        record::Stamps,
+    };
+    use lk_agents_runtime::net::{clock::SimClock, task::TokioSpawner};
+    use lk_agents_runtime::voice::session::Timebase;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let replay = || {
+        simulate(async {
+            let clock = Arc::new(SimClock::new());
+            let time = Timebase::of_clock(clock.clone());
+            let (registry, _records) =
+                Registry::new(Stamps::new(time), Arc::new(TokioSpawner::current()));
+            let setup = StorageSetup { outage: Some((2_000, 12_000)), ..StorageSetup::default() };
+            let store = FakeStore::open(setup, 1154, registry, clock.clone()).await;
+            let history = store.port.acquire(1, VoiceHistory::default()).await.unwrap();
+            clock.wait_until(clock.now().saturating_add(Duration::from_secs(2))).await;
+            let start = clock.now();
+            let checkpoint = async |seq| {
+                let result = store.port.checkpoint(1, seq, "desk".into(), history.clone()).await;
+                (clock.now().saturating_duration_since(start), result.unwrap_err())
+            };
+            let (first, queued) = tokio::join!(biased; checkpoint(1), checkpoint(2));
+            assert!(matches!(first.1, StorageError::Unavailable(_)));
+            assert!(first.0 >= Duration::from_secs(1), "the first write must retry");
+            assert_eq!(first, queued);
+            store.close().await;
+            first
+        })
+    };
+    assert_eq!(replay(), replay(), "retry timing must replay with the case seed");
+}
+
 #[derive(Clone, Copy)]
 enum Reply {
     Complete,
