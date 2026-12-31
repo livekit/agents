@@ -24,7 +24,6 @@ from typing import Any, TypeVar, cast
 from livekit import rtc
 
 from .. import _core, _hosted_logs, telemetry
-from .._generated import semconv
 from .._generated.cli import LogLevel, LogStyle
 from .._generated.worker_ipc import StartJob
 from ..http import client as http_client
@@ -159,7 +158,7 @@ class _JobProc:
     def _start_job(self, info: RunningJobInfo) -> _core.JobRun:
         job = info.job
         self.log_fields.update(
-            {"job_id": job.id, semconv.LK_PII_ROOM_NAME: job.room.name, "room_id": job.room.sid}
+            {"job_id": job.id, "room_name": job.room.name, "room_id": job.room.sid}
         )
         if info.fake_job:
             self._room = cast(rtc.Room, _mock_room())

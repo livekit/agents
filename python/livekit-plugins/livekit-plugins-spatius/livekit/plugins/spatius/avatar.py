@@ -490,8 +490,8 @@ class AvatarSession(ForwardingAvatarSession):
         logger.warning(
             f"Spatius {event} RPC received from unexpected participant",
             extra={
-                "lk.pii.caller_identity": data.caller_identity,
-                "lk.pii.expected_identity": self.avatar_identity,
+                "caller_identity": data.caller_identity,
+                "expected_identity": self.avatar_identity,
             },
         )
         return False

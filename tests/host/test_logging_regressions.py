@@ -366,6 +366,8 @@ async def test_native_logs_follow_the_emitting_thread_job(
                     "msg": "job thread exiting",
                     "_lk_native": native,
                     "job_id": job,
+                    "room_name": "support",
+                    "participant_identity": "caller",
                     "lk.pii.room_name": "private-room",
                     "room_id": "RM_b",
                 }
@@ -386,7 +388,8 @@ async def test_native_logs_follow_the_emitting_thread_job(
     fields = json.loads(line)
     assert fields["job_id"] == "AJ_b"
     assert fields["room_id"] == "RM_b"
-    assert "room" not in fields
+    assert fields["room_name"] == "support"
+    assert fields["participant_identity"] == "caller"
     assert ("private-room" in line) != redact
     assert hosted._not_routed(logging.makeLogRecord({"_lk_native": True, "job_id": "AJ_b"}))
 

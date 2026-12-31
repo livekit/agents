@@ -391,7 +391,7 @@ the shared keys:
 | --- | --- | --- |
 | Room session | `lk.room_id` | `room_id` (ingest room association, the session view, Agent Insights) |
 | Job | `lk.job_id` | `job_id` |
-| Room name | `lk.pii.room_name` | |
+| Room name | `lk.pii.room_name` on spans and measurements | Logs use `room_name` |
 | Thread | `lk.thread_id` (spans, logs and measurements; never the resource; a record's own value wins) | |
 | Channel | `lk.channel` (the same) | |
 | Agent | `lk.agent_name`, `lk.cloud_agent_id`, `lk.deployment_id` (agents registry) | |

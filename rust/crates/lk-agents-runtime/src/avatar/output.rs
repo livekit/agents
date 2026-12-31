@@ -174,17 +174,17 @@ impl Inner {
             return Err(RtcError::Closed("avatar output"));
         }
         let identity = ParticipantIdentity(self.destination.clone());
-        log::debug!(target: lk_agents_abi::LOG_TARGET, ("lk.pii.participant_identity") = self.destination.as_str(); "waiting for the remote participant");
+        log::debug!(target: lk_agents_abi::LOG_TARGET, participant_identity = self.destination.as_str(); "waiting for the remote participant");
         while self.room.participant(&identity)?.is_none() {
             next_room_event(&mut events, "room").await?;
         }
         if let Some(kind) = self.wait_remote_track {
-            log::debug!(target: lk_agents_abi::LOG_TARGET, ("lk.pii.participant_identity") = self.destination.as_str(), kind = kind; "waiting for the remote track");
+            log::debug!(target: lk_agents_abi::LOG_TARGET, participant_identity = self.destination.as_str(), kind = kind; "waiting for the remote track");
             while !self.remote_track_published(&identity, kind)? {
                 next_room_event(&mut events, "room").await?;
             }
         }
-        log::debug!(target: lk_agents_abi::LOG_TARGET, ("lk.pii.participant_identity") = self.destination.as_str(); "remote participant ready");
+        log::debug!(target: lk_agents_abi::LOG_TARGET, participant_identity = self.destination.as_str(); "remote participant ready");
         Ok(())
     }
 

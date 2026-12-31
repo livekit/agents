@@ -333,7 +333,10 @@ impl State {
                     if let Some(job) = identity {
                         super::encode::stamp(
                             &mut log.attributes,
-                            &super::encode::app_stamp(&self.process, &job),
+                            &super::encode::log_stamp(super::encode::app_stamp(
+                                &self.process,
+                                &job,
+                            )),
                         );
                     }
                     app.logs.push_back((log, bytes));

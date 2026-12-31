@@ -357,7 +357,9 @@ A batch of messages is on its last message's channel, and a run started inside
 a request is on that request's. Spans and LiveKit Cloud metrics carry the same
 key; the metrics sent to your own endpoint and Prometheus keep their labels.
 
-The SDK uses `lk.pii.room_name` for the room name. JSON lines and exported job
+Logs retain `room_name` and `participant_identity` when redaction is enabled.
+Keep personal data out of LiveKit identifiers. Spans keep the `lk.pii.room_name`
+and `lk.pii.participant_identity` markers. JSON lines and exported job
 logs name the code that logged them in `code.file.path`, `code.function.name`
 and `code.line.number`; a line from the Rust core has no function name.
 

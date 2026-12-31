@@ -303,6 +303,7 @@ fn cloud_request(
             (Signal::Traces, encode::body(&encode::traces_request(resource, &spans), true))
         }
         Cloud::Logs(mut logs) => {
+            let stamp = encode::log_stamp(stamp);
             for log in &mut logs {
                 encode::stamp(&mut log.attributes, &stamp);
                 policy.log(log);
