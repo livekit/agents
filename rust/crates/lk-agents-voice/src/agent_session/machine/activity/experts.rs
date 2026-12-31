@@ -380,7 +380,7 @@ impl VoiceDriver {
                         }
                     };
                     if let Some(speech) =
-                        self.reply_with_instructions(now, instructions, None, outside)
+                        self.reply_with_instructions(now, instructions, None, outside, true)
                     {
                         self.session.experts.announcing(speech, updates);
                     }
@@ -482,7 +482,7 @@ impl VoiceDriver {
     /// request and is never stored: the history before it only grows, so a provider can reuse
     /// its cached prefix.
     pub(super) fn plan_request(
-        &self,
+        &mut self,
         speech: SpeechId,
         spec: &PlanSpec,
         tool_choice: Option<&ToolChoice>,
@@ -493,7 +493,10 @@ impl VoiceDriver {
         let context = spec.record.as_ref().unwrap_or(&record);
         let (status, unsent) = self.task_status(speech, spec, tool_choice, context);
         let wall = self.step.wall();
-        spec.plan_pending(&record, &instructions, pending, status.as_deref(), unsent, wall)
+        let status = status.as_deref();
+        let mut request = spec.plan_pending(&record, &instructions, pending, status, unsent, wall);
+        self.activity.tools.unheard.plan(speech, spec, &mut request, wall);
+        request
     }
 
     /// Show each open task once, either in the status or among the questions this reply asks.
@@ -655,7 +658,8 @@ impl VoiceDriver {
         let outside = VoiceRunParticipation::Outside;
         if self.activity.realtime().is_some() {
             let Some(instructions) = self.ask_instructions(&questions, true, &[]) else { return };
-            if let Some(speech) = self.reply_with_instructions(now, instructions, None, outside) {
+            let speech = self.reply_with_instructions(now, instructions, None, outside, true);
+            if let Some(speech) = speech {
                 self.session.experts.presenting(speech, questions);
             }
             return;
@@ -745,13 +749,14 @@ impl VoiceDriver {
         if verbatim || !execution.output.reply_required {
             return;
         }
+        self.must_hear(&execution.output);
         let update_id = format!("{}_final", running.call.id);
         let items = vec![call.into(), execution.output.into()];
         let mut hosted = running.hosted;
         hosted.invocation.operation = self.activity.tools.mint_operation();
         let output_id = output_id.to_owned();
         let tail = self.session.chat_ctx.last_agent_item_id().map(str::to_owned);
-        let pending = Pending { output_id, items, tail, update_id, hosted };
+        let pending = Pending { output_id, items, tail, update_id, progress: false, hosted };
         self.activity.tools.pending.push(pending);
     }
 
