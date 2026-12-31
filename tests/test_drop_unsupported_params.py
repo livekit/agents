@@ -238,11 +238,19 @@ def test_drop_unsupported_params(model: str, params: dict[str, Any], expected: d
         # GPT-5.4 defaults to no reasoning when tools remove the effort.
         ("openai/gpt-5.4", {"temperature": 0.2, "reasoning_effort": "low"}, {"temperature": 0.2}),
         ("openai/gpt-5.4-mini", {"temperature": 0.2, "reasoning_effort": "low"}, {}),
-        ("openai/gpt-5.2", {"temperature": 0.2, "reasoning_effort": "low"}, {}),
-        ("openai/gpt-5.2", {"temperature": 0.2, "reasoning_effort": "none"}, {}),
+        (
+            "openai/gpt-5.2",
+            {"temperature": 0.2, "reasoning_effort": "low"},
+            {"reasoning_effort": "low"},
+        ),
+        (
+            "openai/gpt-5.2",
+            {"temperature": 0.2, "reasoning_effort": "none"},
+            {"reasoning_effort": "none"},
+        ),
     ],
 )
 def test_drop_unsupported_params_with_tools(
     model: str, params: dict[str, Any], expected: dict
 ) -> None:
-    assert drop_unsupported_params(model, params, tools=[object()]) == expected
+    assert drop_unsupported_params(model, params, tools=[{"type": "function"}]) == expected
