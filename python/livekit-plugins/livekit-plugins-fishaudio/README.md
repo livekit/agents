@@ -83,6 +83,8 @@ session = VoiceSession(
 
 No `stt`, `tts`, `vad` or turn detector is needed. Fish Audio decides what interrupts the agent and when the user's turn ends, so push-to-talk and other manual turn-taking are not supported.
 
+Pass `session.say()` a string. With a realtime model and no `tts`, the framework refuses an async iterable ("say(stream) is not supported on a realtime model without a TTS"), and nothing is said.
+
 Fish Audio reports how much of each reply the user heard. The plugin uses that receipt for later model requests. When the user interrupts, the session history may record an earlier estimate, a longer prefix already reported during speech, or no text at all. A request started before the receipt arrives can miss the final words.
 
 During an agent change, Converse briefly queues incoming turns. If a main turn is waiting when the 200 ms wait expires, the session records the turn and emits a recoverable error without answering it. This can also happen after a standalone `ConverseSession.update_instructions()` call. Once the intended agent is ready, call `generate_reply()` if the question is still pending.

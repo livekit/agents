@@ -1222,6 +1222,47 @@ async def test_voice_sound_between_replies_is_played(make_harness: MakeHarness) 
     assert await _collect(message.text_stream) == []
 
 
+async def test_voice_sound_after_a_turn_is_committed_is_not_played(
+    make_harness: MakeHarness,
+) -> None:
+    harness = make_harness({_QUESTION: [Hang(), _ANSWER]})
+
+    harness.session._on_audio(_sound(40))
+    harness.committed(approved_eager_id=None)
+    # the answer is on its way and plays next: the rest of the sound would come out after it
+    harness.session._on_audio(_sound(40))
+
+    message = await _first_message(harness.generations[0])
+    frames: list[rtc.AudioFrame] = await _collect(message.audio_stream)
+    assert [round(frame.duration * 1000) for frame in frames] == [200, 40]
+    assert len(harness.generations) == 2
+
+
+async def test_speech_that_starts_over_the_voice_sound_does_not_cut_it(
+    make_harness: MakeHarness,
+) -> None:
+    harness = make_harness({_QUESTION: _ANSWER})
+    told: list[str] = []
+    harness.session.on("input_speech_started", lambda _: told.append("started"))
+
+    harness.session._on_audio(_sound(40))
+    # the framework would stop the sound at a speech start: it hears of this one at the commit
+    harness.event("turn.speech_started", turn_id="t0")
+    assert told == []
+    harness.committed(approved_eager_id=None)
+    assert told == ["started"]
+
+
+async def test_voice_sound_the_framework_stopped_does_not_go_on(make_harness: MakeHarness) -> None:
+    harness = make_harness()
+
+    harness.session._on_audio(_sound(40))
+    harness.session._core_send(_interrupt(str(harness.generations[0].response_id)))
+    harness.session._on_audio(_sound(40))
+
+    assert len(harness.generations) == 1
+
+
 async def test_interrupt_cancels_the_reply_and_drops_its_audio(make_harness: MakeHarness) -> None:
     harness = make_harness({_QUESTION: _ANSWER})
 
@@ -2103,7 +2144,7 @@ async def test_commit_audio_warns_that_it_does_nothing(
     with caplog.at_level("WARNING"):
         harness.session.commit_audio()
 
-    assert "commit_user_turn() has no effect" in caplog.text
+    assert "ending it by hand has no effect" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -2360,6 +2401,87 @@ async def test_reply_the_framework_asked_for_does_not_outlive_its_conversation(
 
     assert _words(brain.requests[-1])[1:] == ["next"]
     assert await _collect(asked.function_stream) == []
+
+
+async def test_question_an_update_removes_is_not_acted_on(make_harness: MakeHarness) -> None:
+    writing = Hang()
+    harness = make_harness({"Cancel my order.": ["One", writing, _call("lookup")]})
+    session = harness.session
+    await session.update_tools([lookup])
+    kept = _billing()
+    asking = kept.copy()
+    asking.add_message(role="user", content="Cancel my order.")
+    await session.update_chat_ctx(asking)
+    asked = await session.generate_reply()
+    await harness.sent(_reply_text, "the reply starts")
+    reply_id = str(harness.frames()[0]["reply_id"])
+
+    await session.update_chat_ctx(kept)
+    writing.release()
+    await harness.written()
+    harness.done(reply_id, "One")
+
+    assert await _collect(asked.function_stream) == []
+
+
+async def test_turn_an_update_leaves_out_is_not_sent_with_the_next(
+    make_harness: MakeHarness,
+) -> None:
+    harness = make_harness({_QUESTION: [Hang(), _ANSWER], "Hello?": "Hi."}, text_rules=False)
+    brain = harness.session._llm
+    assert isinstance(brain, FakeLLM)
+    kept = _billing()
+    await harness.session.update_chat_ctx(kept)
+    harness.committed(approved_eager_id=None)
+    await until(lambda: brain.requests, "the turn is being answered")
+
+    await harness.session.update_chat_ctx(kept)
+    harness.committed("Hello?", approved_eager_id=None, turn_id="t1")
+    await harness.written()
+
+    assert _words(brain.requests[-1]) == ["You are through to billing.", "Hello?"]
+
+
+async def test_say_does_not_reach_a_conversation_that_replaced_its_own(
+    make_harness: MakeHarness,
+) -> None:
+    harness = make_harness()
+    session = harness.session
+    await session.update_chat_ctx(_billing())
+    said = await session.say("Your private code is X.")
+
+    # before its writer had a turn
+    await session.update_chat_ctx(llm.ChatContext.empty())
+    await harness.written()
+    harness.done(str(said.response_id), "Your private code is X.")
+
+    assert _words(session.chat_ctx) == []
+
+
+async def test_reply_from_before_two_handoffs_mixes_no_agents(make_harness: MakeHarness) -> None:
+    harness = make_harness({_QUESTION: _ANSWER}, text_rules=False)
+    session = harness.session
+    brain = session._llm
+    assert isinstance(brain, FakeLLM)
+    await session.update_instructions("You are the front desk.")
+    await session.update_tools([])
+    harness.committed(approved_eager_id=None)
+
+    # a second change starts before the writer can act on the end of the first
+    await session.update_instructions("You are billing.")
+    await session.update_chat_ctx(session.chat_ctx)
+    await _idle()
+    await session.update_tools([lookup])
+    await session.update_instructions("You are support.")
+    await session.update_chat_ctx(session.chat_ctx)
+    await _idle()
+    await session.update_tools([])
+    await harness.written()
+
+    assert [_words(request) for request in brain.requests] == [
+        ["You are the front desk.", _QUESTION]
+    ]
+    assert brain.tools == [[]]
 
 
 async def test_reply_that_waits_for_a_cut_is_written_from_the_new_conversation(
@@ -2958,6 +3080,7 @@ async def test_lost_connection_is_replaced_and_the_conversation_goes_on(
     # the reply in flight died with the connection; the conversation itself is kept
     assert await _ended(greeting) == ""
     assert [item.text_content for item in session.chat_ctx.items] == ["Hello."]
+    await until(lambda: _received(ws_peer, 1), "the new session is asked for")
     assert _received(ws_peer, 1)[0]["type"] == "session.start"
     again = await session.say("Still there?")
     assert again.user_initiated is True
@@ -3097,7 +3220,7 @@ async def test_session_survives_any_number_of_dropped_connections(
         socket = await ws_peer.connected(connection)
         # audio follows the setup only once the framework, too, knows that the session is ready;
         # time skipped before that would count as a slow start
-        await until(lambda: len(socket.received) > 1, "the session takes audio")
+        await until(lambda socket=socket: len(socket.received) > 1, "the session takes audio")
         # the connection works for longer than the connect limit, then drops
         _core.skip_host_time(_FAST.connect_timeout + 1)
         await ws_peer.send(Close(code=1011, reason="restarting"), connection=connection - 1)

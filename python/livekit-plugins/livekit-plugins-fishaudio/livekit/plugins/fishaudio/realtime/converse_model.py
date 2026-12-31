@@ -46,8 +46,8 @@ _MAX_UNSENT_AUDIO_FRAMES = _MAX_INPUT_BUFFER_MS // _FRAME_MS - 1
 # waiting at every tick of a window, one more frame is sent to catch up.
 _INPUT_CUSHION_BYTES = 2 * _FRAME_BYTES
 _INPUT_CATCH_UP_TICKS = 10
-# Fish Audio reads caller audio at the pace of speech, so the audio sent may run ahead of the
-# clock by this much and no more: what is further ahead for good is delay for good.
+# Fish Audio reads caller audio at the pace of speech, so no extra frame is sent once the audio
+# sent runs ahead of the clock by this much: what is further ahead for good is delay for good.
 _MAX_INPUT_AHEAD = 0.3
 # Fish streams speech at playback pace in bursts, so playout starts behind this much silence.
 _JITTER_BUFFER_MS = 200
@@ -403,8 +403,8 @@ class ConverseModel(llm.RealtimeModel):
         backchannel or noise, stops its own speech, and reports the text the user heard.
 
         Fish Audio also decides when the user's turn ends, and that cannot be turned off:
-        push-to-talk and other manual turn-taking are not supported, so
-        ``commit_user_turn()`` and ``clear_user_turn()`` have no effect on the turn.
+        push-to-talk and other manual turn-taking are not supported, and ending or cancelling
+        a turn from ``session.start_user_turn()`` has no effect on it.
 
         Args:
             llm (llm.LLM | str): The LLM that writes the replies. A string names a LiveKit
@@ -772,7 +772,7 @@ class ConverseSession(llm.RealtimeWebSocketSession[_ServerEvent, bytes]):
     def commit_audio(self) -> None:
         # caller audio is consumed continuously, there is no buffer to commit
         logger.warning(
-            "Fish Audio decides when the user's turn ends, commit_user_turn() has no effect"
+            "Fish Audio decides when the user's turn ends, ending it by hand has no effect"
         )
 
     def clear_audio(self) -> None:
