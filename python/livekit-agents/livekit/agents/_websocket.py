@@ -461,7 +461,7 @@ class WebSocketHost:
         self._session: _core.WebSocketSession | None = None
         self._controls: collections.deque[_Queued] = collections.deque()
         self._control_sent = asyncio.Event()
-        self._control_taken = asyncio.Event()
+        self._controls_drained = asyncio.Event()
         # the provider finished its session and no connection opened since: no connection takes
         # what is sent, the next one's ``connect`` rebuilding the state
         self._between_sessions = False
@@ -572,10 +572,11 @@ class WebSocketHost:
     async def _core_next_input(self) -> WebSocketInput | None:
         while (batch := await self._kind.take()) is not None:
             frames = [f for item in batch.items for f in frames_of(self._protocol.encode(item))]
-            # a control message ``encode`` sent goes ahead of the frames it returned
+            # The writer asks for another control only after writing the previous one.
+            # Dequeuing it alone could let the encoded frames reach the socket first.
             while self._controls:
-                self._control_taken.clear()
-                await self._control_taken.wait()
+                self._controls_drained.clear()
+                await self._controls_drained.wait()
             if frames:
                 return WebSocketInput(frames=frames, pace=batch.pace)
         return None
@@ -591,12 +592,12 @@ class WebSocketHost:
                     await self._control_sent.wait()
                     continue
                 queued = self._controls.popleft()
-                self._control_taken.set()
                 # one sent for an earlier connection: ``connect`` rebuilt the session since
                 if queued.connection < self._connections:
                     continue
                 self._protocol.sent_now(queued.message)
                 return frames_of(queued.message)
+            self._controls_drained.set()
             self._control_sent.clear()
             await self._control_sent.wait()
 
@@ -645,7 +646,7 @@ class WebSocketHost:
         # what is queued was for the finished session: the input it held back goes on the next
         self._between_sessions = True
         self._controls.clear()
-        self._control_taken.set()
+        self._controls_drained.set()
         self._kind.session_finished()
 
     async def _core_close_context(self) -> WebSocketContextsCancel:

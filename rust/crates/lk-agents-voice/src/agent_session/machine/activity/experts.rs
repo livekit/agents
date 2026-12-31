@@ -314,6 +314,8 @@ impl VoiceDriver {
             let free = self.activity.tools.reply.is_none()
                 && self.activity.tools.running.iter().all(|running| running.detached())
                 && !self.session.closing_past_edge()
+                // A paused scheduler rejects the speech and immediately requeues its question.
+                && !self.activity.speech_scheduler.is_paused()
                 && !self.session.idle.held()
                 && self.is_idle();
             let floor = Floor { tools: &tools, free, task };

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use lk_agents_voice::{
     events::{SessionEvent, ToolEndStatus, ToolLifecycle},
@@ -22,7 +22,7 @@ impl Rule for ToolUpdatesAreTold {
     const CONTRACT: Contract = Contract {
         id: "tool_updates_are_told",
         guarantee: "Every update and the final result a background tool sends are told to the host, even when they arrive before its step's join heard it detach.",
-        examples: &[an_update_told, a_first_update_detaches],
+        examples: &[an_update_told, a_first_update_detaches, progress_before_body_detaches],
         counterexamples: &[an_update_dropped],
         probe: None,
     };
@@ -31,29 +31,28 @@ impl Rule for ToolUpdatesAreTold {
         if r.inputs_view().closing_asked_at().is_some() {
             return;
         }
-        // Per call: updates sent, and finals sent.
-        let mut sent: BTreeMap<String, (u32, u32, u32)> = BTreeMap::new();
-        let mut reported = BTreeSet::new();
+        let mut sent = BTreeMap::new();
+        let mut detach = BTreeMap::new();
         for applied in r.inputs_view().accepted() {
             let (tool, progress, end) = match &applied.input {
-                Input::ToolAnswered { tool, answer: ToolAnswer::Detached, .. } => {
-                    reported.insert(tool.nth);
+                Input::ToolAnswered { tool, answer: ToolAnswer::Detached, text } => {
+                    detach.insert(tool.nth, text.0.as_str());
                     continue;
                 }
                 Input::ToolUpdate { tool, progress, end } => (tool, progress, end),
                 _ => continue,
             };
-            // A body's first report from the host is its detach (`ctx.update()`) or its end,
-            // either told under the call's own id.
-            if reported.insert(tool.nth) {
-                continue;
-            }
             let Some(Detail::Tool { item_id, .. }) =
                 r.resource(Kind::Tool, tool.nth).map(|t| t.detail().clone())
             else {
                 continue;
             };
-            let entry = sent.entry(item_id).or_insert((tool.nth, 0, 0));
+            let entry = sent.entry(item_id).or_insert((
+                tool.nth,
+                0,
+                0,
+                progress.as_ref().map(|p| p.0.as_str()),
+            ));
             match (progress, end) {
                 // A body that has returned sends nothing more; the case may still draw one.
                 (Some(_), _) if entry.2 > 0 => {}
@@ -67,9 +66,15 @@ impl Rule for ToolUpdatesAreTold {
         for (_, step) in r.journal() {
             let Step::Emitted(SessionEvent::ToolExecutionUpdated(update)) = step else { continue };
             match update {
-                ToolLifecycle::Updated { id, .. } => {
-                    if sent.contains_key(id) {
-                        told.entry(id.clone()).or_default().3 = true;
+                ToolLifecycle::Updated { id, message, .. } => {
+                    if let Some((nth, _, _, first)) = sent.get(id) {
+                        let entry = told.entry(id.clone()).or_default();
+                        entry.3 = true;
+                        // A queued body answer can lose the race to the first ctx.update().
+                        // That progress is then delivered under the call's own ID.
+                        if *first == Some(message.as_str()) && detach.get(nth).copied() != *first {
+                            entry.0 += 1;
+                        }
                     } else if let Some((item_id, occurrence)) = id.rsplit_once("_update_")
                         && occurrence.parse::<u32>().is_ok()
                         && sent.contains_key(item_id)
@@ -93,7 +98,7 @@ impl Rule for ToolUpdatesAreTold {
                 _ => {}
             }
         }
-        for (call_id, (nth, updates, finals)) in sent {
+        for (call_id, (nth, updates, finals, _)) in sent {
             let (got_updates, got_finals, cancelled, detached) =
                 told.get(&call_id).copied().unwrap_or_default();
             // A body only updates once it has detached (its first update is the detach); one
@@ -112,11 +117,11 @@ impl Rule for ToolUpdatesAreTold {
     }
 }
 
-fn update(id: &str) -> Step {
+fn update(id: &str, message: &str) -> Step {
     Step::Emitted(SessionEvent::ToolExecutionUpdated(ToolLifecycle::Updated {
         id: id.into(),
         call_id: "c1".into(),
-        message: "half way".into(),
+        message: message.into(),
     }))
 }
 
@@ -137,7 +142,10 @@ fn sent() -> Authored {
 
 /// The update arrives before the detach is heard, and is told after it.
 fn an_update_told() -> Recording {
-    sent().journal(update("item_c1")).journal(update("item_c1_update_1")).done()
+    sent()
+        .journal(update("item_c1", "started"))
+        .journal(update("item_c1_update_1", "half way"))
+        .done()
 }
 
 /// The body's first `ctx.update()` is its detach, told under the call's own id; its second is
@@ -152,12 +160,17 @@ fn a_first_update_detaches() -> Recording {
         .tool_call("c1", 1)
         .sent(progress("started"))
         .sent(progress("half way"))
-        .journal(update("item_c1"))
-        .journal(update("item_c1_update_1"))
+        .journal(update("item_c1", "started"))
+        .journal(update("item_c1_update_1", "half way"))
         .done()
+}
+
+/// The body and its progress are ready together. The progress releases the caller.
+fn progress_before_body_detaches() -> Recording {
+    sent().journal(update("item_c1", "half way")).done()
 }
 
 /// The update arrives before the detach is heard, and is lost.
 fn an_update_dropped() -> Recording {
-    sent().journal(update("item_c1")).done()
+    sent().journal(update("item_c1", "started")).done()
 }

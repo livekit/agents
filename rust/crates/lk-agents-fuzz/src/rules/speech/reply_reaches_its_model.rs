@@ -14,10 +14,6 @@ use crate::{
 /// database held its partition acquire on.
 pub const BOUND_MS: u64 = 15_000;
 
-/// What the case owes the driver before a reply can be planned: an answer to the turn hook, or
-/// to a tool whose output the reply reads.
-const OWED: [Kind; 2] = [Kind::Hook, Kind::Tool];
-
 // The reference starts a reply's inference at once and waits for the floor only to play.
 
 pub struct ReplyReachesItsModel;
@@ -25,9 +21,9 @@ pub struct ReplyReachesItsModel;
 impl Rule for ReplyReachesItsModel {
     const CONTRACT: Contract = Contract {
         id: "reply_reaches_its_model",
-        guarantee: "A requested reply makes its model request or settles within a bound of its creation, whatever is playing; only an unanswered hook or tool, the close, or slow storage answers its acquire waited on hold it.",
-        examples: &[requested_during_playout, waits_out_slow_storage_answers],
-        counterexamples: &[waits_for_the_playing_speech, waits_after_its_storage_answered],
+        guarantee: "A requested reply makes its model request or settles within a bound of its creation, whatever is playing. It may wait for a hook, tool, input classifier, close, or slow storage acquire.",
+        examples: &[requested_during_playout, waits_out_slow_storage_answers, waits_for_input_routing],
+        counterexamples: &[waits_for_the_playing_speech, waits_after_its_storage_answered, stalls_after_routing, unrelated_chat_is_open],
         probe: None,
     };
 
@@ -77,12 +73,16 @@ impl Rule for ReplyReachesItsModel {
             }
             let reached = requested.get(&speech).is_some_and(|t| *t <= deadline)
                 || done.get(&speech).is_some_and(|t| *t <= deadline);
-            let owed = OWED.iter().any(|&kind| {
-                r.opened().iter().filter(|o| o.kind == kind && o.at.at_ms <= deadline).any(|o| {
-                    !r.closed()
-                        .iter()
-                        .any(|(c, k, n)| *k == kind && *n == o.nth && c.at_ms <= deadline)
-                })
+            // Input routing must finish before planning the reply. Only a classifier
+            // opened during this wait can hold it up, never an ordinary model stream.
+            let owed = r.opened().iter().any(|o| {
+                let routing = o.at.at_ms >= at
+                    && matches!(o.detail, Detail::Chat { input_candidates: Some(_), .. });
+                o.at.at_ms <= deadline
+                    && (matches!(o.kind, Kind::Hook | Kind::Tool) || routing)
+                    && !r.closed().iter().any(|(c, k, n)| {
+                        *k == o.kind && *n == o.nth && c.at_ms <= deadline
+                    })
             });
             check.expect(
                 Subject::Speech(speech),
@@ -168,6 +168,35 @@ fn waits_for_the_playing_speech() -> Recording {
         .journal(Step::Emitted(SessionEvent::FloorChanged { holder: Some(SpeechId(1)) }))
         .speech_created(2, SpeechKind::GenerateReply)
         .journal(reply_created(2))
+        .later(20_000)
+        .done()
+}
+
+fn routing() -> Authored {
+    Authored::new()
+        .speech_created(2, SpeechKind::GenerateReply)
+        .journal(reply_created(2))
+        .opens(Kind::Chat, Detail::Chat {
+            ctx_ids: vec![],
+            speech: None,
+            tools: vec![lk_agents_core::session::input_routing::TOOL.into()],
+            input_candidates: Some(1),
+        })
+}
+
+fn waits_for_input_routing() -> Recording {
+    routing().later(20_000).closed(Kind::Chat, 0).journal(chat_requested(2)).done()
+}
+
+fn stalls_after_routing() -> Recording {
+    routing().closed(Kind::Chat, 0).later(20_000).done()
+}
+
+fn unrelated_chat_is_open() -> Recording {
+    Authored::new()
+        .speech_created(2, SpeechKind::GenerateReply)
+        .journal(reply_created(2))
+        .chat(1)
         .later(20_000)
         .done()
 }

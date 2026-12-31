@@ -2,7 +2,7 @@ use super::*;
 use crate::agent::{Source, Visibility};
 use crate::agent_session::Now;
 use crate::agent_session::effects::VoiceEffect;
-use crate::agent_session::machine::activity::scheduling::SpeechKind;
+use crate::agent_session::machine::activity::scheduling::{PauseCause, SpeechKind};
 use crate::agent_session::machine::activity::tools::tests::running;
 use crate::agent_session::machine::driver::VoiceEvent;
 use crate::generation::ReplySource;
@@ -371,6 +371,24 @@ fn flight_question() -> lk_agents_abi::session::InputRequestRef {
 
 fn answer_message(text: &str) -> ChatMessage {
     ChatMessage::text("human", lk_agents_abi::Role::User, text, UNIX_EPOCH)
+}
+
+#[test]
+fn a_question_waits_for_scheduling_to_resume() {
+    let mut driver = delegating(&["flight"]);
+    driver.pause_scheduling(Ts::ZERO, PauseCause::Handoff);
+    driver.session.experts.ask(
+        "flight_out",
+        "ask",
+        "Which day?".into(),
+        false,
+        Some(flight_question()),
+    );
+    assert!(replies(&mut driver).is_empty());
+    driver.resume_scheduling(Ts::ZERO);
+    let replies = replies(&mut driver);
+    assert_eq!(replies.len(), 1);
+    assert!(replies[0].contains("Which day?"));
 }
 
 fn failed_calls(driver: &VoiceDriver) -> Vec<String> {
