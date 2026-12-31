@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, replace
 from typing import Any, cast
 
@@ -40,28 +41,22 @@ from livekit.agents.types import (
 )
 from livekit.agents.utils import is_given
 from livekit.agents.voice.io import TimedString
-from speechify.client import AsyncSpeechify
-from speechify.core.api_error import ApiError
-from speechify.core.pagination import AsyncPager
-from speechify.core.request_options import RequestOptions
-from speechify.environment import SpeechifyEnvironment
-from speechify.types.get_voice import GetVoice
-from speechify.types.list_voices_response import ListVoicesResponse
-from speechify.types.speech_stream_event import (
-    SpeechStreamEvent_SpeechChunk,
-    SpeechStreamEvent_SpeechError,
-)
 
 from .log import logger
 from .models import Gender, TTSModels, VoiceType
 from .version import __version__
 
 DEFAULT_VOICE_ID = "dominic_32"
-DEFAULT_MODEL: TTSModels = "simba-3.2"
+DEFAULT_MODEL: TTSModels = "simba-3.5"
 SAMPLE_RATE = 24000
 NUM_CHANNELS = 1
 AUDIO_FORMAT = "pcm"
 MIME_TYPE = "audio/pcm"
+DEFAULT_BASE_URL = "https://api.speechify.ai"
+# Pinned so the wire format does not move under the plugin. From 2026-09-21 the API
+# rejects the legacy simba-english and simba-multilingual models.
+API_VERSION = "2026-09-13"
+_MAX_RETRIES = 2
 CALLER_HEADER = "Speechify-Caller"
 CALLER_VERSION_HEADER = "Speechify-Caller-Version"
 # Unauthenticated, so warming the connection never presents the API key.
@@ -88,17 +83,17 @@ class Voice:
     locale: str
 
 
-def _voice_from_sdk(v: GetVoice) -> Voice:
-    # The SDK exposes "not_specified"; the plugin's Gender literal is "neutral".
-    gender = "neutral" if v.gender == "not_specified" else v.gender
+def _parse_voice(v: dict[str, Any]) -> Voice:
+    # The API says "not_specified"; the plugin's Gender literal is "neutral".
+    gender = "neutral" if v["gender"] == "not_specified" else v["gender"]
     return Voice(
-        id=v.id,
-        type=cast(VoiceType, v.type),
-        display_name=v.display_name,
+        id=v["id"],
+        type=cast(VoiceType, v["type"]),
+        display_name=v["display_name"],
         gender=cast(Gender, gender),
-        avatar_image=v.avatar_image,
-        models=[m.name for m in v.models],
-        locale=v.locale,
+        avatar_image=v.get("avatar_image"),
+        models=[m["name"] for m in v["models"]],
+        locale=v["locale"],
     )
 
 
@@ -114,7 +109,6 @@ class TTS(tts.TTS):
         api_key: NotGivenOr[str] = NOT_GIVEN,
         base_url: NotGivenOr[str] = NOT_GIVEN,
         tokenizer: NotGivenOr[tokenize.SentenceTokenizer] = NOT_GIVEN,
-        client: AsyncSpeechify | None = None,
         **kwargs: Any,
     ) -> None:
         """Create a new instance of Speechify TTS.
@@ -140,7 +134,7 @@ class TTS(tts.TTS):
                 they are paired with a model older than simba-3.2.
             model: Synthesis model, e.g. ``simba-3.5``, ``simba-3.2`` or
                 ``simba-3.0``; any model the API serves works without a plugin
-                update. Defaults to ``simba-3.2``.
+                update. Defaults to ``simba-3.5``.
             language: BCP-47 language code of the input (e.g. ``en-US``).
             loudness_normalization: Normalize output loudness to a standard
                 level. Increases latency slightly when enabled.
@@ -150,8 +144,6 @@ class TTS(tts.TTS):
                 environment variable.
             base_url: Override the Speechify API base URL.
             tokenizer: Sentence tokenizer used to chunk input in ``stream()``.
-            client: A preconfigured ``AsyncSpeechify`` client. When provided,
-                ``api_key`` and ``base_url`` are ignored.
             **kwargs: Catches deprecated parameters. A warning is logged for
                 any recognised deprecated name.
         """
@@ -161,38 +153,27 @@ class TTS(tts.TTS):
             num_channels=NUM_CHANNELS,
         )
 
-        self._owns_client = client is None
+        # Before the key check: a key held by a removed client= is why it can be missing.
+        _check_deprecated_args(kwargs)
+
+        resolved_key = api_key if is_given(api_key) else os.environ.get("SPEECHIFY_API_KEY")
+        if not resolved_key:
+            raise ValueError(
+                "Speechify API key is required, either as the api_key argument "
+                "or via the SPEECHIFY_API_KEY environment variable"
+            )
+        self._api_key = resolved_key
+        self._base_url = (base_url if is_given(base_url) else DEFAULT_BASE_URL).rstrip("/")
         self._prewarm_task: asyncio.Task[None] | None = None
-        self._base_url = base_url if is_given(base_url) else SpeechifyEnvironment.DEFAULT.value
-        if client is not None:
-            self._client = client
-        else:
-            resolved_key = api_key if is_given(api_key) else os.environ.get("SPEECHIFY_API_KEY")
-            if not resolved_key:
-                raise ValueError(
-                    "Speechify API key is required, either as the api_key argument "
-                    "or via the SPEECHIFY_API_KEY environment variable"
-                )
-            # Fixed httpx2.AsyncClient default header so every request the SDK
-            # issues is attributed to this integration, regardless of call site.
-            # Timeout/limits mirror the openai plugin's owned-client defaults —
-            # the client's own 5s default is too short for longer synthesis requests.
-            # speechify-api types this argument as httpx.AsyncClient and only
-            # retries httpx.ConnectError. request/stream still work against
-            # httpx2; _raise_from maps the httpx2 errors onto APIError so the
-            # TTS retry loop runs.
-            self._httpx_client = httpx.AsyncClient(
-                headers={CALLER_HEADER: "livekit", CALLER_VERSION_HEADER: __version__},
-                timeout=httpx.Timeout(connect=15.0, read=30.0, write=30.0, pool=5.0),
-                limits=httpx.Limits(
-                    max_connections=50, max_keepalive_connections=50, keepalive_expiry=120
-                ),
-            )
-            self._client = AsyncSpeechify(
-                token=resolved_key,
-                base_url=self._base_url,
-                httpx_client=self._httpx_client,  # type: ignore[arg-type]
-            )
+        # Timeout/limits mirror the openai plugin's owned-client defaults: the
+        # client's own 5s default is too short for longer synthesis requests.
+        self._client = httpx.AsyncClient(
+            headers={CALLER_HEADER: "livekit", CALLER_VERSION_HEADER: __version__},
+            timeout=httpx.Timeout(connect=15.0, read=30.0, write=30.0, pool=5.0),
+            limits=httpx.Limits(
+                max_connections=50, max_keepalive_connections=50, keepalive_expiry=120
+            ),
+        )
 
         self._tokenizer = tokenizer if is_given(tokenizer) else tokenize.basic.SentenceTokenizer()
         self._opts = _TTSOptions(
@@ -203,7 +184,6 @@ class TTS(tts.TTS):
             text_normalization=text_normalization,
         )
 
-        _check_deprecated_args(kwargs)
         _warn_voice_model_compat(self._opts.voice_id, self._opts.model)
 
     @property
@@ -219,15 +199,12 @@ class TTS(tts.TTS):
 
         Sends an unauthenticated ``GET /health`` through the connection pool the
         synthesis requests use, so the first reply of a session does not pay for
-        DNS, TCP and TLS setup. Does nothing when a preconfigured ``client`` was
-        passed in, because the plugin does not own that client's connections.
+        DNS, TCP and TLS setup.
         """
-        if not self._owns_client:
-            return
 
         async def _prewarm() -> None:
             try:
-                await self._httpx_client.get(self._base_url.rstrip("/") + PREWARM_PATH)
+                await self._client.get(self._base_url + PREWARM_PATH)
             except Exception:
                 pass
 
@@ -238,14 +215,81 @@ class TTS(tts.TTS):
     async def aclose(self) -> None:
         if self._prewarm_task is not None:
             await utils.aio.cancel_and_wait(self._prewarm_task)
-        if self._owns_client:
-            await self._httpx_client.aclose()
+        await self._client.aclose()
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict[str, object] | None = None,
+        params: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> httpx.Request:
+        return self._client.build_request(
+            method,
+            self._base_url + path,
+            json=json,
+            params=params,
+            headers={"Authorization": f"Bearer {self._api_key}", "Speechify-Version": API_VERSION},
+            timeout=self._client.timeout if timeout is None else timeout,
+        )
+
+    async def _send(
+        self,
+        request: httpx.Request,
+        *,
+        stream: bool = False,
+        retry_timeout: float = DEFAULT_API_CONNECT_OPTIONS.timeout,
+    ) -> httpx.Response:
+        """Send ``request`` and return its response, retrying a temporary refusal.
+
+        The framework can't retry a sentence once an earlier one has played, so a
+        429 in the middle of a reply has to be waited out here. A retry that would
+        start ``retry_timeout`` seconds or more after the first attempt is not made,
+        so the refusal is returned at once instead of after a long silence. With 0,
+        nothing is retried.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + retry_timeout
+        response = await self._client.send(request, stream=stream)
+        for attempt in range(_MAX_RETRIES):
+            if response.status_code < 500 and response.status_code not in (408, 409, 429):
+                break
+            # An unread body can't return its connection to the pool.
+            await response.aread()
+            delay = _retry_delay(response, attempt)
+            if loop.time() + delay >= deadline:
+                break
+            await asyncio.sleep(delay)
+            response = await self._client.send(request, stream=stream)
+        return response
+
+    async def _send_json(
+        self,
+        request: httpx.Request,
+        *,
+        retry_timeout: float = DEFAULT_API_CONNECT_OPTIONS.timeout,
+    ) -> dict[str, Any]:
+        response = await self._send(request, retry_timeout=retry_timeout)
+        await _raise_for_status(response)
+        body: dict[str, Any] = response.json()
+        return body
 
     async def list_voices(self) -> list[Voice]:
         """List the voices available for the configured Speechify account."""
-        # Iterate the pager, not .items: it follows next_cursor across pages.
-        pager: AsyncPager[GetVoice, ListVoicesResponse] = await self._client.voices.list()
-        return [_voice_from_sdk(v) async for v in pager]
+        voices: list[Voice] = []
+        params: dict[str, str] = {}
+        try:
+            while True:
+                page = await self._send_json(self._request("GET", "/v1/voices", params=params))
+                voices.extend(_parse_voice(v) for v in page["voices"])
+                if not page.get("has_more"):
+                    return voices
+                params = {"cursor": page["next_cursor"]}
+        except Exception as e:
+            _raise_from(e)
+            raise
 
     def update_options(
         self,
@@ -351,14 +395,12 @@ def _warn_voice_model_compat(voice_id: str, model: NotGivenOr[TTSModels | str]) 
     )
 
 
-def _marks_to_timed(chunks: Iterable[object], offset: float) -> list[TimedString]:
+def _marks_to_timed(chunks: Iterable[dict[str, Any]], offset: float) -> list[TimedString]:
     out: list[TimedString] = []
     for chunk in chunks:
-        value = getattr(chunk, "value", None)
-        start = getattr(chunk, "start_time", None)
+        value, start, end = chunk.get("value"), chunk.get("start_time"), chunk.get("end_time")
         if value is None or start is None:
             continue
-        end = getattr(chunk, "end_time", None)
         out.append(
             TimedString(
                 text=value,
@@ -369,15 +411,42 @@ def _marks_to_timed(chunks: Iterable[object], offset: float) -> list[TimedString
     return out
 
 
-def _timed_transcript(speech_marks: object, offset: float) -> list[TimedString]:
-    chunks = getattr(speech_marks, "chunks", None)
-    if not chunks:
-        return []
-    return _marks_to_timed(chunks, offset)
+def _retry_delay(response: httpx.Response, attempt: int) -> float:
+    try:
+        delay = float(response.headers.get("Retry-After", ""))
+    except ValueError:
+        delay = 0.0
+    return delay if delay > 0 else 2.0**attempt
+
+
+async def _raise_for_status(response: httpx.Response) -> None:
+    if response.is_success:
+        return
+    body = (await response.aread()).decode(errors="replace")
+    try:
+        message = json.loads(body)["error"]["message"]
+    except (ValueError, KeyError, TypeError):
+        message = body or "Speechify API error"
+    raise APIStatusError(
+        message=message,
+        status_code=response.status_code,
+        request_id=response.headers.get("Speechify-Request-Id"),
+        body=body,
+    )
+
+
+async def _sse_events(response: httpx.Response) -> AsyncIterator[dict[str, Any]]:
+    data: list[str] = []
+    async for line in response.aiter_lines():
+        if line.startswith("data:"):
+            data.append(line[5:])
+        elif not line and data:
+            yield json.loads("\n".join(data))
+            data = []
 
 
 async def _synthesize_text(
-    client: AsyncSpeechify,
+    tts_: TTS,
     text: str,
     opts: _TTSOptions,
     conn_options: APIConnectOptions,
@@ -389,58 +458,66 @@ async def _synthesize_text(
 
     ``offset`` (seconds) shifts the word timestamps onto the emitter's timeline.
     """
-    request_options: RequestOptions = {"timeout_in_seconds": int(conn_options.timeout)}
-
+    # Until a sentence has played, the framework retries and fails over by itself.
+    # Retrying here as well would multiply the attempts and delay a fallback.
+    retry_timeout = conn_options.timeout if offset > 0 else 0.0
     if not _supports_streaming_marks(opts.model):
-        response = await client.audio.speech(
-            **_request_kwargs(text, opts), request_options=request_options
+        speech = await tts_._send_json(
+            tts_._request(
+                "POST",
+                "/v1/audio/speech",
+                json=_request_kwargs(text, opts),
+                timeout=conn_options.timeout,
+            ),
+            retry_timeout=retry_timeout,
         )
-        audio = base64.b64decode(response.audio_data)
-        timed = _timed_transcript(response.speech_marks, offset)
+        audio = base64.b64decode(speech["audio_data"])
+        timed = _marks_to_timed((speech.get("speech_marks") or {}).get("chunks") or [], offset)
         if timed:
             output_emitter.push_timed_transcript(timed)
         output_emitter.push(audio)
         return len(audio)
 
     pushed = 0
-    stream = client.audio.stream_with_timestamps(
-        **_stream_request_kwargs(text, opts), request_options=request_options
+    response = await tts_._send(
+        tts_._request(
+            "POST",
+            "/v1/audio/stream/with-timestamps",
+            json=_stream_request_kwargs(text, opts),
+            timeout=conn_options.timeout,
+        ),
+        stream=True,
+        retry_timeout=retry_timeout,
     )
-    # Drain past speech.done: an unread body can't return its connection to the pool.
-    async for event in stream:
-        if isinstance(event, SpeechStreamEvent_SpeechChunk):
-            if event.audio:
-                audio = base64.b64decode(event.audio)
-                output_emitter.push(audio)
-                pushed += len(audio)
-            if event.speech_marks:
-                timed = _marks_to_timed(event.speech_marks, offset)
+    try:
+        await _raise_for_status(response)
+        # Drain past speech.done: an unread body can't return its connection to the pool.
+        async for event in _sse_events(response):
+            if event["type"] == "speech.chunk":
+                if event.get("audio"):
+                    audio = base64.b64decode(event["audio"])
+                    output_emitter.push(audio)
+                    pushed += len(audio)
+                timed = _marks_to_timed(event.get("speech_marks") or [], offset)
                 if timed:
                     output_emitter.push_timed_transcript(timed)
-        elif isinstance(event, SpeechStreamEvent_SpeechError):
-            raise APIStatusError(
-                message=event.error.message,
-                status_code=-1,
-                request_id=event.request_id,
-                body=None,
-            )
+            elif event["type"] == "speech.error":
+                raise APIStatusError(
+                    message=event["error"]["message"],
+                    status_code=-1,
+                    request_id=event.get("request_id"),
+                    body=None,
+                )
+    finally:
+        await response.aclose()
     return pushed
 
 
 def _raise_from(e: Exception) -> None:
     if isinstance(e, APIError):
         raise e
-    if isinstance(e, ApiError):
-        raise APIStatusError(
-            message=str(e.body) if e.body is not None else "Speechify API error",
-            status_code=e.status_code or -1,
-            request_id=None,
-            body=None,
-        ) from None
     if isinstance(e, asyncio.TimeoutError):
         raise APITimeoutError() from None
-    # The SDK only recognizes httpx v1 errors from its own client. The client
-    # we own is httpx2, so connect and timeout failures arrive here unwrapped.
     if isinstance(e, httpx.TimeoutException):
         raise APITimeoutError() from e
     if isinstance(e, (ConnectionError, httpx.TransportError)):
@@ -452,8 +529,9 @@ def _check_deprecated_args(kwargs: dict[str, Any]) -> None:
     """Warn about kwargs from earlier plugin versions that no longer apply."""
     removed = {
         "encoding": "output is fixed to 24 kHz PCM",
-        "http_session": "the official Speechify SDK owns the HTTP client",
-        "follow_redirects": "the official Speechify SDK handles redirects",
+        "http_session": "the plugin owns its HTTP client",
+        "follow_redirects": "the Speechify API does not redirect",
+        "client": "pass api_key and base_url instead",
     }
     for name, reason in removed.items():
         if name in kwargs:
@@ -475,7 +553,7 @@ class ChunkedStream(tts.ChunkedStream):
         )
         try:
             await _synthesize_text(
-                self._tts._client,
+                self._tts,
                 self._input_text,
                 self._opts,
                 self._conn_options,
@@ -521,7 +599,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                     continue
                 self._mark_started()
                 sentence_bytes = await _synthesize_text(
-                    self._tts._client,
+                    self._tts,
                     text,
                     self._opts,
                     self._conn_options,
