@@ -234,7 +234,8 @@ async fn streaming_acceptance_precedes_the_partition_wait(backend: Backend) {
         .unwrap();
     let door = door(&store, Arc::new(Host));
     let response = Arc::new(door.dispatch(body("SendStreamingMessage", json!({"message": {"contextId": created.thread_id, "messageId": "queued", "role": "ROLE_USER", "parts": [{"text": "hello"}]}})), principal(true), None, None, None, None, None).await);
-    let first = tokio::time::timeout(std::time::Duration::from_secs(1), response.next())
+    // The held run proves the ordering. Allow time for the remote acceptance writes.
+    let first = tokio::time::timeout(Duration::from_secs(10), response.next())
         .await
         .expect("durable acceptance must not wait for the active run")
         .unwrap()
@@ -326,6 +327,32 @@ async fn a_continuation_keeps_one_wire_identity(backend: Backend) {
         lk_agents_storage::thread::run::TaskState::InputRequired
     );
     thread.close().await;
+    door.aclose().await;
+    store.close().await;
+}
+
+/// A resend after the task ended recovers the saved result; a new message is still refused.
+async fn a_resent_follow_up_gets_the_result_of_its_ended_task(backend: Backend) {
+    let store = backend.store(Default::default()).await;
+    let door = door(&store, Arc::new(AskingHost));
+    let send = async |id: &str, text: &str, task: Option<&a2a::Task>| -> JsonRpcResponse {
+        let message = json!({"message": {"messageId": id, "role": "ROLE_USER", "parts": [{"text": text}],
+            "contextId": task.map(|t| &t.context_id), "taskId": task.map(|t| &t.id)}});
+        let response = door
+            .dispatch(body("SendMessage", message), principal(true), None, None, None, None, None)
+            .await;
+        serde_json::from_str(&response.next().await.unwrap().unwrap().json).unwrap()
+    };
+    let asked = send("start", "start", None).await.result.unwrap();
+    let asked: a2a::Task = serde_json::from_value(asked["task"].clone()).unwrap();
+    let answered = send("answer", "Ada", Some(&asked)).await.result.unwrap();
+    assert_eq!(answered["task"]["artifacts"][0]["parts"][0]["text"], "Hello Ada");
+
+    let resent = send("answer", "Ada", Some(&asked)).await;
+    assert_eq!(resent.result, Some(answered), "{:?}", resent.error);
+    let refused = send("late", "Grace", Some(&asked)).await.error.unwrap();
+    assert_eq!(refused.code, a2a::error_code::UNSUPPORTED_OPERATION);
+    assert_eq!(refused.data, Some(json!({"taskState": "TASK_STATE_COMPLETED"})));
     door.aclose().await;
     store.close().await;
 }
@@ -1189,6 +1216,7 @@ lk_agents_storage::contract!(
     live_streams_have_no_replay_cursor_and_subscriptions_are_unsupported,
     streaming_acceptance_precedes_the_partition_wait,
     a_continuation_keeps_one_wire_identity,
+    a_resent_follow_up_gets_the_result_of_its_ended_task,
     a_slow_observer_detaches_without_canceling_the_task,
     the_caller_is_authenticated_in_order,
     the_card_and_the_methods_are_the_only_routes,

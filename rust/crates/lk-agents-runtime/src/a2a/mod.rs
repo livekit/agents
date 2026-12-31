@@ -10,7 +10,7 @@ use handler::{Handler, Read};
 use lk_agents_abi::a2a::metadata::REASON_KEY;
 use lk_agents_abi::a2a::turn::Turn as TurnContract;
 use lk_agents_abi::storage::thread::{TaskReason, TaskWrite};
-use lk_agents_abi::{Clock, HOST_TEARDOWN_TIMEOUT, Spawner};
+use lk_agents_abi::{Clock, HOST_TEARDOWN_TIMEOUT, Spawner, Ts};
 use lk_agents_core::a2a::task::{
     A2aTaskEffect, A2aTaskEvent, Access, Completion, Handle, HandlerEvent, Operation, PartitionRun,
     RunEnd, Stage, TaskMachine,
@@ -45,6 +45,8 @@ struct Call {
     checkpoints: tokio::sync::mpsc::Receiver<checkpoint::Write>,
     deferred: std::collections::VecDeque<Completion>,
     submitted: Option<Submitted>,
+    /// When the `submitted` row was last written, no later than its own time.
+    confirmed_at: Ts,
     /// Where the turn's background work (an unanswered task's cancel) runs.
     spawner: Arc<dyn Spawner>,
 }
@@ -113,8 +115,12 @@ impl Call {
         })
         .await?;
         let history_end = run.history().iter().map(ItemRow::created_at).fold(0.0, f64::max);
-        let opened =
-            Completion::Opened { closed: run.closed(), picked_up: run.picked_up(), history_end };
+        let opened = Completion::Opened {
+            closed: run.closed(),
+            picked_up: run.picked_up(),
+            history_end,
+            scopes: run.context_scopes().to_vec(),
+        };
         self.run = Some(run);
         Ok(opened)
     }
@@ -329,6 +335,7 @@ impl Turn {
             checkpoints,
             deferred: std::collections::VecDeque::new(),
             submitted: None,
+            confirmed_at: epoch,
             spawner,
         };
         let mut effects = machine.handle(A2aTaskEvent::Start, elapsed());
@@ -377,8 +384,12 @@ impl Turn {
         machine: &TaskMachine,
         operation: Operation,
     ) -> Result<Completion, StorageError> {
+        if let Some(run) = &mut call.run {
+            run.set_running(machine.live_tasks());
+        }
         Ok(match operation {
-            Operation::CancelLive(tasks) => self.cancel_live_tasks(call, tasks).await?,
+            Operation::CancelLive(sources) => self.cancel_live_tasks(call, sources).await?,
+            Operation::EndTask(ending) => self.end_live_task(call, ending).await?,
             Operation::CancelSource(source) => {
                 if let Some(handler) = call.handlers.get_mut(&source) {
                     handler.cancel();
@@ -405,6 +416,7 @@ impl Turn {
                     spawner: call.spawner.clone(),
                     answered: false,
                 });
+                call.confirmed_at = self.clock.now();
                 let inserted =
                     call.partition_key.submit_at(&task, self.endpoint.as_deref()).await?;
                 if let (false, Some(submitted)) = (inserted, call.submitted.as_mut()) {
@@ -417,14 +429,40 @@ impl Turn {
             Operation::Accepted(task_id) => {
                 self.announce_accepted(&call.partition_key, &task_id).await?
             }
-            Operation::Open { run_id, task_id, channel, access, pickup } => {
+            Operation::Reply { task_id, text } => {
+                if let Some(publisher) = &self.publisher {
+                    publisher.reply(&task_id, text).await;
+                }
+                Completion::Done
+            }
+            Operation::Open { run_id, task_id, channel, access, pickup, confirm_every } => {
                 let options = RunOptions {
                     channel,
                     pickup,
                     wait_timeout: machine.wait_timeout(),
-                    ..RunOptions::new(run_id, task_id)
+                    ..RunOptions::new(run_id, task_id.as_str())
                 };
-                call.open_run(access, options).await?
+                let Some(every) = confirm_every else {
+                    return call.open_run(access, options).await;
+                };
+                let (waiting, mut confirmed_at) = (call.partition_key.clone(), call.confirmed_at);
+                let confirm = async {
+                    loop {
+                        self.clock.wait_until(confirmed_at.saturating_add(every)).await;
+                        let now = self.clock.now();
+                        if let Err(error) = waiting.confirm_waiting(&task_id).await {
+                            log::debug!(target: lk_agents_abi::LOG_TARGET, taskId = task_id.as_str(); "the waiting message was not confirmed: {error}");
+                        }
+                        confirmed_at = now;
+                    }
+                };
+                let opened = tokio::select! {
+                    biased;
+                    opened = call.open_run(access, options) => opened,
+                    never = confirm => never,
+                };
+                call.confirmed_at = confirmed_at;
+                opened?
             }
             Operation::ReadInbox => Completion::Inbox(call.partition_key.routed_inbox().await?),
             Operation::Pickup(task_id) => {
@@ -435,7 +473,7 @@ impl Turn {
                 self.fail_orphans(&call.partition_key, reason, failed).await?
             }
             Operation::ReadPending(named) => {
-                Completion::Task(call.run()?.tasks().pending_ask(named.as_deref()).await?)
+                Completion::Task(call.run()?.tasks().continuation(&named).await?)
             }
             Operation::Stage(staged) => call.stage(*staged).await?,
             Operation::Handle(handle) => self.open_handler(call, *handle).await?,
@@ -474,9 +512,9 @@ impl Turn {
                 Completion::Done
             }
             Operation::Checkpoint(task_ids) => call.checkpoint(&task_ids).await?,
-            Operation::Commit { answer_task, lease, drained_id } => {
+            Operation::Commit { answer_task, lease, drained_id, changing } => {
                 let committed =
-                    call.commit(CommitOptions { answer_task, lease, drained_id }).await?;
+                    call.commit(CommitOptions { answer_task, lease, drained_id, changing }).await?;
                 if lease == LeaseAfterCommit::Keep
                     && let Completion::Committed { task: Some(task), .. } = &committed
                     && lk_agents_core::a2a::task::machine::answered(task)
@@ -486,10 +524,11 @@ impl Turn {
                 {
                     let publisher = match machine.reporting_request() {
                         Some(id) => call.publisher(id),
-                        None => self.publisher.as_deref(),
+                        None if machine.owns_response(&task.task_id) => self.publisher.as_deref(),
+                        None => None,
                     };
                     if let Some(publisher) = publisher {
-                        publisher.committed(task).await;
+                        publisher.committed(task, machine.overtaken(&task.task_id)).await;
                     }
                 }
                 committed
@@ -575,8 +614,9 @@ impl Turn {
         failed: Vec<(String, a2a::Message)>,
     ) -> Result<Completion, StorageError> {
         for (task_id, message) in failed {
-            partition_key.fail_orphan(&task_id, &message).await?;
-            log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(), taskId = task_id.as_str(); "the task fails {reason}");
+            if partition_key.fail_orphan(&task_id, reason, &message).await? {
+                log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(), taskId = task_id.as_str(); "the task fails {reason}");
+            }
         }
         Ok(Completion::Done)
     }
@@ -904,6 +944,7 @@ mod lease_tests {
             checkpoints,
             deferred: std::collections::VecDeque::new(),
             submitted: None,
+            confirmed_at: Ts::ZERO,
             spawner: spawner().unwrap(),
         };
         let result = turn.next_event(&mut call, Some(false)).await;

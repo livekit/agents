@@ -210,7 +210,8 @@ pub fn deliver(request_id: JsonRpcId, event: DoorFrame, room: usize) -> Delivery
 
 /// What one request's response stream says, decided from the turn: the task announced once, its
 /// progress and answer tokens while they belong to that task, then the answer artifact (closing
-/// the streamed one when the tokens already were the answer) and the final status.
+/// the streamed one when the tokens already were the answer, else replacing it) and the final
+/// status. An outcome with no answer clears the text of an overtaken turn.
 #[derive(Debug)]
 pub struct Publication {
     /// The announced task; `None` until announced.
@@ -289,13 +290,14 @@ impl Publication {
         context: &str,
         now_ms: i64,
     ) -> Vec<StreamResponse> {
-        self.finish_task(&result.task, context, now_ms)
+        self.finish_task(&result.task, result.overtaken, context, now_ms)
     }
 
     /// The committed task is authoritative even when another request ran it.
     pub fn finish_task(
         &mut self,
         row: &TaskRow,
+        overtaken: bool,
         context: &str,
         now_ms: i64,
     ) -> Vec<StreamResponse> {
@@ -310,21 +312,24 @@ impl Publication {
             events.push(if streamed {
                 artifact(&row.task_id, context, &self.artifact_id, None, true, true)
             } else {
-                // Tokens from a working report can precede the final answer.
-                // Replace that draft in place or clients will keep both artifacts.
-                let mut artifact = answer.clone();
+                let mut answer = answer.clone();
                 if !self.text.is_empty() {
-                    artifact.artifact_id.clone_from(&self.artifact_id);
+                    // the streamed text was not the answer: the answer takes its place
+                    answer.artifact_id.clone_from(&self.artifact_id);
+                    answer.name = Some(lk_agents_abi::a2a::metadata::ANSWER_ARTIFACT_NAME.into());
                 }
                 StreamResponse::ArtifactUpdate(a2a::TaskArtifactUpdateEvent {
                     task_id: row.task_id.clone(),
                     context_id: context.into(),
-                    artifact,
+                    artifact: answer,
                     append: Some(false),
                     last_chunk: Some(true),
                     metadata: None,
                 })
             });
+        } else if overtaken && !self.text.is_empty() {
+            let cleared = Some(String::new());
+            events.push(artifact(&row.task_id, context, &self.artifact_id, cleared, false, true));
         }
         events.push(final_status(row, context));
         events

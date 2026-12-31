@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import timedelta
+from typing import Any
 
 import httpx
 import pytest
@@ -24,7 +25,7 @@ from livekit.agents.llm import ChatContext, FunctionToolCall
 from livekit.agents.storage import ContextStore
 from tests.fakes import FakeLLM, tool_call, until
 
-from .a2a_peer import Peer
+from .a2a_peer import TASK_ENDED, TERMINAL_TEXT, Peer
 from .test_delegation_tasks import call_route, clarification_route, routing_input, waiting_task
 from .test_live_inbox import get_task, handler_for, send, streaming
 
@@ -157,14 +158,21 @@ async def test_a_live_task_gets_intervening_dialogue(peer: Peer, share: bool) ->
 
 
 @pytest.mark.parametrize(
-    "refusal", [None, "a follow-up to a terminal task must start a new task", "thread busy"]
+    "refusal",
+    [
+        None,
+        TASK_ENDED,
+        {"code": -32004, "message": "thread busy"},
+        {"code": -32004, "message": TERMINAL_TEXT},
+    ],
+    ids=["finished", "ended-there", "busy", "no-state"],
 )
 async def test_only_finished_task_starts_fresh_with_recent_turns(
-    peer: Peer, refusal: str | None
+    peer: Peer, refusal: dict[str, Any] | None
 ) -> None:
     if refusal:
         peer.question = "What date?"
-        peer.follow_up_error = refusal
+        peer.refuses = lambda message: refusal if "taskId" in message else None
     desk = Agent(
         name="desk",
         instructions="Help with travel.",
@@ -187,7 +195,7 @@ async def test_only_finished_task_starts_fresh_with_recent_turns(
     await desk.run("And a hotel there", context=store.bind())
     if refusal:
         assert peer.messages[1]["taskId"] == "remote-task"
-    if refusal == "thread busy":
+    if refusal and refusal is not TASK_ENDED:
         assert len(peer.messages) == 2
         return
     assert len(peer.messages) == (3 if refusal else 2)
@@ -565,7 +573,7 @@ async def test_router_selected_follow_up_restarts_once_on_terminal_refusal(
     peer: Peer, live: bool
 ) -> None:
     peer.events = waiting_task
-    peer.follow_up_error = "a follow-up to a terminal task must start a new task"
+    peer.refuses = lambda message: TASK_ENDED if "taskId" in message else None
     peer.task_snapshot = {
         "id": "booking-42",
         "contextId": "trip",
@@ -620,7 +628,7 @@ async def test_router_selected_follow_up_restarts_once_on_terminal_refusal(
 @pytest.mark.parametrize("share", [True, False])
 async def test_a_refused_answer_cannot_start_a_new_task(peer: Peer, share: bool) -> None:
     peer.events = waiting_task
-    peer.follow_up_error = "a follow-up to a terminal task must start a new task"
+    peer.refuses = lambda message: TASK_ENDED if "taskId" in message else None
 
     def route(history: ChatContext) -> FunctionToolCall:
         proposal = routing_input(history)

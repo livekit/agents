@@ -73,8 +73,7 @@ pub enum InputRoute {
 }
 
 /// Ephemeral detector input, resolved from canonical content and actual presentation evidence.
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct InputCandidate {
     pub reference: InputRequestRef,
     pub question: String,
@@ -99,6 +98,8 @@ pub enum InputObservation {
     #[default]
     None,
     Note(String),
+    /// The note asks to clarify: the message must not be sent on as it is.
+    Unclear(String),
     Unrouted,
 }
 
@@ -175,11 +176,13 @@ pub trait SessionCommands: std::any::Any + Send + Sync {
     );
 
     /// Resolve through the saved operation-to-task association under the conversation owner.
+    /// A claimant is the call whose peer just named this task. A lookup alone has none.
     fn remote_driver<'a>(
         &'a self,
         remote_id: &'a str,
         endpoint: &'a str,
         task: &'a crate::delegation::remote::RemoteTaskRef,
+        claimant: Option<std::sync::Weak<dyn crate::a2a::remote::RemoteTaskDriver>>,
     ) -> crate::BoxFuture<
         'a,
         Result<
@@ -351,8 +354,7 @@ pub enum InputRequestState {
     kw_only,
     slots
 ))]
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AgentInputRequest {
     /// This occurrence's response lifecycle, independent of its asking tool's completion.
     pub state: InputRequestState,

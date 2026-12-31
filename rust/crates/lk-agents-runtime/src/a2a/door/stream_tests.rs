@@ -119,6 +119,46 @@ async fn a_kept_exact_output_succeeds_and_a_refused_one_is_not_kept() {
     store.close().await;
 }
 
+/// A resent answer replays its stored reply to its observer; the task's stream has the original.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resent_answers_reply_is_not_kept_again() {
+    let store = lk_agents_storage::testing::Backend::streaming_store().await;
+    let streams = store.namespace.task_streams().await.unwrap().unwrap();
+    let env = lk_agents_net::env::ProcessEnv::current_runtime();
+    let spawner = (env.spawner)().unwrap();
+    let task_id = "AST_resent".to_owned();
+    let asked = serde_json::json!({"statusUpdate": {"taskId": task_id, "contextId": "AT_trip", "status": {
+        "state": "TASK_STATE_INPUT_REQUIRED",
+        "message": {"messageId": "q", "role": "ROLE_AGENT", "parts": [{"text": "Which room?"}]}}}});
+    let mut writer = streams.writer(&task_id, "AT_trip", "prd_asked".into());
+    writer.append(&[asked], false).await.unwrap();
+    let (sender, mut receiver) = outbox(8);
+    let keeping = Keeping {
+        asked: Some("q".into()),
+        message_id: "answer".into(),
+        streams: streams.clone(),
+        spawner: &*spawner,
+        owner: &store.namespace.a2a_tasks(),
+        clock: env.clock.clone(),
+    };
+    let publisher = Publisher::new(
+        JsonRpcId::Number(1),
+        "AT_trip".into(),
+        Some(task_id.clone()),
+        Some(sender),
+        Some(keeping),
+    );
+    publisher.reply(&task_id, "The double it is.".into()).await;
+    publisher.flush().await;
+    for expected in ["TASK_STATE_SUBMITTED", "The double it is."] {
+        let frame = receiver.recv().await.unwrap().unwrap();
+        assert!(frame.json.contains(expected), "{}", frame.json);
+    }
+    let kept = streams.read(&task_id, lk_agents_storage::streams::START, false).await.unwrap();
+    assert_eq!(kept.records.len(), 1);
+    store.close().await;
+}
+
 /// An observer that reads, but never catches up, is detached once it has been behind for
 /// `ROOM_WAIT` in all: one frame read every 4 seconds does not pace the stream's writer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -371,7 +411,7 @@ fn the_committed_answer_closes_matching_tokens_and_replaces_a_draft() {
             &serde_json::json!("answer"),
             "stored".into(),
         )]);
-        let events = publication.finish_task(&row, "trip", 2);
+        let events = publication.finish_task(&row, false, "trip", 2);
         let StreamResponse::ArtifactUpdate(update) = &events[0] else { panic!("answer artifact") };
         assert_eq!(update.artifact.artifact_id, "draft");
         assert_eq!(update.append, Some(append));
@@ -414,12 +454,12 @@ async fn routed_output_before_acceptance_and_early_finish_are_kept_once() {
     row.status = TaskState::InputRequired;
     row.data.status_message =
         Some(lk_agents_abi::storage::thread::agent_message(vec![], &task_id, "question".into()));
-    publisher.finish(&row);
-    publisher.committed(&row).await;
+    publisher.finish(&row, false);
+    publisher.committed(&row, false).await;
     row.status = TaskState::Completed;
     row.data.status_message = None;
-    publisher.committed(&row).await;
-    publisher.finish(&row);
+    publisher.committed(&row, false).await;
+    publisher.finish(&row, false);
     publisher.flush().await;
     let kept = streams.read(&task_id, lk_agents_storage::streams::START, false).await.unwrap();
     assert!(kept.closed);

@@ -33,7 +33,7 @@ impl lk_agents_abi::a2a::turn::HandlerPort for CheckpointGate {
     ) -> lk_agents_abi::BoxFuture<'_, Result<Value, StorageError>> {
         Box::pin(async move {
             let committed = self.committed.lock().take().expect("the story checkpoints once");
-            self.store.checkpoint_owned_session(state.clone(), history).await?;
+            let state = self.store.checkpoint_owned_session(state, history).await?;
             committed.resolve(());
             self.release
                 .wait()

@@ -5,8 +5,9 @@ use crate::thread::run::{
 };
 use crate::thread::schema::*;
 use crate::{PartitionAccess, StorageError, TaskPickup, TaskWrite, WhenHeld};
+use lk_agents_abi::a2a::metadata::MERGED_INTO_KEY;
 use lk_agents_abi::storage::journal::{JournalEvent, RunStarted};
-use lk_agents_abi::storage::thread::Backoff;
+use lk_agents_abi::storage::thread::{Backoff, TaskReason};
 use lk_agents_abi::usage::Usage;
 use serde_json::{Map, Value};
 
@@ -95,6 +96,13 @@ impl Partition {
             .await
     }
 
+    /// Confirms that the waiter of a `submitted` row is alive, so that no newer message takes the
+    /// partition before it: due before the row is [`LEASE_WAIT_TIMEOUT`] old.
+    pub async fn confirm_waiting(&self, task_id: &str) -> Result<(), StorageError> {
+        let confirm = || ConfirmWaiting { partition_key: &self.name, task_id };
+        self.thread.exec_idempotent(StorageWrite::Submit, confirm).await.map(drop)
+    }
+
     /// A cancellation checkpoint: the task's current status.
     pub async fn checkpoint(&self, task_id: &str) -> Result<Option<TaskState>, StorageError> {
         db::checkpoint(&*self.thread.conn, &self.name, task_id).await
@@ -109,16 +117,24 @@ impl Partition {
         self.thread.resend(StorageWrite::Pickup).send(pickup).await
     }
 
-    /// A `working` row whose holder died ends `failed` with the given status message. Keyed by
-    /// the message: after a lost acknowledgment a row failed with it is this write's.
+    /// A row no turn answered ends `failed` with the given status message; a lease timeout means
+    /// that it had no turn, so it leaves a `working` row to its turn. Keyed by the message: after
+    /// a lost acknowledgment a row failed with it is this write's.
     pub async fn fail_orphan(
         &self,
         task_id: &str,
+        reason: TaskReason,
         status_message: &a2a::Message,
     ) -> Result<bool, StorageError> {
         let fail = || async move {
             let message = SqlValue::json(status_message);
-            let fail = FailOrphan { partition_key: &self.name, task_id, status_message: message };
+            let fail = FailOrphan {
+                partition_key: &self.name,
+                task_id,
+                status_message: message,
+                merged_path: &format!("$.metadata.\"{MERGED_INTO_KEY}\""),
+                only_submitted: reason == TaskReason::LeaseTimeout,
+            };
             Ok(self.thread.exec(fail).await? > 0)
         };
         let failed_by_it = || async move {

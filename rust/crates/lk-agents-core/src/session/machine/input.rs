@@ -11,13 +11,47 @@ impl Session {
         now: lk_agents_abi::Ts,
         effects: &mut Vec<super::SessionEffect>,
     ) {
-        let human = crate::session::live::FrozenHuman {
-            message,
-            candidates: self.input_candidates(),
-            offered: crate::delegation::remote::routing::offered(&self.state),
-            history: self.state.chat_history.clone(),
-        };
+        let human = self.freeze_input(message, &self.state.execution_id, self.delegated);
         self.route_frozen_input(human, now, effects);
+    }
+
+    /// The questions a turn on `execution` can answer. A delegating caller names the task it
+    /// answers, so its turn is offered only the questions asked on that task, and never one that
+    /// no task was asked.
+    pub(super) fn offered(&self, execution: &str, delegated: bool) -> Vec<InputCandidate> {
+        let mut offered = crate::delegation::remote::routing::offered(&self.state);
+        offered.retain(|asked| {
+            !delegated || input::asked_by(&self.state, &asked.reference).contains(execution)
+        });
+        offered
+    }
+
+    /// The questions a message can answer as it arrives, and the dialogue to judge it in: a
+    /// delegated message is judged in its own execution's dialogue.
+    pub(super) fn freeze_input(
+        &self,
+        message: ChatMessage,
+        execution: &str,
+        delegated: bool,
+    ) -> crate::session::live::FrozenHuman {
+        let offered = self.offered(execution, delegated);
+        let (candidates, others): (Vec<_>, Vec<_>) = self
+            .input_candidates()
+            .into_iter()
+            .partition(|asked| offered.iter().any(|kept| kept.reference == asked.reference));
+        let mut history = self.state.chat_history.clone();
+        if delegated && !candidates.is_empty() {
+            let presents = |asked: &[InputCandidate], said: &ChatMessage| {
+                asked.iter().any(|asked| asked.presentation.id == said.id)
+            };
+            history.retain(|said| {
+                presents(&candidates, said)
+                    || !presents(&others, said)
+                        && input::execution_of(&self.state, &said.id)
+                            .is_none_or(|on| on == execution)
+            });
+        }
+        crate::session::live::FrozenHuman { message, candidates, offered, history, delegated }
     }
 
     /// Input received behind a live body keeps the occurrences the person could actually
@@ -28,7 +62,7 @@ impl Session {
         now: lk_agents_abi::Ts,
         effects: &mut Vec<super::SessionEffect>,
     ) {
-        let crate::session::live::FrozenHuman { message, candidates, offered, history } = human;
+        let crate::session::live::FrozenHuman { message, candidates, offered, history, .. } = human;
         if candidates.is_empty() || message.raw_text_content().unwrap_or_default().trim().is_empty()
         {
             self.invoke_offered(Some(message), Some(offered), Vec::new(), now, effects);
@@ -86,10 +120,43 @@ impl Session {
                 return;
             }
         };
+        let asked_by_task = admission.requests.iter().any(|question| {
+            question.remote().is_none() && !input::asked_by(&self.state, question).is_empty()
+        });
+        if self.recording && asked_by_task {
+            effects.push(super::SessionEffect::SaveInput(Box::new(self.state.clone())));
+            self.phase = Phase::Admitted { message, admission, offered };
+        } else {
+            self.invoke_admitted(message, admission, &offered, now, effects);
+        }
+    }
+
+    pub(super) fn input_saved(
+        &mut self,
+        saved: &super::SessionSnapshot,
+        now: lk_agents_abi::Ts,
+        effects: &mut Vec<super::SessionEffect>,
+    ) {
+        let Phase::Admitted { message, admission, offered } = &self.phase else { return };
+        let (message, offered) = (message.clone(), offered.clone());
+        let mut admission = admission.clone();
+        let withdrawn = input::take_withdrawn(&mut admission, saved);
+        input::withdraw(&mut self.state, &withdrawn);
+        self.invoke_admitted(message, admission, &offered, now, effects);
+    }
+
+    fn invoke_admitted(
+        &mut self,
+        message: ChatMessage,
+        admission: super::InputAdmission,
+        offered: &[InputCandidate],
+        now: lk_agents_abi::Ts,
+        effects: &mut Vec<super::SessionEffect>,
+    ) {
         // The current agent receives the same human message exactly once and a private
         // framework observation. It does not lose the conversational floor to the detector.
         let note = match admission.observation {
-            InputObservation::Note(note) => note,
+            InputObservation::Note(note) | InputObservation::Unclear(note) => note,
             InputObservation::None => String::new(),
             InputObservation::Unrouted => {
                 let frame = &self.state.frames[&self.state.active_frame_id];
@@ -103,7 +170,7 @@ impl Session {
             self.active_frame_mut().history.push(observation.into());
         }
         self.phase = Phase::NotStarted;
-        let offered = crate::delegation::remote::routing::refresh_offered(&self.state, &offered);
+        let offered = crate::delegation::remote::routing::refresh_offered(&self.state, offered);
         self.invoke_offered(Some(message), Some(offered), Vec::new(), now, effects);
     }
 

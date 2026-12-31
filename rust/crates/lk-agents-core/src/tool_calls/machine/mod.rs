@@ -873,6 +873,7 @@ fn start<E: From<ToolCallEffect>>(
 ) -> Phase {
     use crate::delegation::remote::routing;
     item.extra.remove(routing::INPUT_OFFERS_KEY);
+    item.extra.remove(crate::agent_run::execution::EXECUTION_KEY);
     item.extra.remove(lk_agents_abi::llm::tool_executor::LIVE_LOCAL_PENDING_KEY);
     item.extra.remove(lk_agents_abi::llm::tool_executor::REMOTE_REPORT_KEY);
     let tool = find(tools, &item.name);

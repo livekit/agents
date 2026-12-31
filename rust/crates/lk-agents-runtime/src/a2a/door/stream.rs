@@ -266,15 +266,15 @@ impl Publisher {
     }
 
     /// The returned answer can repeat a settlement already published at commit.
-    pub fn finish(&self, task: &TaskRow) {
+    pub fn finish(&self, task: &TaskRow, overtaken: bool) {
         let mut shared = self.shared.lock();
         if !shared.finished {
-            self.publish(&mut shared, task);
+            self.publish(&mut shared, task, overtaken);
         }
     }
 
     /// Sibling tools can settle the same task after a question ended this response.
-    pub async fn committed(&self, task: &TaskRow) {
+    pub async fn committed(&self, task: &TaskRow, overtaken: bool) {
         self.announce_registered(&task.task_id).await;
         let mut shared = self.shared.lock();
         if shared.finished {
@@ -288,16 +288,16 @@ impl Publisher {
                 return;
             }
         }
-        self.publish(&mut shared, task);
+        self.publish(&mut shared, task, overtaken);
     }
 
-    fn publish(&self, shared: &mut Shared, task: &TaskRow) {
+    fn publish(&self, shared: &mut Shared, task: &TaskRow, overtaken: bool) {
         shared.last_question = if task.status == lk_agents_abi::storage::TaskState::InputRequired {
             task.data.status_message.as_ref().map(|m| m.message_id.clone())
         } else {
             None
         };
-        let events = shared.publication.finish_task(task, &self.context, unix_now_ms());
+        let events = shared.publication.finish_task(task, overtaken, &self.context, unix_now_ms());
         let count = events.len();
         for (index, event) in events.into_iter().enumerate() {
             let close = task.status.is_terminal() && index + 1 == count;
@@ -351,6 +351,14 @@ impl Publisher {
         {
             self.announce(task_id, self.requested.is_none() || self.continuing.is_some()).await;
         }
+    }
+
+    /// The stored reply to the message it answers, announcing the task of a resent one: only
+    /// `accepted` makes its events the task's stream's to keep.
+    pub async fn reply(&self, task_id: &str, text: String) {
+        let event = TurnEvent::Progress { task_id: task_id.into(), text, reply_required: true };
+        self.announce(task_id, false).await;
+        self.event(&event).await;
     }
 
     /// A source-owned exact output. Success means this local A2A observer boundary accepted

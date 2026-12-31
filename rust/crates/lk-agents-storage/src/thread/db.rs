@@ -1,3 +1,5 @@
+use lk_agents_abi::a2a::metadata::{INTERRUPTED_KEY, MERGED_INTO_KEY, VERBATIM_KEY};
+use lk_agents_abi::storage::TASK_TERMINAL;
 use lk_agents_abi::storage::context::{AppStatement, ContextScope, ContextScopeWrite};
 use lk_agents_abi::storage::journal::JournalEvent;
 pub use lk_agents_abi::storage::thread::TaskOrder;
@@ -88,6 +90,8 @@ pub struct Commit {
     pub run_ended: EventWrite,
     /// A task row to read back after the writes, in the same batch: the answer's record.
     pub read_task: Option<String>,
+    /// Tasks whose outcome waits for the turn of a change already picked up.
+    pub changing: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -345,6 +349,10 @@ pub(crate) async fn receive(
     if *rows_affected == 0 {
         let task_id =
             first_cell(out.at(existing)?.rows()).and_then(SqlValue::as_str).map(str::to_owned);
+        // An addressed task can finish between the initial lookup and the insert.
+        if task_id.is_none() && message.task_id.is_some() {
+            return Err(StorageError::Invalid(TASK_TERMINAL.into()));
+        }
         return Ok(Receive::Duplicate(task_id));
     }
     Ok(Receive::Received(out.at(take)?.first_int()))
@@ -544,6 +552,9 @@ fn add_fenced_rows(
             payload: SqlValue::json(&e.payload),
         });
     }
+    let verbatim_path = format!("$.metadata.\"{VERBATIM_KEY}\"");
+    let merged_path = format!("$.metadata.\"{MERGED_INTO_KEY}\"");
+    let interrupted_path = format!("$.metadata.\"{INTERRUPTED_KEY}\"");
     for t in &c.tasks {
         b.add(UpsertTask {
             partition_key,
@@ -555,6 +566,10 @@ fn add_fenced_rows(
             status: t.status.as_str(),
             data: SqlValue::json(&t.data),
             internal: SqlValue::opt_json(t.internal.as_ref()),
+            verbatim_path: &verbatim_path,
+            merged_path: &merged_path,
+            interrupted_path: &interrupted_path,
+            changing: c.changing.contains(&t.task_id),
         });
     }
     if terminal {

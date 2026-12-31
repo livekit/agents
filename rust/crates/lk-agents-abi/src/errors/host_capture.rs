@@ -38,42 +38,6 @@ pub fn host_retryable(
     in_taxonomy && kind.is_some_and(ErrorKind::retryable) && declared.unwrap_or(true)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Catches: testing a base class before its subclass (`Timeout` never answered).
-    #[test]
-    fn the_most_specific_class_wins() {
-        let timeout = TaxonomyMatches { timeout: true, connection: true, api: true, status: false };
-        assert_eq!(ApiErrorKind::from_matches(timeout, None), Some(ApiErrorKind::Timeout));
-        let connection = TaxonomyMatches { connection: true, api: true, ..Default::default() };
-        assert_eq!(ApiErrorKind::from_matches(connection, None), Some(ApiErrorKind::Connection));
-        let status = TaxonomyMatches { status: true, api: true, ..Default::default() };
-        assert_eq!(ApiErrorKind::from_matches(status, Some(500)), Some(ApiErrorKind::Status));
-        assert_eq!(ApiErrorKind::from_matches(status, None), Some(ApiErrorKind::Status));
-        assert_eq!(ApiErrorKind::from_matches(status, Some(499)), Some(ApiErrorKind::Cancelled));
-        let api = TaxonomyMatches { api: true, ..Default::default() };
-        assert_eq!(ApiErrorKind::from_matches(api, None), Some(ApiErrorKind::Api));
-        assert_eq!(ApiErrorKind::from_matches(TaxonomyMatches::default(), Some(429)), None);
-    }
-
-    // Catches: retrying outside the taxonomy, a missing kind read as retryable, a final kind
-    // retried, an error the core made final retried again, or never retrying when the classes
-    // cannot be resolved.
-    #[test]
-    fn retryable_needs_the_taxonomy_and_a_transient_kind() {
-        let status = Some(ApiErrorKind::Status);
-        assert!(host_retryable(status, true, Some(ErrorKind::Server), None));
-        assert!(!host_retryable(status, true, Some(ErrorKind::Auth), None));
-        assert!(!host_retryable(status, true, None, None), "no kind is never retried");
-        assert!(!host_retryable(status, true, Some(ErrorKind::Server), Some(false)));
-        assert!(!host_retryable(None, true, Some(ErrorKind::Server), None), "outside the taxonomy");
-        assert!(host_retryable(None, false, Some(ErrorKind::Server), None), "no classes: the kind");
-        assert!(!host_retryable(None, false, None, None));
-    }
-}
-
 /// Provider exception facts; missing or unreadable optional attributes stay absent.
 #[crate::host(record(
     module = "host_errors",
@@ -113,4 +77,40 @@ pub struct RealtimeErrorMetadata {
     pub message: String,
     #[host(lenient)]
     pub code: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Catches: testing a base class before its subclass (`Timeout` never answered).
+    #[test]
+    fn the_most_specific_class_wins() {
+        let timeout = TaxonomyMatches { timeout: true, connection: true, api: true, status: false };
+        assert_eq!(ApiErrorKind::from_matches(timeout, None), Some(ApiErrorKind::Timeout));
+        let connection = TaxonomyMatches { connection: true, api: true, ..Default::default() };
+        assert_eq!(ApiErrorKind::from_matches(connection, None), Some(ApiErrorKind::Connection));
+        let status = TaxonomyMatches { status: true, api: true, ..Default::default() };
+        assert_eq!(ApiErrorKind::from_matches(status, Some(500)), Some(ApiErrorKind::Status));
+        assert_eq!(ApiErrorKind::from_matches(status, None), Some(ApiErrorKind::Status));
+        assert_eq!(ApiErrorKind::from_matches(status, Some(499)), Some(ApiErrorKind::Cancelled));
+        let api = TaxonomyMatches { api: true, ..Default::default() };
+        assert_eq!(ApiErrorKind::from_matches(api, None), Some(ApiErrorKind::Api));
+        assert_eq!(ApiErrorKind::from_matches(TaxonomyMatches::default(), Some(429)), None);
+    }
+
+    // Catches: retrying outside the taxonomy, a missing kind read as retryable, a final kind
+    // retried, an error the core made final retried again, or never retrying when the classes
+    // cannot be resolved.
+    #[test]
+    fn retryable_needs_the_taxonomy_and_a_transient_kind() {
+        let status = Some(ApiErrorKind::Status);
+        assert!(host_retryable(status, true, Some(ErrorKind::Server), None));
+        assert!(!host_retryable(status, true, Some(ErrorKind::Auth), None));
+        assert!(!host_retryable(status, true, None, None), "no kind is never retried");
+        assert!(!host_retryable(status, true, Some(ErrorKind::Server), Some(false)));
+        assert!(!host_retryable(None, true, Some(ErrorKind::Server), None), "outside the taxonomy");
+        assert!(host_retryable(None, false, Some(ErrorKind::Server), None), "no classes: the kind");
+        assert!(!host_retryable(None, false, None, None));
+    }
 }

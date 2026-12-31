@@ -536,7 +536,7 @@ impl lk_agents_abi::a2a::remote::DelegationHost for Presenter {
             let (_, task, _) = reference.remote().unwrap();
             let owner = self.owner.as_ref().unwrap();
             let driver = owner
-                .remote_driver(ENDPOINT, ENDPOINT, task)
+                .remote_driver(ENDPOINT, ENDPOINT, task, None)
                 .await
                 .unwrap()
                 .expect("the task has one registered live driver");

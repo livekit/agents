@@ -128,6 +128,15 @@ fn decided_identity(value: &Value) -> String {
     }
 }
 
+/// The arguments a call was decided on, or as the model wrote them before any decision.
+pub fn identity(call: &FunctionCall) -> String {
+    match call.extra.get(APPROVAL_IDENTITY_KEY) {
+        Some(decided) => decided_identity(decided),
+        None => serde_json::from_str(&call.arguments)
+            .map_or_else(|_| call.arguments.clone(), |arguments| canonical_json(&arguments)),
+    }
+}
+
 /// The call's approval mark, if it has one.
 pub fn mark(call: &FunctionCall) -> Option<Approval> {
     match call.extra.get(APPROVAL_KEY).and_then(Value::as_str) {

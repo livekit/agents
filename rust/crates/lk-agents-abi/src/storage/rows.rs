@@ -3,9 +3,8 @@ use serde_json::{Map, Value};
 /// A task's state: the storage core's `TaskState` as the host reads it.
 #[crate::host(record(module = "storage_class", extract, emit))]
 #[crate::host(wire_strs)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum TaskState {
     #[host(rename = "submitted")]
     Submitted,
@@ -31,47 +30,56 @@ impl TaskState {
 
 /// A transport task's waiting question and diagnostic provenance, never response authority.
 #[crate::host(record(module = "storage_class", emit))]
-#[derive(Debug, Clone, Default, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Ask {
     pub question: String,
     /// The tool that asked.
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[host(default = None)]
     pub tool: Option<String>,
     /// The asking call's provider wire label; it does not select a continuation.
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[host(default = None)]
     pub call_id: Option<String>,
 }
 
+/// A reply to one message of a task whose other work still runs, for that message's request.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TaskReply {
+    /// The A2A `messageId` it answers.
+    pub message_id: String,
+    pub text: String,
+}
+
 /// One line of dialogue kept only while the receiving task is open.
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CallerLine {
     pub id: String,
     pub text: String,
     /// Earlier tasks stored only the caller's words.
-    #[cfg_attr(feature = "serde", serde(default))]
+    #[serde(default)]
     pub from_frontend: bool,
-    #[cfg_attr(feature = "serde", serde(default))]
+    #[serde(default)]
     pub interrupted: bool,
 }
 
 /// A task's pending question and handler settlement.
 #[crate::host(record(module = "storage_class", emit))]
-#[derive(Debug, Clone, Default, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskInternal {
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<Ask>,
     /// A turn answered the task `working` (its handler's `Working` outcome): no run holds it.
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "std::ops::Not::not"))]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answered: bool,
+    /// In the order they were made, kept after the task ends: a request reads its own late.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[host(skip)]
+    pub replies: Vec<TaskReply>,
     /// Private model context. Excluded from task listings and public history.
     #[host(skip)]
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Vec::is_empty"))]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caller_transcript: Vec<CallerLine>,
 }
 
