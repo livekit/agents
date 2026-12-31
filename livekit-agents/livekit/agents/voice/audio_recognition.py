@@ -2139,6 +2139,9 @@ class AudioRecognition:
                 self._user_turn_start,
             )
         )
+        if (amd := self._session.amd) is not None:
+            amd._update_idle()
+            self._end_of_turn_task.add_done_callback(lambda _: amd._update_idle())
         if completion is not None:
             completion.end_of_turn_task = self._end_of_turn_task
         if manual_turn_snapshot is not None:

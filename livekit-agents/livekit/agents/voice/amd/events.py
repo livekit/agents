@@ -46,6 +46,8 @@ class AMDReason(str, Enum):
     """The time limit since listening started was reached."""
     IDLE_TIMEOUT = "idle_timeout"
     """The call stayed silent and inactive for the current stage's idle interval."""
+    WAIT_TIMEOUT = "wait_timeout"
+    """The call stayed silent and inactive after a wait prediction."""
     CANCELLED = "cancelled"
     """The caller closed AMD or its session before detection completed."""
     PARTICIPANT_MISSING = "participant_missing"
