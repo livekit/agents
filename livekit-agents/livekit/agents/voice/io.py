@@ -149,7 +149,16 @@ class AudioOutputCapabilities:
 
 
 class AudioOutput(
-    ABC, rtc.EventEmitter[Literal["playback_finished", "playback_started", "playback_progressed"]]
+    ABC,
+    rtc.EventEmitter[
+        Literal[
+            "playback_finished",
+            "playback_started",
+            "playback_progressed",
+            "playback_paused",
+            "playback_resumed",
+        ]
+    ],
 ):
     def __init__(
         self,
@@ -342,11 +351,13 @@ class AudioOutput(
         """Pause the audio playback"""
         if self.next_in_chain:
             self.next_in_chain.pause()
+        self.emit("playback_paused")
 
     def resume(self) -> None:
         """Resume the audio playback"""
         if self.next_in_chain:
             self.next_in_chain.resume()
+        self.emit("playback_resumed")
 
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}(label={self.label!r}, next={self.next_in_chain!r})"

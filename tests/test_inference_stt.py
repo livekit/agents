@@ -1903,6 +1903,322 @@ async def test_an_update_during_speech_does_not_flush_deferred_keyterms() -> Non
     assert keyterm_updates() == [["Acme"]]
 
 
+# -- Soniox agent text --
+
+_AGENT_TEXT_ON = {"enable_agent_text_input": True}
+
+
+def _agent_text_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if "enable_agent_text_input" in r.getMessage()]
+
+
+async def _agent_text_after(stt: STT, gateway: _Gateway, *items: Any) -> list[dict[str, Any]]:
+    """Add `items` to the conversation of a live stream and return the provider events sent."""
+    stream = stt.stream(conn_options=_no_retry())
+    try:
+        await _live(stream)
+        for item in items:
+            stt._push_conversation_item(ConversationItemAddedEvent(item=item))
+        await asyncio.sleep(0.05)
+    finally:
+        await stream.aclose()
+    return gateway.messages("provider.event")
+
+
+def test_agent_text_turns_on_the_chat_context_capability() -> None:
+    stt = _make_stt("soniox/stt-rt-v6", extra_kwargs=_AGENT_TEXT_ON)
+    assert stt.capabilities.chat_context is True
+
+
+def test_agent_text_is_off_by_default() -> None:
+    stt = _make_stt("soniox/stt-rt-v6")
+    assert stt.capabilities.chat_context is False
+
+
+def test_agent_text_on_a_fallback_turns_on_the_chat_context_capability() -> None:
+    fallback = FallbackModel(model="soniox/stt-rt-v6", extra_kwargs=_AGENT_TEXT_ON)
+    stt = _make_stt("deepgram/nova-3", fallback=[fallback])
+    assert stt.capabilities.chat_context is True
+
+
+def test_agent_text_capability_follows_an_option_update() -> None:
+    stt = _make_stt("soniox/stt-rt-v6")
+    stt.update_options(extra={"enable_agent_text_input": True})
+    assert stt.capabilities.chat_context is True
+    stt.update_options(extra={"enable_agent_text_input": False})
+    assert stt.capabilities.chat_context is False
+
+
+def test_agent_text_on_the_supported_model_does_not_warn(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING):
+        _make_stt("soniox/stt-rt-v6", extra_kwargs=_AGENT_TEXT_ON)
+    assert _agent_text_warnings(caplog) == []
+
+
+def test_agent_text_on_a_model_alias_warns_and_stays_off(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING):
+        stt = _make_stt("soniox/stt-rt", extra_kwargs=_AGENT_TEXT_ON)
+    assert stt.capabilities.chat_context is False
+    (record,) = _agent_text_warnings(caplog)
+    assert record.model == "soniox/stt-rt"
+    assert record.hint == "use model='soniox/stt-rt-v6'"
+
+
+def test_agent_text_on_an_unsupported_fallback_warns(caplog: pytest.LogCaptureFixture) -> None:
+    fallback = FallbackModel(model="soniox/stt-rt-v5", extra_kwargs=_AGENT_TEXT_ON)
+    with caplog.at_level(logging.WARNING):
+        _make_stt("soniox/stt-rt-v6", extra_kwargs=_AGENT_TEXT_ON, fallback=[fallback])
+    (record,) = _agent_text_warnings(caplog)
+    assert record.model == "soniox/stt-rt-v5"
+
+
+def test_switching_agent_text_to_an_unsupported_model_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stt = _make_stt("soniox/stt-rt-v6", extra_kwargs=_AGENT_TEXT_ON)
+    with caplog.at_level(logging.WARNING):
+        stt.update_options(model="soniox/stt-rt-v5")
+    assert stt.capabilities.chat_context is False
+    assert len(_agent_text_warnings(caplog)) == 1
+
+
+def test_an_unrelated_update_does_not_repeat_the_agent_text_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stt = _make_stt("soniox/stt-rt", extra_kwargs=_AGENT_TEXT_ON)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        stt.update_options(language="fr")
+        stt.update_options(extra={"max_endpoint_delay_ms": 800})
+    assert _agent_text_warnings(caplog) == []
+
+
+async def test_an_agent_reply_is_sent_as_one_agent_text_segment() -> None:
+    gateway = _Gateway()
+    stt = _gateway_stt(gateway, "soniox/stt-rt-v6", extra_kwargs=_AGENT_TEXT_ON)
+
+    events = await _agent_text_after(
+        stt, gateway, ChatMessage(role="assistant", content=["Maple Cafe or River Roast?"])
+    )
+
+    assert events == [
+        {
+            "type": "provider.event",
+            "provider": "soniox",
+            "event": {
+                "type": "agent_text",
+                "text": "Maple Cafe or River Roast?",
+                "end_of_segment": True,
+            },
+        }
+    ]
+    assert gateway.messages("session.update") == []
+
+
+async def test_only_agent_replies_with_text_are_sent_as_agent_text() -> None:
+    gateway = _Gateway()
+    stt = _gateway_stt(gateway, "soniox/stt-rt-v6", extra_kwargs=_AGENT_TEXT_ON)
+
+    events = await _agent_text_after(
+        stt,
+        gateway,
+        ChatMessage(role="user", content=["River Roast, please."]),
+        ChatMessage(role="assistant", content=[]),
+        AgentHandoff(new_agent_id="agent-2"),
+    )
+
+    assert events == []
+
+
+async def test_agent_text_is_not_sent_unless_enabled() -> None:
+    gateway = _Gateway()
+    stt = _gateway_stt(gateway, "soniox/stt-rt-v6")
+
+    events = await _agent_text_after(
+        stt, gateway, ChatMessage(role="assistant", content=["Which one?"])
+    )
+
+    assert events == []
+
+
+async def test_agent_text_is_sent_for_a_fallback_the_gateway_may_be_running() -> None:
+    gateway = _Gateway()
+    fallback = FallbackModel(model="soniox/stt-rt-v6", extra_kwargs=_AGENT_TEXT_ON)
+    stt = _gateway_stt(gateway, "deepgram/nova-3", fallback=[fallback])
+
+    events = await _agent_text_after(
+        stt, gateway, ChatMessage(role="assistant", content=["Which one?"])
+    )
+
+    assert [e["event"]["text"] for e in events] == ["Which one?"]
+    assert "agent_context" not in stt._opts.extra_kwargs
+
+
+async def test_agent_text_and_agent_context_are_both_sent_when_both_models_read_them() -> None:
+    gateway = _Gateway()
+    fallback = FallbackModel(model="soniox/stt-rt-v6", extra_kwargs=_AGENT_TEXT_ON)
+    stt = _gateway_stt(gateway, "assemblyai/universal-3-6-pro", fallback=[fallback])
+
+    events = await _agent_text_after(
+        stt, gateway, ChatMessage(role="assistant", content=["Which one?"])
+    )
+
+    assert [e["event"]["text"] for e in events] == ["Which one?"]
+    (update,) = gateway.messages("session.update")
+    assert update["settings"]["extra"] == {"agent_context": "Which one?"}
+
+
+async def test_a_stream_still_running_another_model_gets_no_agent_text() -> None:
+    """A live stream keeps its model when the STT switches, so only new streams take the text."""
+    gateway = _Gateway()
+    stt = _gateway_stt(gateway, "deepgram/nova-3")
+    stream = stt.stream(conn_options=_no_retry())
+    try:
+        await _live(stream)
+        stt.update_options(model="soniox/stt-rt-v6", extra=_AGENT_TEXT_ON)
+        stt._push_conversation_item(_assistant_item("Which one?"))
+        await asyncio.sleep(0.05)
+    finally:
+        await stream.aclose()
+
+    assert stt.capabilities.chat_context is True
+    assert gateway.messages("provider.event") == []
+
+
+async def test_agent_text_keeps_its_place_without_cutting_the_audio_short() -> None:
+    """Soniox places agent text by where it sits in the audio. A chunk still filling goes out
+    whole after it, because words come often and AssemblyAI closes on chunks under 50 ms."""
+    gateway = _Gateway()
+    stt = _gateway_stt(gateway, "soniox/stt-rt-v6", extra_kwargs=_AGENT_TEXT_ON)
+    stream = stt.stream(conn_options=_no_retry())
+    try:
+        await _live(stream)
+        stream.push_frame(_silence(16000, 0.07))
+        stt._push_agent_text("Which ", end_of_segment=False)
+        stream.push_frame(_silence(16000, 0.03))
+        await asyncio.sleep(0.05)
+    finally:
+        await stream.aclose()
+
+    assert gateway.types()[:4] == [
+        "session.create",
+        "input_audio",
+        "provider.event",
+        "input_audio",
+    ]
+    chunks = [len(base64.b64decode(e["audio"])) for e in gateway.messages("input_audio")]
+    assert chunks == [1600, 1600]
+
+
+async def test_paced_words_are_sent_as_they_come() -> None:
+    gateway = _Gateway()
+    stt = _gateway_stt(gateway, "soniox/stt-rt-v6", extra_kwargs=_AGENT_TEXT_ON)
+    stream = stt.stream(conn_options=_no_retry())
+    try:
+        await _live(stream)
+        stt._push_agent_text("Which ", end_of_segment=False)
+        stt._push_agent_text("one?", end_of_segment=False)
+        stt._push_agent_text("", end_of_segment=True)
+        await asyncio.sleep(0.05)
+    finally:
+        await stream.aclose()
+
+    assert [e["event"] for e in gateway.messages("provider.event")] == [
+        {"type": "agent_text", "text": "Which ", "end_of_segment": False},
+        {"type": "agent_text", "text": "one?", "end_of_segment": False},
+        {"type": "agent_text", "text": "", "end_of_segment": True},
+    ]
+
+
+async def test_a_reply_already_paced_is_not_sent_again() -> None:
+    gateway = _Gateway()
+    fallback = FallbackModel(model="soniox/stt-rt-v6", extra_kwargs=_AGENT_TEXT_ON)
+    stt = _gateway_stt(gateway, "assemblyai/universal-3-6-pro", fallback=[fallback])
+    stream = stt.stream(conn_options=_no_retry())
+    ev = _assistant_item("Which one?")
+    ev._unsent_agent_text = ""
+    try:
+        await _live(stream)
+        stt._push_conversation_item(ev)
+        await asyncio.sleep(0.05)
+    finally:
+        await stream.aclose()
+
+    assert gateway.messages("provider.event") == []
+    # AssemblyAI takes the whole reply however it was paced
+    (update,) = gateway.messages("session.update")
+    assert update["settings"]["extra"] == {"agent_context": "Which one?"}
+
+
+async def test_agent_context_skips_a_stream_still_running_a_model_that_cannot_read_it() -> None:
+    """A live stream keeps its model when the STT switches, and the gateway reconnects some
+    models on any extra."""
+    gateway = _Gateway()
+    stt = _gateway_stt(gateway, "deepgram/nova-3")
+    stream = stt.stream(conn_options=_no_retry())
+    try:
+        await _live(stream)
+        stt.update_options(model="assemblyai/universal-3-6-pro")
+        stt._push_conversation_item(_assistant_item("Which one?"))
+        await asyncio.sleep(0.05)
+    finally:
+        await stream.aclose()
+
+    extras = [u["settings"].get("extra", {}) for u in gateway.messages("session.update")]
+    assert not any("agent_context" in extra for extra in extras)
+    # streams created from now on run the new model and start with the reply
+    assert stt._opts.extra_kwargs["agent_context"] == "Which one?"
+
+
+async def test_only_the_unpaced_part_of_a_reply_is_sent_after_it() -> None:
+    gateway = _Gateway()
+    stt = _gateway_stt(gateway, "soniox/stt-rt-v6", extra_kwargs=_AGENT_TEXT_ON)
+    stream = stt.stream(conn_options=_no_retry())
+    ev = _assistant_item("Maple Cafe. Or River Roast?")
+    ev._unsent_agent_text = "Or River Roast?"
+    try:
+        await _live(stream)
+        stt._push_conversation_item(ev)
+        await asyncio.sleep(0.05)
+    finally:
+        await stream.aclose()
+
+    (event,) = gateway.messages("provider.event")
+    assert event["event"]["text"] == "Or River Roast?"
+
+
+def test_only_agent_text_models_ask_for_paced_words() -> None:
+    assert _make_stt("soniox/stt-rt-v6", extra_kwargs=_AGENT_TEXT_ON)._agent_text_lead == 0.7
+    assert _make_stt("soniox/stt-rt-v6")._agent_text_lead is None
+    assert _make_stt("deepgram/nova-3")._agent_text_lead is None
+
+
+def test_a_reply_that_was_not_paced_is_explained_once(caplog: pytest.LogCaptureFixture) -> None:
+    stt = _make_stt("soniox/stt-rt-v6", extra_kwargs=_AGENT_TEXT_ON)
+    with caplog.at_level(logging.INFO, logger="livekit.agents"):
+        stt._push_conversation_item(_assistant_item("Which one?"))
+        stt._push_conversation_item(_assistant_item("Anything else?"))
+    (record,) = [r for r in caplog.records if "agent reply" in r.getMessage()]
+    # the reply can go unpaced for either reason, and the STT cannot tell which
+    assert "word timestamps" in record.hint
+    assert "adapter" in record.hint
+
+
+async def test_agent_text_after_input_ends_is_dropped() -> None:
+    gateway = _Gateway(_final_then_finalized)
+    stt = _gateway_stt(gateway, "soniox/stt-rt-v6", extra_kwargs=_AGENT_TEXT_ON)
+    stream = stt.stream(conn_options=_no_retry())
+    try:
+        await _live(stream)
+        stream.end_input()
+        stt._push_conversation_item(_assistant_item("Which one?"))
+        await asyncio.sleep(0.05)
+    finally:
+        await stream.aclose()
+
+    assert gateway.messages("provider.event") == []
+
+
 # -- coordinated gateway handoff --
 
 

@@ -331,6 +331,20 @@ class STT(
                 )
             return
 
+    @property
+    def _agent_text_lead(self) -> float | None:
+        """How many seconds before the user hears a word this STT wants it, or None if it does
+        not take the agent's words while they play."""
+        return None
+
+    def _push_agent_text(self, text: str, *, end_of_segment: bool) -> None:
+        """Take the agent's next words, just before the user hears them.
+
+        Called only when ``_agent_text_lead`` is set and the TTS reports word timings. The
+        reply still reaches ``_push_conversation_item``, whose event says in
+        ``_unsent_agent_text`` which part of it was not sent here.
+        """
+
     def stream(
         self,
         *,
