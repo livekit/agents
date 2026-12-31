@@ -2448,6 +2448,7 @@ async def test_a_local_agent_called_in_this_reply_has_the_message() -> None:
     model = FakeLLM(["Room 4.", "Room 5."])
     hotel = Agent(name="hotel", instructions="Book.", output_type=str, llm=model)
     unsent: dict[str, list[bool]] = {}
+    ended: list[str] = []
 
     def desk(history: ChatContext) -> str | list[Any]:
         last, human = history.items[-1], latest_human(history)
@@ -2463,13 +2464,17 @@ async def test_a_local_agent_called_in_this_reply_has_the_message() -> None:
     @function_tool
     async def wait() -> str:
         """Outlast the hotel's work."""
-        await until(lambda: len(model.requests) == 2, "the hotel was not called")
-        await asyncio.sleep(0.1)
+        await until(lambda: "Find another" in ended, "the hotel's work did not end")
         return "Waited."
+
+    def on_update(event: ToolExecutionUpdatedEvent) -> None:
+        if isinstance(event.update, ToolCallEnded):
+            ended.append(event.update.call_id)
 
     async with VoiceSession(
         context=ContextStore().bind(), vad=None, delegation=DelegationOptions(routing_model=None)
     ) as session:
+        session.on("tool_execution_updated", on_update)
         tools = [hotel.as_tool(parameters=_Trip), wait]
         await session.start(Agent(name="desk", instructions="", tools=tools, llm=FakeLLM(desk)))
         for human in ("Find a room", "Find another", "Thanks"):
