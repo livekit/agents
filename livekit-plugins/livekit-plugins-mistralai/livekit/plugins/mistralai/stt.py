@@ -485,7 +485,16 @@ class SpeechStream(stt.RecognizeStream):
         self._speaker_id: str | None = None
         self._preflight_text = ""
         self._language = LanguageCode(language) if is_given(language) else None
-        self._detected_language = LanguageCode(language) if is_given(language) else LanguageCode("")
+        self._detected_language: LanguageCode | None = None
+
+    @property
+    def _current_language(self) -> LanguageCode:
+        opts = getattr(self, "_opts", None)
+        model = getattr(opts, "model", "")
+        session_language = (
+            getattr(opts, "language", None) if _V3_REALTIME_RE.search(model) is not None else None
+        )
+        return self._detected_language or self._language or session_language or LanguageCode("")
 
     async def _apply_stream_language(self, connection: RealtimeConnection) -> None:
         """Apply this stream's language override to the realtime connection."""
@@ -748,7 +757,7 @@ class SpeechStream(stt.RecognizeStream):
                 alternatives=[
                     stt.SpeechData(
                         text=self._current_text,
-                        language=self._detected_language,
+                        language=self._current_language,
                         speaker_id=self._speaker_id,
                     )
                 ],
@@ -770,7 +779,7 @@ class SpeechStream(stt.RecognizeStream):
                     alternatives=[
                         stt.SpeechData(
                             text=text,
-                            language=self._detected_language,
+                            language=self._current_language,
                             speaker_id=speaker_id,
                         )
                     ],
@@ -798,7 +807,7 @@ class SpeechStream(stt.RecognizeStream):
                                 text=remaining,
                                 language=LanguageCode(language)
                                 if (language := event.get("language"))
-                                else self._detected_language,
+                                else self._current_language,
                             )
                         ],
                     )
@@ -836,7 +845,7 @@ class SpeechStream(stt.RecognizeStream):
                             text=event.get("text") or "",
                             language=LanguageCode(language)
                             if (language := event.get("language"))
-                            else self._detected_language,
+                            else self._current_language,
                             speaker_id=next((spk for _, _, _, spk in segments if spk), None),
                             words=words,
                         )
@@ -914,7 +923,7 @@ class SpeechStream(stt.RecognizeStream):
                         alternatives=[
                             stt.SpeechData(
                                 text=self._current_text,
-                                language=self._detected_language,
+                                language=self._current_language,
                             )
                         ],
                     )
@@ -970,6 +979,7 @@ class SpeechStream(stt.RecognizeStream):
                     self._audio_pending = False
                     self._audio_ended = False
                     self._pending_flushes = 0
+                    self._detected_language = None
                     await self._apply_stream_language(connection)
                     vad_stream = self._vad.stream() if self._vad else None
 
