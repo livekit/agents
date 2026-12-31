@@ -14,6 +14,7 @@ from livekit.agents import (
     AgentSession,
     APIConnectionError,
     APIConnectOptions,
+    APIError,
     APIStatusError,
     NotGivenOr,
     get_job_context,
@@ -130,11 +131,16 @@ class AvatarSession(BaseAvatarSession):
         )
 
         logger.debug("starting Runway avatar session")
-        await self._create_session(livekit_url, livekit_token, room.name)
 
+        # Registered before the POST: `_create_session` raises once Runway accepted the request
+        # but the response cannot describe it, and this hook is the only end path that runs while
+        # the room is still connected (`aclose` is a job shutdown callback, and the job
+        # disconnects the room before it runs callbacks).
         @agent_session.on("close")
         def _on_agent_session_close(_: Any) -> None:
             self._ensure_end_session_task()
+
+        await self._create_session(livekit_url, livekit_token, room.name)
 
         agent_session.output.replace_audio_tail(
             DataStreamAudioOutput(
@@ -178,14 +184,25 @@ class AvatarSession(BaseAvatarSession):
                             status_code=response.status,
                             body=text,
                         )
-                    payload = await response.json()
+                    try:
+                        payload = await response.json()
+                    except (ValueError, aiohttp.ContentTypeError) as error:
+                        # Runway accepted the POST, so asking again can open a second session.
+                        raise APIConnectionError(
+                            "Runway returned an invalid response", retryable=False
+                        ) from error
                     session_id = payload.get("id") if isinstance(payload, dict) else None
-                    if isinstance(session_id, str):
-                        self._realtime_session_id = session_id
+                    if not isinstance(session_id, str):
+                        # The session exists on Runway's side and `_end_runway_realtime_session`
+                        # has no id to cancel it with, so retrying only adds another one.
+                        raise APIConnectionError(
+                            "Runway returned a session without an id", retryable=False
+                        )
+                    self._realtime_session_id = session_id
                     return
 
             except Exception as error:
-                if isinstance(error, APIStatusError) and not error.retryable:
+                if isinstance(error, APIError) and not error.retryable:
                     raise
 
                 if isinstance(error, APIConnectionError):
