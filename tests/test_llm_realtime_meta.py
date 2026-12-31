@@ -29,6 +29,7 @@ from livekit.agents import (
     APIStatusError,
     RunContext,
     function_tool,
+    inference,
     llm,
 )
 from livekit.agents.llm._realtime import meta as realtime_model, meta_api as proto
@@ -483,6 +484,10 @@ def test_ws_is_accepted_for_localhost_only() -> None:
         assert realtime_model.RealtimeModel(api_key=API_KEY, url=url)._opts.url == url
     with pytest.raises(ValueError, match="localhost only"):
         realtime_model.RealtimeModel(api_key=API_KEY, url="ws://localhost.example.com/realtime")
+    with pytest.raises(ValueError, match="localhost only"):
+        realtime_model.RealtimeModel(
+            api_key=API_KEY, url="ws://agent-gateway.internal/v1/voice/realtime"
+        )
 
 
 @pytest.mark.parametrize(
@@ -1749,6 +1754,31 @@ async def test_livekit_inference_routes_the_session_through_the_gateway(
     await session.aclose()
 
 
+async def test_livekit_inference_connects_through_an_internal_http_gateway() -> None:
+    server = FakeMuse()
+    model = _inference_model(server, base_url="http://agent-gateway.internal/v1")
+    session = model.session()
+    rec = Recorder(session)
+    await session._update_session(
+        instructions="hi", chat_ctx=llm.ChatContext.empty(), tools=[delegate]
+    )
+    await settle()
+    await session.update_instructions("hello")
+    await settle()
+    assert len(server.sockets) == 2 and not rec.errors
+    for ws in server.sockets:
+        parsed = urlparse(ws.url)
+        assert (parsed.scheme, parsed.netloc, parsed.path) == (
+            "ws",
+            "agent-gateway.internal",
+            "/v1/realtime",
+        )
+        assert parse_qs(parsed.query) == {"model": ["meta/muse-realtime-voice-1.0"]}
+        assert ws.handshake is not None
+        assert ws.handshake["authorization"] == {"access_token": "livekit-inference"}
+    await session.aclose()
+
+
 async def test_livekit_inference_reports_a_refused_voice_and_its_field() -> None:
     # the gateway forwards Meta's handshake refusal unchanged
     server = FakeMuse()
@@ -1792,10 +1822,38 @@ def test_livekit_inference_url_from_the_base_url() -> None:
     server = FakeMuse()
     local = _inference_model(server, base_url="http://localhost:8080/v1/")
     assert local._opts.url == "ws://localhost:8080/v1/realtime"
+    internal = _inference_model(server, base_url="http://agent-gateway.internal/v1")
+    assert internal._opts.url == "ws://agent-gateway.internal/v1/realtime"
     with pytest.raises(ValueError):
         _inference_model(server, url="wss://api.meta.ai/v1/voice/realtime")
     with pytest.raises(ValueError):
         _inference_model(server, access_token="meta-key")
+
+
+def test_livekit_inference_accepts_the_hosted_internal_gateway_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LIVEKIT_API_KEY", "xxxxx")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "test-secret")
+    monkeypatch.setenv("LIVEKIT_INFERENCE_URL", "http://agent-gateway.internal/v1")
+    model = inference.RealtimeModel(model="meta/muse-realtime-voice-1.0")
+    assert model._opts.url == "ws://agent-gateway.internal/v1/realtime"
+    assert model.provider == "livekit"
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://user:secret@agent-gateway.internal/v1",
+        "http://agent-gateway.internal/v1#fragment",
+        "http:///v1",
+        "ftp://agent-gateway.internal/v1",
+        "https://user:secret@agent-gateway.internal/v1",
+    ],
+)
+def test_livekit_inference_rejects_invalid_gateway_urls(base_url: str) -> None:
+    with pytest.raises(ValueError, match="ws:// or wss://"):
+        _inference_model(FakeMuse(), base_url=base_url)
 
 
 async def test_adding_web_search_reconnects() -> None:
