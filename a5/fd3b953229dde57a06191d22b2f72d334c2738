@@ -1,0 +1,19 @@
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/experts.rs
+  s_a5c1a18a41e3d7::t_4cf17b7334f0a1 186-187,193
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a5fd3b953229dde57a06191d22b2f72d334c2738",
+  "prompts": {},
+  "sessions": {
+    "s_a5c1a18a41e3d7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c7d1-3335-78c1-8431-df9b76acde20",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
