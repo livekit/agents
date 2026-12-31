@@ -69,6 +69,12 @@ def _completed(**response: object) -> dict[str, object]:
     return {"type": "response.completed", "sequence_number": 2, "response": done}
 
 
+def _message(text: str) -> dict[str, object]:
+    content = [{"type": "output_text", "text": text, "annotations": []}]
+    message = {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed"}
+    return {**message, "content": content}
+
+
 def _incomplete(reason: str | None) -> dict[str, object]:
     details = {"incomplete_details": {"reason": reason}} if reason else {}
     response = {**RESPONSE, "status": "incomplete", **details}
@@ -368,6 +374,61 @@ async def test_a_completed_response_is_continued_with_only_the_new_input() -> No
     assert "previous_response_id" not in peer.requests[0]
     assert peer.requests[1]["previous_response_id"] == "resp_1"
     assert [item["content"] for item in peer.requests[1]["input"]] == ["second"]
+
+
+@pytest.mark.parametrize("transport", ["websocket", "http"])
+async def test_a_continued_response_does_not_get_its_own_output_again(transport: str) -> None:
+    """After tool calls, only the tool outputs are sent: the server holds the reply and the calls.
+
+    https://github.com/livekit/agents/pull/8085
+    """
+    arguments = '{"city":"Paris"}'
+    calls = [("call_1", "get_weather", "sunny"), ("call_2", "get_time", "3pm")]
+    first: list[dict[str, object]] = [
+        {"type": "function_call", "id": f"fc_{id}", "call_id": id, "name": name}
+        | {"arguments": arguments, "status": "completed"}
+        for id, name, _ in calls
+    ]
+    first.insert(1, _message("Let me check."))
+    peer = _Peer(
+        [CREATED, _completed(output=first)],
+        [CREATED, _completed(output=[_message("It is sunny and 3pm, and tomorrow is fine.")])],
+        [CREATED, _completed(output=[_message("You're welcome.")])],
+    )
+    ctx = _hi()
+    async with _serve(peer) as base_url:
+        model = _llm(base_url, transport)
+        try:
+            await _reply(model, ctx)
+            # as the agent stores a response: one message, then each call with its output
+            ctx.add_message(role="assistant", content="Let me check.", id="item")
+            for i, (call_id, name, output) in enumerate(calls):
+                ctx.items.append(
+                    llm.FunctionCall(
+                        id=f"item/fnc_{i}", call_id=call_id, name=name, arguments=arguments
+                    )
+                )
+                ctx.items.append(
+                    llm.FunctionCallOutput(
+                        call_id=call_id, name=name, output=output, is_error=False
+                    )
+                )
+            await _reply(model, ctx)
+            # the caller interrupted this reply, so it differs from what the server holds
+            ctx.add_message(role="assistant", content="It is sunny and 3pm,", interrupted=True)
+            ctx.add_message(role="user", content="Thanks!")
+            await _reply(model, ctx)
+        finally:
+            await model.aclose()
+
+    _, tools, interrupted = peer.requests
+    assert tools["previous_response_id"] == "resp_1"
+    assert tools["input"] == [
+        {"type": "function_call_output", "call_id": "call_1", "output": "sunny"},
+        {"type": "function_call_output", "call_id": "call_2", "output": "3pm"},
+    ]
+    assert "previous_response_id" not in interrupted
+    assert len(interrupted["input"]) == 8
 
 
 async def test_verbosity_and_a_json_schema_format_share_the_text_field() -> None:
