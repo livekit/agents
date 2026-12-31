@@ -233,13 +233,15 @@ class SynthesizeStream(tts.SynthesizeStream):
     """
 
     def __init__(self, *, tts: TTS, conn_options: APIConnectOptions):
-        super().__init__(tts=tts, conn_options=conn_options)
         self._tts: TTS = tts
         self._tokenizer = tts._opts.tokenizer
-        self._remaining_attempts = 1 if self._in_recovery_check else conn_options.max_retry + 1
+        self._remaining_attempts = conn_options.max_retry + 1
         self._last_error: APIConnectionError | APIStatusError | None = None
+        super().__init__(tts=tts, conn_options=conn_options)
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
+        if self._in_recovery_check:
+            self._remaining_attempts = min(self._remaining_attempts, 1)
         if self._remaining_attempts == 0:
             assert self._last_error is not None
             raise self._last_error

@@ -4,6 +4,7 @@ import asyncio
 import base64
 import functools
 import json
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, TypeVar
 from unittest.mock import Mock
@@ -669,6 +670,24 @@ async def _speak(tts: TTS, *chunks: str, conn_options: APIConnectOptions = NO_RE
     finally:
         await stream.aclose()
     return duration
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="eager tasks require Python 3.12+")
+@pytest.mark.virtual_time
+@bounded
+async def test_tts_stream_supports_eager_tasks(speech: Any) -> None:
+    server, session = speech()
+    tts = TTS(http_session=session)
+    loop = asyncio.get_running_loop()
+    factory = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        assert await _speak(tts, "Hello there.") == pytest.approx(0.1, abs=0.01)
+    finally:
+        loop.set_task_factory(factory)
+        await tts.aclose()
+
+    assert server.texts == ["Hello there."]
 
 
 @pytest.mark.virtual_time
