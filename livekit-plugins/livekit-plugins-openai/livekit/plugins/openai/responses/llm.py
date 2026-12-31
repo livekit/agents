@@ -46,6 +46,7 @@ from ..models import (
     _supports_reasoning_effort,
 )
 from ..tools import OpenAITool
+from ..utils import resolve_llm_defaults
 
 ServiceTier = Literal["auto", "default", "flex", "scale", "priority", "ultrafast"]
 Verbosity = Literal["low", "medium", "high"]
@@ -77,7 +78,7 @@ class LLM(llm.LLM):
     def __init__(
         self,
         *,
-        model: str | ResponsesModel = "gpt-5.4",
+        model: NotGivenOr[str | ResponsesModel] = NOT_GIVEN,
         api_key: NotGivenOr[str] = NOT_GIVEN,
         base_url: NotGivenOr[str] = NOT_GIVEN,
         client: openai.AsyncClient | None = None,
@@ -103,14 +104,14 @@ class LLM(llm.LLM):
         ``api_key`` must be set to your OpenAI API key, either using the argument or by setting the
         ``OPENAI_API_KEY`` environmental variable.
 
+        If you omit ``model``, the SDK uses GPT-5.4. It ignores ``prompt_cache_options``
+        with a warning. If you specify a model, the SDK forwards the options unchanged.
+
         ``prompt_cache_breakpoints`` sends each :class:`livekit.agents.llm.CacheBreakpoint` in the
         chat context as an OpenAI ``prompt_cache_breakpoint``. ``"auto"`` sends them only against
         api.openai.com and only for GPT-5.6 and later. ``True`` sends them anyway, for a custom host
         that accepts the field; ``False`` never sends them. Models before GPT-5.6 reject the field
         with HTTP 400, so ``True`` cannot add support to them.
-
-        ``prompt_cache_options`` is forwarded as given on every request; it is not gated like the
-        breakpoints, and models before GPT-5.6 reject it the same way.
 
         ``stream_idle_timeout`` bounds the silence between Responses events once a request is
         sent, over both WebSocket and HTTP; WebSocket pings don't count as events. ``None`` uses
@@ -118,6 +119,8 @@ class LLM(llm.LLM):
         stretches without emitting events.
         """
         super().__init__()
+
+        model, prompt_cache_options = resolve_llm_defaults(model, prompt_cache_options)
 
         if not is_given(reasoning) and _supports_reasoning_effort(model):
             if model in _REASONING_EFFORT_NONE_MODELS:

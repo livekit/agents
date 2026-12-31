@@ -66,7 +66,7 @@ from .models import (
     XAIChatModels,
     _supports_reasoning_effort,
 )
-from .utils import AsyncAzureADTokenProvider
+from .utils import AsyncAzureADTokenProvider, resolve_llm_defaults
 from .version import __version__
 
 lk_oai_debug = resolve_env_int("LK_OPENAI_DEBUG")
@@ -103,7 +103,7 @@ class LLM(llm.LLM):
     def __init__(
         self,
         *,
-        model: str | ChatModels = "gpt-5.4",
+        model: NotGivenOr[str | ChatModels] = NOT_GIVEN,
         api_key: NotGivenOr[str] = NOT_GIVEN,
         base_url: NotGivenOr[str] = NOT_GIVEN,
         client: openai.AsyncClient | None = None,
@@ -137,12 +137,17 @@ class LLM(llm.LLM):
         ``api_key`` must be set to your OpenAI API key, either using the argument or by setting the
         ``OPENAI_API_KEY`` environmental variable.
 
+        If you omit ``model``, the SDK uses GPT-5.4. It ignores ``prompt_cache_options``
+        with a warning. If you specify a model, the SDK forwards the options unchanged.
+
         ``prompt_cache_breakpoints`` sends each :class:`livekit.agents.llm.CacheBreakpoint` in the
         chat context as an OpenAI ``prompt_cache_breakpoint``. ``"auto"`` does so against
         ``api.openai.com`` for models that accept the field (GPT-5.6 and later); Azure and
         OpenAI-compatible endpoints opt in with ``True``.
         """
         super().__init__()
+
+        model, prompt_cache_options = resolve_llm_defaults(model, prompt_cache_options)
 
         if not is_given(reasoning_effort) and _supports_reasoning_effort(model):
             if model in _REASONING_EFFORT_NONE_MODELS:

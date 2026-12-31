@@ -267,6 +267,19 @@ async def test_explicit_llm_model_overrides_both_defaults() -> None:
     assert chat["model"] == response["model"] == "gpt-6-luna"
 
 
+@pytest.mark.parametrize("request_body", [_chat_wire_body, _responses_body])
+async def test_cache_options_require_explicit_model(request_body, caplog) -> None:
+    options = {"ttl": "30m"}
+    default = await request_body(prompt_cache_options=options)
+    assert "prompt_cache_options" not in default
+    assert "Ignoring prompt_cache_options" in caplog.text
+
+    caplog.clear()
+    explicit = await request_body("gpt-5.4", prompt_cache_options=options)
+    assert explicit["prompt_cache_options"] == options
+    assert "Ignoring prompt_cache_options" not in caplog.text
+
+
 async def test_responses_wire_tags_the_instructions_for_gpt_5_6() -> None:
     body = await _responses_body("gpt-5.6-luna")
 
