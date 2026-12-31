@@ -65,7 +65,8 @@ EXPECTED_MIN_20_NLTK = [
     "f(x) = x * 2.54 + 42.",
     "Hey! Hi! Hello! This is a sentence.",
     # nltk does not support character-based languages like CJK
-    "这是一个中文句子。これは日本語の文章です。你好！LiveKit是一个直播音频和视频应用程序和服务的平台。\nThis is a sentence contains   consecutive spaces.",  # noqa: E501
+    "这是一个中文句子。これは日本語の文章です。你好！LiveKit是一个直播音频和视频应用程序和服务的平台。",
+    "This is a sentence contains   consecutive spaces.",
 ]
 
 EXPECTED_MIN_20_BLINGFIRE = [
@@ -590,7 +591,7 @@ NEWLINE_LIST_EXPECTED = [
 
 @pytest.mark.parametrize(
     "tokenizer",
-    [basic.SentenceTokenizer(), blingfire.SentenceTokenizer()],
+    [basic.SentenceTokenizer(), blingfire.SentenceTokenizer(), nltk.SentenceTokenizer()],
 )
 def test_sent_tokenizer_splits_on_line_breaks(tokenizer: tokenize.SentenceTokenizer) -> None:
     assert tokenizer.tokenize(text=NEWLINE_LIST_TEXT) == NEWLINE_LIST_EXPECTED
@@ -598,7 +599,7 @@ def test_sent_tokenizer_splits_on_line_breaks(tokenizer: tokenize.SentenceTokeni
 
 @pytest.mark.parametrize(
     "tokenizer",
-    [basic.SentenceTokenizer(), blingfire.SentenceTokenizer()],
+    [basic.SentenceTokenizer(), blingfire.SentenceTokenizer(), nltk.SentenceTokenizer()],
 )
 @pytest.mark.parametrize(
     "text, expected",
@@ -678,7 +679,7 @@ def test_sent_tokenizer_line_breaks_retain_format(
 
 @pytest.mark.parametrize(
     "tokenizer",
-    [basic.SentenceTokenizer(), blingfire.SentenceTokenizer()],
+    [basic.SentenceTokenizer(), blingfire.SentenceTokenizer(), nltk.SentenceTokenizer()],
 )
 @pytest.mark.parametrize(
     "chunks",
