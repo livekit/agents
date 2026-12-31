@@ -519,7 +519,7 @@ class FallbackChunkedStream(ChunkedStream):
                         if output_emitter.pushed_duration() > 0.0:
                             self._tts._on_attempt_succeeded(tts, tts_status, attempt_id)
                         raise
-                    except Exception:  # exceptions already logged inside _try_synthesize
+                    except Exception as e:  # exceptions already logged inside _try_synthesize
                         self._tts._on_attempt_failed(tts, tts_status, synthesize=True)
 
                         if output_emitter.pushed_duration() > 0.0:
@@ -533,7 +533,9 @@ class FallbackChunkedStream(ChunkedStream):
                             )
                             # it still failed: check it, as for any failure
                             self._tts._try_recovery(tts)
-                            return
+                            if isinstance(e, APIError):
+                                e.retryable = False
+                            raise
                     finally:
                         tts_status.serving -= 1
 
@@ -739,7 +741,7 @@ class FallbackSynthesizeStream(SynthesizeStream):
                             )
                             # it still failed: check it, as for any failure
                             pending_recovery.append(tts)
-                            return
+                            raise
                     finally:
                         tts_status.serving -= 1
 
