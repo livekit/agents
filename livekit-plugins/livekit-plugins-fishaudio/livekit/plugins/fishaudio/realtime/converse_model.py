@@ -150,8 +150,10 @@ class _Reply:
     """The rest of a reply that was cut; it is not picked up a second time."""
     follows_id: str | None = None
     """The newest item of the conversation when the reply began."""
-    in_context: bool = True
-    """The agent on the session was given the conversation this reply belongs to."""
+    handed_over: bool = False
+    """The agent that gave this reply has been replaced by another one since."""
+    removed: bool = False
+    """The app took the reply out of the conversation before Fish Audio reported it as done."""
 
 
 @dataclass
@@ -408,17 +410,17 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         chat_ctx: NotGivenOr[llm.ChatContext] = NOT_GIVEN,
         tools: NotGivenOr[list[llm.Tool]] = NOT_GIVEN,
     ) -> None:
+        last_agents_replies: list[_Reply] = []
         if is_given(chat_ctx):
-            # Fish Audio may still have to report what was heard of the last agent's reply. Those
-            # words belong to a context that has the reply, or reaches up to where it began
-            given_ids = {item.id for item in chat_ctx.items}
-            for reply in self._replies.values():
-                reply.in_context = reply.message_id in given_ids or reply.follows_id in given_ids
-
+            last_agents_replies = list(self._replies.values())
             # an agent is starting on this session, and its context replaces the conversation:
             # turns the last agent's context never caught up with are not carried over
             self._unacked_items.clear()
         await super()._update_session(instructions=instructions, chat_ctx=chat_ctx, tools=tools)
+        for reply in last_agents_replies:
+            # what this agent was given decides, not what the last one's app took out
+            reply.handed_over = True
+            reply.removed = False
 
     async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
         incoming = chat_ctx.copy(
@@ -456,6 +458,10 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
                 del self._unacked_items[item.id]
                 continue
             kept.append(item)
+
+        for reply in self._replies.values():
+            if reply.message_id not in incoming_ids and self._chat_ctx.get_by_id(reply.message_id):
+                reply.removed = True
 
         self._chat_ctx = incoming
         for item in kept:
@@ -1121,7 +1127,7 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
 
         if heard_text.strip():
             self._push_heard_text(reply, heard_text)
-        if heard_text.strip() and reply.in_context:
+        if heard_text.strip() and self._in_conversation(reply):
             message = llm.ChatMessage(
                 id=reply.message_id,
                 role="assistant",
@@ -1491,12 +1497,32 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         self._unacked_items[item.id] = now
         self._chat_ctx.insert(item)
 
+    def _in_conversation(self, reply: _Reply) -> bool:
+        """Whether what was heard of the reply belongs to the conversation as it is now."""
+        if self._chat_ctx.get_by_id(reply.message_id) is not None:
+            return True
+        if reply.removed:
+            return False
+        if not reply.handed_over:
+            return True
+        # the reply may be missing only because the context was copied before the framework
+        # recorded it, which the item it came after tells
+        return reply.follows_id is not None and (
+            self._chat_ctx.get_by_id(reply.follows_id) is not None
+        )
+
     def _insert_message(self, reply: _Reply, message: llm.ChatMessage) -> None:
         index = self._chat_ctx.index_by_id(message.id)
         if index is not None:
-            # the framework recorded the reply before Fish Audio reported all that was heard
+            # the framework recorded the reply before Fish Audio reported all that was heard. A
+            # message that is not the start of what was heard was edited, and stays as it is
             recorded = self._chat_ctx.items[index]
-            if isinstance(recorded, llm.ChatMessage):
+            if (
+                isinstance(recorded, llm.ChatMessage)
+                and len(recorded.content) == 1
+                and isinstance(recorded.content[0], str)
+                and (message.text_content or "").strip().startswith(recorded.content[0].strip())
+            ):
                 interrupted = recorded.interrupted or message.interrupted
                 self._chat_ctx.items[index] = recorded.model_copy(
                     update={"content": message.content, "interrupted": interrupted}

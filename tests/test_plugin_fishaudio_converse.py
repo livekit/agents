@@ -1046,6 +1046,94 @@ async def test_next_agent_gets_the_last_words_of_a_greeting_only_with_the_greeti
     assert call.prompts[-1] == ([_HEARD, "Hello?"] if copied else ["Hello?"])
 
 
+def _replaced(chat_ctx: llm.ChatContext, content: list[Any] | None) -> llm.ChatContext:
+    """The conversation with another content in its last reply, or without that reply."""
+    edited = chat_ctx.copy()
+    for index in reversed(range(len(edited.items))):
+        item = edited.items[index]
+        if isinstance(item, llm.ChatMessage) and item.role == "assistant":
+            edited.items[index : index + 1] = (
+                [] if content is None else [item.model_copy(update={"content": content})]
+            )
+            return edited
+    raise AssertionError("the conversation has no reply")
+
+
+@pytest.mark.parametrize("agent_changes", [False, True])
+@pytest.mark.parametrize(
+    ("edit", "expected"),
+    [
+        (lambda _: llm.ChatContext.empty(), []),
+        (lambda ctx: _replaced(ctx, None), [_QUESTION]),
+        (lambda ctx: _replaced(ctx, ["[redacted]"]), [_QUESTION, "[redacted]"]),
+        (lambda ctx: _replaced(ctx, ["We open", "at ten."]), [_QUESTION, "We open\nat ten."]),
+        # sent back as it is, it is not an edit
+        (lambda ctx: ctx, [_QUESTION, _HEARD]),
+    ],
+    ids=["cleared", "removed", "redacted", "extended", "unchanged"],
+)
+async def test_heard_text_leaves_what_the_app_changed(start_call, agent_changes, edit, expected):
+    call = await start_call(_response(_QUESTION, _ANSWER), _response("Hello?", "Yes?"))
+    call.harness.committed(approved_eager_id=None)
+    reply_id = await call.speak()
+    call.harness.session._on_audio(_sound(600))
+    call.harness.event("reply.progress", reply_id=reply_id, spoken_chars=len("We open"))
+    await _settle()
+    call.session.interrupt()
+    await _settle()
+
+    # the app has the reply as far as it was known then, and changes it before the rest is known
+    chat_ctx = call.session.current_agent.chat_ctx.copy()
+    if agent_changes:
+        call.session.update_agent(agents.Agent(instructions="Billing.", chat_ctx=chat_ctx))
+        await _settle()
+    else:
+        await call.session.current_agent.update_chat_ctx(chat_ctx)
+    await call.session.current_agent.update_chat_ctx(edit(chat_ctx))
+    call.harness.done(reply_id, _HEARD, _UNHEARD, status="interrupted", by="client")
+    call.harness.committed("Hello?", approved_eager_id=None, turn_id="t1")
+    await _settle()
+
+    assert call.prompts[-1] == [*expected, "Hello?"]
+
+
+async def test_conversation_the_app_sends_later_is_taken_as_it_is(start_call):
+    call = await start_call(_response(_QUESTION, _ANSWER), _response("Hello?", "Yes?"))
+    call.harness.committed(approved_eager_id=None)
+    reply_id = await call.speak()
+    call.harness.session._on_audio(_sound(600))
+    call.harness.event("reply.progress", reply_id=reply_id, spoken_chars=len("We open"))
+    await _settle()
+    call.session.interrupt()
+    await _settle()
+    chat_ctx = call.session.current_agent.chat_ctx.copy()
+    call.session.update_agent(agents.Agent(instructions="Billing.", chat_ctx=chat_ctx))
+    await _settle()
+    call.harness.done(reply_id, _HEARD, _UNHEARD, status="interrupted", by="client")
+    assert call.harness.session.chat_ctx.items[-1].text_content == _HEARD
+
+    # the framework's own record is not changed, so sending it back brings the short text back
+    await call.session.current_agent.update_chat_ctx(call.session.current_agent.chat_ctx.copy())
+    call.harness.committed("Hello?", approved_eager_id=None, turn_id="t1")
+    await _settle()
+
+    assert call.prompts[-1] == [_QUESTION, "We open", "Hello?"]
+
+
+async def test_context_update_during_a_greeting_keeps_the_greeting(start_call):
+    call = await start_call(_response("Hello?", "Yes?"))
+    call.session.say(_ANSWER)
+    reply_id = await call.speak()
+
+    # the same agent goes on, so its reply belongs to whatever the conversation is now
+    await call.session.current_agent.update_chat_ctx(llm.ChatContext.empty())
+    call.harness.done(reply_id, _ANSWER)
+    call.harness.committed("Hello?", approved_eager_id=None)
+    await _settle()
+
+    assert call.prompts[-1] == [_ANSWER, "Hello?"]
+
+
 async def test_heard_text_completes_the_message_the_framework_recorded(make_harness):
     harness = make_harness(_response(_QUESTION, _ANSWER))
 
