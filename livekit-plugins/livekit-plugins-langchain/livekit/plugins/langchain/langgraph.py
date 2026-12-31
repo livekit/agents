@@ -16,7 +16,13 @@ from __future__ import annotations
 
 from typing import Any, Generic
 
-from langchain_core.messages import AIMessage, BaseMessageChunk, HumanMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    BaseMessageChunk,
+    HumanMessage,
+    SystemMessage,
+)
 from langchain_core.runnables import RunnableConfig
 from langgraph.pregel.protocol import PregelProtocol
 from langgraph.types import StreamMode
@@ -244,23 +250,32 @@ def _extract_message_chunk(item: Any) -> BaseMessageChunk | str | None:
     # (token, meta)
     if len(item) == 2 and not isinstance(item[1], tuple):
         token, _meta = item
-        return token  # type: ignore
+        return _reply_token(token)
 
     # (namespace, (token, meta))  OR  (mode, (token, meta))
     if len(item) == 2 and isinstance(item[1], tuple):
         inner = item[1]
         if len(inner) == 2:
             token, _meta = inner
-            return token  # type: ignore
+            return _reply_token(token)
 
     # (namespace, mode, (token, meta))
     if len(item) == 3 and isinstance(item[2], tuple):
         inner = item[2]
         if len(inner) == 2:
             token, _meta = inner
-            return token  # type: ignore
+            return _reply_token(token)
 
     return None
+
+
+def _reply_token(token: Any) -> BaseMessageChunk | str | None:
+    # "messages" mode also emits the other messages nodes write to the state, e.g. the
+    # ToolMessage a ToolNode returns with the tool's raw result. Only the assistant's own
+    # messages are its reply.
+    if isinstance(token, BaseMessage) and not isinstance(token, AIMessage):
+        return None
+    return token  # type: ignore[no-any-return]
 
 
 def _to_chat_chunk(msg: str | Any) -> llm.ChatChunk | None:
