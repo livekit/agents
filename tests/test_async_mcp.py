@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any, get_type_hints
 
+import mcp.types
 import pytest
 
 from livekit.agents.llm.async_toolset import AsyncToolset
@@ -28,26 +29,44 @@ class _FakeToolDesc:
 
 
 class _FakeListToolsResult:
-    def __init__(self, names: list[str]) -> None:
+    def __init__(self, names: list[str], next_cursor: str | None = None) -> None:
         self.tools = [_FakeToolDesc(n) for n in names]
+        self.next_cursor = next_cursor
 
 
 class _FakeClient:
-    def __init__(self, names: list[str]) -> None:
+    def __init__(
+        self,
+        names: list[str],
+        pages: dict[str | None, tuple[list[str], str | None]] | None = None,
+    ) -> None:
         self._names = names
+        self._pages = pages
         self.list_tools_calls = 0
+        self.cursors: list[str | None] = []
 
-    async def list_tools(self) -> _FakeListToolsResult:
+    async def list_tools(
+        self, *, params: mcp.types.PaginatedRequestParams | None = None
+    ) -> _FakeListToolsResult:
         self.list_tools_calls += 1
-        return _FakeListToolsResult(self._names)
+        cursor = params.cursor if params else None
+        self.cursors.append(cursor)
+        if self._pages is None:
+            return _FakeListToolsResult(self._names)
+        names, next_cursor = self._pages[cursor]
+        return _FakeListToolsResult(names, next_cursor)
 
 
 class _FakeMCPServer(MCPServer):
     """Minimal MCPServer with a fake client — no real streams or network."""
 
-    def __init__(self, tool_names: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        tool_names: list[str] | None = None,
+        pages: dict[str | None, tuple[list[str], str | None]] | None = None,
+    ) -> None:
         super().__init__(client_session_timeout_seconds=5)
-        self._client = _FakeClient(tool_names or ["echo"])  # type: ignore[assignment]
+        self._client = _FakeClient(tool_names or ["echo"], pages)  # type: ignore[assignment]
 
     def client_streams(self):  # type: ignore[no-untyped-def]  # not used in these tests
         raise NotImplementedError
@@ -184,6 +203,49 @@ async def test_list_tools_caches_raw_fetch() -> None:
     server.invalidate_cache()
     await server.list_tools()
     assert server._client.list_tools_calls == 2  # re-fetched after invalidation
+
+
+@pytest.mark.asyncio
+async def test_list_tools_reads_every_page() -> None:
+    server = _FakeMCPServer(
+        pages={
+            None: (["get_weather"], "page-2"),
+            "page-2": (["get_time"], "page-3"),
+            "page-3": (["get_news"], None),
+        }
+    )
+
+    tools = await server.list_tools()
+
+    assert [t.info.name for t in tools] == ["get_weather", "get_time", "get_news"]
+    assert server._client.cursors == [None, "page-2", "page-3"]  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_list_tools_stops_on_a_repeated_cursor() -> None:
+    server = _FakeMCPServer(
+        pages={None: (["get_weather"], "page-2"), "page-2": (["get_time"], "page-2")}
+    )
+
+    tools = await server.list_tools()
+
+    assert [t.info.name for t in tools] == ["get_weather", "get_time"]
+
+
+@pytest.mark.asyncio
+async def test_list_tools_follows_an_empty_string_cursor() -> None:
+    server = _FakeMCPServer(
+        pages={
+            None: (["get_weather"], ""),
+            "": (["get_time"], "page-3"),
+            "page-3": (["get_news"], None),
+        }
+    )
+
+    tools = await server.list_tools()
+
+    assert [t.info.name for t in tools] == ["get_weather", "get_time", "get_news"]
+    assert server._client.cursors == [None, "", "page-3"]  # type: ignore[union-attr]
 
 
 @pytest.mark.asyncio
