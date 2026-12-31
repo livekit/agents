@@ -305,6 +305,39 @@ async def test_checkpointed_graph_does_not_duplicate_prior_replies():
 
 
 @pytest.mark.asyncio
+async def test_checkpointed_graph_does_not_duplicate_content_block_replies():
+    """A chat model with tools bound (e.g. ChatAnthropic) stores its reply as content blocks."""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    replies = iter(
+        AIMessage(content=[{"type": "text", "text": f"reply {n}", "index": 0}], id=f"reply-{n}")
+        for n in (1, 2)
+    )
+
+    def chat_node(state: MessagesState):
+        return {"messages": [next(replies)]}
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("chat", chat_node)
+    builder.add_edge(START, "chat")
+    builder.add_edge("chat", END)
+    graph = builder.compile(checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "t1"}}
+    adapter = LLMAdapter(graph, config=config)
+
+    chat_ctx = ChatContext()
+    chat_ctx.add_message(role="user", content="first")
+    await collect_chunks(adapter.chat(chat_ctx=chat_ctx))
+
+    chat_ctx.add_message(role="assistant", content="reply 1")
+    chat_ctx.add_message(role="user", content="second")
+    await collect_chunks(adapter.chat(chat_ctx=chat_ctx))
+
+    state = await graph.aget_state(config)
+    assert [m.text for m in state.values["messages"]] == ["first", "reply 1", "second", "reply 2"]
+
+
+@pytest.mark.asyncio
 async def test_checkpointed_graph_receives_replies_it_did_not_produce():
     """session.say() and interrupted replies: send the former, not a prefix of a stored reply."""
     from langgraph.checkpoint.memory import InMemorySaver
