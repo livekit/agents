@@ -14,6 +14,11 @@ acknowledged versus desired history, pushed items, and reconnect replay. Runtime
 controlled sockets and image preparation to exercise malformed input, phase errors,
 stalled writes, cancellation, and stale preparation results.
 
+The `context` acknowledgement test runs 1,000 items with 1, 8, 32 and 64 sessions and
+10,000 items with 1 and 8 sessions. Run the `context` command with `--release` and
+`LK_REALTIME_STEP_QUALIFICATION=1` to include 32 and 64 sessions at 10,000 items and
+enforce the CPU budgets.
+
 The scaling test measures allocation and elapsed time for 1,000 and 10,000 items, including
 identical, append, reorder, repeated pending updates, and reconnect replay. It counts
 allocations including freed scratch space, so repeated quadratic allocation cannot hide

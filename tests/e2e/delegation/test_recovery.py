@@ -427,7 +427,7 @@ async def test_a10_a_yes_does_not_approve_the_action_with_changed_arguments(
 
 
 @pytest.mark.parametrize("named", ["unknown", "another backend's", "ended"])
-async def test_a11_a_task_id_the_backend_cannot_continue_is_rejected_before_dispatch(
+async def test_a11_only_a_known_ended_task_can_start_a_fresh_follow_up(
     delegation: Delegation, named: str
 ) -> None:
     flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
@@ -446,10 +446,15 @@ async def test_a11_a_task_id_the_backend_cannot_continue_is_rejected_before_disp
         words = "Add a late checkout"
         delegation.override(FRONTEND, {"send": "hotels", "request": words, "task": task_id})
         await chat.send(words, changes=hotel)
-        rejected = (
-            "the task has ended" if named == "ended" else "the task is unknown on this remote"
-        )
-        await delegation.told(FRONTEND, rejected)
-        assert list(hotels.tasks.values()) == [hotel]
+        if named == "ended":
+            follow_up = await hotels.task()
+            assert follow_up.id != hotel.id
+            assert await follow_up.received() == [words]
+            await follow_up.finish("Late checkout added.")
+            assert await chat.read() == "Late checkout added."
+            assert list(hotels.tasks.values()) == [hotel, follow_up]
+        else:
+            await delegation.told(FRONTEND, "the task is unknown on this remote")
+            assert list(hotels.tasks.values()) == [hotel]
         assert await hotel.received(now=True) == ["Book a hotel in Lisbon"]
         assert await flight.received(now=True) == [BOOK_FLIGHT]

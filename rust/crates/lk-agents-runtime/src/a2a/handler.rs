@@ -1,5 +1,6 @@
 use lk_agents_abi::a2a::turn::{HandlerOutput, HandlerPort, TurnEvent, TurnHost};
 use lk_agents_abi::errors::ProviderError;
+use lk_agents_abi::invoke::Cancellation as _;
 use lk_agents_abi::{BoxFuture, Clock, Ts};
 use lk_agents_net::outbox::{Outbox, outbox};
 use lk_agents_net::task::Cancellation;
@@ -91,7 +92,7 @@ pub struct ExactOutput {
 pub struct SessionWrite {
     pub state: serde_json::Value,
     pub history: Vec<lk_agents_abi::ChatItem>,
-    pub reply: oneshot::Sender<Result<(), lk_agents_abi::storage::StorageError>>,
+    pub reply: oneshot::Sender<Result<serde_json::Value, lk_agents_abi::storage::StorageError>>,
 }
 
 /// What the handler reports through.
@@ -104,6 +105,7 @@ pub struct HandlerTurn {
     origin: lk_agents_abi::text_session::LiveTurnOrigin,
     managed: Weak<ManagedOwner>,
     initial_history: Vec<lk_agents_abi::storage::ItemRow>,
+    caller_transcript: Vec<(usize, String)>,
     /// Admission work belongs to the handler, not its optional Python receipt reader.
     outputs: Weak<lk_agents_net::task::TaskSet>,
     spawner: Arc<dyn lk_agents_abi::Spawner>,
@@ -122,6 +124,10 @@ impl HandlerTurn {
 }
 
 impl HandlerPort for HandlerTurn {
+    fn caller_transcript(&self, message_id: &str) -> Option<&[(usize, String)]> {
+        (self.origin.request_id == message_id).then_some(&self.caller_transcript)
+    }
+
     fn inbox_policy(&self) -> lk_agents_abi::a2a::options::Policy {
         self.policy
     }
@@ -232,13 +238,10 @@ impl HandlerPort for HandlerTurn {
         Box::pin(async move {
             let (reply, received) = oneshot::channel();
             self.wait_output_admissions().await;
-            self.reports
-                .send(Report::Session(SessionWrite { state: state.clone(), history, reply }))
-                .await;
+            self.reports.send(Report::Session(SessionWrite { state, history, reply })).await;
             received.await.map_err(|_| {
                 lk_agents_abi::storage::StorageError::Invalid("the turn has ended".into())
-            })??;
-            Ok(state)
+            })?
         })
     }
     fn progress(&self, text: String) -> BoxFuture<'_, ()> {
@@ -333,6 +336,7 @@ impl Handler {
             lk_agents_abi::a2a::options::Policy::Queue,
             Arc::new(ManagedOwner::default()),
             spawner,
+            Vec::new(),
         )
     }
 
@@ -343,6 +347,7 @@ impl Handler {
         policy: lk_agents_abi::a2a::options::Policy,
         managed: Arc<ManagedOwner>,
         spawner: Arc<dyn lk_agents_abi::Spawner>,
+        caller_transcript: Vec<(usize, String)>,
     ) -> Self {
         let (reports, unread) = outbox(REPORT_QUEUE);
         let outputs = Arc::new(lk_agents_net::task::TaskSet::default());
@@ -352,6 +357,7 @@ impl Handler {
             policy,
             managed: Arc::downgrade(&managed),
             initial_history: ctx.history.clone(),
+            caller_transcript,
             outputs: Arc::downgrade(&outputs),
             spawner,
             output_tail: Mutex::new(None),
@@ -364,13 +370,22 @@ impl Handler {
         let cancel = Arc::new(Cancellation::default());
         let signal = cancel.clone();
         let admitted = turn.clone();
-        let call = Box::pin(async move {
-            let result = host.handle(&cx, &ctx, turn, signal).await;
+        // The handler's own scope: its channel can differ from the turn's first message's.
+        let scope = crate::net::task::LogScope::of(&cx);
+        let call = Box::pin(crate::net::task::in_log_scope(scope, async move {
+            let result = host.handle(&cx, &ctx, turn, signal.clone()).await;
             // Unawaited exact outputs were still enqueued by this callback. Read them before
             // its final output, including admissions waiting for bounded report capacity.
             admitted.wait_output_admissions().await;
+            // Closing a cancelled handler polls it to completion but discards its output.
+            if !signal.is_cancelled()
+                && let Ok(output) = &result
+                && let Some(err) = &output.error
+            {
+                log::error!(target: lk_agents_abi::LOG_TARGET, partition_key = ctx.partition_key.as_str(); "the a2a_session handler raised; the task fails: {err}");
+            }
             result
-        });
+        }));
         Self {
             call: Some(call),
             output: None,

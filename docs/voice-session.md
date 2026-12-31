@@ -560,6 +560,36 @@ replacement, and generated or accepted audio is not counted as heard audio.
 Recording and transcript accounting retain the same session timeline across
 the change.
 
+## Decision guardrails
+
+Attach one `beta.DecisionGuardrail(session, model=...)` to a `VoiceSession`.
+Choose a model that accepts text. Attach the guardrail before startup to cover
+the first turn. You can also attach or close it during a session. Each handler
+registers a batch of [decisions](models.md#decision-models).
+Handlers are synchronous. The model can check the current turn or the conversation history.
+
+| Hook | When it runs | What the handler can do |
+| --- | --- | --- |
+| `on_user_turn` | After turn edits, before a typed or spoken reply | Return `BlockResponse` to suppress the reply or `SteerResponse` to add instructions, run tools or require a tool for the first model step. |
+| `on_agent_sentence` | Before each sentence reaches synthesis and history | Return `BlockResponse` to stop the reply. Approved sentences still play. |
+| `on_agent_turn` | When the assistant message enters history | Observe only. |
+
+A block can supply replacement speech with `say=`. By default a failed check
+allows the turn. Set `on_error="block"` to withhold it on failure or timeout.
+
+Eager checks start on final transcripts and reuse a result only for matching input.
+A late transcript correction can run the handler again for the same turn.
+Return direct tool calls in `SteerResponse(tool_calls=...)` so the session can
+reuse the result when the tool name and arguments match.
+
+The session drains observers on close. It closes models constructed from strings.
+The caller owns any model passed as an object.
+
+For realtime voice, use local turn detection and an STT to check spoken input.
+Server-side turn detection can start an answer before a transcript is available.
+A manual turn without a transcript follows `on_error`. Realtime replies cannot
+run direct guardrail tool calls or check sentences before audio arrives.
+
 ## Answering machine detection
 
 `AMD(session, ...)` classifies who answered an outbound call. Start it before
@@ -800,8 +830,9 @@ places expert progress, questions, and outcomes in the conversation-owned inbox.
 The live session schedules frontend presentation around speech and interruptions.
 The fast brain phrases questions while the live session correlates replies with the
 remote task. Rephrasing keeps the same native input occurrence. A question counts as presented
-when its actual words reach the output boundary. An output failure before the first word leaves
-it available for another presentation; interrupted delivery records the delivered prefix.
+when the reply that was told to ask it is heard to its end, in any words. An output failure
+before the first word leaves it available for another presentation. An interrupted reply records
+the delivered prefix, and its questions are asked again.
 Queued wording alone never makes a question eligible for response recognition. Completion
 supplies the parent's tool result; a failed remote task becomes a tool error.
 Connection lifecycle and delegation metadata are managed internally. See
@@ -865,17 +896,18 @@ speech. Saving backend history does not make that queue durable.
    alone does not establish that the person heard them.
 
 Each source retains its original tool call and remote context/task references. Further
-messages to a working task reuse its observer; a response-handoff acknowledgement cannot
-replace the original final result. A local tool's progress follows the same ordered path.
+messages to a working task reuse its observer, and the newest call that sent one receives the
+task's one final result. A local tool's progress follows the same ordered path.
 
 ### When the fast brain runs
 
 Enqueueing alone does not invoke the model or start competing speech. The session serializes
 presentation with speech, interruption and VoiceTask scheduling. Progress, questions and
-results use presentation-only replies with business tools withheld. A result is written on its
-call when it arrives and told in the deferred reply that local tool results get, which may be
-empty when an earlier reply already told it. For a realtime model that reply's instructions
-also carry the text of each result, local or a backend's, since its server may not hold it.
+results use presentation-only replies with business tools withheld. A result is written on the
+task's newest call when it arrives and told in the deferred reply that local tool results get,
+which may be empty when an earlier reply already told it. For a realtime model that reply's
+instructions also carry the text of each result, local or a backend's, since its server may not
+hold it.
 Presentations do not resume an unresolved parent tool loop or mark its work complete. Normal
 human turns and held-response wake-ups retain their ordinary planning tools.
 

@@ -558,6 +558,9 @@ fn method(decls: &Declarations, c: &Class, m: &Method) -> Result<String, String>
             // A mutable class's state is behind PyO3's borrow flag, which the GIL serializes:
             // released, another thread's call would be refused as already borrowed.
             let detach = !m.attached && !(c.form == Form::MutableClass && receiver.is_some());
+            if m.in_entry && !detach {
+                return Err(format!("{at}: in_entry requires a detached call"));
+            }
             let needs_py = ret_ty.contains("'py") || detach;
             // A function is registered from `mod.rs`.
             let vis = if matches!(m.kind, MethodKind::Function | MethodKind::AsyncFunction) {
@@ -592,7 +595,8 @@ fn method(decls: &Declarations, c: &Class, m: &Method) -> Result<String, String>
             let value = if detach {
                 let operation =
                     if native_args.is_empty() { call.clone() } else { format!("|| {invocation}") };
-                format!("crate::py_calls::detached(py, {operation}){err}")
+                let helper = if m.in_entry { "detach_in_entry" } else { "detached" };
+                format!("crate::py_calls::{helper}(py, {operation}){err}")
             } else {
                 format!("{invocation}{err}")
             };

@@ -1,4 +1,5 @@
-"""A person corrects an answer or cancels one of several remote tasks during a voice call."""
+"""A person corrects an answer, asks for more after a task ended, or cancels one of several
+remote tasks during a voice call."""
 
 from __future__ import annotations
 
@@ -20,14 +21,14 @@ from livekit.agents import (
 )
 from livekit.agents.a2a import RemoteAgent
 from livekit.agents.llm import ChatContext, FunctionToolCall
-from livekit.agents.storage import ContextStore
+from livekit.agents.storage import ContextStore, Thread
 from tests.fakes import (
     FakeAudioInput,
     FakeLLM,
     FakeSTT,
     FakeVAD,
-    Hang,
     last_input,
+    to_ask,
     tool_call,
     until,
 )
@@ -106,8 +107,8 @@ def ticket_desk(peer: Peer, frontend: FakeLLM) -> Agent:
 
 
 async def test_a_correction_before_dispatch_replaces_the_held_answer(peer: Peer) -> None:
-    """The person answers "high", then speaks again with a correction while the frontend is
-    still planning: the ticket service receives one answer, the corrected one."""
+    """An agent without the ticket tool holds the answer. Only the corrected words are
+    forwarded when the ticket desk returns."""
 
     def tickets(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
         if "taskId" not in message:
@@ -115,23 +116,12 @@ async def test_a_correction_before_dispatch_replaces_the_held_answer(peer: Peer)
         return [task(message, "ticket", "COMPLETED", f"Ticket opened: {words(message)}")]
 
     peer.events = tickets
-    thinking = Hang()
 
-    def frontend(history: ChatContext) -> str | FunctionToolCall | list[Any]:
-        if (last_input(history) or "").startswith("Ask the person this"):
+    def frontend(history: ChatContext) -> str | FunctionToolCall:
+        if any("question" in task for task in to_ask(history)):
             return QUESTION
-        human = latest_human(history)
-        forwarded = len(calls(history)) > 1
-        if human == "High":
-            if not thinking.started.is_set():
-                return [thinking]  # still planning when the person speaks again
-            return "Got it." if forwarded else tool_call("tickets", request="High")
-        if human == "Actually make it normal":
-            if not forwarded:
-                return tool_call("tickets", request="Normal priority")
-            if tool_output(history, "Ticket opened"):
-                return "Your ticket is open at normal priority."
-            return "Updating that."
+        if tool_output(history, "Ticket opened"):
+            return "Your ticket is open at normal priority."
         if not calls(history):
             return tool_call("tickets", request="Open a ticket for my broken login")
         return "One moment."
@@ -140,18 +130,19 @@ async def test_a_correction_before_dispatch_replaces_the_held_answer(peer: Peer)
 
     def route(history: ChatContext) -> FunctionToolCall:
         proposal = json.loads(last_input(history) or "{}")
-        if "proposed_call" in proposal:
-            (candidate,) = proposal["candidates"]
-            (response,) = candidate["responses"]
-            return tool_call(
-                "route_remote_call",
-                action="respond",
-                candidate=candidate["index"],
-                response=response["index"],
-            )
         (candidate,) = proposal["candidates"]
         held.append(candidate["held_response"])
         return tool_call("route_input_response", candidates=[0], unclear=False)
+
+    desk = ticket_desk(peer, FakeLLM(frontend))
+    helper = Agent(
+        name="helper", instructions="Help.", llm=FakeLLM(["I heard high.", "I heard normal."])
+    )
+    entered = asyncio.Event()
+
+    @helper.on_enter
+    async def entered_helper(session: VoiceSession) -> None:
+        entered.set()
 
     store = ContextStore()
     microphone = FakeAudioInput()
@@ -164,13 +155,20 @@ async def test_a_correction_before_dispatch_replaces_the_held_answer(peer: Peer)
         aec_warmup_duration=None,
     ) as session:
         session.input.audio = microphone
-        await session.start(ticket_desk(peer, FakeLLM(frontend)))
+        await session.start(desk)
         microphone.speak(0.4)
         await until(lambda: said(session, QUESTION), "the priority question was not asked")
 
+        session.update_agent(helper)
+        await until(entered.is_set, "the helper did not take the floor")
         microphone.speak(0.4)
-        await until(thinking.started.is_set, "the frontend did not start planning")
+        await until(lambda: said(session, "I heard high."), "the helper did not hear the answer")
         microphone.speak(0.4)
+        await until(
+            lambda: said(session, "I heard normal."), "the helper did not hear the correction"
+        )
+        assert len(peer.messages) == 1
+        session.update_agent(desk)
         await until(
             lambda: said(session, "Your ticket is open at normal priority."),
             "the corrected answer did not complete the ticket",
@@ -187,6 +185,76 @@ async def test_a_correction_before_dispatch_replaces_the_held_answer(peer: Peer)
         (request,) = saved.remote_agents[peer.url].tasks["ticket"].input_requests.values()
         assert request.state == "responded"
     assert peer.cancelled == []
+
+
+async def test_a_request_after_an_answer_ended_the_task_starts_new_work(
+    peer: Peer, session_store: tuple[ContextStore, Thread]
+) -> None:
+    """On a stored thread, an answer already sent is not offered to the next turn."""
+    login_done = asyncio.Event()  # the login result gets a reply of its own, before the next turn
+
+    def tickets(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        if "printer" in words(message):
+            return [task(message, "printer", "COMPLETED", "Printer ticket opened.")]
+        if "taskId" in message:
+            return [login_done, task(message, "login", "COMPLETED", "Login ticket opened.")]
+        return [task(message, "login", "INPUT_REQUIRED", QUESTION)]
+
+    peer.events = tickets
+    requests = ["Open a ticket for my broken login", "High", "Open one for my printer"]
+
+    def frontend(history: ChatContext) -> str | FunctionToolCall:
+        if "The work waits for the person's answer" in (last_input(history) or ""):
+            return QUESTION
+        if (last_input(history) or "").startswith("New results arrived from background"):
+            return "The login ticket is open."
+        human = latest_human(history) or ""
+        if len(calls(history)) == requests.index(human):
+            return tool_call("tickets", request=human)
+        return f"Handled: {human}"
+
+    routed: list[str] = []
+
+    def route(history: ChatContext) -> FunctionToolCall:
+        proposal = json.loads(last_input(history) or "{}")
+        if "proposed_call" not in proposal:
+            return tool_call("route_input_response", candidates=[0], unclear=False)
+        routed.append(proposal["proposed_call"]["request"])
+        return tool_call("route_remote_call", action="respond", candidate=0, response=0)
+
+    store, thread = session_store
+    microphone = FakeAudioInput()
+    async with VoiceSession(
+        thread=thread,
+        context=store.bind(),
+        delegation=DelegationOptions(routing_model=FakeLLM(route)),
+        vad=FakeVAD(),
+        stt=FakeSTT(requests),
+        turn_handling={"turn_detection": None, "endpointing": {"min_delay": 0.1}},
+        aec_warmup_duration=None,
+    ) as session:
+        session.input.audio = microphone
+        await session.start(ticket_desk(peer, FakeLLM(frontend)))
+        microphone.speak(0.4)
+        await until(lambda: said(session, QUESTION), "the priority question was not asked")
+        microphone.speak(0.4)
+        await until(lambda: said(session, "Handled: High"), "the answer was not sent")
+        login_done.set()
+        async with asyncio.timeout(2):
+            # the next turn starts from the committed state, which must hold the ended task
+            while (await store.load_session()).chat_history.items[-1].text_content != (
+                "The login ticket is open."
+            ):
+                await asyncio.sleep(0.01)
+        microphone.speak(0.4)
+        await until(lambda: said(session, f"Handled: {requests[2]}"), "the last turn did not end")
+
+    assert routed == [], "no call had a task to choose"
+    assert [(words(message), message.get("taskId")) for message in peer.messages] == [
+        (requests[0], None),
+        ("High", "login"),
+        (requests[2], None),
+    ]
 
 
 @pytest.mark.parametrize("acknowledged", [False, True])
@@ -215,9 +283,9 @@ async def test_a_correction_after_dispatch_is_sent_to_the_same_task(
     peer.events = tickets
 
     def frontend(history: ChatContext) -> str | FunctionToolCall:
-        if (last_input(history) or "").startswith("Ask the person this"):
+        if any("question" in task for task in to_ask(history)):
             return QUESTION
-        if (last_input(history) or "").startswith("New results arrived from background"):
+        if "New results arrived from background" in (last_input(history) or ""):
             assert tool_output(history, "changed from high to normal")
             return "Done: the ticket is now normal priority."
         human = latest_human(history)
@@ -267,7 +335,6 @@ async def test_a_correction_after_dispatch_is_sent_to_the_same_task(
         await session.start(ticket_desk(peer, FakeLLM(frontend)))
         microphone.speak(0.4)
         await until(lambda: said(session, QUESTION), "the priority question was not asked")
-        original = calls(session.history)[0]
 
         microphone.speak(0.4)
         await until(lambda: len(peer.messages) == 2, "the answer was not sent")
@@ -293,8 +360,8 @@ async def test_a_correction_after_dispatch_is_sent_to_the_same_task(
         assert [message.get("taskId") for message in peer.messages[1:]] == ["ticket", "ticket"]
         outputs = [item for item in session.history.items if item.type == "function_call_output"]
         final = [item for item in outputs if "changed from high to normal" in item.output]
-        assert [item.id for item in final] == [f"{original.id}_out"], (
-            "the original call owns the one result"
+        assert [item.id for item in final] == [f"{calls(session.history)[-1].id}_out"], (
+            "the correction's call owns the one result"
         )
         (request,) = ticket.input_requests.values()
         assert request.state == "responded", "the sent answer is not rewritten"

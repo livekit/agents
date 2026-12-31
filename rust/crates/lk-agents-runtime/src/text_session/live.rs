@@ -2,25 +2,24 @@ use super::*;
 use lk_agents_abi::errors::Invalid;
 use lk_agents_abi::storage::{StorageError, Unapplied};
 use lk_agents_abi::text_session::{LiveTurnOrigin, LiveTurnReport};
+use lk_agents_core::a2a::task::machine::TaskEnding;
 use lk_agents_net::task::ScopedTask;
 
 pub(super) struct CommitWork {
     turn: u64,
-    pub request_id: String,
-    pub working: bool,
+    pub origin: LiveTurnOrigin,
+    /// The task's outcome; `None` while the task has other open work.
+    pub outcome: Option<TextSessionUpdate>,
     _task: ScopedTask,
-    result: signal::Cell<Option<SessionEvent>>,
+    result: signal::Cell<Option<Result<(), StorageError>>>,
 }
 
-pub(super) async fn committed(work: &Option<CommitWork>) -> SessionEvent {
+pub(super) async fn committed(work: &Option<CommitWork>) -> Result<(), StorageError> {
     let Some(work) = work else {
         return std::future::pending().await;
     };
-    work.result.wait().await.unwrap_or_else(|_| SessionEvent::LiveTurnCommitted {
-        turn: work.turn,
-        result: Err(StorageError::Invalid(
-            "the managed commit task ended without its receipt".into(),
-        )),
+    work.result.wait().await.unwrap_or_else(|_| {
+        Err(StorageError::Invalid("the managed commit task ended without its receipt".into()))
     })
 }
 
@@ -37,8 +36,15 @@ pub(crate) enum OwnerCommand {
     Close {
         done: crate::session::Receipt<()>,
     },
+    /// Cancels the tasks of these sources, each with its task; the receipt names the sources
+    /// whose handlers the conversation does not stop.
     CancelTasks {
-        tasks: Vec<String>,
+        sources: Vec<(String, String)>,
+        done: crate::session::Receipt<Vec<String>>,
+    },
+    /// Gives a task's saved ending to the requests that wait for it; the receipt names them.
+    EndTask {
+        ending: TaskEnding,
         done: crate::session::Receipt<Vec<String>>,
     },
 }
@@ -59,6 +65,8 @@ pub(crate) struct LiveControl {
 
 pub(crate) struct LiveInput {
     pub output: Option<crate::agent_run::output::Target>,
+    /// The turn's own context: its runs' thread and channel, not the session's first turn's.
+    pub cx: telemetry::Cx,
     pub request: TextSessionRequest,
     pub agents: BTreeMap<String, TextSessionAgent>,
     pub updates: lk_agents_net::outbox::Outbox<TextSessionUpdate>,
@@ -66,29 +74,43 @@ pub(crate) struct LiveInput {
 
 pub(super) struct LiveRequest {
     pub output: Option<crate::agent_run::output::Target>,
+    pub cx: telemetry::Cx,
     pub request: TextSessionRequest,
     pub agents: BTreeMap<String, TextSessionAgent>,
     pub updates: lk_agents_net::outbox::Outbox<TextSessionUpdate>,
+    pub task_id: String,
+    /// How the task ended while a turn or a tool of this request still ran.
+    pub ended: Option<TextSessionUpdate>,
 }
 
 impl Driver {
-    pub(super) fn owner_command(
+    pub(super) async fn owner_command(
         &mut self,
         command: OwnerCommand,
         effects: &mut VecDeque<SessionEffect>,
     ) {
         match command {
-            OwnerCommand::CancelTasks { tasks, done } => {
+            OwnerCommand::CancelTasks { sources, done } => {
                 if self.session.live_dialogue_pending() {
                     done.resolve(Err(StorageError::Unavailable(Unapplied::local(
                         "an opaque write is pending",
                     ))));
                 } else {
-                    let unowned = self.session.unowned_live_tasks(&tasks);
+                    let tasks: Vec<_> = sources.iter().map(|(_, task)| task.clone()).collect();
+                    let ended = self.session.unowned_live_tasks(&tasks);
                     effects.extend(self.session.cancel_live_tasks(&tasks, self.clock.now()));
+                    // a handler that has not called `agent.run` has no request here to cancel
+                    let unowned = sources
+                        .into_iter()
+                        .filter(|(source, task)| {
+                            ended.contains(task) || !self.live_requests.contains_key(source)
+                        })
+                        .map(|(source, _)| source)
+                        .collect();
                     done.resolve(Ok(unowned));
                 }
             }
+            OwnerCommand::EndTask { ending, done } => done.resolve(Ok(self.end_task(ending).await)),
             OwnerCommand::Close { done } => match &self.owner_close {
                 OwnerClose::Open => self.owner_close = OwnerClose::Requested(done),
                 OwnerClose::Requested(_) | OwnerClose::Closed => done.resolve(Err(
@@ -115,7 +137,7 @@ impl Driver {
         input: LiveInput,
         effects: &mut VecDeque<SessionEffect>,
     ) {
-        let LiveInput { request, agents, updates, output } = input;
+        let LiveInput { request, agents, updates, output, cx } = input;
         let result = (|| {
             let sink = request.session_sink.as_ref().ok_or_else(|| {
                 StorageError::Invalid("a live turn requires its explicit session binding".into())
@@ -139,14 +161,20 @@ impl Driver {
                     "the active live agent configuration differs".into(),
                 ));
             }
-            let next =
-                self.session.admit_live(origin.clone(), message.clone(), self.clock.now())?;
+            let next = self.session.admit_live(
+                origin.clone(),
+                message.clone(),
+                request.delegated,
+                self.clock.now(),
+            )?;
             Ok((origin, next))
         })();
         match result {
             Ok((origin, next)) => {
-                self.live_requests
-                    .insert(origin.request_id, LiveRequest { request, agents, updates, output });
+                let task_id = origin.execution_id.clone();
+                let request =
+                    LiveRequest { request, agents, updates, output, cx, task_id, ended: None };
+                self.live_requests.insert(origin.request_id, request);
                 effects.extend(next);
             }
             Err(error) => {
@@ -211,12 +239,26 @@ impl Driver {
             return self.session.handle(SessionEvent::PersistenceFailed(error), self.clock.now());
         }
         let update = if !working {
-            Some(match result.as_ref() {
-                Ok(turn) => TextSessionUpdate::Finished(Box::new(TextSessionSettled {
+            let output = self.output.take();
+            Some(match (&request.ended, result.as_ref()) {
+                (Some(TextSessionUpdate::Finished(ended)), own) => {
+                    let mut settled = ended.clone();
+                    // the outcome is the task's, the history and the usage are this request's own
+                    let own = own
+                        .clone()
+                        .unwrap_or_else(|_| self.session.turn_without_output(Usage::default()));
+                    settled.turn.state = own.state;
+                    settled.turn.result.new_messages = own.result.new_messages;
+                    settled.turn.result.all_messages = own.result.all_messages;
+                    settled.turn.result.usage = own.result.usage;
+                    TextSessionUpdate::Finished(settled)
+                }
+                (Some(ended), _) => ended.clone(),
+                (None, Ok(turn)) => TextSessionUpdate::Finished(Box::new(TextSessionSettled {
                     turn: turn.clone(),
-                    output: self.output.take(),
+                    output,
                 })),
-                Err(error) => TextSessionUpdate::Failed {
+                (None, Err(error)) => TextSessionUpdate::Failed {
                     error: error.clone(),
                     input_requirements: Vec::new(),
                     provider_error,
@@ -226,7 +268,7 @@ impl Driver {
             drop(self.output.take());
             None
         };
-        let request_id = origin.request_id.clone();
+        let source = origin.clone();
         // Admission captures this source's authority and queues its native report before the
         // handler can observe Finished, close its binding, or return an older state snapshot.
         let committed = match sink
@@ -240,20 +282,85 @@ impl Driver {
                     .handle(SessionEvent::PersistenceFailed(error), self.clock.now());
             }
         };
-        if let Some(update) = update {
-            request.updates.send(update).await;
+        if let Some(update) = &update {
+            request.updates.send(update.clone()).await;
         }
         let (done, receipt) = signal::once();
         let task = self.routing_background.tasks.scoped(
             &*self.spawner,
             "managed turn commit",
-            async move {
-                done.resolve(SessionEvent::LiveTurnCommitted { turn, result: committed.await });
-            },
+            async move { done.resolve(committed.await) },
         );
-        self.live_commit =
-            Some(CommitWork { turn, request_id, working, _task: task, result: receipt });
+        self.live_commit = Some(CommitWork {
+            turn,
+            origin: source,
+            outcome: update,
+            _task: task,
+            result: receipt,
+        });
         Vec::new()
+    }
+
+    pub(super) fn live_committed(
+        &mut self,
+        result: Result<(), StorageError>,
+    ) -> Option<SessionEvent> {
+        let CommitWork { turn, origin, outcome, .. } = self.live_commit.take()?;
+        if outcome.is_some() {
+            self.live_requests.remove(&origin.request_id);
+        }
+        Some(SessionEvent::LiveTurnCommitted { turn, result })
+    }
+
+    /// Ends the task's requests that wait, and names them. One with a turn or a tool of its own
+    /// still to end gets the ending after that.
+    async fn end_task(&mut self, ending: TaskEnding) -> Vec<String> {
+        let TaskEnding { task_id, open, result } = ending;
+        let saved = self.live_commit.as_ref().and_then(|commit| {
+            commit.outcome.clone().map(|outcome| (commit.origin.request_id.as_str(), outcome))
+        });
+        let answered = saved.as_ref().map(|(request, _)| *request);
+        // another handler's question or `Working` beside work of the task is not its end
+        if open
+            && result.is_some()
+            && self.session.unowned_live_tasks(std::slice::from_ref(&task_id)).is_empty()
+        {
+            return Vec::new();
+        }
+        let mut update = match result {
+            Some(Ok(outcome)) => {
+                let mut turn = self.session.turn_without_output(Usage::default());
+                turn.result.outcome = outcome;
+                TextSessionUpdate::Finished(Box::new(TextSessionSettled { turn, output: None }))
+            }
+            Some(Err(error)) => TextSessionUpdate::Failed {
+                error: TextSessionError::Run(error),
+                input_requirements: Vec::new(),
+                provider_error: None,
+            },
+            None => match &saved {
+                Some((_, outcome)) => outcome.clone(),
+                None => return Vec::new(),
+            },
+        };
+        // the usage counts once, for the request whose turn made the outcome
+        if let TextSessionUpdate::Finished(settled) = &mut update {
+            settled.turn.result.usage = Usage::default();
+        }
+        let mut released = Vec::new();
+        for (id, request) in &mut self.live_requests {
+            if request.task_id != task_id || Some(id.as_str()) == answered {
+                continue;
+            }
+            if !self.session.owns_live_request(id) {
+                request.updates.send(update.clone()).await;
+                released.push(id.clone());
+            } else {
+                request.ended.get_or_insert_with(|| update.clone());
+            }
+        }
+        self.live_requests.retain(|id, _| !released.contains(id));
+        released
     }
 }
 
@@ -263,12 +370,13 @@ pub(super) fn attach(
     agents: BTreeMap<String, TextSessionAgent>,
     clock: Arc<dyn Clock>,
     output: Option<crate::agent_run::output::Target>,
+    cx: telemetry::Cx,
 ) -> Result<(runner::Updates, runner::Control), Invalid> {
     let live = port.live.as_ref().ok_or_else(|| {
         Invalid("this active conversation does not accept live endpoint turns".into())
     })?;
     let (updates, receiver) = lk_agents_net::outbox::outbox(UPDATE_QUEUE);
-    port.enqueue_live(LiveInput { request, agents, updates, output })
+    port.enqueue_live(LiveInput { request, agents, updates, output, cx })
         .map_err(|error| Invalid(error.to_string()))?;
     Ok((
         runner::Updates {

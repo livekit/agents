@@ -19,19 +19,23 @@ enum ExpertKey {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ExpertTool {
     key: ExpertKey,
+    /// A saved remote ID cannot restore the authority of a live tool.
+    #[serde(skip)]
+    pub(crate) remote_scope: Option<u64>,
     /// Used to select a newly detached call from the current installed model tools.
     pub name: String,
 }
 
 impl ExpertTool {
-    pub fn remote(remote_id: &str, name: &str) -> Self {
-        Self { key: ExpertKey::RemoteId(remote_id.into()), name: name.into() }
+    pub fn remote(remote_id: &str, name: &str, remote_scope: Option<u64>) -> Self {
+        Self { key: ExpertKey::RemoteId(remote_id.into()), name: name.into(), remote_scope }
     }
 
     pub fn local(agent: &str, name: &str) -> Self {
         Self {
             key: ExpertKey::LocalTool { agent: agent.into(), tool: name.into() },
             name: name.into(),
+            remote_scope: None,
         }
     }
 }
@@ -47,9 +51,18 @@ pub struct Floor<'a> {
     pub task: bool,
 }
 
-impl Floor<'_> {
+impl<'a> Floor<'a> {
     fn reaches(&self, tool: &ExpertTool) -> bool {
-        !self.task && self.tools.iter().any(|candidate| candidate.key == tool.key)
+        self.installed(tool).is_some()
+    }
+
+    /// The active agent's tool for the work `tool` started: its name can differ.
+    pub(crate) fn installed(&self, tool: &ExpertTool) -> Option<&'a ExpertTool> {
+        // Restored events can still be presented by ID. Only live scopes can send a reply.
+        self.tools.iter().filter(|_| !self.task).find(|candidate| {
+            candidate.key == tool.key
+                && (tool.remote_scope.is_none() || candidate.remote_scope == tool.remote_scope)
+        })
     }
 }
 
@@ -68,6 +81,18 @@ pub struct Question {
     pub request_id: String,
     pub question: String,
     pub verbatim: bool,
+}
+
+/// A delegation that has not ended, as the frontend's next request reads it.
+#[derive(Debug, PartialEq)]
+pub(crate) struct OpenTask<'a> {
+    pub tool: &'a ExpertTool,
+    /// Known here once the task has asked something.
+    pub task_id: Option<&'a str>,
+    /// What the work waits for, and whether the person was asked. `None` while it runs.
+    pub question: Option<(&'a str, bool)>,
+    /// The message that put the question to the person.
+    pub spoken: Option<&'a str>,
 }
 
 /// The most questions the person hears before their next turn: five waiting questions are not
@@ -109,12 +134,24 @@ struct Delegation {
     requests: BTreeMap<String, Option<InputRequestRef>>,
     /// The latest live input occurrence. Older requests retain only receipt provenance.
     waiting: Option<String>,
-    /// The originating call's pending output is on the record: its outcome can replace it.
+    /// The call's pending output, not a placeholder, is on the record: its outcome can replace it.
     recorded: bool,
     /// Preserve the original running fact while a question occupies the output.
     #[serde(default)]
     running: Option<String>,
     settled: bool,
+    /// The newest later call whose message the task took: the outcome is its output.
+    #[serde(default)]
+    newest: Option<Newest>,
+    /// Its place among the delegations that ended with an outcome, from 1.
+    #[serde(default)]
+    ended: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Newest {
+    output_id: String,
+    recorded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,9 +186,19 @@ struct Asked {
     request_id: String,
     question: String,
     verbatim: bool,
+    // A turn may cut off a speech before its playout receipt arrives. Keep the link to the
+    // occurrence while it waits for a retry. Only committed words can go to the router.
+    #[serde(skip)]
+    speech: Option<SpeechId>,
+    #[serde(skip)]
+    spoken: Option<Box<lk_agents_abi::ChatMessage>>,
     /// Unheard, or the active agent lost this tool or a task took the interaction. Re-offering
     /// the prompt does not invalidate its earlier native delivery or a recognized response.
     suspended: bool,
+    /// The person's turn count from which it can be asked again, after a reply that said nothing
+    /// or a confirmation that was cut off.
+    #[serde(default)]
+    retry_at: Option<u64>,
     /// The person's turn count when it was asked: until they speak, the next prompt waits.
     #[serde(default)]
     turn: u64,
@@ -161,6 +208,18 @@ struct Asked {
     /// Asked again after a pass: passing it again leaves it open without asking a third time.
     #[serde(default)]
     repeated: bool,
+}
+
+impl Asked {
+    fn can_retry(&self, turn: u64) -> bool {
+        self.suspended && self.retry_at.is_none_or(|at| at <= turn)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioRetry {
+    Once(SpeechId),
+    Deferred,
 }
 
 /// The queue's records: serializable delegation references, queued events in order, and the
@@ -192,13 +251,13 @@ pub struct Experts {
     follow_up: (Option<String>, Option<String>),
     /// Live output receipts have no meaning after a call ends; communication owns recovery.
     #[serde(skip)]
-    presentations: BTreeMap<SpeechId, Vec<PendingRequest>>,
+    presentations: BTreeMap<SpeechId, Vec<Question>>,
+    /// Only the questions whose audio failed wait. Others can still take the floor.
+    #[serde(skip)]
+    audio_retries: BTreeMap<String, AudioRetry>,
     /// Admitted human responses awaiting an eligible live continuation; never persisted here.
     #[serde(skip)]
     responses: BTreeMap<InputRequestRef, lk_agents_abi::ChatMessage>,
-    /// Wake the frontend once per held occurrence, including after its tool becomes eligible.
-    #[serde(skip)]
-    prompted_responses: BTreeSet<InputRequestRef>,
 }
 
 impl Experts {
@@ -215,22 +274,65 @@ impl Experts {
             recorded: false,
             running: None,
             settled: false,
+            newest: None,
+            ended: None,
         };
         self.delegations.insert(output_id.to_owned(), delegation);
         true
     }
 
-    /// The originating call's pending output was committed to the record.
-    pub fn recorded(&mut self, output_id: &str) -> bool {
-        let Some(d) = self.delegations.get_mut(output_id) else { return false };
-        !std::mem::replace(&mut d.recorded, true)
+    /// The task of `output_id` took a later call's message, whose output is `newest`. An ended
+    /// task keeps its outcome where it is.
+    pub fn forwarded(&mut self, output_id: &str, newest: String) {
+        if let Some(d) = self.delegations.get_mut(output_id).filter(|d| !d.settled) {
+            d.newest = Some(Newest { output_id: newest, recorded: false });
+        }
+    }
+
+    /// A call's own output was committed to the record: the delegation whose question or outcome
+    /// may have waited for it.
+    pub fn recorded(&mut self, output_id: &str) -> Option<String> {
+        if let Some(d) = self.delegations.get_mut(output_id) {
+            return (!std::mem::replace(&mut d.recorded, true)).then(|| output_id.to_owned());
+        }
+        self.delegations.iter_mut().find_map(|(id, d)| {
+            let newest = d.newest.as_mut().filter(|newest| newest.output_id == output_id)?;
+            newest.recorded = true;
+            d.settled.then(|| id.clone())
+        })
+    }
+
+    /// The reply that made a call is over and its output is not on the record, so nothing waits for
+    /// it: a lost newest call leaves the outcome to the first one. The delegation to write now.
+    pub fn never_recorded(&mut self, output_id: &str) -> Option<String> {
+        if self.delegations.contains_key(output_id) {
+            return self.recorded(output_id);
+        }
+        self.delegations.iter_mut().find_map(|(id, d)| {
+            d.newest.take_if(|newest| newest.output_id == output_id && !newest.recorded)?;
+            d.settled.then(|| id.clone())
+        })
+    }
+
+    /// The output a delegation's event is written on, and whether it can be written: an outcome on
+    /// the newest call whose message the task took, once the first call's output is on the record
+    /// too, a question on the first call.
+    pub(crate) fn written_on<'a>(&'a self, output_id: &'a str) -> (&'a str, bool) {
+        let Some(d) = self.delegations.get(output_id) else { return (output_id, false) };
+        match d.newest.as_ref().filter(|_| d.settled) {
+            Some(newest) => (&newest.output_id, d.recorded && newest.recorded),
+            None => (output_id, d.recorded),
+        }
     }
 
     /// Either the event or the original call can arrive first. Project the latest
     /// observation once both exist, independently of when it can be spoken. A result leaves the
     /// queue here, unless its verbatim text still waits to be said.
     pub(crate) fn pending_output(&mut self, output_id: &str, output: &str) -> Option<ToolOutcome> {
-        let d = self.delegations.get_mut(output_id).filter(|d| d.recorded)?;
+        if !self.written_on(output_id).1 {
+            return None;
+        }
+        let d = self.delegations.get_mut(output_id)?;
         if d.settled {
             let (at, outcome) =
                 self.queue.iter().enumerate().find_map(|(at, q)| match &q.event {
@@ -268,6 +370,44 @@ impl Experts {
     /// The call's delegation is open and unresolved.
     pub fn owns(&self, output_id: &str) -> bool {
         self.delegations.get(output_id).is_some_and(|d| !d.settled)
+    }
+
+    /// The open delegation behind this output, if the active agent can reach it. A question
+    /// whose answer is held or on its way is no longer open, although it still waits natively.
+    pub(crate) fn open_task(&self, output_id: &str, floor: Floor<'_>) -> Option<OpenTask<'_>> {
+        let d = self.delegations.get(output_id).filter(|d| !d.settled && floor.reaches(&d.tool))?;
+        let asked = self.asked.get(output_id);
+        let spoken = asked.and_then(|a| a.spoken.as_deref()).map(|message| message.id.as_str());
+        let asked = asked.map(|a| (a.question.as_str(), !a.suspended || spoken.is_some()));
+        let queued = || {
+            self.queue.iter().find_map(|q| match &q.event {
+                ExpertInboxEvent::Question { question, .. } if q.output_id == output_id => {
+                    Some((question.as_str(), false))
+                }
+                _ => None,
+            })
+        };
+        let task_id = d.requests.values().flatten().find_map(InputRequestRef::remote);
+        Some(OpenTask {
+            tool: &d.tool,
+            spoken,
+            task_id: task_id.map(|(_, task, _)| task.task_id.as_str()),
+            question: asked.or_else(queued),
+        })
+    }
+
+    /// The active agent's tool for the work behind this output, and when it ended among the
+    /// others. `None` while any delegation is open, until its result is on the record, and until the
+    /// session started to say it if it is verbatim.
+    pub(crate) fn ended_task<'a>(
+        &self,
+        output_id: &str,
+        floor: Floor<'a>,
+    ) -> Option<(u64, &'a ExpertTool)> {
+        let d = self.delegations.get(output_id)?;
+        let open = self.delegations.values().any(|d| !d.settled);
+        let waits = self.queue.iter().any(|q| q.output_id == output_id);
+        d.ended.filter(|_| !open && !waits).zip(floor.installed(&d.tool))
     }
 
     /// The remote task that asked this question, as its native occurrence names it.
@@ -361,12 +501,14 @@ impl Experts {
         true
     }
 
-    /// The delegation ended with `outcome`, which resolves its originating call once recorded.
+    /// The delegation ended with `outcome`, written once the outputs it changes are recorded.
     pub fn outcome(&mut self, output_id: &str, outcome: ToolOutcome) -> bool {
+        let ended = self.delegations.values().filter_map(|d| d.ended).max().unwrap_or_default() + 1;
         let Some(d) = self.delegations.get_mut(output_id).filter(|d| !d.settled) else {
             return false;
         };
         d.settled = true;
+        d.ended = Some(ended);
         d.running = None;
         d.waiting = None;
         self.answered.remove(output_id);
@@ -408,6 +550,7 @@ impl Experts {
 
     /// Drop the call's queued progress and its question, queued or asked.
     fn withdraw(&mut self, output_id: &str) {
+        self.audio_retries.remove(output_id);
         if let Some(delegation) = self.delegations.get(output_id) {
             let current = delegation
                 .waiting
@@ -418,7 +561,6 @@ impl Experts {
                 !delegation.requests.values().any(|known| known.as_ref() == Some(reference))
                     || Some(reference) == current
             });
-            self.prompted_responses.retain(|reference| self.responses.contains_key(reference));
         }
         self.asked.remove(output_id);
         self.queue.retain(|q| {
@@ -446,6 +588,28 @@ impl Experts {
     pub fn person_turn(&mut self) {
         self.turns += 1;
         self.answered.clear();
+        self.audio_retries.clear();
+    }
+
+    /// Ask again once per turn and audio output. Several frames can fail on one speech.
+    /// Interruption still owns suspending the unheard questions.
+    pub(crate) fn output_failed(&mut self, speech: SpeechId) {
+        let Some(questions) = self.presentations.get(&speech) else { return };
+        for q in questions {
+            let retry = self.audio_retries.entry(q.output_id.clone());
+            let retry = retry.or_insert(AudioRetry::Once(speech));
+            if *retry != AudioRetry::Once(speech) {
+                *retry = AudioRetry::Deferred;
+            }
+        }
+    }
+
+    pub(crate) fn output_replaced(&mut self) {
+        self.audio_retries.clear();
+    }
+
+    fn can_retry_audio(&self, id: &str) -> bool {
+        self.audio_retries.get(id) != Some(&AudioRetry::Deferred)
     }
 
     /// The next presentation among events the active agent's tools reach.
@@ -477,29 +641,38 @@ impl Experts {
         self.pass();
         let awaiting = self.awaiting_person();
         let reaches = |output_id: &str| floor.reaches(&self.delegations[output_id].tool);
+        let recorded = |q: &Queued| self.delegations[&q.output_id].recorded;
         let eligible = |q: &Queued| {
             reaches(&q.output_id)
                 && match &q.event {
-                    ExpertInboxEvent::Exact { .. } => self.delegations[&q.output_id].recorded,
+                    ExpertInboxEvent::Exact { .. } => recorded(q),
                     ExpertInboxEvent::Outcome(outcome) => {
-                        self.delegations[&q.output_id].recorded && verbatim(outcome).is_some()
+                        self.written_on(&q.output_id).1 && verbatim(outcome).is_some()
                     }
-                    ExpertInboxEvent::Question { passed, .. } => {
-                        self.due(*passed)
-                            && Self::room(&awaiting, self.expert(&q.output_id)) > 0
-                            && self.follows_up(&q.output_id)
+                    ExpertInboxEvent::Question { passed, verbatim, .. } => {
+                        (*verbatim || recorded(q))
+                            && self.can_retry_audio(&q.output_id)
+                            && self.due(*passed)
+                            && self.can_ask(&q.output_id, *verbatim, &awaiting)
                     }
-                    ExpertInboxEvent::Progress(_) => awaiting.is_empty(),
+                    ExpertInboxEvent::Progress(_) => recorded(q) && awaiting.is_empty(),
                 }
         };
         let reoffer = awaiting.is_empty()
             && self.answered.is_empty()
-            && self.asked.iter().any(|(id, asked)| asked.suspended && reaches(id));
+            && self.asked.iter().any(|(id, asked)| {
+                asked.can_retry(self.turns) && reaches(id) && self.can_retry_audio(id)
+            });
         let at = self.queue.iter().position(eligible);
         let leads =
             at.is_some_and(|at| matches!(self.queue[at].event, ExpertInboxEvent::Question { .. }));
         if reoffer || leads {
-            return Some(Presentation::Questions(self.take_questions(floor, &awaiting)));
+            return Some(Presentation::Questions(self.take_questions(
+                floor,
+                self.turns,
+                &awaiting,
+                Self::can_retry_audio,
+            )));
         }
         let Queued { output_id, event } = self.queue.remove(at?)?;
         Some(match event {
@@ -520,7 +693,7 @@ impl Experts {
     fn awaiting_person(&self) -> BTreeMap<ExpertKey, usize> {
         let mut awaiting = BTreeMap::new();
         for (output_id, asked) in &self.asked {
-            if !asked.suspended && asked.turn == self.turns {
+            if !asked.suspended && asked.turn >= self.turns {
                 *awaiting.entry(self.expert(output_id).clone()).or_default() += 1;
             }
         }
@@ -542,10 +715,17 @@ impl Experts {
         MAX_ASKED_TOGETHER.saturating_sub(awaiting.values().sum())
     }
 
-    /// Until each task the person just answered was heard from again, only its own follow-up
-    /// can be asked: the follow-up is not overtaken by a question that merely arrived first.
-    fn follows_up(&self, output_id: &str) -> bool {
-        self.answered.is_empty() || self.follow_up.0.as_deref() == Some(output_id)
+    /// Queue selection and prompt assembly must agree. Otherwise an empty prompt
+    /// leaves the same question at the head of the idle loop.
+    fn can_ask(
+        &self,
+        output_id: &str,
+        verbatim: bool,
+        awaiting: &BTreeMap<ExpertKey, usize>,
+    ) -> bool {
+        (!verbatim || awaiting.is_empty())
+            && Self::room(awaiting, self.expert(output_id)) > 0
+            && (self.answered.is_empty() || self.follow_up.0.as_deref() == Some(output_id))
     }
 
     /// A passed question is due again once another prompt was asked after its pass.
@@ -557,7 +737,7 @@ impl Experts {
     /// and, the first time, goes back in line behind the questions already waiting.
     fn pass(&mut self) {
         for (output_id, asked) in &mut self.asked {
-            if asked.suspended || asked.passed || asked.turn == self.turns {
+            if asked.suspended || asked.passed || asked.turn >= self.turns {
                 continue;
             }
             asked.passed = true;
@@ -579,11 +759,13 @@ impl Experts {
     fn take_questions(
         &mut self,
         floor: Floor<'_>,
+        turn: u64,
         awaiting: &BTreeMap<ExpertKey, usize>,
+        visible: impl Fn(&Self, &str) -> bool,
     ) -> Vec<Question> {
         let reaches = |output_id: &str| floor.reaches(&self.delegations[output_id].tool);
-        let suspended =
-            self.asked.iter().filter(|(id, a)| a.suspended && reaches(id)).map(|(output_id, a)| {
+        let suspended = self.asked.iter().filter(|(id, a)| a.can_retry(turn) && reaches(id)).map(
+            |(output_id, a)| {
                 let question = Question {
                     output_id: output_id.clone(),
                     request_id: a.request_id.clone(),
@@ -591,7 +773,8 @@ impl Experts {
                     verbatim: a.verbatim,
                 };
                 (question, a.repeated)
-            });
+            },
+        );
         let queued = self.queue.iter().filter(|q| reaches(&q.output_id)).filter_map(|q| {
             let ExpertInboxEvent::Question { request_id, question, verbatim, passed } = &q.event
             else {
@@ -603,14 +786,15 @@ impl Experts {
                 question: question.clone(),
                 verbatim: *verbatim,
             };
-            self.due(*passed).then_some((question, passed.is_some()))
+            ((*verbatim || self.delegations[&q.output_id].recorded) && self.due(*passed))
+                .then_some((question, passed.is_some()))
         });
         let mut sources = BTreeSet::new();
         let candidates: Vec<_> = suspended
             .chain(queued)
-            .filter(|(q, _)| self.follows_up(&q.output_id))
-            .filter(|(q, _)| awaiting.is_empty() || !q.verbatim)
-            .filter(|(q, _)| Self::room(awaiting, self.expert(&q.output_id)) > 0)
+            .filter(|(q, _)| {
+                visible(self, &q.output_id) && self.can_ask(&q.output_id, q.verbatim, awaiting)
+            })
             .filter(|(q, _)| sources.insert(q.output_id.clone()))
             .collect();
         let Some((first, _)) = candidates.first() else {
@@ -639,12 +823,16 @@ impl Experts {
                 queued.output_id != q.output_id
                     || !matches!(queued.event, ExpertInboxEvent::Question { .. })
             });
+            let previous = self.asked.remove(&q.output_id);
             let asked = Asked {
                 request_id: q.request_id.clone(),
                 question: q.question.clone(),
                 verbatim: q.verbatim,
+                speech: None,
+                spoken: previous.and_then(|a| a.spoken),
                 suspended: false,
-                turn: self.turns,
+                retry_at: None,
+                turn,
                 passed: false,
                 repeated,
             };
@@ -652,6 +840,32 @@ impl Experts {
             questions.push(q);
         }
         questions
+    }
+
+    /// The questions a reply to the person's turn asks, in the order and at the pace of an idle
+    /// floor. One the person has already heard gets its chance to be answered first.
+    pub(crate) fn for_turn(
+        &mut self,
+        floor: Floor<'_>,
+        visible: impl Fn(&str) -> bool,
+    ) -> Vec<Question> {
+        self.observe(floor);
+        let reaches = |id: &str| floor.reaches(&self.delegations[id].tool);
+        if !self.awaiting_person().is_empty()
+            || self.asked.iter().any(|(id, a)| a.suspended && a.verbatim && reaches(id))
+            || self.queue.iter().any(|q| {
+                reaches(&q.output_id)
+                    && matches!(
+                        q.event,
+                        ExpertInboxEvent::Question { verbatim: true, .. }
+                            | ExpertInboxEvent::Exact { .. }
+                    )
+            })
+        {
+            return Vec::new();
+        }
+        // The human message is committed just after selection.
+        self.take_questions(floor, self.turns + 1, &BTreeMap::new(), |_, id| visible(id))
     }
 
     /// Queued progress of other reachable delegations, unless it waits behind that
@@ -664,6 +878,7 @@ impl Experts {
             match queued.event {
                 ExpertInboxEvent::Progress(text)
                     if !behind.contains(&queued.output_id)
+                        && self.delegations[&queued.output_id].recorded
                         && floor.reaches(&self.delegations[&queued.output_id].tool) =>
                 {
                     updates.push(Update { output_id: queued.output_id, text });
@@ -709,15 +924,18 @@ impl Experts {
         }
     }
 
-    /// Scheduling refused this exact asked question before any presentation began.
-    /// Keep its source and native reference; another eligible delivery can retry it later.
-    pub(crate) fn defer_question(&mut self, request: &PendingRequest) {
+    /// Keep the same occurrence available. A silent standalone generation waits for the
+    /// next human turn so it cannot immediately request itself again.
+    pub(crate) fn defer_question(&mut self, request: &Question, retry_now: bool) {
         if let Some(asked) = self
             .asked
             .get_mut(&request.output_id)
             .filter(|asked| asked.request_id == request.request_id)
         {
             asked.suspended = true;
+            if !retry_now {
+                asked.retry_at = Some(self.turns + 1);
+            }
         }
     }
 
@@ -749,7 +967,6 @@ impl Experts {
         delegation.waiting = None;
         if let Some(Some(reference)) = delegation.requests.get(&request.request_id) {
             self.responses.remove(reference);
-            self.prompted_responses.remove(reference);
         }
         self.queue.retain(|queued| {
             queued.output_id != request.output_id
@@ -777,16 +994,33 @@ impl Experts {
         }
     }
 
-    pub fn waits_for(&self, reference: &InputRequestRef) -> bool {
-        self.delegations.values().any(|delegation| {
-            !delegation.settled
-                && delegation
-                    .waiting
-                    .as_ref()
-                    .and_then(|request| delegation.requests.get(request))
-                    .and_then(Option::as_ref)
-                    == Some(reference)
+    pub(crate) fn waiting_output(&self, reference: &InputRequestRef) -> Option<&str> {
+        self.delegations.iter().find_map(|(output_id, delegation)| {
+            let request = delegation.waiting.as_ref()?;
+            (!delegation.settled && delegation.requests.get(request)?.as_ref() == Some(reference))
+                .then_some(output_id.as_str())
         })
+    }
+
+    /// A response can be queued before the frontend receives its admission.
+    pub(crate) fn owns_request(&self, reference: &InputRequestRef) -> bool {
+        self.asker(reference).is_some()
+    }
+
+    /// The call whose task asked this question, answered or not.
+    pub(crate) fn asker(&self, reference: &InputRequestRef) -> Option<&str> {
+        self.delegations.iter().find_map(|(output_id, delegation)| {
+            let asked = |request: &Option<_>| request.as_ref() == Some(reference);
+            delegation.requests.values().any(asked).then_some(output_id.as_str())
+        })
+    }
+
+    pub(crate) fn forwarding(&self, reference: &InputRequestRef) -> bool {
+        self.owns_request(reference) && !self.responses.contains_key(reference)
+    }
+
+    pub fn waits_for(&self, reference: &InputRequestRef) -> bool {
+        self.waiting_output(reference).is_some()
     }
 
     pub fn accepts(&self, reference: &InputRequestRef, floor: Floor<'_>) -> bool {
@@ -807,16 +1041,11 @@ impl Experts {
     }
 
     pub fn reserve(&mut self, reference: InputRequestRef, message: lk_agents_abi::ChatMessage) {
-        if self.delegations.values().any(|delegation| {
-            !delegation.settled
-                && delegation
-                    .waiting
-                    .as_ref()
-                    .and_then(|id| delegation.requests.get(id))
-                    .and_then(Option::as_ref)
-                    == Some(&reference)
-        }) {
-            self.prompted_responses.remove(&reference);
+        if reference.remote().is_some()
+            && let Some(output_id) = self.waiting_output(&reference).map(str::to_owned)
+        {
+            // A handoff can leave a reminder queued. Stop asking while the response is held.
+            self.withdraw(&output_id);
             self.responses.insert(reference, message);
         }
     }
@@ -844,42 +1073,37 @@ impl Experts {
                 .expect("the exact waiting occurrence was checked in this transition");
         }
         self.responses.remove(reference);
-        self.prompted_responses.remove(reference);
         waiting
     }
 
-    /// An eligible agent gets one normal planning turn for responses retained while it was away.
-    pub fn prompt_responses(&mut self, floor: Floor<'_>) -> bool {
-        if !floor.free {
-            return false;
+    /// Hand each reservation to its original task once, when the active agent can reach it.
+    /// Only the checkpointed outgoing operation retires the question.
+    pub fn take_responses(
+        &mut self,
+        floor: Floor<'_>,
+    ) -> Vec<(InputRequestRef, lk_agents_abi::ChatMessage)> {
+        let mut ready = Vec::new();
+        if self.responses.is_empty() {
+            return ready;
         }
-        let mut prompt = false;
-        for (request, _) in self.responses(floor) {
-            if let Some(reference) = self.reference(&request).cloned() {
-                prompt |= self.prompted_responses.insert(reference);
+        for (output_id, delegation) in &self.delegations {
+            if delegation.settled
+                || delegation.tool.remote_scope.is_none()
+                || !floor.reaches(&delegation.tool)
+            {
+                continue;
+            }
+            if let Some(id) = &delegation.waiting
+                && let Some(Some(reference)) = delegation.requests.get(id)
+                && let Some(message) = self.responses.remove(reference)
+            {
+                // The reply can end before the send is checkpointed. Start pacing
+                // now, but keep the question open until response_queued.
+                self.answered.insert(output_id.clone());
+                ready.push((reference.clone(), message));
             }
         }
-        prompt
-    }
-
-    /// Recognition is independent of the speaking agent; delivery still requires its tool.
-    pub fn responses(&self, floor: Floor<'_>) -> Vec<(PendingRequest, lk_agents_abi::ChatMessage)> {
-        self.delegations
-            .iter()
-            .filter_map(|(output_id, delegation)| {
-                if delegation.settled || !floor.reaches(&delegation.tool) {
-                    return None;
-                }
-                let request_id = delegation.waiting.as_ref()?;
-                let reference = delegation.requests.get(request_id)?.as_ref()?;
-                reference.remote()?;
-                let message = self.responses.get(reference)?.clone();
-                Some((
-                    PendingRequest { output_id: output_id.clone(), request_id: request_id.clone() },
-                    message,
-                ))
-            })
-            .collect()
+        ready
     }
 
     /// Speculation cannot authorize a response to an existing remote input occurrence.
@@ -894,28 +1118,80 @@ impl Experts {
         })
     }
 
-    /// Scheduled questions have no delivery authority until that speech reports actual words.
-    pub fn presenting(&mut self, speech: SpeechId, requests: Vec<PendingRequest>) {
-        self.presentations.insert(speech, requests);
+    pub(crate) fn presenting(&mut self, speech: SpeechId, questions: Vec<Question>) {
+        for q in &questions {
+            if let Some(asked) = self.asked.get_mut(&q.output_id)
+                && asked.request_id == q.request_id
+            {
+                asked.speech = Some(speech);
+            }
+        }
+        if !questions.is_empty() {
+            self.presentations.insert(speech, questions);
+        }
     }
 
-    pub fn delivered(&mut self, speech: SpeechId) -> Vec<InputRequestRef> {
-        let requests = self.presentations.remove(&speech).unwrap_or_default();
-        // A late receipt belongs to the words actually delivered, even if a newer input has
-        // superseded that occurrence. Shared input state decides response eligibility.
-        requests
+    pub(crate) fn spoken_prompt(&mut self, speech: SpeechId, message: &lk_agents_abi::ChatMessage) {
+        for asked in self.asked.values_mut().filter(|a| a.speech == Some(speech)) {
+            // Give the person who interrupted the read-back a turn to answer it before
+            // replaying. A late receipt must not defer it by another human turn.
+            if asked.verbatim && message.interrupted {
+                asked.retry_at = Some(asked.turn + 1);
+            }
+            asked.spoken = Some(Box::new(message.clone()));
+        }
+    }
+
+    /// A prefix or paraphrase is evidence for the router, not a delivery receipt. A
+    /// successful match checkpoints only the question the person actually answered.
+    pub(crate) fn remote_prompts(&self) -> Vec<lk_agents_abi::session::InputCandidate> {
+        self.asked
             .iter()
-            .filter_map(|request| {
-                self.delegations.get(&request.output_id)?.requests.get(&request.request_id)?.clone()
+            .filter_map(|(id, asked)| {
+                let presentation = asked.spoken.as_deref()?;
+                let reference = self.delegations[id].requests.get(&asked.request_id)?.as_ref()?;
+                reference.remote()?;
+                Some(lk_agents_abi::session::InputCandidate {
+                    reference: reference.clone(),
+                    question: asked.question.clone(),
+                    presentation: presentation.clone(),
+                    response: None,
+                })
             })
             .collect()
     }
 
-    /// Unspoken scheduled questions are offered again when the floor permits.
-    pub fn presentation_ended(&mut self, speech: SpeechId) {
+    pub(crate) fn presenting_speeches(&self) -> impl Iterator<Item = SpeechId> + '_ {
+        self.presentations.keys().copied()
+    }
+
+    /// The questions this speech asks, in presentation order.
+    pub(crate) fn questions(&self, speech: SpeechId) -> &[Question] {
+        self.presentations.get(&speech).map_or(&[], Vec::as_slice)
+    }
+
+    /// While a tool ran, a question on this speech may have been answered or replaced.
+    pub(crate) fn retain_unanswered(&mut self, speech: SpeechId) {
+        let Some(questions) = self.presentations.get_mut(&speech) else { return };
+        questions
+            .retain(|q| self.asked.get(&q.output_id).is_some_and(|a| a.request_id == q.request_id));
+    }
+
+    /// The person heard to its end the reply that was told to ask these questions. The router
+    /// reads its words with their answer; the session does not judge them.
+    pub(crate) fn delivered(&mut self, speech: SpeechId) -> Vec<PendingRequest> {
+        let questions = self.presentations.remove(&speech).unwrap_or_default();
+        questions
+            .into_iter()
+            .map(|q| PendingRequest { output_id: q.output_id, request_id: q.request_id })
+            .collect()
+    }
+
+    /// The questions this speech did not deliver are asked again when the floor permits.
+    pub fn presentation_ended(&mut self, speech: SpeechId, retry: bool) {
         self.announcing.remove(&speech);
-        for request in self.presentations.remove(&speech).unwrap_or_default() {
-            self.defer_question(&request);
+        for question in self.presentations.remove(&speech).unwrap_or_default() {
+            self.defer_question(&question, retry);
         }
     }
 }

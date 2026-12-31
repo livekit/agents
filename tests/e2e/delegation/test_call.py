@@ -222,8 +222,7 @@ async def test_q1_two_tasks_questions_are_asked_together(delegation: Delegation)
             saturday = await restaurant.task()
             await saturday.ask(SATURDAY)
 
-        assert await call.hear() == "Yes, there is parking."
-        assert await call.hear() == f"{FRIDAY} {SATURDAY}"
+        assert await call.hear() == f"Yes, there is parking. {FRIDAY} {SATURDAY}"
         await call.say("Six Friday, four Saturday", answers=(friday, saturday))
         # the two answers reach the backend in either order, each once the other's turn ended
         await asyncio.gather(friday.finish(FRIDAY_BOOKED), saturday.finish(SATURDAY_BOOKED))
@@ -245,8 +244,7 @@ async def test_q1_an_answer_for_one_of_two_questions_leaves_the_other_pending(
             await friday.ask(FRIDAY)
             saturday = await restaurant.task()
             await saturday.ask(SATURDAY)
-        assert await call.hear() == "Yes, there is parking."
-        assert await call.hear() == f"{FRIDAY} {SATURDAY}"
+        assert await call.hear() == f"Yes, there is parking. {FRIDAY} {SATURDAY}"
 
         await call.say("Six for Friday", answers=friday)
         assert await friday.received() == ["Book dinner on Friday", "Six for Friday"]
@@ -272,8 +270,7 @@ async def test_q1_at_most_two_questions_are_asked_before_the_person_speaks(
             sunday = await restaurant.task()
             await sunday.ask("How many people for Sunday?")
 
-        assert await call.hear() == "Yes, there is parking."
-        assert await call.hear() == f"{FRIDAY} {SATURDAY}"
+        assert await call.hear() == f"Yes, there is parking. {FRIDAY} {SATURDAY}"
         await call.say("Six Friday, four Saturday", answers=(friday, saturday))
         assert await call.hear() == "How many people for Sunday?"
 
@@ -287,8 +284,7 @@ async def test_six_for_both_answers_both_questions(delegation: Delegation) -> No
             await friday.ask(FRIDAY)
             saturday = await restaurant.task()
             await saturday.ask(SATURDAY)
-        assert await call.hear() == "Yes, there is parking."
-        assert await call.hear() == f"{FRIDAY} {SATURDAY}"
+        assert await call.hear() == f"Yes, there is parking. {FRIDAY} {SATURDAY}"
 
         await call.say("Six for both", answers=(friday, saturday))
         # the two answers reach the backend in either order, each once the other's turn ended
@@ -321,8 +317,7 @@ async def test_q3_a_bare_six_with_two_open_questions_is_clarified(delegation: De
             await friday.ask(FRIDAY)
             saturday = await restaurant.task()
             await saturday.ask(SATURDAY)
-        assert await call.hear() == "Yes, there is parking."
-        assert await call.hear() == f"{FRIDAY} {SATURDAY}"
+        assert await call.hear() == f"Yes, there is parking. {FRIDAY} {SATURDAY}"
 
         await call.say("Six", unclear=True, reply="For Friday or Saturday?")
         assert await call.hear() == "For Friday or Saturday?"
@@ -437,8 +432,9 @@ async def test_q7_a_cut_off_question_is_asked_again(delegation: Delegation) -> N
         speech = await call.hearing()
         await speech.heard("Which day")
         await call.say("Is breakfast included?", reply="Breakfast is included.")
-        assert await call.hear() == "Breakfast is included."
-        assert await call.hear() == "Which day would you like to fly out to Lisbon?"
+        assert await call.hear() == (
+            "Breakfast is included. Which day would you like to fly out to Lisbon?"
+        )
 
         await call.say("Tuesday", answers=flight)
         assert await flight.received() == ["Book a flight to Lisbon", "Tuesday"]
@@ -454,10 +450,9 @@ async def test_q7_a_cut_off_pair_asks_again_only_the_unheard_question(
             await friday.ask(FRIDAY)
             saturday = await restaurant.task()
             await saturday.ask(SATURDAY)
-        assert await call.hear() == "Yes, there is parking."
 
         speech = await call.hearing()
-        await speech.heard(FRIDAY)
+        await speech.heard(f"Yes, there is parking. {FRIDAY}")
         await call.say("Six for Friday", answers=friday)
         assert await friday.received() == ["Book dinner on Friday", "Six for Friday"]
         assert await call.hear() == SATURDAY
@@ -530,20 +525,15 @@ async def test_c1_a_change_taken_before_the_tasks_first_result_decides_how_the_t
         # the tool reports nothing: the backend's model is still in it when the change arrives
         await call.say("Make it Saturday", changes=table)
         assert await table.received() == ["Find a table on Friday for six", "Make it Saturday"]
+        # the change overtook the Friday turn: its answer is not heard
         await table.finish("Your table for six on Friday is booked.")
-        assert await call.hear() == "Your table for six on Friday is booked."
-        assert await table.state() == "working"
         await table.finish("Your table for six on Saturday is booked.")
         assert await call.hear() == "Your table for six on Saturday is booked."
         await table.reached("completed")
         assert list(restaurant.tasks.values()) == [table]
 
 
-@pytest.mark.choice(
-    "C1: a change to a task running on a backend that takes one message at a time may wait, "
-    "replace the task or be refused; this scenario expects refused"
-)
-async def test_c1_a_change_refused_by_a_queue_backend_leaves_the_running_task_heard(
+async def test_c1_a_change_to_a_queue_backend_is_the_tasks_next_turn(
     delegation: Delegation,
 ) -> None:
     restaurant = delegation.backend("restaurant")
@@ -554,11 +544,13 @@ async def test_c1_a_change_refused_by_a_queue_backend_leaves_the_running_task_he
         assert await call.hear() == "Looking for a table on Friday."
 
         await call.say("Make it Saturday", changes=table)
-        # the backend's reason is what the frontend's model has to work from
-        await delegation.told(FRONTEND, "the task is running")
-        assert await table.received(now=True) == ["Find a table on Friday for six"]
+        # the change waits for the Friday turn, whose answer it overtakes
+        await table.queued()
         await table.finish("Your table for six on Friday is booked.")
-        assert await call.hear() == "Your table for six on Friday is booked."
+        assert await table.received() == ["Find a table on Friday for six", "Make it Saturday"]
+        await table.finish("Your table for six on Saturday is booked.")
+        assert await call.hear() == "Your table for six on Saturday is booked."
+        await table.reached("completed")
         assert list(restaurant.tasks.values()) == [table]
 
 
@@ -579,8 +571,9 @@ async def test_c2_a_change_that_answers_an_open_question_continues_its_task(
         assert list(restaurant.tasks.values()) == [table]
 
 
+@pytest.mark.parametrize("wait_for_update", [False, True], ids=["immediate", "after-progress"])
 async def test_c3_a_correction_after_the_answer_was_sent_reaches_its_task(
-    delegation: Delegation,
+    delegation: Delegation, wait_for_update: bool
 ) -> None:
     restaurant = delegation.backend("restaurant", inbox="live")
     async with delegation.call() as call:
@@ -590,8 +583,9 @@ async def test_c3_a_correction_after_the_answer_was_sent_reaches_its_task(
         assert await call.hear() == "How many people?"
         await call.say("Six", answers=table)
         assert await table.received() == ["Find a table on Friday", "Six"]
-        await table.update("Looking for a table for six.")
-        assert await call.hear() == "Looking for a table for six."
+        if wait_for_update:
+            await table.update("Looking for a table for six.")
+            assert await call.hear() == "Looking for a table for six."
 
         await call.say("Sorry, seven", changes=table)
         assert await table.received() == ["Find a table on Friday", "Six", "Sorry, seven"]

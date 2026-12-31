@@ -117,7 +117,8 @@ impl SessionHooks for ScriptedHooks {
         _: &'a lk_agents_abi::HostRef,
         _: Vec<lk_agents_abi::ChatItem>,
         _: &'a str,
-        _: f64,
+        _: Option<u64>,
+        _: Option<f64>,
     ) -> lk_agents_abi::BoxFuture<
         'a,
         Result<lk_agents_abi::voice::session_effects::CompletedUserTurn, HostError>,
@@ -128,6 +129,7 @@ impl SessionHooks for ScriptedHooks {
                 user_text: self.user_text.clone(),
                 items: Some(Vec::new()),
                 stop_response: self.stop,
+                guardrail: None,
             })
         })
     }
@@ -231,7 +233,7 @@ async fn hook_answers_reach_the_driver_as_the_host_gave_them() {
         scope: 0,
         agent: "agent".into(),
         chat_ctx: Vec::new(),
-        turn: lk_agents_voice::audio_recognition::TurnId(1),
+        turn: Some(lk_agents_voice::audio_recognition::TurnId(1)),
         new_transcript: text.into(),
         transcript_confidence: 0.9,
         span: span(3),
@@ -571,4 +573,52 @@ async fn closed_setup_task_admission_retires_an_unpolled_handoff_without_panicki
     assert!(retained.upgrade().is_none());
     settle().await;
     api.aclose("user_initiated".into(), false).unwrap().await;
+}
+
+/// A job run that passes on what its primary session tells it of the linked participant.
+struct Links(tokio::sync::mpsc::UnboundedSender<bool>);
+
+impl lk_agents_abi::worker::ipc_host::JobExecution for Links {
+    fn session_closed(&self, _reason: String) {}
+    fn add_framework_shutdown(
+        &self,
+        _name: String,
+        _shutdown: lk_agents_abi::worker::ipc_host::FrameworkShutdown,
+    ) {
+    }
+    fn participant_linked(&self, sip: bool) {
+        let _ = self.0.send(sip);
+    }
+}
+
+// What the session's host drain tells its job for each room event. A job's primary session holds
+// the job's run; a later session of the job holds none
+// (`the_first_session_claimed_is_the_jobs_primary_and_every_one_closes_with_the_job`).
+// Catches: a link of the primary session that its job never hears, and a caller's hang-up that
+// tells the job its phone call is not one.
+#[test]
+fn a_primary_sessions_links_reach_its_job_and_an_unlink_does_not() {
+    use lk_agents_abi::voice::room_io::{ParticipantLinked, ParticipantUnlinked};
+    use lk_agents_abi::voice::room_owner::{RoomIoEvent, SipCallDirection};
+    let (links, mut linked) = tokio::sync::mpsc::unbounded_channel();
+    let run = Links(links);
+    let link = |sip| {
+        let participant = ParticipantLinked { identity: "caller".into() };
+        super::VoiceHostEvent::Room(RoomIoEvent::ParticipantLinked { participant, sip })
+    };
+    let reason = lk_agents_abi::voice::rtc::DisconnectReason::ClientInitiated;
+    let unlinked = ParticipantUnlinked { identity: "caller".into(), reason };
+    let unlink = super::VoiceHostEvent::Room(RoomIoEvent::ParticipantUnlinked(unlinked));
+
+    for event in [
+        link(Some(SipCallDirection::Inbound)),
+        unlink,
+        link(Some(SipCallDirection::Outbound)),
+        link(None),
+    ] {
+        super::report_link(Some(&run), &event);
+        super::report_link(None, &event);
+    }
+    let heard: Vec<bool> = std::iter::from_fn(|| linked.try_recv().ok()).collect();
+    assert_eq!(heard, [true, true, false]);
 }

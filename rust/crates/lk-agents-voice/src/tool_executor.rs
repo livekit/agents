@@ -24,6 +24,8 @@ pub(crate) struct Tools {
     pub(crate) running: Vec<Running>,
     /// Ended delegations, by output id, until their result is recorded.
     pub(crate) ended: BTreeMap<String, Running>,
+    /// The outputs an outcome can wait for, with the reply that made each call.
+    pub(crate) awaited: BTreeMap<String, SpeechId>,
     /// Update pairs batched for the next deferred reply.
     pub(crate) pending: Vec<Pending>,
     pub(crate) reply: Option<ToolReply>,
@@ -368,10 +370,22 @@ pub(crate) struct Handling {
     pub(crate) event: ToolsExecutedEvent,
 }
 
+/// A guardrail can require a tool follow-up or end the reply at a blocked sentence.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum ToolFollowUp {
+    #[default]
+    Auto,
+    Direct {
+        required: bool,
+    },
+    Blocked,
+}
+
 /// A step's tools as the reply task awaited them: the executions in the model's order and the
 /// speech's reads around them. AgentRun owns the outcome; voice supplies its constraints.
 #[derive(Debug)]
 pub struct StepEnd {
+    pub reply: ToolFollowUp,
     pub executions: Vec<ToolExecution>,
     /// Read before the executions were awaited.
     pub interrupted_before_tools: bool,
@@ -434,7 +448,8 @@ pub(crate) fn pair_for(
         arguments: running.call.arguments.clone(),
         created_at: wall,
         extra: running.call.extra.clone(),
-        group_id: None,
+        // its own: its id names the first call, and a format would move it back there
+        group_id: Some(id.to_owned()),
     };
     answer(&call, report, wall)
 }
@@ -502,29 +517,6 @@ impl Toolset {
         let mut toolset = self.clone();
         toolset.specs.retain(|tool| tool.provider_tool.is_some() || names.contains(&tool.name));
         toolset
-    }
-}
-
-#[cfg(test)]
-mod narrowed_tests {
-    #[test]
-    fn narrowing_local_tools_keeps_provider_tools_and_declaration_order() {
-        let tool = |name: &str, provider| lk_agents_abi::ToolSpec {
-            name: name.into(),
-            description: String::new(),
-            json_schema: serde_json::Value::Null,
-            flags: Default::default(),
-            provider_tool: provider,
-        };
-        let provider = lk_agents_abi::llm::types::ProviderToolDeclaration {
-            provider: None,
-            payload: serde_json::Value::Null,
-        };
-        let tools = vec![tool("first", None), tool("hosted", Some(provider)), tool("last", None)];
-        let toolset = super::Toolset { specs: tools, host: None, agent: None };
-        let names = |t: super::Toolset| t.specs.into_iter().map(|s| s.name).collect::<Vec<_>>();
-        assert_eq!(names(toolset.narrowed(&["last".into()])), ["hosted", "last"]);
-        assert_eq!(names(toolset.narrowed(&[])), ["hosted"]);
     }
 }
 
@@ -763,4 +755,27 @@ pub fn completion(completion: ToolCompletion, mut report: ToolReport) -> ToolRep
         report.transition = None;
     }
     report
+}
+
+#[cfg(test)]
+mod narrowed_tests {
+    #[test]
+    fn narrowing_local_tools_keeps_provider_tools_and_declaration_order() {
+        let tool = |name: &str, provider| lk_agents_abi::ToolSpec {
+            name: name.into(),
+            description: String::new(),
+            json_schema: serde_json::Value::Null,
+            flags: Default::default(),
+            provider_tool: provider,
+        };
+        let provider = lk_agents_abi::llm::types::ProviderToolDeclaration {
+            provider: None,
+            payload: serde_json::Value::Null,
+        };
+        let tools = vec![tool("first", None), tool("hosted", Some(provider)), tool("last", None)];
+        let toolset = super::Toolset { specs: tools, host: None, agent: None };
+        let names = |t: super::Toolset| t.specs.into_iter().map(|s| s.name).collect::<Vec<_>>();
+        assert_eq!(names(toolset.narrowed(&["last".into()])), ["hosted", "last"]);
+        assert_eq!(names(toolset.narrowed(&[])), ["hosted"]);
+    }
 }

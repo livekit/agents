@@ -356,6 +356,12 @@ impl DriverBuilder {
             by_channel: std::collections::BTreeMap::new(),
             forwarder: AudioInputRouter::new(PIPELINE_SAMPLE_RATE),
         };
+        // Register before prewarming so a cancelled startup also releases the pool.
+        let tts = self.tts.take().map(|t| {
+            let registered = self.resources.register_tts(t.clone(), &self.trace);
+            t.prewarm(&self.trace);
+            registered
+        });
         // The STT pump runs under the first agent's activity.
         let opening = self.opening();
         let activity = opening.activity.map_or(opening.start.context, |activity| activity.context);
@@ -371,7 +377,6 @@ impl DriverBuilder {
             self.audio_in.clone().map(|input| self.resources.register_audio_input(input));
         let resources = &self.resources;
         let llm = self.llm.clone().map(|l| resources.register_llm(l));
-        let tts = self.tts.clone().map(|t| resources.register_tts(t));
         let stt = self.stt.clone().map(|s| resources.register_stt(s));
         let vad = self.vad.clone().map(|v| resources.register_vad(v));
         let outputs = lk_agents_voice::agent_session::Outputs::new(
@@ -426,6 +431,7 @@ impl DriverBuilder {
                     job: self.trace.job().cloned(),
                     conversation: self.trace.conversation().map(str::to_owned),
                     thread: self.trace.thread().map(str::to_owned),
+                    channel: self.trace.channel().map(str::to_owned),
                     job_ids: self.job_ids.clone(),
                     // Ids unique across processes in a job; seeded from the session id otherwise.
                     ids: (self.trace.span().is_some() || self.trace.job().is_some())
@@ -447,6 +453,7 @@ impl DriverBuilder {
             },
             toolset: std::mem::take(&mut self.toolset),
             hook_bound: self.hook_bound,
+            checks_user_turn: self.resources.guardrail().is_some_and(|g| g.checks_user_turn()),
             expressive: self.expressive.clone(),
             sinks,
             video_instance: self
@@ -675,9 +682,6 @@ pub(super) fn prepare_opening_legs(
         builder.conn.tts.or_else(|| builder.tts.as_ref().and_then(|t| t.conn_options()));
     let conn = builder.conn.tts;
     builder.tts = builder.tts.take().map(|tts| nodes.tts(tts_leg(tts, tts_adapter, clock, conn)));
-    if let Some(tts) = &builder.tts {
-        tts.prewarm(&builder.trace);
-    }
     Ok(())
 }
 

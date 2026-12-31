@@ -4,9 +4,14 @@ use lk_agents_abi::errors::{HostError, HostErrorKind};
 use lk_agents_abi::storage::{StorageError, Unapplied};
 
 impl Live {
-    pub(in crate::session) fn new(origin: LiveTurnOrigin) -> Self {
+    pub(in crate::session) fn new(origin: LiveTurnOrigin, delegated: bool) -> Self {
         Self {
-            foreground: Foreground::Running(Turn { id: 1, origin, input: TurnInput::Initial }),
+            foreground: Foreground::Running(Turn {
+                id: 1,
+                origin,
+                delegated,
+                input: TurnInput::Initial,
+            }),
             queue: VecDeque::new(),
             bodies: BTreeMap::new(),
             identities: BTreeMap::new(),
@@ -16,11 +21,15 @@ impl Live {
         }
     }
 
-    pub(in crate::session) fn origin(&self) -> Option<&LiveTurnOrigin> {
+    fn turn(&self) -> Option<&Turn> {
         match &self.foreground {
-            Foreground::Running(turn) | Foreground::Committing(turn) => Some(&turn.origin),
+            Foreground::Running(turn) | Foreground::Committing(turn) => Some(turn),
             Foreground::Idle | Foreground::Closed => None,
         }
+    }
+
+    pub(in crate::session) fn origin(&self) -> Option<&LiveTurnOrigin> {
+        self.turn().map(|turn| &turn.origin)
     }
 
     pub(in crate::session) fn enqueue(
@@ -53,6 +62,7 @@ impl Live {
         self.queue.push_back(Turn {
             id: self.next_id,
             origin,
+            delegated: human.delegated,
             input: TurnInput::Human(Box::new(human)),
         });
         Ok(())
@@ -78,9 +88,9 @@ impl Live {
                 ..HostError::new("the live conversation owns too many tools")
             });
         }
-        let origin = self
-            .origin()
-            .cloned()
+        let (origin, delegated) = self
+            .turn()
+            .map(|turn| (turn.origin.clone(), turn.delegated))
             .ok_or_else(|| HostError::new("a body has no admitted foreground turn"))?;
         let identity = self
             .identities
@@ -93,6 +103,7 @@ impl Live {
                 execution: self.next_id,
                 frame_id,
                 origin,
+                delegated,
                 call,
                 identity,
                 state: BodyState::Running,
@@ -144,11 +155,12 @@ impl Live {
             }
             BodyState::Detached => {
                 body.state = BodyState::Ready(report);
-                let origin = body.origin.clone();
+                let (origin, delegated) = (body.origin.clone(), body.delegated);
                 self.next_id += 1;
                 self.queue.push_back(Turn {
                     id: self.next_id,
                     origin,
+                    delegated,
                     input: TurnInput::Delivery(vec![key.clone()]),
                 });
                 true
@@ -179,6 +191,17 @@ impl Live {
             .collect()
     }
 
+    /// Whether a message of the current turn's task waits for its own turn.
+    pub(in crate::session) fn overtaken(&self) -> bool {
+        self.origin().is_some_and(|current| {
+            self.queue.iter().any(|next| {
+                next.origin.task_ids == current.task_ids
+                    && matches!(next.input, TurnInput::Human(_))
+            })
+        })
+    }
+
+    /// Takes the running turn to its commit; it is working while a body of its task is held.
     pub(in crate::session) fn commit_started(&mut self) -> Option<(u64, LiveTurnOrigin, bool)> {
         let old = std::mem::replace(&mut self.foreground, Foreground::Idle);
         let Foreground::Running(turn) = old else {
@@ -229,6 +252,15 @@ impl Live {
         self.origin().is_some_and(|origin| origin.task_ids.iter().any(|id| id == task))
             || self.queue.iter().any(|turn| turn.origin.task_ids.iter().any(|id| id == task))
             || self.bodies.values().any(|body| body.origin.task_ids.iter().any(|id| id == task))
+    }
+
+    /// Whether a turn or a tool of this request is still to end.
+    pub(in crate::session) fn owns_request(&self, request: &str) -> bool {
+        matches!(&self.foreground, Foreground::Running(turn) if turn.origin.request_id == request)
+            || self.queue.iter().any(|turn| turn.origin.request_id == request)
+            || self.bodies.values().any(|body| {
+                body.origin.request_id == request && !matches!(body.state, BodyState::Delivering(_))
+            })
     }
 
     pub(in crate::session) fn current_cancelled(&self) -> bool {
@@ -310,10 +342,12 @@ impl Live {
             input => input,
         };
         // The caller takes only the input payload; ownership remains until commit.
-        let returned = Turn { id: turn.id, origin: turn.origin.clone(), input };
+        let delegated = turn.delegated;
+        let returned = Turn { id: turn.id, origin: turn.origin.clone(), delegated, input };
         self.foreground = Foreground::Running(Turn {
             id: turn.id,
             origin: turn.origin,
+            delegated,
             input: match &returned.input {
                 TurnInput::Delivery(keys) => TurnInput::Delivery(keys.clone()),
                 TurnInput::Initial | TurnInput::Human(_) | TurnInput::Cancelled => {

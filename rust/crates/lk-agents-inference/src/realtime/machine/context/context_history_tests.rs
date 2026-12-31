@@ -9,6 +9,10 @@ use lk_agents_inference::realtime::{
     Incoming, OPENAI, Outgoing, RealtimeMachine, SessionOptions, Step,
 };
 
+fn qualifying() -> bool {
+    std::env::var_os("LK_REALTIME_STEP_QUALIFICATION").is_some()
+}
+
 fn context(count: usize) -> ChatContext {
     ChatContext::new(
         (0..count)
@@ -66,8 +70,7 @@ impl Samples {
             self.cleanup_cpu.as_nanos(),
             self.cleanup_max.as_nanos()
         );
-        let strict = std::env::var_os("LK_REALTIME_STEP_QUALIFICATION").is_some();
-        (self.max_frames > 64 || (strict && (self.cpu[index] > Duration::from_millis(1) || *self.cpu.last().unwrap() > Duration::from_millis(2))))
+        (self.max_frames > 64 || (qualifying() && (self.cpu[index] > Duration::from_millis(1) || *self.cpu.last().unwrap() > Duration::from_millis(2))))
             .then(|| format!("{sessions} sessions/{count}/{phase}: max frames={}, CPU p99.9={:?} max={:?}, operation={:?}", self.max_frames, self.cpu[index], self.cpu.last().unwrap(), self.maximum))
     }
 }
@@ -131,6 +134,10 @@ fn realtime_acknowledgements_and_context_edits_stay_within_one_page() {
     let mut failures = Vec::new();
     for sessions in [1, 8, 32, 64] {
         for count in [1_000, 10_000] {
+            // Exercise both scale axes in CI. Reserve the full cross product for CPU qualification.
+            if sessions > 8 && count == 10_000 && !qualifying() {
+                continue;
+            }
             let mut machines: Vec<_> = (0..sessions)
                 .map(|session| {
                     let opts = SessionOptions::from_dialect(&OPENAI, false);

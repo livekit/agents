@@ -36,6 +36,7 @@ impl HostDrain {
                     self.answer(call, runner.api().clone(), &mut answering).await
                 }
                 ev => {
+                    report_link(self.job_run.as_deref(), &ev);
                     let speeches = Arc::clone(&runner.speeches);
                     let Some(wire) = ev.wire(self.anchor, &|id| speeches.object(id)) else {
                         continue;
@@ -181,6 +182,7 @@ pub(super) async fn answer_hook(
             scope,
             chat_ctx,
             new_transcript,
+            turn,
             transcript_confidence,
             span,
             ..
@@ -191,7 +193,8 @@ pub(super) async fn answer_hook(
                     &agent,
                     chat_ctx,
                     &new_transcript,
-                    transcript_confidence,
+                    turn.map(|t| t.0),
+                    turn.map(|_| transcript_confidence),
                 )
                 .await
                 .map(|turn| {
@@ -199,6 +202,7 @@ pub(super) async fn answer_hook(
                         turn.user_text,
                         turn.items,
                         turn.stop_response,
+                        turn.guardrail,
                         &new_transcript,
                     ))
                 }),
@@ -254,12 +258,16 @@ fn turn_edits(
     user_text: Option<String>,
     items: Option<Vec<lk_agents_abi::ChatItem>>,
     stop: bool,
+    guardrail: Option<lk_agents_abi::voice::session_effects::GuardrailAction>,
     new_transcript: &str,
 ) -> Vec<lk_agents_voice::agent::TurnEdit> {
     use lk_agents_voice::agent::TurnEdit;
     let mut edits = Vec::new();
     if stop {
         edits.push(TurnEdit::StopResponse);
+    }
+    if let Some(action) = guardrail {
+        edits.push(TurnEdit::Guardrail(Box::new(action)));
     }
     if let Some(user_text) = user_text.filter(|t| t != new_transcript) {
         edits.push(TurnEdit::UpdateUserMessage(user_text));
@@ -268,6 +276,21 @@ fn turn_edits(
         edits.push(TurnEdit::ReplaceItems(items));
     }
     edits
+}
+
+/// Tells the job of a primary session whether the participant it links is a SIP one. An unlink
+/// tells it nothing: a caller who hung up was still on a phone call. A session that is not its
+/// job's primary holds no run.
+pub(super) fn report_link(
+    job_run: Option<&dyn lk_agents_abi::worker::ipc_host::JobExecution>,
+    event: &VoiceHostEvent,
+) {
+    use lk_agents_abi::voice::room_owner::RoomIoEvent;
+    if let (Some(run), VoiceHostEvent::Room(RoomIoEvent::ParticipantLinked { sip, .. })) =
+        (job_run, event)
+    {
+        run.participant_linked(sip.is_some());
+    }
 }
 
 #[cfg(test)]

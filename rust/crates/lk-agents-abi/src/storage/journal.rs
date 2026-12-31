@@ -1,13 +1,9 @@
-#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "serde")]
 use serde_json::Value;
 
-#[cfg(feature = "serde")]
 use super::thread::RunOutcome;
 
 /// One journal entry's event, as the core or storage that owns it records it.
-#[cfg(feature = "serde")]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum JournalEvent {
@@ -26,7 +22,6 @@ pub enum JournalEvent {
     },
 }
 
-#[cfg(feature = "serde")]
 impl JournalEvent {
     /// The stored `(type, payload)`.
     pub fn into_row(self) -> (String, Value) {
@@ -45,7 +40,6 @@ impl JournalEvent {
 }
 
 /// `run_started`: a run began.
-#[cfg(feature = "serde")]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RunStarted {
     #[serde(default)]
@@ -61,7 +55,6 @@ pub struct RunStarted {
 }
 
 /// `run_ended`: how the run ended.
-#[cfg(feature = "serde")]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunEnded {
     pub outcome: RunOutcome,
@@ -71,30 +64,28 @@ pub struct RunEnded {
 
 /// `tool_execution_updated`: one call's start, a progress update from `ctx.update()`, its end.
 #[crate::host(record(module = "storage_turn", extract, emit))]
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ToolExecution {
     pub phase: ToolPhase,
     #[host(default = None)]
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
     #[host(default = None)]
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[host(default = None)]
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_error: Option<bool>,
     /// The progress message of an `update`.
     #[host(default = None)]
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
 }
 
 #[crate::host(record(module = "storage_turn", extract, emit))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolPhase {
     #[host(rename = "started")]
     Started,
@@ -104,7 +95,7 @@ pub enum ToolPhase {
     Ended,
 }
 
-#[cfg(all(test, feature = "serde"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;

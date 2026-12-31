@@ -16,7 +16,7 @@ uv run --no-sync pytest tests/e2e/delegation/test_call.py --e2e -k q7
 uv run --no-sync pytest tests/e2e/delegation/test_{call,backends,text,recovery}.py --e2e
 ```
 
-Each scenario owns its processes, ports and directories, so scenarios run in parallel. A scenario takes about 13 s on its own (5 to 28 s) and there are 126, so the four files take about 28 minutes one after another; `-n 8` runs them in about 5 minutes. Add `--basetemp <dir>` to keep every process log in a known place.
+Each scenario owns its processes, ports and directories, so scenarios run in parallel. A scenario takes about 13 s on its own (5 to 28 s) and there are 128, so the four files take about 28 minutes one after another; `-n 8` runs them in about 5 minutes. Add `--basetemp <dir>` to keep every process log in a known place.
 
 The run ends with a `delegation scenarios` table of file, case ID, name, result and a `choice` scenario's stated choice; `error` means setup or teardown failed, such as a scripted model that could not act after the test body ended or an unused override.
 
@@ -41,8 +41,9 @@ async def test_q7_a_cut_off_question_is_asked_again(delegation: Delegation) -> N
         speech = await call.hearing()
         await speech.heard("Which day")
         await call.say("Is breakfast included?", reply="Breakfast is included.")
-        assert await call.hear() == "Breakfast is included."
-        assert await call.hear() == "Which day would you like to fly out to Lisbon?"
+        assert await call.hear() == (
+            "Breakfast is included. Which day would you like to fly out to Lisbon?"
+        )
 
         await call.say("Tuesday", answers=flight)
         assert await flight.received() == ["Book a flight to Lisbon", "Tuesday"]
@@ -106,7 +107,7 @@ The models tell intents apart by the exact words and how many times the person s
 - A proposed action runs behind the framework's approval gate: the backend's model calls its `needs_approval` tool `act`, the person hears the read-back `"<action>?"`, and the tool runs only on a repeat of that call after the person approved it, then takes the task's next steps. `task.acted` lists every action it ran.
 - `await task.received()` is every message that reached the task, once each utterance aimed at it arrived (or 20 s passed). `await task.received(now=True)` is what reached it by now, to assert that something did not arrive.
 - `task.runs` lists the call ID of each run of the backend's tools for the task, to assert how many times a tool ran.
-- `await task.state()` and `await task.reached("canceled")` read the task's A2A state from the backend's store, `await task.failure()` the text it failed with; `await task.cancelled()` waits until the backend tool saw its run cancelled.
+- `await task.state()` and `await task.reached("canceled")` read the task's A2A state from the backend's store, `await task.failure()` the text it failed with; `await task.cancelled()` waits until the backend tool saw its run cancelled, and `await task.queued()` until a message for the task waits in the store for its turn.
 
 ## Add a topology
 

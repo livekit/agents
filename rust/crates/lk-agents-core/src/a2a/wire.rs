@@ -210,7 +210,8 @@ pub fn deliver(request_id: JsonRpcId, event: DoorFrame, room: usize) -> Delivery
 
 /// What one request's response stream says, decided from the turn: the task announced once, its
 /// progress and answer tokens while they belong to that task, then the answer artifact (closing
-/// the streamed one when the tokens already were the answer) and the final status.
+/// the streamed one when the tokens already were the answer, else replacing it) and the final
+/// status. An outcome with no answer clears the text of an overtaken turn.
 #[derive(Debug)]
 pub struct Publication {
     /// The announced task; `None` until announced.
@@ -299,21 +300,69 @@ impl Publication {
             events.push(if streamed {
                 artifact(&row.task_id, context, &self.artifact_id, None, true, true)
             } else {
+                let mut answer = answer.clone();
+                if !self.text.is_empty() {
+                    // the streamed text was not the answer: the answer takes its place
+                    answer.artifact_id.clone_from(&self.artifact_id);
+                    answer.name = Some(lk_agents_abi::a2a::metadata::ANSWER_ARTIFACT_NAME.into());
+                }
                 StreamResponse::ArtifactUpdate(a2a::TaskArtifactUpdateEvent {
                     task_id: row.task_id.clone(),
                     context_id: context.into(),
-                    artifact: answer.clone(),
+                    artifact: answer,
                     append: Some(false),
                     last_chunk: Some(true),
                     metadata: None,
                 })
             });
+        } else if result.overtaken && !self.text.is_empty() {
+            let cleared = Some(String::new());
+            events.push(artifact(&row.task_id, context, &self.artifact_id, cleared, false, true));
         }
         events.push(final_status(row, context));
         events
     }
 }
 
+/// `task` after `event`, the next of its stream: the task as it stands once the event happened.
+/// A task event starts it over, keeping the artifacts it does not restate; a status replaces its
+/// status, and its metadata, such as how an outcome is delivered, joins the task's; an artifact is added, or appended to or replaced as the event says. The history is the
+/// task's as its first event gave it. Starting from `None`, events before a task event say
+/// nothing.
+pub fn fold(task: &mut Option<Task>, event: StreamResponse) {
+    match (event, task.as_mut()) {
+        (StreamResponse::Task(mut next), current) => {
+            if next.artifacts.is_none() {
+                next.artifacts = current.and_then(|current| current.artifacts.take());
+            }
+            *task = Some(next);
+        }
+        (StreamResponse::StatusUpdate(update), Some(task)) => {
+            task.status = update.status;
+            if let Some(metadata) = update.metadata {
+                task.metadata.get_or_insert_with(Default::default).extend(metadata);
+            }
+        }
+        (StreamResponse::ArtifactUpdate(update), Some(task)) => {
+            let artifacts = task.artifacts.get_or_insert_with(Vec::new);
+            let existing =
+                artifacts.iter_mut().find(|a| a.artifact_id == update.artifact.artifact_id);
+            match existing {
+                Some(artifact) if update.append == Some(true) => {
+                    crate::a2a::client::append_artifact(artifact, update.artifact)
+                }
+                Some(artifact) => *artifact = update.artifact,
+                None => artifacts.push(update.artifact),
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 #[path = "progress_tests.rs"]
 mod progress_tests;
+
+#[cfg(test)]
+#[path = "fold_tests.rs"]
+mod fold_tests;

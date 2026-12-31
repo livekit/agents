@@ -631,12 +631,12 @@ impl VoiceStore {
             expected.as_ref(),
         )?;
         let rows: Vec<StoredItem> = history.iter().map(encode_chat_item).collect();
-        state
+        let routing = state
             .active
             .as_mut()
             .expect("the caller holds the active run")
             .run
-            .checkpoint(routing.clone(), rows.clone())
+            .checkpoint(routing, rows.clone())
             .await?;
         state.wrote(&rows)?;
         state.version = state.active.as_ref().expect("checkpoint kept its run").run.version();
