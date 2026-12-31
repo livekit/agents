@@ -307,9 +307,26 @@ class STT(stt.STT):
     ) -> stt.SpeechEvent:
         """Implement synchronous speech recognition for Gladia using the live endpoint."""
         config = self._sanitize_options(languages=[language] if is_given(language) else None)
-        streaming_config = _build_streaming_config(config)
 
         try:
+            # recognize() sends raw int16 PCM, so announce that, and resample to the configured
+            # rate like SpeechStream.push_frame does (the API only accepts a few sample rates).
+            combined_frame = rtc.combine_audio_frames(buffer)
+            if combined_frame.sample_rate != config.sample_rate:
+                resampler = rtc.AudioResampler(
+                    combined_frame.sample_rate,
+                    config.sample_rate,
+                    num_channels=combined_frame.num_channels,
+                    quality=rtc.AudioResamplerQuality.HIGH,
+                )
+                combined_frame = rtc.combine_audio_frames(
+                    [*resampler.push(combined_frame), *resampler.flush()]
+                )
+            config.channels = combined_frame.num_channels
+            config.bit_depth = 16
+            config.encoding = "wav/pcm"
+            streaming_config = _build_streaming_config(config)
+
             # Initialize a session with Gladia
             session_response = await self._init_live_session(streaming_config, conn_options)
             session_id = session_response["id"]
@@ -321,8 +338,6 @@ class STT(stt.STT):
                 session_url,
                 timeout=aiohttp.ClientWSTimeout(ws_receive=receive_timeout, ws_close=10),
             ) as ws:
-                # Combine audio frames to get a single frame with all raw PCM data
-                combined_frame = rtc.combine_audio_frames(buffer)
                 # Get the raw bytes from the combined frame
                 pcm_data = combined_frame.data.tobytes()
 
