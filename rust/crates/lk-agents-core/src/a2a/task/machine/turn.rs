@@ -1,8 +1,9 @@
 use super::PARTITION_POLL_PAUSE;
 use std::time::Duration;
 
+use lk_agents_abi::a2a_protocol as a2a;
 use lk_agents_abi::storage::thread::{ItemRow, TaskPatch, TaskRow};
-use lk_agents_abi::storage::{Ask, StorageError, TaskState};
+use lk_agents_abi::storage::{Ask, StorageError, TaskReply, TaskState};
 
 use super::{
     Completion, Finish, Handle, HandlerEvent, LeaseAfterCommit, Operation, Path, Phase, RunEnd,
@@ -29,6 +30,17 @@ pub(super) enum Step {
     Settle,
 }
 
+/// What a live handler's return still settles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Settles {
+    /// Its own result: no managed turn of its message ended yet.
+    Result,
+    /// The same, after its managed turn ended with other work of the task open.
+    Awaiting,
+    /// Only its application writes: the task's outcome is stored.
+    Writes,
+}
+
 /// One turn's inputs and what it learned so far.
 #[derive(Debug, Clone)]
 pub(super) struct Turning {
@@ -50,6 +62,7 @@ pub(super) struct Turning {
     pub(super) user_message: Option<ItemRow>,
     pub(super) stop: Option<Stop>,
     pub(super) output: Option<HandlerOutput>,
+    pub(super) settles: Settles,
 }
 
 impl TaskMachine {
@@ -84,6 +97,7 @@ impl TaskMachine {
             user_message: None,
             stop: None,
             output: None,
+            settles: Settles::Result,
         });
         match named {
             Some(named) if self.policy != Policy::Concurrent => {
@@ -208,10 +222,11 @@ impl TaskMachine {
                 return self.settle_turn(canceled, now);
             }
             (Step::Settle, Completion::Done) => {
-                let turn = self.turning();
-                let (answer_task, message) =
-                    (turn.answer_task.clone(), turn.task_ids.last().cloned());
-                if answer_task == self.accepted_task() {
+                // a live handler that returned after its task's outcome commits without a turn
+                if let Some(turn) = &self.turn
+                    && turn.answer_task == self.accepted_task()
+                {
+                    let message = turn.task_ids.last().cloned();
                     // a managed turn that reports twice is still one turn
                     self.overtaken |= self.last_turn.is_some() && self.last_turn != message;
                     self.last_turn = message;
@@ -228,6 +243,7 @@ impl TaskMachine {
                         answer_task: Some(turn.answer_task),
                         lease: LeaseAfterCommit::Release,
                         drained_id: None,
+                        changing: Vec::new(),
                     }
                 }
             }
@@ -315,8 +331,13 @@ impl TaskMachine {
         let partition_question = self.policy != Policy::Concurrent;
         let live = self.policy == Policy::Live;
         let own_task = self.task_id.clone();
+        let announced = self.accepted_task();
+        let working = self.live.report.as_ref().is_some_and(|report| report.working);
+        let mut out = self.turning().output.take().unwrap_or_default();
+        if live {
+            self.check_saves(&mut out);
+        }
         let turn = self.turning();
-        let out = turn.output.take().unwrap_or_default();
         let settled = settle(Settle {
             batch: &turn.batch,
             task_ids: &turn.task_ids,
@@ -338,6 +359,28 @@ impl TaskMachine {
             Ok(settled) => settled,
             Err(error) => return self.fail(error, now),
         };
+        if working {
+            // the live owner still holds the task, so its requests keep waiting
+            for transition in &mut settled.transitions {
+                transition.patch.answered = false;
+                // a question or a failure is the task's state, which its requests read by itself
+                if transition.status == TaskState::Working
+                    && let Some(reply) = &transition.patch.status_message
+                    && turn.task_ids != [turn.answer_task.clone()]
+                {
+                    // the status message is the task's; each follow-up's request reads its own
+                    let text: String = reply.parts.iter().filter_map(a2a::Part::as_text).collect();
+                    transition.patch.replies = turn
+                        .batch
+                        .iter()
+                        .map(|sent| TaskReply {
+                            message_id: sent.message_id.clone(),
+                            text: text.clone(),
+                        })
+                        .collect();
+                }
+            }
+        }
         if !settled.interrupted
             && let Some(answer) =
                 settled.transitions.iter_mut().find(|t| t.task_id == turn.answer_task)
@@ -348,9 +391,14 @@ impl TaskMachine {
         // drained its own message: the receipt only points there.
         let own_continuation =
             live && turn.answer_task != own_task && turn.task_ids.contains(&own_task);
+        // this request ran the turn under the task it announced: its stream carried the reply
+        let streamed = own_continuation
+            && turn.answer_task == announced
+            && settled.transitions.iter().any(|t| !t.patch.replies.is_empty());
         if !turn.drain || own_continuation {
             self.answer = Some((turn.answer_task.clone(), settled.output));
         }
+        self.replied += usize::from(streamed);
         let HandlerOutput { state, mut scope_writes, mut app_writes, usage, error, .. } = out;
         if error.is_some() {
             // a raised handler's saved context and managed transactions roll back with its turn

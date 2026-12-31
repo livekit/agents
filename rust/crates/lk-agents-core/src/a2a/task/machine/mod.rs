@@ -12,6 +12,7 @@ use std::time::Duration;
 use lk_agents_abi::a2a::metadata::MERGED_INTO_KEY;
 use lk_agents_abi::a2a::options::LEASE_WAIT_TIMEOUT;
 use lk_agents_abi::a2a_protocol as a2a;
+use lk_agents_abi::agent::run::{RunError, RunOutcome as AgentOutcome};
 use lk_agents_abi::storage::thread::{
     Backoff, InboxRow, RunOutcome, TaskData, TaskReason, TaskRow, TaskWrite,
 };
@@ -24,10 +25,10 @@ use crate::a2a::{
 };
 use fail::Failing;
 use live::{LiveSchedule, LiveStep};
-use lk_agents_abi::storage::context::{AppStatement, ContextScopeWrite};
+use lk_agents_abi::storage::context::{AppStatement, ContextScope, ContextScopeWrite};
 use lk_agents_abi::storage::thread::ItemRow;
 use lk_agents_abi::storage::thread::{LeaseAfterCommit, TaskPickup, WhenHeld};
-use turn::{Step, Turning};
+use turn::{Settles, Step, Turning};
 
 // Storage owns atomic admission and fencing; this machine only picks the next operation.
 
@@ -37,6 +38,16 @@ pub enum A2aTaskEvent {
     Start,
     Wake,
     Completed { id: u64, result: Box<Result<Completion, StorageError>> },
+}
+
+/// A task's ending as saved, for the handlers that wait for it in `agent.run`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskEnding {
+    pub task_id: String,
+    /// A question or a `Working` answer: only the exchange ended.
+    pub open: bool,
+    /// `None`: the result of the conversation's turn that was just saved.
+    pub result: Option<Result<AgentOutcome, RunError>>,
 }
 
 /// The operations the runtime executes against storage, the response stream and the handler.
@@ -49,7 +60,10 @@ pub enum Operation {
         messages: Vec<lk_agents_abi::ChatMessage>,
     },
     CommitDialogue(String),
-    CancelLive(Vec<String>),
+    /// Cancels the tasks of these sources, each with its task, in the conversation.
+    CancelLive(Vec<(String, String)>),
+    /// Gives the task's saved ending to its requests that wait in the conversation.
+    EndTask(TaskEnding),
     CancelSource(String),
     /// A live foreground wait continues servicing every retained source's reports.
     NextAll {
@@ -83,6 +97,11 @@ pub enum Operation {
     },
     /// The receipt is durable: the response stream may announce the task.
     Accepted(String),
+    /// Sends the reply to this message on its response stream, as progress of the watched task.
+    Reply {
+        task_id: String,
+        text: String,
+    },
     Open {
         run_id: String,
         task_id: String,
@@ -123,6 +142,8 @@ pub enum Operation {
         answer_task: Option<String>,
         lease: LeaseAfterCommit,
         drained_id: Option<i64>,
+        /// Tasks with a picked-up change whose turn is still to end: an outcome waits for it.
+        changing: Vec<String>,
     },
     /// Ends the open run without its writes: `run_ended` and the release.
     Abandon {
@@ -221,7 +242,10 @@ pub enum HandlerEvent {
 #[derive(Debug)]
 pub enum Completion {
     DialoguePrepared(Value),
+    /// The canceled sources the conversation does not stop: their handlers are still to close.
     CancelledLive(Vec<String>),
+    /// The sources whose requests got the task's ending.
+    EndedTask(Vec<String>),
     Task(Option<TaskRow>),
     Tasks(Vec<TaskRow>),
     Submitted(bool),
@@ -229,11 +253,13 @@ pub enum Completion {
         duplicate: Option<String>,
         leased: bool,
     },
-    /// `history_end`: the latest `created_at` the run loaded, Unix seconds.
+    /// `history_end`: the latest `created_at` the run loaded, Unix seconds. `scopes`: the
+    /// contexts it loaded.
     Opened {
         closed: bool,
         picked_up: bool,
         history_end: f64,
+        scopes: Vec<ContextScope>,
     },
     Inbox(Vec<lk_agents_abi::storage::thread::RoutedInbox>),
     Picked(Option<TaskState>),
@@ -435,6 +461,8 @@ pub struct TaskMachine {
     /// When the watched `submitted` row's own waiter has surely given up the partition: its wait
     /// started at most a debounce after this machine first saw the row.
     waiter_gone_at: Option<Duration>,
+    /// How many replies to this message its response stream carried.
+    replied: usize,
     /// A recovery just ran: a task it left `working` is open for a waiting message, so the next
     /// look at it comes after a pause.
     recovered: bool,
@@ -446,6 +474,8 @@ pub struct TaskMachine {
     task_ids: Vec<String>,
     /// The latest `created_at` the open run loaded.
     history_end: f64,
+    /// The contexts the open run loaded.
+    scopes: Vec<ContextScope>,
     turn: Option<Turning>,
     failing: Option<Failing>,
 }
@@ -490,6 +520,7 @@ impl TaskMachine {
             poll: None,
             ended: None,
             waiter_gone_at: None,
+            replied: 0,
             recovered: false,
             leased: false,
             rows: Vec::new(),
@@ -497,6 +528,7 @@ impl TaskMachine {
             batch: Vec::new(),
             task_ids: Vec::new(),
             history_end: 0.0,
+            scopes: Vec::new(),
             turn: None,
             failing: None,
         }
@@ -744,8 +776,9 @@ impl TaskMachine {
         completion: Completion,
         now: Duration,
     ) -> Result<Option<Operation>, Finish> {
-        if let Completion::Opened { history_end, .. } = completion {
-            self.history_end = history_end;
+        if let Completion::Opened { history_end, scopes, .. } = &completion {
+            self.history_end = *history_end;
+            self.scopes.clone_from(scopes);
         }
         match self.phase {
             Phase::Live(step) => self.live_step(step, completion, now),
@@ -1087,8 +1120,23 @@ impl TaskMachine {
         let recovered = std::mem::take(&mut self.recovered);
         let row = match completion {
             Completion::Task(row) => row,
+            // the reply was published
+            Completion::Done => return Ok(Some(self.observe())),
             other => return Err(self.unexpected(other)),
         };
+        // a turn of this message replied while the task's other work ran
+        if let Some(task) = &row
+            && let Some(internal) = &task.internal
+            && let Some(reply) = internal
+                .replies
+                .iter()
+                .filter(|reply| reply.message_id == self.message.message_id)
+                .nth(self.replied)
+        {
+            self.replied += 1;
+            let text = reply.text.clone();
+            return Ok(Some(Operation::Reply { task_id: self.accepted_task(), text }));
+        }
         if let Some(target) = row.as_ref().and_then(|row| self.continuation(row)) {
             self.task_id = target;
             return Ok(Some(self.observe()));

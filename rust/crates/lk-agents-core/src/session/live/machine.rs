@@ -191,6 +191,17 @@ impl Live {
             .collect()
     }
 
+    /// Whether a message of the current turn's task waits for its own turn.
+    pub(in crate::session) fn overtaken(&self) -> bool {
+        self.origin().is_some_and(|current| {
+            self.queue.iter().any(|next| {
+                next.origin.task_ids == current.task_ids
+                    && matches!(next.input, TurnInput::Human(_))
+            })
+        })
+    }
+
+    /// Takes the running turn to its commit; it is working while a body of its task is held.
     pub(in crate::session) fn commit_started(&mut self) -> Option<(u64, LiveTurnOrigin, bool)> {
         let old = std::mem::replace(&mut self.foreground, Foreground::Idle);
         let Foreground::Running(turn) = old else {
@@ -241,6 +252,15 @@ impl Live {
         self.origin().is_some_and(|origin| origin.task_ids.iter().any(|id| id == task))
             || self.queue.iter().any(|turn| turn.origin.task_ids.iter().any(|id| id == task))
             || self.bodies.values().any(|body| body.origin.task_ids.iter().any(|id| id == task))
+    }
+
+    /// Whether a turn or a tool of this request is still to end.
+    pub(in crate::session) fn owns_request(&self, request: &str) -> bool {
+        matches!(&self.foreground, Foreground::Running(turn) if turn.origin.request_id == request)
+            || self.queue.iter().any(|turn| turn.origin.request_id == request)
+            || self.bodies.values().any(|body| {
+                body.origin.request_id == request && !matches!(body.state, BodyState::Delivering(_))
+            })
     }
 
     pub(in crate::session) fn current_cancelled(&self) -> bool {

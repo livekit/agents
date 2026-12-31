@@ -163,9 +163,12 @@ message is answered from its task and adds nothing to the stream, and of two ans
 question only the first to write keeps its events there; the other's are sent without an `id:`
 to its caller. A message to a task that is already working or submitted keeps nothing either:
 its own events have no `id:`, and the request that last wrote the task's stream adds the
-outcome. If that request's worker is lost, the stream lacks the outcome: read the answer with
+outcome. So a subscriber reads the outcome, but a `live` follow-up's reply at most as streamed
+text that the outcome replaces.
+If that request's worker is lost, the stream lacks the outcome: read the answer with
 `GetTask`. An answer whose question the stream does not hold within five seconds, even when the
-stream does not exist yet, keeps nothing, and the stream is closed there. The caller needs read
+stream does not exist yet, keeps nothing, and the stream is closed there; a question a `live`
+follow-up asks beside a running tool is one it may not hold. The caller needs read
 on the thread. An event the stream failed to
 keep is still sent, without an `id:`, and the stream is closed there, so a reader never resumes
 across a gap. A task can also end without its stream closing, when it is canceled, its worker
@@ -237,21 +240,27 @@ completed result becomes an artifact only when an actual task owns it; otherwise
 a Message. Task completion is the execution owner's decision, not an arbitrary nested tool's
 return. See [response routing](../text-session.md#responses-to-requests-for-input).
 
-Under the `queue` and `batch` request policies, a message to a working task is that task's next
-turn: the running turn's answer, question or failure is not the task's outcome, and both
-requests end with the next turn's outcome on the one task. A cancel or a rejection does end the
-task: a message still waiting for its turn then does not run, and its request ends with that task.
-When the running turn answers the named task under another one (`livekit/mergedInto`), the message
-continues that other task, and its request ends, once that task is answered, on the task it named,
-which refers there. The rules for an ended and for a merged task hold on `live` too; `reject`
-accepts no message while a turn runs, and when a named task ends between that check and the
-message's turn, the message does not run and its request ends under its own task. A message whose
-turn comes before the turn of the task it names takes that task's message along: one turn answers
-both on that task. A new message with
-`taskId` on a terminal task is rejected, while a resend gets the saved result; create new
-work in the same context, optionally using `referenceTaskIds`, rather than reopening it. While
-a message on `queue` waits for its turn, the server confirms its `submitted` task from time to
-time, which moves the status `timestamp`.
+Under the `queue`, `batch` and `live` request policies, a message to a working task is that
+task's next turn: the running turn's answer, question, failure or `working` is not the task's
+outcome, and both requests end with the next turn's outcome on the one task. Under `live`, a turn that ends
+while a tool of the task runs is not the outcome: its reply is a `working` status message. When
+that turn answered a follow-up, the reply is also sent on the follow-up's own stream before the
+outcome, and a resend gets both. A question or a failure of such a turn is the task's state and not a reply: a follow-up's
+request ends with it, unless the task moved on first.
+
+A cancel or a rejection does end the task: a message still waiting for its turn then does not
+run, and its request ends with that task. Once a `live` desk has picked the message up, only a
+client's cancel ends the task before that message's turn. When the running turn answers the named task under
+another one (`livekit/mergedInto`), the message continues that other task, and its request ends,
+once that task is answered, on the task it named, which refers there. `reject` accepts no message
+while a turn runs; when a named task ends between that check and the message's turn, the message
+does not run and its request ends under its own task. A message whose turn comes before the turn
+of the task it names takes that task's message along: one turn answers both on that task.
+
+A new message with `taskId` on a terminal task is rejected, while a resend gets the saved result;
+create new work in the same context, optionally using `referenceTaskIds`, rather than reopening
+it. While a message on `queue` waits for its turn, the server confirms its `submitted` task from
+time to time, which moves the status `timestamp`.
 
 ## Metadata keys
 

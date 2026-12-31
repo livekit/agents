@@ -546,6 +546,8 @@ fn start(
                     request: request.clone(),
                     agents: agents.clone(),
                     updates: updates.clone(),
+                    task_id: origin.execution_id.clone(),
+                    ended: None,
                 },
             )
         })

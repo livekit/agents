@@ -254,10 +254,11 @@ async fn a_target_that_ended_before_admission_leaves_no_receipt() {
     assert!(partition.inbox(false).await.unwrap().is_empty());
 }
 
-/// A question or a failure committed while a follow-up waits is that follow-up's to replace.
+/// A question, a failure or a `Working` committed while a follow-up waits is that follow-up's to
+/// replace.
 #[tokio::test(start_paused = true)]
-async fn a_question_or_failure_written_while_a_follow_up_waits_stays_working() {
-    for status in [TaskState::InputRequired, TaskState::Failed] {
+async fn a_question_failure_or_working_written_while_a_follow_up_waits_stays_unanswered() {
+    for status in [TaskState::InputRequired, TaskState::Failed, TaskState::Working] {
         let db = database();
         let thread = handle(&db).await;
         let partition = thread.partition(PARTITION_KEY);
@@ -284,6 +285,7 @@ async fn a_question_or_failure_written_while_a_follow_up_waits_stays_working() {
         let patch = TaskPatch {
             status_message: Some(status_message),
             ask: Some(ask),
+            answered: status == TaskState::Working,
             ..Default::default()
         };
         run.tasks().write("book", status, patch).await.unwrap();
@@ -292,7 +294,8 @@ async fn a_question_or_failure_written_while_a_follow_up_waits_stays_working() {
         let row = partition.task("book").await.unwrap().unwrap();
         assert_eq!(row.status, TaskState::Working, "{status:?}");
         assert!(row.data.status_message.is_none(), "{status:?}");
-        assert!(row.internal.and_then(|internal| internal.ask).is_none(), "{status:?}");
+        let internal = row.internal.unwrap_or_default();
+        assert!(internal.ask.is_none() && !internal.answered, "{status:?}");
     }
 }
 
@@ -339,6 +342,39 @@ async fn a_superseded_completion_keeps_the_caller_transcript_until_the_task_ends
     let row = partition.task("book").await.unwrap().unwrap();
     assert_eq!(row.status, TaskState::Completed);
     assert!(row.internal.is_none_or(|internal| internal.caller_transcript.is_empty()));
+}
+
+/// The sweep ends a task as a turn does: its replies stay and the caller's lines go.
+#[tokio::test(start_paused = true)]
+async fn a_task_failed_by_the_sweep_keeps_only_its_replies() {
+    let db = database();
+    let thread = handle(&db).await;
+    let partition = thread.partition(PARTITION_KEY);
+    let owner = Holder::new("request");
+    let replies = vec![lk_agents_abi::storage::TaskReply {
+        message_id: "m_change".into(),
+        text: "Saturday it is".into(),
+    }];
+    let line = lk_agents_abi::storage::CallerLine {
+        id: "u1".into(),
+        text: "From Newark".into(),
+        from_frontend: false,
+        interrupted: false,
+    };
+    let patch = TaskPatch {
+        replies: replies.clone(),
+        caller_transcript: Some(vec![line]),
+        ..Default::default()
+    };
+    let mut run = partition.open(RunOptions::new("first", "book"), &owner).await.unwrap();
+    run.tasks().write("book", TaskState::Working, patch).await.unwrap();
+    run.commit(CommitOptions::default()).await.unwrap();
+
+    let failed = crate::thread::run::agent_message(Vec::new(), "book", "msg_failed".into());
+    let lost = lk_agents_abi::storage::thread::TaskReason::WorkerLost;
+    assert!(partition.fail_orphan("book", lost, &failed).await.unwrap());
+    let kept = partition.task("book").await.unwrap().unwrap().internal.unwrap();
+    assert_eq!(kept, lk_agents_abi::storage::TaskInternal { replies, ..Default::default() });
 }
 
 /// The exact wording of a question or a held-back answer never describes the outcome after it.

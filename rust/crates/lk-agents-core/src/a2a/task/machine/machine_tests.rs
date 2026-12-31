@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::a2a::{DebounceSpec, PolicySpec};
-use lk_agents_abi::storage::TaskInternal;
 use lk_agents_abi::storage::Unapplied;
+use lk_agents_abi::storage::{TaskInternal, TaskReply};
 
 fn machine(policy: Policy) -> TaskMachine {
     continuing(policy, None)
@@ -28,7 +28,7 @@ fn continuing(policy: Policy, target: Option<&str>) -> TaskMachine {
 }
 
 fn opened(closed: bool, picked_up: bool) -> Completion {
-    Completion::Opened { closed, picked_up, history_end: 0.0 }
+    Completion::Opened { closed, picked_up, history_end: 0.0, scopes: Vec::new() }
 }
 
 /// Drives `m`, its orphans just recovered, through a turn whose pending question is `pending` and
@@ -753,6 +753,50 @@ fn a_watched_task_that_asks_a_question_is_answered() {
         at(&mut m, Duration::ZERO, Ok(Completion::Task(Some(row(TaskState::InputRequired)))));
     let [A2aTaskEffect::Finished(Ok(answer))] = effects.as_slice() else { panic!("{effects:?}") };
     assert_eq!(answer.task.as_ref().map(|t| t.status), Some(TaskState::InputRequired));
+}
+
+/// A follow-up's stream carries the reply to its own message, once, also when the task ended first.
+#[test]
+fn a_follow_up_publishes_the_reply_to_its_message_once() {
+    let mut m = continuing(Policy::Live, Some("waiting"));
+    m.phase = Phase::Observe;
+    m.pending = Some(1);
+    let replied = |message: &str| {
+        let mut working = row(TaskState::Working);
+        let reply = TaskReply { message_id: message.into(), text: "Noted.".into() };
+        working.internal = Some(TaskInternal { replies: vec![reply], ..Default::default() });
+        working
+    };
+
+    assert_eq!(step(&mut m, Completion::Task(Some(replied("older")))), Operation::ReadInbox);
+    m.phase = Phase::Observe;
+    let ended = TaskRow { status: TaskState::Completed, ..replied("m") };
+    let published = step(&mut m, Completion::Task(Some(ended.clone())));
+    assert!(matches!(published, Operation::Reply { text, .. } if text == "Noted."));
+    assert!(matches!(step(&mut m, Completion::Done), Operation::ReadTask(_)));
+    let effects = at(&mut m, Duration::ZERO, Ok(Completion::Task(Some(ended))));
+    assert!(matches!(effects.as_slice(), [A2aTaskEffect::Finished(Ok(_))]), "{effects:?}");
+}
+
+/// A reply that the owner of a merged task stores is sent under the task the request named, also
+/// when the owner is answered first.
+#[test]
+fn a_reply_on_the_owner_of_a_merged_task_is_sent_under_the_named_task() {
+    let mut m = continuing(Policy::Live, Some("merged"));
+    m.phase = Phase::Observe;
+    m.pending = Some(1);
+    let reply = TaskReply { message_id: "m".into(), text: "Noted.".into() };
+    let owner = TaskRow {
+        task_id: "owner".into(),
+        message_id: Some("asked".into()),
+        internal: Some(TaskInternal { replies: vec![reply], ..Default::default() }),
+        ..row(TaskState::Completed)
+    };
+    let sent = step(&mut m, Completion::Task(Some(owner.clone())));
+    assert_eq!(sent, Operation::Reply { task_id: "merged".into(), text: "Noted.".into() });
+    step(&mut m, Completion::Done);
+    let next = step(&mut m, Completion::Task(Some(owner)));
+    assert_eq!(next, Operation::ReadTask("merged".into()));
 }
 
 /// A run that raises writes only its `run_ended`;

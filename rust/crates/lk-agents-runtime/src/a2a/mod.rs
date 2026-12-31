@@ -111,8 +111,12 @@ impl Call {
         })
         .await?;
         let history_end = run.history().iter().map(ItemRow::created_at).fold(0.0, f64::max);
-        let opened =
-            Completion::Opened { closed: run.closed(), picked_up: run.picked_up(), history_end };
+        let opened = Completion::Opened {
+            closed: run.closed(),
+            picked_up: run.picked_up(),
+            history_end,
+            scopes: run.context_scopes().to_vec(),
+        };
         self.run = Some(run);
         Ok(opened)
     }
@@ -380,7 +384,8 @@ impl Turn {
             run.set_running(machine.live_tasks());
         }
         Ok(match operation {
-            Operation::CancelLive(tasks) => self.cancel_live_tasks(call, tasks).await?,
+            Operation::CancelLive(sources) => self.cancel_live_tasks(call, sources).await?,
+            Operation::EndTask(ending) => self.end_live_task(call, ending).await?,
             Operation::CancelSource(source) => {
                 if let Some(handler) = call.handlers.get_mut(&source) {
                     handler.cancel();
@@ -419,6 +424,12 @@ impl Turn {
             Operation::Receive { message, task } => self.receive(call, &message, task).await?,
             Operation::Accepted(task_id) => {
                 self.announce_accepted(&call.partition_key, &task_id).await?
+            }
+            Operation::Reply { task_id, text } => {
+                if let Some(publisher) = &self.publisher {
+                    publisher.reply(&task_id, text).await;
+                }
+                Completion::Done
             }
             Operation::Open { run_id, task_id, channel, access, pickup, confirm_every } => {
                 let options = RunOptions {
@@ -497,8 +508,8 @@ impl Turn {
                 Completion::Done
             }
             Operation::Checkpoint(task_ids) => call.checkpoint(&task_ids).await?,
-            Operation::Commit { answer_task, lease, drained_id } => {
-                call.commit(CommitOptions { answer_task, lease, drained_id }).await?
+            Operation::Commit { answer_task, lease, drained_id, changing } => {
+                call.commit(CommitOptions { answer_task, lease, drained_id, changing }).await?
             }
             Operation::Abandon { outcome, reason } => {
                 self.close_handler(call).await;

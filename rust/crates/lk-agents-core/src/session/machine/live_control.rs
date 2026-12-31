@@ -11,6 +11,10 @@ impl Session {
             .collect()
     }
 
+    pub fn owns_live_request(&self, request: &str) -> bool {
+        self.live.as_ref().is_some_and(|live| live.owns_request(request))
+    }
+
     /// An explicit task row cancellation affects only that source's local bodies. Canceling
     /// a RemoteAgent body closes its observer; no downstream business cancellation is inferred.
     pub fn cancel_live_tasks(&mut self, tasks: &[String], now: Ts) -> Vec<SessionEffect> {
