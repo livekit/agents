@@ -161,8 +161,12 @@ impl Driver {
                     "the active live agent configuration differs".into(),
                 ));
             }
-            let next =
-                self.session.admit_live(origin.clone(), message.clone(), self.clock.now())?;
+            let next = self.session.admit_live(
+                origin.clone(),
+                message.clone(),
+                request.delegated,
+                self.clock.now(),
+            )?;
             Ok((origin, next))
         })();
         match result {
