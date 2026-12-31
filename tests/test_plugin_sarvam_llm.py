@@ -98,7 +98,9 @@ async def _sent_body(llm: SarvamLLM, **chat_kwargs: Any) -> dict[str, Any]:
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
     await original.close()
-    async with llm.chat(chat_ctx=_chat_ctx(), **chat_kwargs) as stream:
+    if "chat_ctx" not in chat_kwargs:
+        chat_kwargs["chat_ctx"] = _chat_ctx()
+    async with llm.chat(**chat_kwargs) as stream:
         async for _ in stream:
             pass
     await llm._client.close()
@@ -528,6 +530,29 @@ async def test_conversations_drops_unsupported_options() -> None:
     for field in ("reasoning_effort", "stream_options", "max_completion_tokens", "service_tier"):
         assert field not in stream._extra_kwargs
     await stream.aclose()
+
+
+@pytest.mark.parametrize("model, role", [("qwen38-27b", "system"), ("glm5.3", "developer")])
+@pytest.mark.parametrize("with_tools", [False, True])
+async def test_only_qwen_sends_developer_messages_as_system(
+    model: str, role: str, with_tools: bool
+) -> None:
+    ctx = ChatContext.empty()
+    ctx.add_message(role="developer", content="Be concise.")
+    ctx.add_message(role="user", content="Hello")
+    ctx.add_message(role="developer", content="Answer in Hindi.")
+
+    body = await _sent_body(
+        SarvamLLM(api_key="sk_test", model=model),
+        chat_ctx=ctx,
+        tools=[get_weather] if with_tools else [],
+    )
+    assert body["messages"] == [
+        {"role": role, "content": "Be concise."},
+        {"role": "user", "content": "Hello"},
+        {"role": role, "content": "Answer in Hindi."},
+    ]
+    assert [msg.role for msg in ctx.messages()] == ["developer", "user", "developer"]
 
 
 @pytest.mark.parametrize("model", _NON_VISION_MODELS)

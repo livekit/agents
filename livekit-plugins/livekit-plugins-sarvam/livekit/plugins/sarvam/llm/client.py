@@ -227,7 +227,7 @@ class LLM(OpenAILLM):
       accepts ``low``/``high``/``max``)
     * ``deepseekv4.1-flash-1017``, ``deepseekv4.1-flash-1017-interactive``,
       ``deepseekv4.1-flash-1214`` — vision-capable, ``/v2`` endpoint
-    * ``qwen38-27b`` — vision-capable, ``/v2`` endpoint (rejects ``developer`` role)
+    * ``qwen38-27b`` — vision-capable, ``/v2`` endpoint (sends ``developer`` messages as ``system``)
 
     ``sarvam-105b``, the DeepSeek V4.1 Flash models, and ``qwen38-27b`` reason before
     every answer unless ``reasoning_effort="none"``, which adds seconds to the first
@@ -484,6 +484,17 @@ class LLM(OpenAILLM):
         # Same guard the AWS plugin applies for Bedrock.
         if not effective_tools:
             chat_ctx = chat_ctx.copy(exclude_function_call=True)
+
+        # Qwen rejects developer messages. Keep the caller's history intact for other models.
+        if model == "qwen38-27b":
+            chat_ctx = ChatContext(
+                [
+                    item.model_copy(update={"role": "system"})
+                    if item.type == "message" and item.role == "developer"
+                    else item
+                    for item in chat_ctx.items
+                ]
+            )
 
         # --- Strip unsupported fields from caller-provided extra_kwargs ---
         merged_extra: dict[str, Any] = {}
