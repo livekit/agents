@@ -1,5 +1,5 @@
 use lk_agents_abi::a2a_protocol as a2a;
-use lk_agents_abi::storage::CallerLine;
+use lk_agents_abi::storage::{CallerLine, TaskState, UndeliveredOutcome};
 use lk_agents_abi::{unix_secs, wall_from_secs};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -565,6 +565,28 @@ pub(crate) fn model_context(
         }
     }
     notes
+}
+
+/// What the model is told of its task's outcomes that the caller never got.
+pub fn undelivered_note(outcomes: &[UndeliveredOutcome]) -> Option<String> {
+    let listed: Vec<_> = outcomes
+        .iter()
+        .enumerate()
+        .map(|(i, outcome)| {
+            let kind = match outcome.status {
+                TaskState::InputRequired => "question",
+                TaskState::Failed | TaskState::Rejected => "failure",
+                _ => "answer",
+            };
+            format!("{}. {kind}: {}", i + 1, Value::String(outcome.text.clone()))
+        })
+        .collect();
+    (!listed.is_empty()).then(|| {
+        format!(
+            "The caller did not get these outcomes of your last turns on this task, because a newer message came first:\n{}\nThe message below was written before the last of them was ready and without seeing any of them, so it does not answer or react to them. If one still matters, ask or tell it again in this reply, in your own words. Work that is already done must not be done again.",
+            listed.join("\n")
+        )
+    })
 }
 
 fn selected_extra(extra: &Map<String, Value>, sharing: &HistorySharing) -> Map<String, Value> {

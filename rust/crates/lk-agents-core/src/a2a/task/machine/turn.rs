@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use lk_agents_abi::a2a_protocol as a2a;
 use lk_agents_abi::storage::thread::{ItemRow, TaskPatch, TaskRow};
-use lk_agents_abi::storage::{Ask, StorageError, TaskReply, TaskState};
+use lk_agents_abi::storage::{Ask, StorageError, TaskReply, TaskState, UndeliveredOutcome};
 
 use super::{
     Completion, Finish, Handle, HandlerEvent, LeaseAfterCommit, Operation, Path, Phase, RunEnd,
@@ -333,6 +333,7 @@ impl TaskMachine {
         let own_task = self.task_id.clone();
         let announced = self.accepted_task();
         let working = self.live.report.as_ref().is_some_and(|report| report.working);
+        let overtaken = self.live.report.as_ref().and_then(|report| report.undelivered.clone());
         let mut out = self.turning().output.take().unwrap_or_default();
         if live {
             self.check_saves(&mut out);
@@ -386,6 +387,23 @@ impl TaskMachine {
                 settled.transitions.iter_mut().find(|t| t.task_id == turn.answer_task)
         {
             answer.patch.caller_transcript = Some(std::mem::take(&mut turn.caller_transcript));
+            // the commit keeps it only when a newer message overtook this turn
+            answer.patch.undelivered = if working && answer.status == TaskState::Working {
+                overtaken
+            } else {
+                let text = match (&out.error, &out.input_required, &out.output) {
+                    (Some(text), _, _) | (None, Some(text), _) => Some(text.clone()),
+                    (None, None, output) => output
+                        .as_ref()
+                        .filter(|o| !o.is_null())
+                        .map(|o| o.as_str().map_or_else(|| o.to_string(), str::to_owned)),
+                };
+                text.filter(|text| !text.is_empty()).map(|text| UndeliveredOutcome {
+                    status: answer.status,
+                    text,
+                    questions: Vec::new(),
+                })
+            };
         }
         // A live continuation answers with the task it continues, even when this request
         // drained its own message: the receipt only points there.

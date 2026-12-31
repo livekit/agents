@@ -131,11 +131,39 @@ fn a_live_message_is_not_offered_the_answer_an_earlier_message_already_sent() {
     remote(&mut driver.session, RemoteInput::DispatchStarted { request_id: "reply".into() });
     driver.reply("Sent.", &[]);
     let turn = last_turn(&driver).0;
-    driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
+    driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(Vec::new()) });
 
     let next = message("next", Role::User, "Find a hotel");
     driver.session.admit_live(origin("hotel"), next, false, Ts::ZERO).unwrap();
     assert_eq!(driver.session.phase.invocation().unwrap().run.input_offers(), []);
+}
+
+/// The remote task still waits, so its question is open for the agent to ask again.
+#[test]
+fn a_waiting_message_cannot_answer_a_question_its_caller_never_got() {
+    use super::live_session::{last_turn, origin};
+    let mut driver = Driver::new(config(false, ChatHistory::Fresh, false), None, "Find flights");
+    driver.session = driver.session.with_live(origin("flights"));
+    let asked = vec![question(&mut driver.session), local_question(&mut driver.session)];
+    present(&mut driver, asked.clone());
+    driver.reply("Which day?", &[]);
+    let turn = last_turn(&driver).0;
+    let next = message("next", Role::User, "Actually Saturday");
+    let change = lk_agents_abi::text_session::LiveTurnOrigin {
+        request_id: "request_change".into(),
+        ..origin("flights")
+    };
+    driver.session.admit_live(change, next, false, Ts::ZERO).unwrap();
+    assert_eq!(driver.session.input_candidates().len(), 2);
+
+    driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(asked) });
+    assert_eq!(driver.session.phase.invocation().unwrap().run.input_offers(), []);
+    let state = &driver.session.state;
+    let local = &state.frames[&state.root_frame_id].input_requests["name"];
+    assert_eq!(local.state, InputRequestState::Superseded);
+    let remote = &state.remote_agents["flights"].tasks["flight"].input_requests["flight/input_0"];
+    assert_eq!(remote.state, InputRequestState::Open);
+    assert_eq!(remote.presented_message_id, None);
 }
 
 #[test]
@@ -648,7 +676,7 @@ fn a_live_turn_resumed_after_a_child_keeps_its_own_kind_of_caller() {
         agent_run::execution::record(&mut input.unwrap().source_message.extra, "opener", None);
         present(&mut driver, vec![name]);
         driver.reply("Hi.", &[]);
-        driver.send(SessionEvent::LiveTurnCommitted { turn: 1, result: Ok(()) });
+        driver.send(SessionEvent::LiveTurnCommitted { turn: 1, result: Ok(Vec::new()) });
 
         let next = message("next", Role::User, "Book a room");
         let effects = driver.session.admit_live(origin("next"), next, delegated, Ts::ZERO).unwrap();

@@ -704,6 +704,10 @@ impl Tasks {
         &self.writes
     }
 
+    pub fn writes_mut(&mut self) -> &mut [TaskWrite] {
+        &mut self.writes
+    }
+
     /// The first loaded row that matches, else, when the loaded rows are not the whole partition, the
     /// stored one `read` finds.
     async fn find(

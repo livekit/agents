@@ -200,7 +200,7 @@ task status:
 | `open` | Waiting for a response to this occurrence |
 | `responding` | A human response is reserved; its local delivery or remote admission is not yet confirmed |
 | `responded` | Local delivery or remote acceptance was confirmed |
-| `superseded` | A replacement occurrence retired the unsent selection |
+| `superseded` | A replacement occurrence retired the unsent selection, or a newer message kept the question from its caller |
 | `closed` | Input is no longer requested; this does not prove a response was accepted |
 
 Presentation, recognition and delivery are separate facts. A question is eligible for automatic

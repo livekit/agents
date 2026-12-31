@@ -63,6 +63,16 @@ pub struct CallerLine {
     pub interrupted: bool,
 }
 
+/// An outcome of a task that its caller never got, because a newer message overtook the turn.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct UndeliveredOutcome {
+    pub status: TaskState,
+    pub text: String,
+    /// The questions the turn asked in its conversation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<crate::session::InputRequestRef>,
+}
+
 /// A task's pending question and handler settlement.
 #[crate::host(record(module = "storage_class", emit))]
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -81,6 +91,10 @@ pub struct TaskInternal {
     #[host(skip)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caller_transcript: Vec<CallerLine>,
+    /// Kept until an outcome of the task is published.
+    #[host(skip)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undelivered: Vec<UndeliveredOutcome>,
 }
 
 /// One history item of a partition.

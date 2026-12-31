@@ -640,7 +640,8 @@ failed, was rejected or was cancelled raises there; one that another handler ans
 and the task is still `working`. While a tool of its own message runs, the handler gets the outcome
 when that tool ends.
 The handler whose own turn ended gets that turn's result before the save, also when a newer message
-then replaces it, and its context and application writes are kept.
+then replaces it, and its context and application writes are kept. The model of the task's next turn
+is told what the caller did not get.
 The last turn to end gives the outcome: while a picked-up message has not had its turn, no end of
 another turn is sent, whether an answer, a question, a failure, a rejection, a `Working` or a
 handler's own cancellation. A handler that returns or raises without `agent.run` has had its turn; one that never

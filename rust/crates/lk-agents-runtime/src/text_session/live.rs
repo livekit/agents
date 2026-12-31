@@ -1,7 +1,7 @@
 use super::*;
 use lk_agents_abi::errors::Invalid;
 use lk_agents_abi::storage::{StorageError, Unapplied};
-use lk_agents_abi::text_session::{LiveTurnOrigin, LiveTurnReport};
+use lk_agents_abi::text_session::LiveTurnOrigin;
 use lk_agents_core::a2a::task::machine::TaskEnding;
 use lk_agents_net::task::ScopedTask;
 
@@ -11,10 +11,13 @@ pub(super) struct CommitWork {
     /// The task's outcome; `None` while the task has other open work.
     pub outcome: Option<TextSessionUpdate>,
     _task: ScopedTask,
-    result: signal::Cell<Option<Result<(), StorageError>>>,
+    result: signal::Cell<Option<CommitReceipt>>,
 }
 
-pub(super) async fn committed(work: &Option<CommitWork>) -> Result<(), StorageError> {
+/// The questions of the committed turn's task that its caller never got.
+pub(super) type CommitReceipt = Result<Vec<lk_agents_abi::session::InputRequestRef>, StorageError>;
+
+pub(super) async fn committed(work: &Option<CommitWork>) -> CommitReceipt {
     let Some(work) = work else {
         return std::future::pending().await;
     };
@@ -203,13 +206,8 @@ impl Driver {
         updates.send(update).await;
     }
 
-    pub(super) async fn live_finished(
-        &mut self,
-        turn: u64,
-        origin: LiveTurnOrigin,
-        result: Box<Result<TextSessionTurn, TextSessionError>>,
-        working: bool,
-    ) -> Vec<SessionEffect> {
+    pub(super) async fn live_finished(&mut self, report: LiveTurnReport) -> Vec<SessionEffect> {
+        let LiveTurnReport { turn, origin, result, working, .. } = &report;
         // The failed invocation keeps its provider's original error, as outside live. A request
         // served by several invocations takes the one that kept a failure.
         let invocation = self
@@ -268,13 +266,10 @@ impl Driver {
             drop(self.output.take());
             None
         };
-        let source = origin.clone();
+        let (turn, source) = (*turn, origin.clone());
         // Admission captures this source's authority and queues its native report before the
         // handler can observe Finished, close its binding, or return an older state snapshot.
-        let committed = match sink
-            .live_turn(&self.cx, LiveTurnReport { turn, origin, result, working })
-            .await
-        {
+        let committed = match sink.live_turn(&self.cx, report).await {
             Ok(committed) => committed,
             Err(error) => {
                 return self
@@ -301,10 +296,7 @@ impl Driver {
         Vec::new()
     }
 
-    pub(super) fn live_committed(
-        &mut self,
-        result: Result<(), StorageError>,
-    ) -> Option<SessionEvent> {
+    pub(super) fn live_committed(&mut self, result: CommitReceipt) -> Option<SessionEvent> {
         let CommitWork { turn, origin, outcome, .. } = self.live_commit.take()?;
         if outcome.is_some() {
             self.live_requests.remove(&origin.request_id);

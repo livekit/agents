@@ -798,7 +798,10 @@ An explicit `task_id` continues known work; continuation does not undo committed
 
 With a routing model, a change, a correction or an added detail continues the running task:
 the backend receives it as one more message. On a `queue` backend the running turn ends first,
-its effects kept, and only the outcome of the turn with the change is sent. A repeat, or a
+its effects kept, and only the outcome of the turn with the change is sent. On every backend the
+model is told in that turn's request, never in its history, which question, answer or failure its
+caller did not get, until the task sends an outcome. Such a question is closed as `superseded`, so
+the change does not answer it. A handler that calls its own model gets no such note. A repeat, or a
 question about how the work is going, sends nothing while a running call brings the task's
 result, or its question that the person has not heard yet; otherwise the call is sent. A call judged
 a repeat of submitted, working or ended work is never new work, because it could act twice. A call

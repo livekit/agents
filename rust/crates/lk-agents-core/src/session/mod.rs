@@ -67,7 +67,11 @@ pub enum SessionEvent {
     /// The exact turn's task/history propagation, not a reader dropping its stream.
     LiveTurnCommitted {
         turn: u64,
-        result: Result<(), lk_agents_abi::storage::StorageError>,
+        /// The questions of its task that the caller never got.
+        result: Result<
+            Vec<lk_agents_abi::session::InputRequestRef>,
+            lk_agents_abi::storage::StorageError,
+        >,
     },
     InputRouted {
         request_id: String,

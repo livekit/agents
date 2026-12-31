@@ -6,6 +6,7 @@ use lk_agents_abi::llm::chat_context::protocol::decode_chat_item;
 use serde_json::Value;
 
 use crate::persistence::session_state::{conversation, snapshot_value};
+use lk_agents_abi::session::InputRequestRef;
 use lk_agents_abi::storage::TaskState;
 use lk_agents_abi::storage::thread::TaskPatch;
 use lk_agents_core::a2a::merged_into;
@@ -358,6 +359,8 @@ pub struct SessionRun {
     state: Option<Value>,
     /// The open questions of the state as last read or written.
     waits: Waits,
+    /// The open questions of the state as this run found it.
+    found: Waits,
     /// The tasks whose own turn is still to end them.
     running: Vec<String>,
 }
@@ -374,11 +377,23 @@ impl SessionRun {
             // the run that saved an answer can end before it checks the task that asked
             withdraw_canceled(run.partition(), state, input::held(&saved)).await?;
         }
-        Ok(Self { run, state, waits, running: Vec::new() })
+        Ok(Self { run, state, found: waits.clone(), waits, running: Vec::new() })
     }
 
     pub fn state(&self) -> Option<&Value> {
         self.state.as_ref()
+    }
+
+    /// Retires the questions of the conversation that their caller never got.
+    pub fn retire(&mut self, undelivered: &[InputRequestRef]) -> Result<(), StorageError> {
+        if !undelivered.is_empty()
+            && let Some(mut saved) = self.state.as_ref().and_then(conversation)
+        {
+            input::retire(&mut saved, undelivered);
+            self.waits = input::waits(&saved);
+            self.state = Some(snapshot_value(*saved)?);
+        }
+        Ok(())
     }
 
     pub fn set_running(&mut self, tasks: Vec<String>) {
@@ -461,6 +476,16 @@ impl SessionRun {
     pub async fn commit(&mut self, opts: CommitOptions) -> Result<Committed, StorageError> {
         if let Some(state) = self.state.clone() {
             self.end_waits(&state).await?;
+            for write in self.run.tasks().writes_mut() {
+                let internal = write.internal.as_mut();
+                let Some(outcome) = internal.and_then(|kept| kept.undelivered.last_mut()) else {
+                    continue;
+                };
+                let asked = self.waits.iter().filter(|(question, tasks)| {
+                    tasks.contains(&write.task_id) && !self.found.contains_key(*question)
+                });
+                outcome.questions.extend(asked.map(|(question, _)| question.clone()));
+            }
             let rows = self.run.history().to_vec();
             let packed = self.stage(&state, &rows)?;
             self.run.set_state(packed);

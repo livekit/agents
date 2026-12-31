@@ -299,6 +299,57 @@ async fn a_question_failure_or_working_written_while_a_follow_up_waits_stays_una
     }
 }
 
+/// A newer message leaves the outcome undelivered, and each published one clears what was missed.
+#[tokio::test(start_paused = true)]
+async fn an_overtaken_outcome_is_kept_until_the_task_publishes_one() {
+    let db = database();
+    let thread = handle(&db).await;
+    let partition = thread.partition(PARTITION_KEY);
+    let owner = Holder::new("request");
+    let missed = |text: &str| lk_agents_abi::storage::UndeliveredOutcome {
+        status: TaskState::InputRequired,
+        text: text.into(),
+        questions: Vec::new(),
+    };
+    for (task, published) in [
+        ("asks", TaskState::InputRequired),
+        ("works", TaskState::Working),
+        ("ends", TaskState::Completed),
+    ] {
+        let change = format!("{task}_change");
+        let turns = [(task, TaskState::InputRequired), (change.as_str(), published)];
+        for (opened, status) in turns {
+            let opts = RunOptions::new(format!("run_{opened}"), opened);
+            let mut run = partition.open(opts, &owner).await.unwrap();
+            if opened == task {
+                let mut receipt = crate::thread::tests::submitted(&change);
+                receipt.data.history.push(
+                    serde_json::from_value(serde_json::json!({
+                        "messageId": format!("m_{task}"), "role": "ROLE_USER", "taskId": task,
+                        "parts": [{"text": "Actually Saturday"}]
+                    }))
+                    .unwrap(),
+                );
+                assert!(partition.submit(&receipt).await.unwrap());
+            } else {
+                let done = TaskPatch::default();
+                run.tasks().write(&change, TaskState::Completed, done).await.unwrap();
+            }
+            let patch = TaskPatch {
+                answered: status == TaskState::Working,
+                undelivered: Some(missed(opened)),
+                ..Default::default()
+            };
+            run.tasks().write(task, status, patch).await.unwrap();
+            run.commit(CommitOptions::default()).await.unwrap();
+            let row = partition.task(task).await.unwrap().unwrap();
+            let kept = row.internal.map_or_else(Vec::new, |internal| internal.undelivered);
+            let expected = if opened == task { vec![missed(task)] } else { Vec::new() };
+            assert_eq!(kept, expected, "{opened}");
+        }
+    }
+}
+
 /// The stored status decides when the caller's lines go, not the status that a turn wrote.
 #[tokio::test(start_paused = true)]
 async fn a_superseded_completion_keeps_the_caller_transcript_until_the_task_ends() {

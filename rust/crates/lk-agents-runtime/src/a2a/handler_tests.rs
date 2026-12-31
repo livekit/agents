@@ -189,6 +189,7 @@ async fn admitted_native_report_outlives_its_commit_waiter_and_precedes_handler_
                     state,
                 })),
                 working: false,
+                undelivered: None,
             };
             let committed = turn.live_turn(report).await.unwrap();
             // Admission belongs to the endpoint owner, even if this waiter goes away.
@@ -203,6 +204,6 @@ async fn admitted_native_report_outlives_its_commit_waiter_and_precedes_handler_
         .expect("admission must not hold the handler until the commit it enables");
     assert!(matches!(output, Some(Read::Output(output)) if output.is_ok()));
     assert!(handler.awaiting_live_commit());
-    handler.commit_live(7, Ok(()));
+    handler.commit_live(7, Ok(Vec::new()));
     assert!(!handler.awaiting_live_commit());
 }

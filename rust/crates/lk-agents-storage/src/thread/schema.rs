@@ -548,6 +548,7 @@ statement! {
     /// answer, question or failure, nor a `Working` that would end the exchange.
     /// A follow-up to a task merged into this one is this one's.
     /// A task stored as ended loses its private `caller_transcript`.
+    /// `undelivered` holds this write's own outcome last: it stays only while none is published.
     UpsertTask<'a> {
         partition_key: &'a str,
         version: i64,
@@ -570,7 +571,9 @@ SELECT :task_id, :partition_key,
   CASE WHEN pending THEN jsonb_remove(:data, '$.artifacts', '$.status_message', :verbatim_path, :interrupted_path) ELSE jsonb(:data) END,
   CASE WHEN pending THEN jsonb_remove(:internal, '$.ask', '$.answered')
     WHEN :status IN ('completed', 'failed', 'canceled', 'rejected')
-    THEN jsonb(NULLIF(json_remove(:internal, '$.caller_transcript'), '{}'))
+    THEN jsonb(NULLIF(json_remove(:internal, '$.caller_transcript', '$.undelivered'), '{}'))
+    WHEN :status = 'input-required' OR json_extract(:internal, '$.answered')
+    THEN jsonb(json_remove(:internal, '$.undelivered'))
     ELSE jsonb(:internal) END,
   CAST(unixepoch('subsec') * 1000 AS INTEGER)
 FROM partitions, (
@@ -613,8 +616,8 @@ INSERT INTO tasks
 SELECT :task_id, :partition_key,
   :name, :message_id, :status, jsonb(:data),
   CASE WHEN :status IN ('completed', 'failed', 'canceled', 'rejected')
-    THEN jsonb(NULLIF(json_remove(:internal, '$.caller_transcript'), '{}'))
-    ELSE jsonb(:internal) END,
+    THEN jsonb(NULLIF(json_remove(:internal, '$.caller_transcript', '$.undelivered'), '{}'))
+    ELSE jsonb(NULLIF(json_remove(:internal, '$.undelivered'), '{}')) END,
   CAST(unixepoch('subsec') * 1000 AS INTEGER)
 FROM partitions
 WHERE partition_key = :partition_key AND NOT EXISTS (SELECT 1 FROM events WHERE partition_key = :partition_key AND run_id = :run_id AND type = 'run_ended')

@@ -23,11 +23,11 @@ fn add_caller_context(
             lk_agents_core::a2a::caller_history::label_history(message);
             continue;
         };
-        if notes.is_empty() {
-            continue;
-        }
+        let undelivered = port.and_then(|port| port.undelivered(&message.id));
         let id = &message.id;
         let time = message.created_at;
+        let undelivered = undelivered
+            .map(|text| ChatMessage::text(format!("{id}/undelivered"), Role::System, &text, time));
         let mut before = Vec::new();
         let mut start = 0;
         for &(offset, ref text) in notes {
@@ -50,7 +50,9 @@ fn add_caller_context(
         // the answer, and keep leading agent instructions at the front.
         let at =
             items[..index].iter().rposition(|item| !item.is_instruction()).map_or(index, |i| i + 1);
+        let index = index + before.len();
         items.splice(at..at, before);
+        items.splice(index..index, undelivered.map(ChatItem::from));
     }
 }
 

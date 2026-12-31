@@ -312,6 +312,8 @@ pub struct TaskPatch {
     pub metadata: Option<Map<String, Value>>,
     pub ask: Option<Ask>,
     pub caller_transcript: Option<Vec<super::CallerLine>>,
+    /// Added to the row's undelivered outcomes: this write's own, unless the row publishes it.
+    pub undelivered: Option<super::UndeliveredOutcome>,
     pub status_message: Option<a2a::Message>,
     pub history: Option<Vec<a2a::Message>>,
     pub artifacts: Option<Vec<a2a::Artifact>>,
@@ -378,6 +380,10 @@ pub fn merge_write(
     if let Some(artifacts) = patch.artifacts {
         data.artifacts = Some(artifacts);
     }
+    // a reply of a task that works on is published
+    let published = status == TaskState::Working
+        && patch.status_message.is_some()
+        && patch.undelivered.is_none();
     // a `working` row keeps its question: a canceled reply makes it wait again
     if patch.status_message.is_some() || status.is_terminal() {
         data.status_message = patch.status_message;
@@ -407,12 +413,19 @@ pub fn merge_write(
             let caller_transcript = patch.caller_transcript.unwrap_or_else(|| {
                 base.map_or_else(Vec::new, |internal| internal.caller_transcript.clone())
             });
-            let kept = !replies.is_empty() || !caller_transcript.is_empty();
+            // cleared by the database too, when it publishes the outcome
+            let mut undelivered = base
+                .filter(|_| !published)
+                .map_or_else(Vec::new, |internal| internal.undelivered.clone());
+            undelivered.extend(patch.undelivered);
+            let kept =
+                !replies.is_empty() || !caller_transcript.is_empty() || !undelivered.is_empty();
             (ask.is_some() || answered || kept).then_some(TaskInternal {
                 ask,
                 answered,
                 replies,
                 caller_transcript,
+                undelivered,
             })
         },
     })

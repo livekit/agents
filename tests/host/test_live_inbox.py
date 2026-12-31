@@ -1248,6 +1248,63 @@ async def test_a_question_or_failure_of_an_overtaken_turn_is_not_sent(
         assert calls == [task, task]
 
 
+@pytest.mark.parametrize("outcome", ["question", "answer", "failure"])
+@pytest.mark.parametrize("inbox", ["queue", "live", "batch"])
+async def test_the_next_turn_is_told_the_outcome_its_caller_never_got(
+    a2a_door: Door, inbox: str, outcome: str
+) -> None:
+    """The model is told in its request only, until the task says something to its caller."""
+    hold = Hang()
+    questions: list[list[str]] = []
+    missed: dict[str, tuple[Reply, str]] = {
+        "question": (tool_call("seat"), "Window or aisle?"),
+        "answer": ("Friday is booked.", "Friday is booked."),
+        "failure": (APIStatusError("booking is down", status_code=400), "booking is down"),
+    }
+    ending, told = missed[outcome]
+
+    def reply(history: ChatContext) -> Reply:
+        text = history.messages()[-1].text_content
+        if text == "Book Friday":
+            return [hold, ending]  # type: ignore[list-item]
+        return tool_call("seat") if text == "Actually Saturday" else "Done."
+
+    model = FakeLLM(reply)
+    desk = Agent(name="desk", instructions="Help.", llm=model)
+
+    @desk.tool
+    async def seat() -> InputRequired:
+        """Ask for the seat."""
+        return InputRequired("Window or aisle?", verbatim=True)
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        app = await ctx.store.load_context(Desk())
+        if current := app.session.snapshot().current_agent:
+            questions.append([request.state for request in current.input_requests.values()])
+        return await desk.run(ctx.message, context=ctx.store.bind(app))
+
+    async with (
+        a2a_door(handler, inbox=inbox) as door,
+        streaming(door, send("Book Friday", "start")) as first,
+    ):
+        await until(hold.started.is_set, "the booking did not start")
+        named = {"context_id": first.task["contextId"], "task_id": first.task["id"]}
+        async with streaming(door, send("Actually Saturday", "change", **named)) as second:  # type: ignore[arg-type]
+            await until(lambda: second.events, "the correction was not admitted")
+            hold.release()
+            await asyncio.wait_for(asyncio.gather(first.reader, second.reader), timeout=5)
+            assert second.final()["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"  # type: ignore[index]
+        note, message = model.requests[-1].messages()[-2:]
+        assert (note.role, message.text_content) == ("system", "Actually Saturday")
+        assert f"\n1. {outcome}: " in (note.text_content or "") and told in (
+            note.text_content or ""
+        )
+        answer = send("Window", "seat", **named)  # type: ignore[arg-type]
+        await asyncio.wait_for(door.post("/v1", json=answer), timeout=5)
+    assert not any("did not get" in (m.text_content or "") for m in model.requests[-1].messages())
+    assert questions[-1] == (["superseded", "open"] if outcome == "question" else ["open"])
+
+
 async def test_a_correction_waits_for_a_turn_longer_than_the_wait_timeout(
     a2a_door: Door,
 ) -> None:

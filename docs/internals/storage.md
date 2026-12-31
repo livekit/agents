@@ -733,6 +733,8 @@ deduplication. Tasks initiated without an incoming message leave it `NULL`.
 `replies`, each reply to a follow-up under the `messageId` it answers. For open delegated tasks,
 the private `caller_transcript` field retains bounded caller lines by ID across questions. The
 write that stores the task as ended clears it, and an ended task keeps only the replies.
+`undelivered` holds the outcomes that a newer message overtook, each with its `status`, its `text`
+and the session `questions` it asked. The write that publishes an outcome of the task clears it.
 The task id is minted by the framework; with durable streams on, it is also the id of the
 task's stream, so the row keeps no reference to it. A row found `working` when a new run picks it up
 belonged to a worker that died, unless a handler answered it `Working`: no run holds that one.

@@ -1,6 +1,7 @@
 use super::*;
 use crate::tool_calls::RunningToolExecution;
 use lk_agents_abi::errors::{HostError, HostErrorKind};
+use lk_agents_abi::session::InputRequestRef;
 use lk_agents_abi::storage::{StorageError, Unapplied};
 
 impl Live {
@@ -236,6 +237,16 @@ impl Live {
             }
         }
         true
+    }
+
+    /// A message that already waits cannot answer a question its caller never got.
+    pub(in crate::session) fn retire(&mut self, undelivered: &[InputRequestRef]) {
+        for turn in &mut self.queue {
+            if let TurnInput::Human(human) = &mut turn.input {
+                human.candidates.retain(|asked| !undelivered.contains(&asked.reference));
+                human.offered.retain(|asked| !undelivered.contains(&asked.reference));
+            }
+        }
     }
 
     pub(in crate::session) fn awaiting_commit(&self, id: u64) -> bool {

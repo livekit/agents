@@ -1,10 +1,14 @@
 use lk_agents_abi::a2a::turn::{HandlerOutput, HandlerPort, TurnEvent, TurnHost};
 use lk_agents_abi::errors::ProviderError;
 use lk_agents_abi::invoke::Cancellation as _;
+use lk_agents_abi::session::InputRequestRef;
+use lk_agents_abi::storage::UndeliveredOutcome;
+use lk_agents_abi::storage::thread::TaskRow;
 use lk_agents_abi::{BoxFuture, Clock, Ts};
 use lk_agents_net::outbox::{Outbox, outbox};
 use lk_agents_net::task::Cancellation;
 use parking_lot::Mutex;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Weak;
 use tokio::sync::{mpsc, oneshot};
@@ -30,11 +34,23 @@ pub(super) struct ManagedOwner {
     commands: Mutex<Option<Weak<dyn lk_agents_abi::session::SessionCommands>>>,
     execution: Mutex<Option<lk_agents_abi::OwnedTask>>,
     checkpoint: Option<Arc<super::checkpoint::Port>>,
+    /// By task, as last read or written: the outcomes its caller never got.
+    undelivered: Mutex<BTreeMap<String, Vec<UndeliveredOutcome>>>,
 }
 
 impl ManagedOwner {
     pub(super) fn with_checkpoint(checkpoint: Arc<super::checkpoint::Port>) -> Self {
         Self { checkpoint: Some(checkpoint), ..Default::default() }
+    }
+
+    pub(super) fn keep_undelivered(&self, task: &TaskRow) {
+        let kept = task.internal.as_ref().map(|internal| internal.undelivered.clone());
+        self.undelivered.lock().insert(task.task_id.clone(), kept.unwrap_or_default());
+    }
+
+    pub(super) fn undelivered_questions(&self) -> Vec<InputRequestRef> {
+        let tasks = self.undelivered.lock();
+        tasks.values().flatten().flat_map(|outcome| outcome.questions.clone()).collect()
     }
 
     pub(super) fn commands(&self) -> Option<crate::session::CommandPort> {
@@ -70,7 +86,7 @@ impl ManagedOwner {
 
 pub struct ManagedWrite {
     pub report: lk_agents_abi::text_session::LiveTurnReport,
-    pub reply: oneshot::Sender<Result<(), lk_agents_abi::storage::StorageError>>,
+    pub reply: oneshot::Sender<Result<Vec<InputRequestRef>, lk_agents_abi::storage::StorageError>>,
 }
 
 enum PendingReplies {
@@ -126,6 +142,12 @@ impl HandlerTurn {
 impl HandlerPort for HandlerTurn {
     fn caller_transcript(&self, message_id: &str) -> Option<&[(usize, String)]> {
         (self.origin.request_id == message_id).then_some(&self.caller_transcript)
+    }
+
+    fn undelivered(&self, message_id: &str) -> Option<String> {
+        let managed = self.managed.upgrade().filter(|_| self.origin.request_id == message_id)?;
+        let tasks = managed.undelivered.lock();
+        lk_agents_core::a2a::caller_history::undelivered_note(tasks.get(&self.task_id)?)
     }
 
     fn inbox_policy(&self) -> lk_agents_abi::a2a::options::Policy {
@@ -416,7 +438,7 @@ impl Handler {
     pub(super) fn commit_live(
         &mut self,
         turn: u64,
-        result: Result<(), lk_agents_abi::storage::StorageError>,
+        result: Result<Vec<InputRequestRef>, lk_agents_abi::storage::StorageError>,
     ) {
         let old = std::mem::replace(&mut self.pending, PendingReplies::None);
         self.pending = match old {

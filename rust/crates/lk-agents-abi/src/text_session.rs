@@ -132,10 +132,16 @@ pub struct LiveTurnReport {
     pub result: Box<Result<TextSessionTurn, TextSessionError>>,
     /// The task has other open work, a running tool or a waiting message: this is no outcome.
     pub working: bool,
+    /// The turn's outcome, when a waiting message of the task overtook it.
+    pub undelivered: Option<crate::storage::UndeliveredOutcome>,
 }
 
-/// Native commit receipt, admitted separately from a handler's eventual return.
-pub type LiveTurnCommit = crate::BoxFuture<'static, Result<(), crate::storage::StorageError>>;
+/// Native commit receipt, admitted separately from a handler's eventual return. It names the
+/// questions of the task that its caller never got.
+pub type LiveTurnCommit = crate::BoxFuture<
+    'static,
+    Result<Vec<crate::session::InputRequestRef>, crate::storage::StorageError>,
+>;
 
 /// Framework checkpoints belong to the leased endpoint owner, rather than any one handler.
 /// This native sender writes no application fields and grants no new execution authority.

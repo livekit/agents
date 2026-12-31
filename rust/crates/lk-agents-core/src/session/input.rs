@@ -577,6 +577,23 @@ pub fn withdraw<'a>(
     }
 }
 
+/// Retires questions that their caller never got. A remote task still waits on its own, so that
+/// one stays open as not presented, unless another task was asked it too.
+pub fn retire(state: &mut SessionSnapshot, undelivered: &[InputRequestRef]) {
+    for question in undelivered {
+        let shared = asked_by(state, question).len() > 1;
+        match target(state, question) {
+            Ok(Target::Agent(input)) if input.state == InputRequestState::Open => {
+                input.state = InputRequestState::Superseded;
+            }
+            Ok(Target::Remote(input)) if input.state == InputRequestState::Open && !shared => {
+                input.presented_message_id = None;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// What the current agent is told of the questions its message answers.
 fn responds_to(requests: &[InputRequestRef]) -> String {
     format!(

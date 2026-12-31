@@ -88,12 +88,12 @@ fn a_live_tool_keeps_its_original_result_while_an_independent_turn_completes() {
         )
         .unwrap();
     driver.effects.extend(queued);
-    driver.send(SessionEvent::LiveTurnCommitted { turn: first, result: Ok(()) });
+    driver.send(SessionEvent::LiveTurnCommitted { turn: first, result: Ok(Vec::new()) });
     driver.reply("Check-in is at 3pm.", &[]);
     let (side, source, working) = last_turn(&driver);
     assert_eq!(source.task_ids, ["AST_question"]);
     assert!(!working);
-    driver.send(SessionEvent::LiveTurnCommitted { turn: side, result: Ok(()) });
+    driver.send(SessionEvent::LiveTurnCommitted { turn: side, result: Ok(Vec::new()) });
     assert!(!driver.session.live_idle(), "the held body is still owned after the side reply");
 
     driver.send(SessionEvent::Run {
@@ -140,7 +140,7 @@ fn a_live_tool_keeps_its_original_result_while_an_independent_turn_completes() {
             .count(),
         1
     );
-    driver.send(SessionEvent::LiveTurnCommitted { turn: final_turn, result: Ok(()) });
+    driver.send(SessionEvent::LiveTurnCommitted { turn: final_turn, result: Ok(Vec::new()) });
     assert!(driver.session.live_idle());
 }
 
@@ -188,7 +188,7 @@ fn root_body() -> (Driver, String, agent_run::CallId, FunctionCall) {
     driver.reply("I'm checking.", &[]);
     let (turn, _, working) = last_turn(&driver);
     assert!(working);
-    driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
+    driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(Vec::new()) });
     (driver, invocation, body, call)
 }
 
@@ -344,7 +344,7 @@ fn a_completed_child_keeps_its_accepted_output_until_all_owned_bodies_report() {
     driver.effects.extend(queued);
     let (turn, _, working) = last_turn(&driver);
     assert!(working);
-    let effects = driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
+    let effects = driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(Vec::new()) });
     assert!(
         !effects.iter().any(|effect| matches!(effect, SessionEffect::InvocationStarted { .. })),
         "a queued human cannot replace an accepted child while its owned bodies remain"
@@ -367,7 +367,7 @@ fn a_completed_child_keeps_its_accepted_output_until_all_owned_bodies_report() {
     );
     let (first, _, working) = last_turn(&driver);
     assert!(working);
-    driver.send(SessionEvent::LiveTurnCommitted { turn: first, result: Ok(()) });
+    driver.send(SessionEvent::LiveTurnCommitted { turn: first, result: Ok(Vec::new()) });
     driver.send(SessionEvent::Run {
         invocation_id: owner,
         event: agent_run::AgentRunEvent::ToolSettled {
@@ -405,12 +405,12 @@ fn a_completed_child_keeps_its_accepted_output_until_all_owned_bodies_report() {
     let (final_turn, source, working) = last_turn(&driver);
     assert_eq!(source.task_ids, ["AST_booking"]);
     assert!(!working);
-    driver.send(SessionEvent::LiveTurnCommitted { turn: final_turn, result: Ok(()) });
+    driver.send(SessionEvent::LiveTurnCommitted { turn: final_turn, result: Ok(Vec::new()) });
     driver.reply("Check-in is at 3pm.", &[]);
     let (side, source, working) = last_turn(&driver);
     assert_eq!(source.task_ids, ["AST_side"]);
     assert!(!working);
-    driver.send(SessionEvent::LiveTurnCommitted { turn: side, result: Ok(()) });
+    driver.send(SessionEvent::LiveTurnCommitted { turn: side, result: Ok(Vec::new()) });
     assert!(driver.session.live_idle());
 }
 
@@ -427,7 +427,7 @@ fn losing_a_detached_local_body_retains_unknown_progress_and_refuses_resume() {
             if matches!(result.as_ref(),Err(TextSessionError::Routing(RoutingError::InvalidState(_)))))));
     assert!(Session::new(driver.config.clone(), input(Some(driver.session.snapshot()))).is_err());
     let (turn, _, _) = last_turn(&driver);
-    driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
+    driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(Vec::new()) });
     let effects = driver
         .session
         .admit_live(origin("retry"), message("retry", Role::User, "Any news?"), true, Ts::ZERO)
@@ -519,7 +519,7 @@ fn detached_exact_output_is_minted_recorded_and_committed_under_its_original_sou
         )
         .unwrap();
     driver.effects.extend(queued);
-    driver.send(SessionEvent::LiveTurnCommitted { turn: first, result: Ok(()) });
+    driver.send(SessionEvent::LiveTurnCommitted { turn: first, result: Ok(Vec::new()) });
     let foreground = driver.session.phase.invocation_mut().unwrap().id.clone();
     assert_ne!(foreground, owner);
     driver.session.recording = true;
@@ -645,7 +645,7 @@ fn canceling_a_held_task_keeps_an_independent_foreground_reply_alive() {
     driver.reply("Check-in is at 3pm.", &[]);
     let (turn, source, _) = last_turn(&driver);
     assert_eq!(source, side);
-    driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
+    driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(Vec::new()) });
     let (turn, source, working) = last_turn(&driver);
     assert_eq!(source.task_ids, ["AST_booking"]);
     assert!(!working);
@@ -654,7 +654,7 @@ fn canceling_a_held_task_keeps_an_independent_foreground_reply_alive() {
             && matches!(result.as_ref(),Err(TextSessionError::Run(RunError::Cancelled))))));
     assert_eq!(driver.session.state.frames[&driver.session.state.root_frame_id].history.iter()
         .filter(|item|matches!(item,ChatItem::FunctionCallOutput(output) if output.id==call.output_id())).count(),1);
-    driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
+    driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(Vec::new()) });
     assert!(driver.session.live_idle());
 }
 
@@ -676,7 +676,7 @@ fn a_turn_whose_task_has_a_waiting_message_reports_no_outcome() {
             if overtaken { RunOutcome::NoOutput } else { answered("Booked for Friday.") };
         assert_eq!(last_outcome(&driver), expected);
 
-        driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
+        driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(Vec::new()) });
         driver.reply("Booked for Saturday.", &[]);
         assert!(!last_turn(&driver).2);
         assert_eq!(last_outcome(&driver), answered("Booked for Saturday."));
@@ -714,7 +714,7 @@ fn a_question_or_failure_of_an_overtaken_turn_is_no_outcome() {
         let (turn, _, working) = last_turn(&driver);
         assert!(working);
         assert_eq!(last_outcome(&driver), RunOutcome::NoOutput);
-        driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
+        driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(Vec::new()) });
         driver.reply("Booked for Saturday.", &[]);
         assert_eq!(last_turn(&driver).1, change);
     }

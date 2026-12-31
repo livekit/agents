@@ -21716,6 +21716,7 @@ pub mod storage_class {
             answered,
             replies: _,
             caller_transcript: _,
+            undelivered: _,
         } = value;
         let kwargs = ::pyo3::types::PyDict::new(py);
         kwargs.set_item(

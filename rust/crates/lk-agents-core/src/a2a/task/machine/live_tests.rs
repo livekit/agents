@@ -57,6 +57,7 @@ fn report(source: &str) -> LiveTurnReport {
             state,
         })),
         working: false,
+        undelivered: None,
     }
 }
 

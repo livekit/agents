@@ -105,6 +105,12 @@ pub trait HandlerPort: std::any::Any + Send + Sync {
         None
     }
 
+    /// Model-only note before the current user message: the outcomes of its task that the caller
+    /// never got.
+    fn undelivered(&self, _message_id: &str) -> Option<String> {
+        None
+    }
+
     fn inbox_policy(&self) -> crate::a2a::options::Policy {
         crate::a2a::options::Policy::Queue
     }

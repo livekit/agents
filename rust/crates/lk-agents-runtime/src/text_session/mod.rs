@@ -11,8 +11,8 @@ use lk_agents_abi::agent::run::{
     Output, RunError, RunInputRequirement, RunOutcome, RunUpdate, ValidationId,
 };
 use lk_agents_abi::text_session::{
-    FrameId, TextSessionAgent, TextSessionError, TextSessionRequest, TextSessionSettled,
-    TextSessionTurn, TextSessionUpdate,
+    FrameId, LiveTurnReport, TextSessionAgent, TextSessionError, TextSessionRequest,
+    TextSessionSettled, TextSessionTurn, TextSessionUpdate,
 };
 use lk_agents_abi::usage::Usage;
 use lk_agents_abi::{Clock, HostRef, Spawner, WallAnchor};
@@ -39,7 +39,7 @@ enum DriverEvent {
     Core(Option<Box<SessionEvent>>),
     Routed(Box<SessionEvent>),
     Command(Box<SessionCommand>),
-    Committed(Result<(), lk_agents_abi::storage::StorageError>),
+    Committed(live::CommitReceipt),
 }
 
 /// What opens an invocation: the core's `InvocationStarted`.
@@ -439,8 +439,9 @@ impl Driver {
 
     async fn execute(&mut self, effect: SessionEffect) -> Vec<SessionEffect> {
         match effect {
-            SessionEffect::LiveTurnFinished { turn, origin, result, working } => {
-                return self.live_finished(turn, origin, result, working).await;
+            SessionEffect::LiveTurnFinished { turn, origin, result, working, undelivered } => {
+                let report = LiveTurnReport { turn, origin, result, working, undelivered };
+                return self.live_finished(report).await;
             }
             SessionEffect::Checkpoint(_) => {
                 unreachable!("checkpoints execute before dependent effects")

@@ -1,7 +1,8 @@
 use super::*;
 use crate::session::live::TurnInput;
+use lk_agents_abi::agent::run::Output;
 use lk_agents_abi::llm::tool_executor::ToolOutcome;
-use lk_agents_abi::storage::StorageError;
+use lk_agents_abi::storage::{StorageError, TaskState, UndeliveredOutcome};
 use lk_agents_abi::text_session::LiveTurnOrigin;
 
 impl Session {
@@ -324,6 +325,30 @@ impl Session {
         else {
             return;
         };
+        let undelivered = match &result {
+            _ if !overtaken => None,
+            Ok(turn) if turn.result.interrupted => None,
+            Ok(turn) => match &turn.result.outcome {
+                RunOutcome::Completed { output: Output::Text(text) } => {
+                    Some((TaskState::Completed, text.clone()))
+                }
+                RunOutcome::Completed { output: Output::Validated(_) } => self
+                    .state
+                    .frames
+                    .get(&self.state.active_frame_id)
+                    .and_then(|frame| frame.output.as_ref())
+                    .map(|output| (TaskState::Completed, output.to_string())),
+                RunOutcome::InputRequired(asked) => {
+                    Some((TaskState::InputRequired, asked.question.clone()))
+                }
+                RunOutcome::NoOutput => None,
+            },
+            Err(TextSessionError::Run(RunError::Cancelled)) => None,
+            Err(error) => Some((TaskState::Failed, error.to_string())),
+        };
+        let undelivered = undelivered
+            .filter(|(_, text)| !text.is_empty())
+            .map(|(status, text)| UndeliveredOutcome { status, text, questions: Vec::new() });
         // the waiting message's turn makes the task's outcome, so this one reports none
         let result = match result {
             result if !overtaken => result,
@@ -349,6 +374,7 @@ impl Session {
             origin,
             result: Box::new(result),
             working: held || overtaken,
+            undelivered,
         });
     }
 }

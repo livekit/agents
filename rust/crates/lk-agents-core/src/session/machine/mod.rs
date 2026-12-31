@@ -258,7 +258,11 @@ impl Session {
                     return effects;
                 }
                 match result {
-                    Ok(()) => {
+                    Ok(undelivered) => {
+                        crate::session::input::retire(&mut self.state, &undelivered);
+                        if let Some(live) = &mut self.live {
+                            live.retire(&undelivered);
+                        }
                         if self.live.as_mut().is_some_and(|live| live.committed(turn)) {
                             self.next_live(now, &mut effects);
                         }

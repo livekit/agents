@@ -157,6 +157,9 @@ impl Call {
             self.lease = run.lease().cloned();
         }
         self.run = None;
+        if let Some(task) = &committed.task {
+            self.managed.keep_undelivered(task);
+        }
         Ok(Completion::Committed { task: committed.task, run_id })
     }
 
@@ -469,7 +472,11 @@ impl Turn {
                 self.fail_orphans(&call.partition_key, reason, failed).await?
             }
             Operation::ReadPending(named) => {
-                Completion::Task(call.run()?.tasks().continuation(&named).await?)
+                let pending = call.run()?.tasks().continuation(&named).await?;
+                if let Some(task) = &pending {
+                    call.managed.keep_undelivered(task);
+                }
+                Completion::Task(pending)
             }
             Operation::Stage(staged) => call.stage(*staged).await?,
             Operation::Handle(handle) => self.open_handler(call, *handle).await?,
@@ -492,7 +499,7 @@ impl Turn {
                 let handler = call.handlers.get_mut(&request_id).ok_or_else(|| {
                     StorageError::Invalid("a managed commit lost its original handler".into())
                 })?;
-                handler.commit_live(turn, Ok(()));
+                handler.commit_live(turn, Ok(call.managed.undelivered_questions()));
                 if handler.returned() {
                     let handler =
                         call.handlers.remove(&request_id).expect("selected handler exists");
@@ -639,8 +646,12 @@ impl Turn {
             .map(|message| caller_history_of(&message.raw))
             .transpose()?
             .flatten();
+        let managed = call.managed.clone();
         let run = call.run()?;
         let lease = run.lease().cloned();
+        let tasks = run.tasks().recent(handle.recent_tasks).await?;
+        tasks.iter().for_each(|task| managed.keep_undelivered(task));
+        run.retire(&managed.undelivered_questions())?;
         // A batch's handler is on its last message's channel, a live handler on its own's.
         let channel = handle.batch.last().map(|message| message.channel.clone());
         let ctx = TurnContext {
@@ -654,7 +665,7 @@ impl Turn {
             context_scopes: run.context_scopes().to_vec(),
             read_only: handle.read_only,
             task_id: handle.task_id,
-            tasks: run.tasks().recent(handle.recent_tasks).await?,
+            tasks,
             caller_history,
         };
         let mut host_ctx = lk_agents_abi::a2a::turn::TurnContext::try_from(ctx)?;
