@@ -310,7 +310,6 @@ async def test_canceling_the_top_task_cancels_its_nested_backends_task(
         assert await call.hear() == CANCELLED
 
 
-# TODO: needs a livekit-server with livekit/livekit#5160; red on a released server
 async def test_a_backend_in_the_frontends_process_asks_and_returns_its_result_on_a_call(
     delegation: Delegation,
 ) -> None:
