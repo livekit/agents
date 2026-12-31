@@ -253,9 +253,10 @@ async def test_bedrock_client_connects_within_the_conn_options_timeout(
 class _Bedrock:
     """Fake `create_client` that counts the clients it opens and closes."""
 
-    def __init__(self) -> None:
+    def __init__(self, events: list[dict] | None = None) -> None:
         self.opened = 0
         self.closed = 0
+        self.events = events or []
 
     def __call__(self, *args: object, **kwargs: object) -> _Bedrock:
         return self
@@ -269,17 +270,63 @@ class _Bedrock:
         self.closed += 1
 
     async def converse_stream(self, **kwargs: object) -> dict:
+        events = iter(self.events)
+
         class _Stream:
             def __aiter__(self) -> _Stream:
                 return self
 
             async def __anext__(self) -> dict:
-                raise StopAsyncIteration
+                try:
+                    return next(events)
+                except StopIteration:
+                    raise StopAsyncIteration from None
 
             def close(self) -> None:
                 pass
 
         return {"ResponseMetadata": {"RequestId": "r", "HTTPStatusCode": 200}, "stream": _Stream()}
+
+
+_LOOKUP = [
+    {"contentBlockStart": {"start": {"toolUse": {"toolUseId": "t1", "name": "lookup"}}}},
+    {"contentBlockDelta": {"delta": {"toolUse": {"input": '{"id": 1}'}}}},
+    {"contentBlockStop": {}},
+]
+
+
+def _weather_cut(tool_input: str) -> list[dict]:
+    return [
+        {"contentBlockStart": {"start": {"toolUse": {"toolUseId": "t2", "name": "get_weather"}}}},
+        {"contentBlockDelta": {"delta": {"toolUse": {"input": tool_input}}}},
+        {"contentBlockStop": {}},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("blocks", "calls"),
+    [
+        pytest.param(_weather_cut('{"city": "San Fr'), [], id="cut-partial-input"),
+        pytest.param(_weather_cut(""), [], id="cut-empty-input"),
+        pytest.param([*_LOOKUP, *_weather_cut("")], ["lookup"], id="second-call-cut"),
+    ],
+)
+async def test_tool_call_cut_off_by_max_tokens_raises_instead_of_running(
+    monkeypatch: pytest.MonkeyPatch, blocks: list[dict], calls: list[str]
+) -> None:
+    instance = BedrockLLM(model="us.anthropic.claude-sonnet-4-6")
+    events = [*blocks, {"messageStop": {"stopReason": "max_tokens"}}]
+    monkeypatch.setattr(instance._session, "create_client", _Bedrock(events))
+
+    tool_calls: list[str] = []
+    async with instance.chat(chat_ctx=ChatContext()) as stream:
+        with pytest.raises(APIStatusError) as exc_info:
+            async for chunk in stream:
+                if chunk.delta:
+                    tool_calls += [c.name for c in chunk.delta.tool_calls]
+
+    assert tool_calls == calls
+    assert not exc_info.value.retryable
 
 
 async def test_turns_reuse_one_client_until_job_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
