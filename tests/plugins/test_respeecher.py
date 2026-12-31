@@ -13,7 +13,7 @@ from aiohttp.test_utils import TestServer
 from multidict import CIMultiDictProxy
 
 from livekit.agents import http
-from livekit.plugins.respeecher import TTS
+from livekit.plugins.respeecher import TTS, __version__
 from tests.fakes import until
 
 EN = "/public/tts/en-rt"
@@ -103,10 +103,6 @@ async def test_changing_model_lets_an_in_use_connection_finish(respeecher: Respe
     await tts.aclose()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="https://github.com/livekit/agents/pull/8286 reproduces: websocket URL contains API key",
-)
 async def test_websocket_credentials_are_headers_only(respeecher: Respeecher) -> None:
     """WebSocket authentication never places credentials in a URL. https://github.com/livekit/agents/pull/8286"""
     tts = TTS(api_key="private-key", base_url=respeecher.base_url)
@@ -116,4 +112,6 @@ async def test_websocket_credentials_are_headers_only(respeecher: Respeecher) ->
     path, headers = respeecher.requests[0]
     assert "private-key" not in path
     assert headers.get("X-API-Key") == "private-key"
+    assert headers.get("LiveKit-Plugin-Respeecher-Version") == __version__
     assert "source=livekit" in path
+    assert f"version={__version__}" in path
