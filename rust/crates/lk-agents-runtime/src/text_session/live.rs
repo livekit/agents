@@ -142,8 +142,12 @@ impl Driver {
                     "the active live agent configuration differs".into(),
                 ));
             }
-            let next =
-                self.session.admit_live(origin.clone(), message.clone(), self.clock.now())?;
+            let next = self.session.admit_live(
+                origin.clone(),
+                message.clone(),
+                request.delegated,
+                self.clock.now(),
+            )?;
             Ok((origin, next))
         })();
         match result {
@@ -186,6 +190,7 @@ impl Driver {
         origin: LiveTurnOrigin,
         result: Box<Result<TextSessionTurn, TextSessionError>>,
         working: bool,
+        ended_waits: std::collections::BTreeSet<String>,
     ) -> Vec<SessionEffect> {
         // The failed invocation keeps its provider's original error, as outside live. A request
         // served by several invocations takes the one that kept a failure.
@@ -235,7 +240,7 @@ impl Driver {
         // Admission captures this source's authority and queues its native report before the
         // handler can observe Finished, close its binding, or return an older state snapshot.
         let committed = match sink
-            .live_turn(&self.cx, LiveTurnReport { turn, origin, result, working })
+            .live_turn(&self.cx, LiveTurnReport { turn, origin, result, working, ended_waits })
             .await
         {
             Ok(committed) => committed,

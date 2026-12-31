@@ -4,6 +4,7 @@ pub mod door;
 pub mod handler;
 mod live;
 
+use crate::persistence::session_state::take_ended_waits;
 use crate::persistence::snapshot::SessionRun as Run;
 use crate::telemetry;
 use handler::{Handler, Read};
@@ -123,6 +124,12 @@ impl Call {
         }
         for t in staged.transitions {
             run.tasks().write(&t.task_id, t.status, t.patch).await?;
+        }
+        for t in staged.ended_waits {
+            let written = run.tasks().writes().iter().any(|write| write.task_id == t.task_id);
+            if !written && run.tasks().pending_ask(Some(&t.task_id)).await?.is_some() {
+                run.tasks().write(&t.task_id, t.status, t.patch).await?;
+            }
         }
         for event in staged.events {
             run.events().append(event);
@@ -604,6 +611,9 @@ impl Turn {
         let lease = run.lease().cloned();
         // A batch's handler is on its last message's channel, a live handler on its own's.
         let channel = handle.batch.last().map(|message| message.channel.clone());
+        let mut state = run.state().cloned();
+        // a turn that never committed can leave its own there
+        state.as_mut().map(take_ended_waits);
         let ctx = TurnContext {
             thread_id: self.thread.id().to_owned(),
             context_scope_id: handle.context_scope_id,
@@ -611,7 +621,7 @@ impl Turn {
             message: handle.message.payload,
             batch: handle.batch,
             history: run.history().to_vec(),
-            state: run.state().cloned(),
+            state,
             context_scopes: run.context_scopes().to_vec(),
             read_only: handle.read_only,
             task_id: handle.task_id,
@@ -727,7 +737,8 @@ impl Turn {
                     }
                 }
                 Some(Read::Output(output)) => {
-                    let out = HandlerOutput::try_from((*output).map_err(host_error)?)?;
+                    let mut out = HandlerOutput::try_from((*output).map_err(host_error)?)?;
+                    out.ended_waits = out.state.as_mut().map(take_ended_waits).unwrap_or_default();
                     return Ok(HandlerEvent::Output(Box::new(out)));
                 }
                 None => {

@@ -221,6 +221,13 @@ fn decode(value: Value) -> Result<Envelope, StorageError> {
     Ok(envelope)
 }
 
+/// Takes the waits a turn ended out of its saved state: they belong to that turn alone.
+pub(crate) fn take_ended_waits(state: &mut Value) -> std::collections::BTreeSet<String> {
+    let saved = state.pointer_mut("/state").and_then(Value::as_object_mut);
+    let waits = saved.and_then(|saved| saved.remove("ended_waits"));
+    waits.and_then(|waits| serde_json::from_value(waits).ok()).unwrap_or_default()
+}
+
 pub fn snapshot_value(state: SessionSnapshot) -> Result<Value, StorageError> {
     serde_json::to_value(Envelope {
         version: 1,
@@ -250,10 +257,7 @@ pub(crate) fn voice_value(
     let delivered = dialogue(&history);
     frame.visible_dialogue = delivered.clone();
     for message in delivered {
-        match state.chat_history.iter_mut().find(|seen| seen.id == message.id) {
-            Some(seen) => *seen = message,
-            None => state.chat_history.push(message),
-        }
+        lk_agents_core::session::history::save(&mut state.chat_history, message);
     }
     serde_json::to_value(Envelope { version: 1, state: State::Conversation { state } })
         .map_err(invalid)

@@ -69,6 +69,7 @@ fn a_live_tool_keeps_its_original_result_while_an_independent_turn_completes() {
         .admit_live(
             origin("question"),
             message("human_B", Role::User, "When is check-in?"),
+            true,
             Ts::ZERO,
         )
         .unwrap();
@@ -319,7 +320,12 @@ fn a_completed_child_keeps_its_accepted_output_until_all_owned_bodies_report() {
     );
     let queued = driver
         .session
-        .admit_live(origin("side"), message("side", Role::User, "When is check-in?"), Ts::ZERO)
+        .admit_live(
+            origin("side"),
+            message("side", Role::User, "When is check-in?"),
+            true,
+            Ts::ZERO,
+        )
         .unwrap();
     driver.effects.extend(queued);
     let (turn, _, working) = last_turn(&driver);
@@ -410,7 +416,7 @@ fn losing_a_detached_local_body_retains_unknown_progress_and_refuses_resume() {
     driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
     let effects = driver
         .session
-        .admit_live(origin("retry"), message("retry", Role::User, "Any news?"), Ts::ZERO)
+        .admit_live(origin("retry"), message("retry", Role::User, "Any news?"), true, Ts::ZERO)
         .unwrap();
     assert!(effects.iter().any(|effect| matches!(effect,
         SessionEffect::LiveTurnFinished {result,..} if result.is_err())));
@@ -494,6 +500,7 @@ fn detached_exact_output_is_minted_recorded_and_committed_under_its_original_sou
         .admit_live(
             origin("question"),
             message("human_B", Role::User, "When is check-in?"),
+            true,
             Ts::ZERO,
         )
         .unwrap();
@@ -586,7 +593,12 @@ fn canceling_a_held_task_keeps_an_independent_foreground_reply_alive() {
     let side = origin("independent");
     let effects = driver
         .session
-        .admit_live(side.clone(), message("independent", Role::User, "When is check-in?"), Ts::ZERO)
+        .admit_live(
+            side.clone(),
+            message("independent", Role::User, "When is check-in?"),
+            true,
+            Ts::ZERO,
+        )
         .unwrap();
     driver.effects.extend(effects);
     let foreground = driver.invocation();

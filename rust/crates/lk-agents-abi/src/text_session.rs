@@ -131,6 +131,8 @@ pub struct LiveTurnReport {
     pub origin: LiveTurnOrigin,
     pub result: Box<Result<TextSessionTurn, TextSessionError>>,
     pub working: bool,
+    /// The tasks whose question went with a child agent that the turn ended, however it ends.
+    pub ended_waits: std::collections::BTreeSet<String>,
 }
 
 /// Native commit receipt, admitted separately from a handler's eventual return.

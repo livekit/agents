@@ -162,8 +162,9 @@ to its caller. An answer whose question the stream does not hold within five sec
 when the stream does not exist yet, keeps nothing, and the stream is closed there. The caller needs read on the
 thread. An event the stream failed to
 keep is still sent, without an `id:`, and the stream is closed there, so a reader never resumes
-across a gap. A task can also end without its stream closing, when it is canceled or its worker
-is lost. Either way a subscription from a cursor ends with the task's stored status, without an
+across a gap. A task can also end without its stream closing, when it is canceled, its worker
+is lost, or a direct message takes its question. In each case a subscription from a cursor ends
+with the task's stored status, without an
 `id:` (one without a cursor to a task that had already ended, or whose stream is closed, has it in
 the `Task` it begins with); a
 task that ended while the stream was open is noticed within one long-poll, and ends it after five
@@ -195,10 +196,20 @@ fabricate a tool invocation. Question wording follows the
   replacement task or automatically completes/merges the waiting work.
 - Multiple waiting tasks retain separate input-request identities and destinations.
 
-The previous per-message implementation completed a waiting task with `livekit/mergedInto`
-when an unaddressed reply created a replacement task. Remove that substitution in the new
+Under the `queue`, `batch` and `reject` request policies, a direct message without `taskId` is
+still taken as the answer to the newest waiting question: that task completes with
+`livekit/mergedInto` naming the message's own task. Remove that substitution in the new
 lifecycle; it is not the identity model for durable work. Legacy merged records remain
 readable. Batching requests is also distinct from merging business-task identities.
+
+Under the same policies, a delegated message without `taskId` is new
+work with its own task, and every waiting task keeps waiting: a delegating caller names the
+task it answers. Under every policy, when the turn of another task ends the child agent that
+holds the only open question of a waiting task, the waiting task completes with
+`livekit/mergedInto` naming the other task, also when that turn then fails or is canceled:
+the child agent is gone either way. Under every policy, a desk's saved conversation offers a
+delegated message only the pending questions of the task it names. On `batch`, delegated
+messages share a turn only when they name the same task, or when none names a task.
 
 Native noncompleted `RunResult` outcomes take precedence over application output. A final
 completed result becomes an artifact only when an actual task owns it; otherwise it becomes

@@ -443,8 +443,8 @@ impl Driver {
 
     async fn execute(&mut self, effect: SessionEffect) -> Vec<SessionEffect> {
         match effect {
-            SessionEffect::LiveTurnFinished { turn, origin, result, working } => {
-                return self.live_finished(turn, origin, result, working).await;
+            SessionEffect::LiveTurnFinished { turn, origin, result, working, ended_waits } => {
+                return self.live_finished(turn, origin, result, working, ended_waits).await;
             }
             SessionEffect::Checkpoint(_) => {
                 unreachable!("checkpoints execute before dependent effects")

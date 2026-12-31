@@ -2,12 +2,13 @@
 //! actual delivery receipts and persistence; these rules contain no model or transport loop.
 
 use super::{InputAdmission, InputCandidate, InputRoute, SessionSnapshot};
+use crate::agent_run::execution;
 use lk_agents_abi::errors::Invalid;
 use lk_agents_abi::session::{
     InputObservation, InputRequestRef, InputRequestState, SessionInputCommand,
 };
 use lk_agents_abi::storage::StorageError;
-use lk_agents_abi::{ChatMessage, Role};
+use lk_agents_abi::{ChatItem, ChatMessage, Role};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Transcript enrichment and storage normalization do not create another human answer.
@@ -442,6 +443,40 @@ fn retain(
     }
     agent.input_requests.insert(request_id, input);
     Ok(())
+}
+
+/// The execution of the nearest user message before an item, whichever agent holds it.
+pub fn execution_of(state: &SessionSnapshot, item_id: &str) -> Option<String> {
+    let mut frames = state.frames.values();
+    frames.find_map(|f| execution::recorded_by(&f.history, item_id))
+}
+
+/// The executions a question was asked on, as the session records them when it retains the
+/// question; every task that was asked the same remote question can answer it. A question asked
+/// in a call has none, since a call is no task.
+pub fn asked_by(state: &SessionSnapshot, question: &InputRequestRef) -> BTreeSet<String> {
+    match question {
+        InputRequestRef::Agent { agent_id, request_id } => state
+            .frames
+            .get(&lk_agents_abi::text_session::FrameId { value: agent_id.clone() })
+            .and_then(|agent| agent.input_requests.get(request_id))
+            .and_then(|input| execution::recorded(&input.source_message.extra))
+            .into_iter()
+            .collect(),
+        InputRequestRef::RemoteTask { .. } => state
+            .frames
+            .values()
+            .flat_map(|frame| &frame.history)
+            .filter_map(|item| match item {
+                ChatItem::FunctionCall(call) => execution::asked(&call.extra, question),
+                _ => None,
+            })
+            // the records of a child agent that ended
+            .chain(
+                state.chat_history.iter().flat_map(|said| execution::kept(&said.extra, question)),
+            )
+            .collect(),
+    }
 }
 
 /// Recognition includes presented questions from inactive agents. Dispatch eligibility is

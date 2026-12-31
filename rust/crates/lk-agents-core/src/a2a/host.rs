@@ -59,6 +59,7 @@ impl TryFrom<host::HandlerOutput> for HandlerOutput {
             output: output.output,
             new_items: output.new_items.iter().map(protocol::encode_chat_item).collect(),
             state: output.state,
+            ended_waits: Default::default(),
             scope_writes: output.scope_writes,
             app_writes: output.app_writes,
             usage: crate::usage::combined(&output.usage),

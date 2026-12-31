@@ -155,6 +155,8 @@ pub enum Access {
 pub struct Stage {
     pub edits: Vec<HistoryEdit>,
     pub transitions: Vec<TaskTransition>,
+    /// Applied only to a task that still waits on a question.
+    pub ended_waits: Vec<TaskTransition>,
     /// Journal entries.
     pub events: Vec<lk_agents_abi::storage::journal::JournalEvent>,
     /// How the run ends, once the turn settled.

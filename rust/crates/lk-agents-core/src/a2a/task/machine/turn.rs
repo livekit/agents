@@ -1,7 +1,7 @@
 use super::PARTITION_POLL_PAUSE;
 use std::time::Duration;
 
-use lk_agents_abi::storage::thread::{ItemRow, TaskRow};
+use lk_agents_abi::storage::thread::{ItemRow, TaskPatch, TaskRow};
 use lk_agents_abi::storage::{Ask, StorageError, TaskState};
 
 use super::{
@@ -9,8 +9,8 @@ use super::{
     RunStep, Stage, TASKS_IN_CONTEXT, TaskMachine,
 };
 use crate::a2a::{
-    HandlerOutput, Message, Policy, Settle, Stop, TurnIds, answer_pending, batch_to_chat_message,
-    settle,
+    HandlerOutput, Message, Policy, Settle, Stop, TaskTransition, TurnIds, answer_pending,
+    batch_to_chat_message, merged_into, settle,
 };
 
 // Every storage read and the handler's stream are separate steps, so other requests and clients
@@ -18,9 +18,10 @@ use crate::a2a::{
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Step {
-    /// Reading the pending question; `named` while it is the one the message continues.
+    /// Reading the pending question; `fallback` while a named task that stopped waiting gives way
+    /// to the partition's newest question.
     Pending {
-        named: bool,
+        fallback: bool,
     },
     Prepare,
     Handle,
@@ -54,7 +55,8 @@ pub(super) struct Turning {
 
 impl TaskMachine {
     /// Starts the turn over `batch`. A `concurrent` run answers no pending question: it holds no
-    /// lease to claim one and may only append to the history. Under `live` only an explicit
+    /// lease to claim one and may only append to the history. Under `live`, and for a delegating
+    /// caller, which routes its own messages and names every task it answers, only an explicit
     /// `taskId` continues a task: an unaddressed message is new work with its own task, and a
     /// waiting question stays pending.
     pub(super) fn start_turn(
@@ -70,6 +72,8 @@ impl TaskMachine {
         let after_history = self.history_end + 2.0 * crate::a2a::outcome::ITEM_ORDER_STEP;
         let at = if self.history_end >= wall { after_history } else { wall };
         let named = batch.last().and_then(|m| m.task_id.clone());
+        let delegated = batch.iter().all(|m| crate::a2a::caller_routes(&m.channel));
+        let named_only = self.policy == Policy::Live || delegated;
         let answer_task = task_ids.last().cloned().unwrap_or_default();
         self.turn = Some(Turning {
             batch,
@@ -84,10 +88,10 @@ impl TaskMachine {
             stop: None,
             output: None,
         });
-        if self.policy == Policy::Concurrent || (self.policy == Policy::Live && named.is_none()) {
+        if self.policy == Policy::Concurrent || (named_only && named.is_none()) {
             return self.prepare(None);
         }
-        self.phase = Phase::Turn(Step::Pending { named: named.is_some() });
+        self.phase = Phase::Turn(Step::Pending { fallback: !named_only && named.is_some() });
         Operation::ReadPending(named)
     }
 
@@ -107,15 +111,9 @@ impl TaskMachine {
             {
                 return self.managed_turn(*report, now);
             }
-            // under live a message continues only the task it names, never another question
-            (Step::Pending { named: true }, Completion::Task(None))
-                if self.policy == Policy::Live =>
-            {
-                self.prepare(None)
-            }
             // the named question was answered meanwhile: the message answers the one waiting now
-            (Step::Pending { named: true }, Completion::Task(None)) => {
-                self.phase = Phase::Turn(Step::Pending { named: false });
+            (Step::Pending { fallback: true }, Completion::Task(None)) => {
+                self.phase = Phase::Turn(Step::Pending { fallback: false });
                 Operation::ReadPending(None)
             }
             (Step::Pending { .. }, Completion::Task(pending)) => self.prepare(pending.as_ref()),
@@ -313,6 +311,15 @@ impl TaskMachine {
             Ok(settled) => settled,
             Err(error) => return self.fail(error, now),
         };
+        let ended_waits = out.ended_waits.iter().map(|task_id| TaskTransition {
+            task_id: task_id.clone(),
+            status: TaskState::Completed,
+            patch: TaskPatch {
+                metadata: Some(merged_into(&turn.answer_task)),
+                ..TaskPatch::default()
+            },
+        });
+        let ended_waits = ended_waits.collect();
         if !settled.interrupted
             && let Some(answer) =
                 settled.transitions.iter_mut().find(|t| t.task_id == turn.answer_task)
@@ -335,6 +342,7 @@ impl TaskMachine {
         let stage = Box::new(Stage {
             edits: settled.edits,
             transitions: settled.transitions,
+            ended_waits,
             events: settled.events,
             end: Some(RunEnd {
                 outcome: settled.outcome,
