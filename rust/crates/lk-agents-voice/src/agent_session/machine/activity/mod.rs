@@ -504,8 +504,7 @@ impl VoiceDriver {
                 // Publish the resulting record as a whole: replacing a model view can remove
                 // its private items while retaining other agents' and accepted history items.
                 let agent = self.activity.agent.clone();
-                self.session.chat_ctx.update_agent_chat_ctx(items, &agent);
-                self.local_history_observed(&agent);
+                self.replace_history(items, &agent);
                 if self.journalled {
                     self.record_trace(GenerationStep::ChatCtxUpdated {
                         history: self
@@ -633,9 +632,7 @@ impl VoiceDriver {
             .unwrap_or_else(|| self.activity.agent.clone());
         self.reply_recorded(&item, &source);
         let expert = match &item {
-            ChatItem::FunctionCallOutput(o) if self.session.experts.recorded(&o.id) => {
-                Some(o.id.clone())
-            }
+            ChatItem::FunctionCallOutput(o) => self.session.experts.recorded(&o.id),
             _ => None,
         };
         let user_turn = match (&item, &source) {
@@ -644,6 +641,11 @@ impl VoiceDriver {
             }
             _ => None,
         };
+        if let ChatItem::Message(message) = &item
+            && message.role == lk_agents_abi::Role::User
+        {
+            self.activity.tools.unheard.user_message(message);
+        }
         let commit = self.session.chat_ctx.commit(item, source, visibility, &agent);
         self.perform_commit(commit, presents);
         if let Some(id) = expert {

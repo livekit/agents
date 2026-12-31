@@ -334,6 +334,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(inference::inference_api_secret, m)?)?;
     m.add_function(wrap_pyfunction!(inference::inference_url, m)?)?;
     m.add_function(wrap_pyfunction!(inference::inference_credentials, m)?)?;
+    m.add_function(wrap_pyfunction!(inference::use_cloud_detectors, m)?)?;
     m.add_function(wrap_pyfunction!(inference::identify_host, m)?)?;
     m.add_function(wrap_pyfunction!(inference::decision_gateway_url, m)?)?;
     m.add_function(wrap_pyfunction!(inference::decision_gateway_headers, m)?)?;
@@ -435,6 +436,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<stt::SttStreamAdapter>()?;
     m.add_class::<stt::SttAdapterStream>()?;
     m.add_class::<telemetry::TelemetrySpan>()?;
+    m.add_function(wrap_pyfunction!(telemetry::_core_genai_content, m)?)?;
     m.add_function(wrap_pyfunction!(telemetry::_core_telemetry_install, m)?)?;
     m.add_function(wrap_pyfunction!(telemetry::configure, m)?)?;
     m.add_function(wrap_pyfunction!(telemetry::_core_telemetry_export, m)?)?;

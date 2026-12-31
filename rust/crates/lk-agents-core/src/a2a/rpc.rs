@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use lk_agents_abi::a2a::door::DoorFrame;
 use lk_agents_abi::a2a::metadata::REASON_KEY;
 use lk_agents_abi::storage::thread::{TaskReason, TaskRow};
-use lk_agents_abi::storage::{StorageError, TaskState};
+use lk_agents_abi::storage::{StorageError, TASK_TERMINAL, TaskState};
 
 use crate::a2a::wire;
 
@@ -344,6 +344,10 @@ pub fn storage_failure(id: JsonRpcId, error: &StorageError) -> DoorFrame {
             rpc.data =
                 running_task_id.as_ref().map(|id| serde_json::json!({ "runningTaskId": id }));
         }
+        // the task ended while its message was admitted
+        StorageError::Invalid(reason) if reason == TASK_TERMINAL => {
+            rpc = rpc_error(error_code::UNSUPPORTED_OPERATION, TASK_TERMINAL);
+        }
         StorageError::Invalid(_) => rpc.code = error_code::INVALID_PARAMS,
         _ => {}
     }
@@ -430,11 +434,10 @@ pub fn follow_up(
     match row {
         None => Err(task_not_found(id, task)),
         Some(row) if row.terminal() => {
-            let message = "a follow-up to a terminal task must start a new task";
-            Err(wire::frame(
-                failure(id, rpc_error(error_code::UNSUPPORTED_OPERATION, message)),
-                None,
-            ))
+            let mut rpc = rpc_error(error_code::UNSUPPORTED_OPERATION, TASK_TERMINAL);
+            // tells an ended task apart from every other use of this code
+            rpc.data = Some(serde_json::json!({ "taskState": wire::status(row.status) }));
+            Err(wire::frame(failure(id, rpc), None))
         }
         Some(row) => Ok((row.partition_key == partition_key
             && row.status == TaskState::InputRequired
@@ -703,7 +706,11 @@ mod tests {
         );
         let done = row(TaskState::Completed);
         let refused = follow_up(id(), &task, Some(&done), "desk").unwrap_err();
-        assert_eq!(code(refused), json!(error_code::UNSUPPORTED_OPERATION));
+        let error = &serde_json::from_str::<Value>(&refused.json).unwrap()["error"];
+        assert_eq!(error["code"], json!(error_code::UNSUPPORTED_OPERATION));
+        assert_eq!(error["data"], json!({"taskState": "TASK_STATE_COMPLETED"}));
+        let raced = storage_failure(id(), &StorageError::Invalid(TASK_TERMINAL.into()));
+        assert_eq!(code(raced), json!(error_code::UNSUPPORTED_OPERATION));
         assert_eq!(
             code(canceled(id(), &task, Some(&done))),
             json!(error_code::TASK_NOT_CANCELABLE)

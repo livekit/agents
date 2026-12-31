@@ -327,7 +327,7 @@ pub(crate) fn charge(record: &Record) -> usize {
                     _ => 0,
                 }
         }
-        Record::Log(l) => 256 + value(&l.body) + attributes(&l.attributes),
+        Record::Log(l) | Record::ProcessLog(l) => 256 + value(&l.body) + attributes(&l.attributes),
         Record::Measurement(m) => 64 + attributes(&m.labels),
     }
 }

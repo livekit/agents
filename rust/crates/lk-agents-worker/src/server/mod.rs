@@ -161,7 +161,7 @@ pub fn simulated_job(
 /// it), one with a voice door accepts it.
 pub fn job_decision(req: &JobRequest, has_rtc: bool) -> JobDecision {
     if !has_rtc {
-        log::warn!(target: lk_agents_abi::LOG_TARGET, job_id = req.job.id.as_str(), room = req.room_name(); "a job reached a server with no rtc_session; rejecting it");
+        log::warn!(target: lk_agents_abi::LOG_TARGET, job_id = req.job.id.as_str(), (lk_agents_abi::telemetry::semconv::protocol::LK_PII_ROOM_NAME) = req.room_name(); "a job reached a server with no rtc_session; rejecting it");
         return JobDecision::Reject;
     }
     JobDecision::Accept(AcceptArguments {
@@ -487,7 +487,7 @@ impl ServerRuntime {
                 Some((resource, result)) = closing.next() => {
                     remaining.remove(&resource);
                     if let Err(error) = result {
-                        log::error!(target: lk_agents_abi::LOG_TARGET, resource:? = resource; "server resource cleanup failed: {error}");
+                        log::error!(target: lk_agents_abi::LOG_TARGET, resource:? = resource, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "server resource cleanup failed");
                         let error = ServerError(format!("{resource:?}: {error}"));
                         cleanup_failure.get_or_insert(error.clone());
                         failure.get_or_insert(error);
@@ -565,7 +565,7 @@ impl ServerRuntime {
         let launch = host::PoolLaunch {
             context: start.context.clone(),
             asyncio_debug: start.asyncio_debug,
-            observer: Box::new(move |job, status| send_job_status(&snapshot, &job.job.id, status)),
+            observer: Arc::new(move |job_id, report| send_job_report(&snapshot, job_id, report)),
             job_tokens: settings.token_mode().then(|| job_token_issuer(Arc::clone(&self.snapshot))),
         };
         resources.server_settings = Some(lk_agents_net::env::serve_settings(settings.child_env()));
@@ -1021,23 +1021,33 @@ fn job_token_issuer(snapshot: Arc<signal::Shared<ServerSnapshot>>) -> JobTokenIs
     })
 }
 
-/// A job's status to the worker connection, when one is up.
-fn send_job_status(
+/// A job's status or resolved thread to the worker connection, when one is up.
+fn send_job_report(
     snapshot: &signal::Shared<ServerSnapshot>,
     job_id: &str,
-    status: lk_agents_abi::worker::ipc::JobStatus,
+    report: crate::ipc::process_pool::JobReport,
 ) {
+    use crate::ipc::process_pool::JobReport;
     use lk_agents_abi::worker::ipc::JobStatus;
-    let status = match status {
-        JobStatus::Running => proto::JobStatus::JsRunning,
-        JobStatus::Failed => proto::JobStatus::JsFailed,
-        JobStatus::Success => proto::JobStatus::JsSuccess,
+    let job_id = job_id.to_owned();
+    let command = match report {
+        JobReport::Status(status) => {
+            let status = match status {
+                JobStatus::Running => proto::JobStatus::JsRunning,
+                JobStatus::Failed => proto::JobStatus::JsFailed,
+                JobStatus::Success => proto::JobStatus::JsSuccess,
+            };
+            WorkerCommand::JobStatus { job_id: job_id.clone(), status }
+        }
+        JobReport::Thread(thread) => {
+            WorkerCommand::ResolvedThread { job_id: job_id.clone(), thread }
+        }
     };
     let worker = snapshot.with(|snapshot| snapshot.worker.clone());
     if let Some(worker) = worker
-        && worker.send(WorkerCommand::JobStatus { job_id: job_id.to_owned(), status }).is_err()
+        && worker.send(command).is_err()
     {
-        log::error!(target: lk_agents_abi::LOG_TARGET, job_id; "worker job status admission failed");
+        log::error!(target: lk_agents_abi::LOG_TARGET, job_id = job_id.as_str(); "worker job report admission failed");
     }
 }
 

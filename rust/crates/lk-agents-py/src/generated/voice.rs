@@ -4772,7 +4772,7 @@ pub fn rt_server_turn_detection(
 /// `AgentActivity._resolve_interruption_detection`: whether to build the detector, and if not,
 /// why. Constructing it stays the host's.
 #[pyfunction]
-#[pyo3(signature = (*, stt_aligned_transcript, stt_streaming, realtime, rt_server_turn_detection, has_vad, turn_detection, allow_interruptions, agent_mode, session_mode, hosted, dev_mode))]
+#[pyo3(signature = (*, stt_aligned_transcript, stt_streaming, realtime, rt_server_turn_detection, has_vad, turn_detection, allow_interruptions, agent_mode, session_mode))]
 pub fn resolve_interruption_detector<'py>(
     py: Python<'py>,
     stt_aligned_transcript: ::std::option::Option<bool>,
@@ -4784,8 +4784,6 @@ pub fn resolve_interruption_detector<'py>(
     allow_interruptions: bool,
     agent_mode: Option<Bound<'_, PyAny>>,
     session_mode: Option<Bound<'_, PyAny>>,
-    hosted: bool,
-    dev_mode: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     crate::py_calls::check_pid()?;
     let turn_detection = turn_detection
@@ -4800,7 +4798,7 @@ pub fn resolve_interruption_detector<'py>(
         .map(|v| crate::generated::records::turn::interruption_mode_from_py(v.as_any()))
         .transpose()?;
     let out = crate::py_calls::detached(py, || {
-        <InterruptionGateFunctionsImpl as ::lk_agents_abi::voice::session_options::InterruptionGateFunctions>::resolve_interruption_detector(stt_aligned_transcript, stt_streaming, realtime, rt_server_turn_detection, has_vad, turn_detection, allow_interruptions, agent_mode, session_mode, hosted, dev_mode)
+        <InterruptionGateFunctionsImpl as ::lk_agents_abi::voice::session_options::InterruptionGateFunctions>::resolve_interruption_detector(stt_aligned_transcript, stt_streaming, realtime, rt_server_turn_detection, has_vad, turn_detection, allow_interruptions, agent_mode, session_mode)
     });
     crate::generated::records::session_options::interruption_gate_verdict_to_py(py, out)
 }
@@ -5069,12 +5067,15 @@ impl CoreSessionOwner {
         Ok(())
     }
 
-    /// `update_options(..)`: change only the supplied settings. A replaced `stt`, `tts` or `vad`
+    /// ``record`` changes Cloud uploads. Audio and transcript uploads cover the entire
+    /// session, including intervals when upload was disabled. Local audio capture
+    /// continues regardless of this setting. Trace admission changes immediately.
+    /// Change only the supplied settings. A replaced `stt`, `tts` or `vad`
     /// is installed in place on a running session, without restarting the call or interrupting
     /// speech; a setting an `override_options` layer holds takes the new value once the layer is
     /// released. `turn_handling` merges by key over the session's, nested groups included; its
     /// `interruption` takes no `mode`, which is set with `VoiceSession(turn_handling=)`.
-    #[pyo3(signature = (*, stt = crate::py_values::Omittable::NOT_GIVEN, tts = crate::py_values::Omittable::NOT_GIVEN, vad = crate::py_values::Omittable::NOT_GIVEN, turn_handling = crate::py_values::Omittable::NOT_GIVEN, min_consecutive_speech_delay = crate::py_values::Omittable::NOT_GIVEN, expressive = crate::py_values::Omittable::NOT_GIVEN, keyterms = crate::py_values::Omittable::NOT_GIVEN))]
+    #[pyo3(signature = (*, stt = crate::py_values::Omittable::NOT_GIVEN, tts = crate::py_values::Omittable::NOT_GIVEN, vad = crate::py_values::Omittable::NOT_GIVEN, turn_handling = crate::py_values::Omittable::NOT_GIVEN, min_consecutive_speech_delay = crate::py_values::Omittable::NOT_GIVEN, expressive = crate::py_values::Omittable::NOT_GIVEN, keyterms = crate::py_values::Omittable::NOT_GIVEN, record = crate::py_values::Omittable::NOT_GIVEN))]
     fn update_options(
         &self,
         py: Python<'_>,
@@ -5085,6 +5086,7 @@ impl CoreSessionOwner {
         min_consecutive_speech_delay: crate::py_values::Omittable<'_>,
         expressive: crate::py_values::Omittable<'_>,
         keyterms: crate::py_values::Omittable<'_>,
+        record: crate::py_values::Omittable<'_>,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let stt = stt.map(|value| {
@@ -5126,7 +5128,10 @@ impl CoreSessionOwner {
                     .collect::<PyResult<Vec<_>>>()
             })
         })?;
-        crate::py_calls::detached(py, || <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::update_options(&self.0, stt, tts, vad, turn_handling, min_consecutive_speech_delay, expressive, keyterms)).map_err(|e: ::lk_agents_abi::voice::session_owner::OptionsRefused| <::lk_agents_abi::voice::session_owner::OptionsRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let record = record.map(|value| {
+            crate::generated::records::telemetry::recording_request_from_py(value.as_any())
+        })?;
+        crate::py_calls::detached(py, || <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::update_options(&self.0, stt, tts, vad, turn_handling, min_consecutive_speech_delay, expressive, keyterms, record)).map_err(|e: ::lk_agents_abi::voice::session_owner::OptionsRefused| <::lk_agents_abi::voice::session_owner::OptionsRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 

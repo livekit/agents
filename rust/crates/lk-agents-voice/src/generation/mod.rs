@@ -157,6 +157,11 @@ impl TurnAccumulator {
         self.cut_short = true;
     }
 
+    /// The words played, and whether a segment was cut short.
+    pub fn heard(&self) -> (String, bool) {
+        (self.forwarded_text.clone(), self.cut_short)
+    }
+
     /// The last segment that played its own audio stopped at `position`.
     pub fn played_to(&mut self, position: std::time::Duration) {
         self.cut_at = Some(position);
@@ -278,7 +283,7 @@ pub struct Request {
 /// running placeholders, then the core's plan (prompt first, per-turn instructions last).
 impl PlanSpec {
     pub fn plan(&self, record: &ChatContext, instructions: &str, now: SystemTime) -> Request {
-        self.plan_pending(record, instructions, &[], now)
+        self.plan_pending(record, instructions, &[], None, None, now)
     }
 
     pub(crate) fn plan_pending(
@@ -286,6 +291,8 @@ impl PlanSpec {
         record: &ChatContext,
         instructions: &str,
         pending: &[ChatItem],
+        task_status: Option<&str>,
+        unsent: Option<&str>,
         now: SystemTime,
     ) -> Request {
         let instructions = self.instructions.as_deref().unwrap_or(instructions);
@@ -332,12 +339,15 @@ impl PlanSpec {
 
         inject_running_tool_calls(&mut ctx, &self.running_tool_calls);
 
+        let turn = self.turn_instructions.as_deref();
+        let last: Vec<_> = task_status.into_iter().chain(turn).chain(unsent).collect();
+        let last = last.join("\n");
         let planned = planning::plan_request(planning::RequestSnapshot {
             history: &ctx.items,
             instructions,
             tools: &self.tools,
             on_enter: self.on_enter,
-            turn_instructions: self.turn_instructions.as_deref(),
+            turn_instructions: (!last.is_empty()).then_some(last.as_str()),
             created_at: now,
         });
         Request {
@@ -719,6 +729,8 @@ pub struct PlanSpec {
     pub running_tool_calls: Vec<crate::generation::RunningToolCall>,
     /// This turn's expressive layers, its guide rendered per request; `None` is off.
     pub expressive: Option<Box<ExpressiveLayers>>,
+    /// A reply that only presents (progress, a local tool's question) tells no result.
+    pub presents: bool,
 }
 
 /// A reply's first request, planned against the reconciled record and current instructions.
@@ -900,6 +912,7 @@ mod expressive_tests {
             on_enter: false,
             running_tool_calls: vec![],
             expressive: dialect.map(|_| Box::new(layers.clone())),
+            presents: false,
         }
         .plan(record, "be nice", now);
         render_expressive(

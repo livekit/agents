@@ -75,6 +75,9 @@ pub enum SessionEvent {
         result: Option<Result<InputRoute, lk_agents_abi::errors::ProviderError>>,
         usage: Usage,
     },
+    /// The conversation as the save of an admitted answer left it. A question that it closed,
+    /// since the task that asked was canceled, takes no answer.
+    InputSaved(Box<SessionSnapshot>),
     Run {
         invocation_id: String,
         event: agent_run::AgentRunEvent,
@@ -156,6 +159,12 @@ enum Phase {
         candidates: Vec<InputCandidate>,
         offered: Vec<InputCandidate>,
     },
+    /// An admitted answer waits for its save.
+    Admitted {
+        message: ChatMessage,
+        admission: InputAdmission,
+        offered: Vec<InputCandidate>,
+    },
     Running(Invocation),
     Releasing(Invocation, InvocationRelease),
     Done,
@@ -165,14 +174,14 @@ impl Phase {
     fn invocation(&self) -> Option<&Invocation> {
         match self {
             Self::Running(invocation) | Self::Releasing(invocation, _) => Some(invocation),
-            Self::NotStarted | Self::Routing { .. } | Self::Done => None,
+            Self::NotStarted | Self::Routing { .. } | Self::Admitted { .. } | Self::Done => None,
         }
     }
 
     fn invocation_mut(&mut self) -> Option<&mut Invocation> {
         match self {
             Self::Running(invocation) | Self::Releasing(invocation, _) => Some(invocation),
-            Self::NotStarted | Self::Routing { .. } | Self::Done => None,
+            Self::NotStarted | Self::Routing { .. } | Self::Admitted { .. } | Self::Done => None,
         }
     }
 }

@@ -1,6 +1,8 @@
-use crate::agent_session::options::{RECORDING_ALL_OFF, RECORDING_ALL_ON, records_anything};
+use crate::agent_session::options::{RECORDING_ALL_OFF, records_anything};
+use lk_agents_abi::telemetry::report::{RecordingOptions, RecordingRequest};
 use lk_agents_abi::voice::session::{OpenRefused, SessionRefused};
 use lk_agents_abi::voice::session_effects::StartPlan;
+use lk_agents_core::telemetry::report::update_recording;
 
 #[derive(Clone, Copy)]
 pub enum SessionLifecycle {
@@ -71,10 +73,17 @@ impl SessionStartPlans {
     /// The job's recording and whether this session is its primary (records) and hosts the
     /// remote session protocol; `another_session_is_primary` is the job's claim already taken.
     /// A second session in the job neither records nor hosts.
-    pub fn plan_session_start(job_default: bool, another_session_is_primary: bool) -> StartPlan {
+    pub fn plan_session_start(
+        job_enabled: bool,
+        another_session_is_primary: bool,
+        request: RecordingRequest,
+    ) -> StartPlan {
         let is_primary = !another_session_is_primary;
-        let recording =
-            if job_default && is_primary { RECORDING_ALL_ON } else { RECORDING_ALL_OFF };
+        let recording = if job_enabled && is_primary {
+            update_recording(RecordingOptions::default(), request)
+        } else {
+            RECORDING_ALL_OFF
+        };
         StartPlan {
             recording,
             is_primary,

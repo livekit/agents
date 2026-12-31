@@ -145,7 +145,11 @@ pub fn batch_to_chat_message(messages: &[Message], created_at: f64, id: String) 
     if content.is_empty() {
         content.push(String::new());
     }
-    chat_message(ChatRole::User, content, created_at, id)
+    let mut row = chat_message(ChatRole::User, content, created_at, id);
+    if let Some(chat_item::Item::Message(message)) = row.kind_mut() {
+        caller_history::record_sources(messages, message);
+    }
+    row
 }
 
 /// A text chat message `id`.
@@ -296,6 +300,8 @@ pub struct TurnResult {
     /// The task that carries the reply: this one, or the later one it was merged into.
     pub answered_by: String,
     pub run_id: Option<String>,
+    /// More than one turn worked on the task: text an earlier one streamed is not its outcome.
+    pub overtaken: bool,
 }
 
 #[cfg(test)]

@@ -253,6 +253,7 @@ struct State {
     read_gate: Option<ReadGate>,
     authored_history: u64,
     rng: fastrand::Rng,
+    jitter: fastrand::Rng,
     /// Faults and latency start once the store is open.
     armed: bool,
     commit_answer_lost: bool,
@@ -319,6 +320,7 @@ impl FakeDatabase {
             read_gate: None,
             authored_history: 0,
             rng,
+            jitter: fastrand::Rng::with_seed(seed),
             armed: false,
             commit_answer_lost: false,
             down_until: Ts::ZERO,
@@ -583,6 +585,10 @@ impl Drop for Reading<'_> {
 
 #[async_trait::async_trait]
 impl ThreadDbConnection for FakeConnection {
+    fn retry_seed(&self) -> u64 {
+        self.db.state.lock().jitter.u64(..)
+    }
+
     async fn query(&self, statement: Statement) -> Result<Vec<Row>, StorageError> {
         let rows = self.query_once(statement).await;
         self.db.owe_resend(&rows);
@@ -668,7 +674,7 @@ impl FakeConnection {
             let token = SqlValue::Text(token.clone());
             statements.iter().any(|s| s.params().contains(&token))
         });
-        let plan = db.plan(true, !takes.is_empty(), carried.as_deref());
+        let mut plan = db.plan(true, !takes.is_empty(), carried.as_deref());
         let layer = db.layer(true, !takes.is_empty());
         if let Some(steal) = layer.intrude {
             db.registry.world.spawn_detached(db.clone().intrude(steal));
@@ -687,6 +693,9 @@ impl FakeConnection {
             db.dying.die_next_poll();
         }
         let commits = statements.iter().any(|s| s.kind() == Some(StatementKind::Commit));
+        if commits && let Some(ms) = db.setup.commit_answer_ms {
+            plan.after = Duration::from_millis(ms);
+        }
         let sent = statements.clone();
         let result = if db.carries_stolen(&statements) {
             db.fenced(self.inner.batch(statements)).await

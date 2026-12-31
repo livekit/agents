@@ -904,7 +904,7 @@ impl Conn {
         drop(st);
         self.0.settled.modify(|settled| settled.remove(&generation));
         if let Some(cause) = cause {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, (log_keys::AGENTDB_DATABASE_ID) = self.0.opts.database_id.as_str(); "agentdb connection lost: {cause}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (log_keys::AGENTDB_DATABASE_ID) = self.0.opts.database_id.as_str(), (log_keys::ERROR):% = cause; "agentdb connection lost");
         }
     }
 
@@ -1093,7 +1093,7 @@ impl Conn {
             writer.send(Outgoing { bytes, sent: None }).map_err(|_| WsdbError::Disconnected)
         });
         if let Err(error) = queued {
-            log::trace!(target: lk_agents_abi::LOG_TARGET, "agentdb frame not queued: {error}");
+            log::trace!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "agentdb frame not queued");
         }
     }
 

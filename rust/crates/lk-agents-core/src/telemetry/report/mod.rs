@@ -10,12 +10,35 @@ use lk_agents_abi::telemetry::report::records::{
     self, ChatItemLog, EvaluationLog, OutcomeLog, SessionReportLog, TagLog,
 };
 use lk_agents_abi::telemetry::report::{
-    RecordingOptions, ReportEventKind, ReportOutcome, SessionReport, TagMetadata,
+    RecordingOptions, RecordingRequest, ReportEventKind, ReportOutcome, SessionReport, TagMetadata,
 };
 use serde_json::Value as Json;
 
 pub use json::{console_json, options};
 pub use upload::{RecordingUpload, TRANSCRIPT_BYTES, TRANSCRIPT_ITEMS, upload};
+
+/// `base` with the settings `patch` names.
+pub fn overlay_recording(base: RecordingRequest, patch: RecordingRequest) -> RecordingRequest {
+    RecordingRequest {
+        audio: patch.audio.or(base.audio),
+        traces: patch.traces.or(base.traces),
+        logs: patch.logs.or(base.logs),
+        transcript: patch.transcript.or(base.transcript),
+        redaction: patch.redaction.or(base.redaction),
+    }
+}
+
+pub fn update_recording(
+    mut options: RecordingOptions,
+    request: RecordingRequest,
+) -> RecordingOptions {
+    options.audio = request.audio.unwrap_or(options.audio);
+    options.traces = request.traces.unwrap_or(options.traces);
+    options.logs = request.logs.unwrap_or(options.logs);
+    options.transcript = request.transcript.unwrap_or(options.transcript);
+    options.redaction = request.redaction.unwrap_or(options.redaction);
+    options
+}
 
 // The Cloud records (OTLP logs) must match what 1.8.10's `_upload_session_report` emitted.
 

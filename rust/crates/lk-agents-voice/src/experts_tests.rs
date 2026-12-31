@@ -191,17 +191,20 @@ fn a_tool_follow_up_drops_a_replaced_question_without_consuming_its_replacement(
     experts.presenting(SpeechId(1), pending);
     experts.person_turn();
     experts.ask("call_1", "r2", "Which address?".into(), false, None);
-    assert!(experts.unanswered(SpeechId(1)).unwrap().is_empty());
+    experts.retain_unanswered(SpeechId(1));
+    assert!(experts.questions(SpeechId(1)).is_empty());
     assert!(experts.delivered(SpeechId(1)).is_empty());
     assert_eq!(experts.next(floor(&tools)), Some(asked("call_1", "r2", "Which address?")));
 }
 
 #[test]
-fn progress_waits_for_the_floor_and_superseded_progress_is_coalesced() {
+fn progress_waits_for_its_call_and_the_floor_and_superseded_progress_is_coalesced() {
     let tools = [refunds()];
-    let mut experts = opened();
+    let mut experts = unrecorded();
     assert!(experts.progress("call_1", 1, "Looking up the booking".into()));
     assert!(experts.progress("call_1", 2, "Refund approved, issuing it".into()));
+    assert_eq!(experts.next(floor(&tools)), None, "the call has no output on the record");
+    experts.recorded("call_1");
     let busy = Floor { free: false, ..floor(&tools) };
     assert_eq!(experts.next(busy), None);
     assert_eq!(
@@ -298,6 +301,34 @@ fn duplicate_events_are_never_presented_twice_nor_resolve_the_call_twice() {
 }
 
 #[test]
+fn an_ended_task_is_shown_once_its_result_is_on_the_record_and_said_if_exact() {
+    for verbatim in [false, true] {
+        let tools = [refunds()];
+        let mut experts = opened();
+        experts.recorded("call_1");
+        assert_eq!(experts.ended_task("call_1", floor(&tools)), None, "it still runs");
+        let text = "Refunded".into();
+        experts.outcome(
+            "call_1",
+            ToolOutcome::Value { text, reply_required: true, verbatim, more: None },
+        );
+        assert_eq!(experts.ended_task("call_1", floor(&tools)), None, "its output is not written");
+        experts.pending_output("call_1", "working");
+        if verbatim {
+            assert_eq!(experts.ended_task("call_1", floor(&tools)), None, "it is not said yet");
+            assert_eq!(
+                experts.next(floor(&tools)),
+                Some(Presentation::Verbatim("Refunded".into()))
+            );
+        }
+        assert_eq!(experts.ended_task("call_1", floor(&tools)), Some((1, &tools[0])));
+        assert_eq!(experts.ended_task("call_1", floor(&[])), None, "this agent has no such tool");
+        experts.open("call_2", refunds());
+        assert_eq!(experts.ended_task("call_1", floor(&tools)), None, "other work still runs");
+    }
+}
+
+#[test]
 fn a_settled_or_superseded_question_cannot_receive_a_late_answer() {
     let tools = [refunds()];
     let mut experts = opened();
@@ -363,6 +394,20 @@ fn retained_records_restore_without_presenting_a_delivered_occurrence_again() {
     assert_eq!(restored.next(floor(&tools)), None);
 }
 
+/// The newest call is saved, and a record saved without it keeps the outcome on its first call.
+#[test]
+fn a_saved_record_keeps_its_newest_call() {
+    let mut experts = opened();
+    experts.forwarded("call_1", "call_2".into());
+    let mut saved = serde_json::to_value(&experts).unwrap();
+    for outcome_on in ["call_2", "call_1"] {
+        let mut restored: Experts = serde_json::from_value(saved.clone()).unwrap();
+        restored.outcome("call_1", ToolOutcome::Failed("Refund declined".into()));
+        assert_eq!(restored.written_on("call_1").0, outcome_on);
+        saved["delegations"]["call_1"].as_object_mut().unwrap().remove("newest");
+    }
+}
+
 #[test]
 fn an_outcome_resolves_the_originating_call_only_once_its_pending_output_is_recorded() {
     let tools = [refunds()];
@@ -370,12 +415,12 @@ fn an_outcome_resolves_the_originating_call_only_once_its_pending_output_is_reco
     experts.outcome("call_1", ToolOutcome::Failed("Refund declined".into()));
     assert_eq!(experts.next(floor(&tools)), None);
     assert_eq!(experts.pending_output("call_1", "working"), None);
-    assert!(experts.recorded("call_1"));
+    assert!(experts.recorded("call_1").is_some());
     assert_eq!(
         experts.pending_output("call_1", "working"),
         Some(ToolOutcome::Failed("Refund declined".into()))
     );
-    assert!(!experts.recorded("call_1"));
+    assert!(experts.recorded("call_1").is_none());
     assert_eq!(experts.next(floor(&tools)), None, "the deferred tool reply tells it");
 }
 
@@ -427,9 +472,9 @@ fn exact_outputs_keep_order_and_receipts_when_later_progress_and_results_overtak
 #[test]
 fn stable_remote_identity_reaches_a_replacement_agent_after_its_model_tool_is_renamed() {
     let mut experts = Experts::default();
-    experts
-        .open("original-output", ExpertTool::remote("flights-primary", "old_flight_tool", Some(0)));
-    assert!(experts.progress("original-output", 1, "Still searching".into()));
+    experts.open("original", ExpertTool::remote("flights-primary", "old_flight_tool", Some(0)));
+    experts.recorded("original");
+    assert!(experts.progress("original", 1, "Still searching".into()));
     let other_config = [ExpertTool::remote("flights-backup", "old_flight_tool", Some(0))];
     assert_eq!(experts.next(floor(&other_config)), None);
     let replacement = [ExpertTool::remote("flights-primary", "search_flights", Some(0))];
@@ -440,6 +485,7 @@ fn stable_remote_identity_reaches_a_replacement_agent_after_its_model_tool_is_re
 fn remote_ids_cannot_alias_local_agent_tool_identity() {
     let mut experts = Experts::default();
     experts.open("local-output", ExpertTool::local("helper", "help"));
+    experts.recorded("local-output");
     assert!(experts.progress("local-output", 1, "Local work".into()));
     let remote_lookalike = [ExpertTool::remote("agent:helper", "help", Some(0))];
     assert_eq!(experts.next(floor(&remote_lookalike)), None);
@@ -623,6 +669,7 @@ fn a_burst_of_progress_across_tasks_is_one_summary_behind_exact_output() {
     experts.exact("stock", 1, "Reference 42.".into(), None);
     experts.progress("stock", 2, "Collecting stock".into());
     experts.progress("sales", 2, "Rendering the PDF".into());
+    experts.recorded("sales");
     experts.recorded("stock");
     // The stock update waits behind its own exact output; the sales updates coalesce.
     assert_eq!(

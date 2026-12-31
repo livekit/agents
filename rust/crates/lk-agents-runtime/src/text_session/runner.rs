@@ -99,11 +99,14 @@ impl lk_agents_abi::session::SessionCommands for Runner {
         }
     }
 
+    fn call_forwarded(&self, _call_id: &str, _first_call_id: &str) {}
+
     fn remote_driver<'a>(
         &'a self,
         remote_id: &'a str,
         endpoint: &'a str,
         task: &'a lk_agents_abi::delegation::remote::RemoteTaskRef,
+        claimant: Option<std::sync::Weak<dyn lk_agents_abi::a2a::remote::RemoteTaskDriver>>,
     ) -> lk_agents_abi::BoxFuture<
         'a,
         Result<
@@ -111,7 +114,9 @@ impl lk_agents_abi::session::SessionCommands for Runner {
             lk_agents_abi::storage::StorageError,
         >,
     > {
-        Box::pin(async move { self.commands()?.remote_driver(remote_id, endpoint, task).await })
+        Box::pin(async move {
+            self.commands()?.remote_driver(remote_id, endpoint, task, claimant).await
+        })
     }
 
     fn cancel_remote<'a>(
@@ -215,13 +220,19 @@ impl lk_agents_abi::session::SessionCommands for Runner {
         Box::pin(async move { self.commands()?.recover(remote_id, endpoint, target).await })
     }
 
-    fn default_context<'a>(
+    fn send_context<'a>(
         &'a self,
         remote_id: &'a str,
         endpoint: &'a str,
-    ) -> lk_agents_abi::BoxFuture<'a, Result<Option<String>, lk_agents_abi::storage::StorageError>>
-    {
-        Box::pin(async move { self.commands()?.default_context(remote_id, endpoint).await })
+        task_id: Option<&'a str>,
+        answer: Option<&'a lk_agents_abi::session::InputRequestRef>,
+    ) -> lk_agents_abi::BoxFuture<
+        'a,
+        Result<lk_agents_abi::session::RemoteSendContext, lk_agents_abi::storage::StorageError>,
+    > {
+        Box::pin(async move {
+            self.commands()?.send_context(remote_id, endpoint, task_id, answer).await
+        })
     }
 
     fn remote<'a>(
@@ -537,6 +548,8 @@ fn start(
                     request: request.clone(),
                     agents: agents.clone(),
                     updates: updates.clone(),
+                    task_id: origin.execution_id.clone(),
+                    ended: None,
                 },
             )
         })

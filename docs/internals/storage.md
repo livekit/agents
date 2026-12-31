@@ -410,8 +410,10 @@ service. See [application records and transactions](../persistence.md#applicatio
 
 Runs waiting for a partition execute in the order their messages arrived: each
 message's `submitted` row is written before its run waits for the lease,
-and the rows' order is the order the waiters run in. Under `queue`, a waiter that has not taken the partition within 60 seconds gives up,
-and its task fails with `livekit/reason` `lease-timeout`. Under `batch` a
+and the rows' order is the order the waiters run in. A waiter confirms its row's
+`updated_at_ms` while it waits; a row not confirmed for 60 seconds is a dead waiter's and
+no longer holds back newer messages. Under `queue`, a waiter that has not taken the partition within 60 seconds gives up,
+and its task fails with `livekit/reason` `lease-timeout`, unless it continues a task that is still open or a waiting message continues its own. Under `batch` a
 waiter keeps waiting: the run that drains the inbox owns its messages.
 
 The `concurrent` policy is the one exception: its runs take no lease and
@@ -488,7 +490,10 @@ effects have their own commit boundaries.
 - **An early row.** Each message's task row is written `submitted` before
   its run waits for the lease, so `tasks/get` from any worker finds it at
   once; it goes `working` when the run takes the partition and reaches its
-  terminal state in the commit.
+  terminal state in the commit. A commit writes no answer, question, failure or
+  `Working` reply to a task while another message that names it waits for its turn: that message's row is still
+  `submitted`, or the `live` owner that picked it up names the task in the commit, which then
+  writes no cancellation or rejection by another turn either.
 - **A dead worker.** A run whose worker died is not run again: its task
   fails `worker-lost` when the next holder finds it, and the client resends.
 
@@ -724,7 +729,10 @@ A task row is the A2A `Task`: `id` is `task_id`, `contextId` the thread id,
 `message_id` is optional: it links the initiating incoming message for retry
 deduplication. Tasks initiated without an incoming message leave it `NULL`.
 `internal` holds framework transport metadata, including the pending question
-(`ask`), `deadline`, `parent`, and `answered` when a handler answered the turn `Working`.
+(`ask`), `deadline`, `parent`, `answered` when a handler answered the turn `Working`, and
+`replies`, each reply to a follow-up under the `messageId` it answers. For open delegated tasks,
+the private `caller_transcript` field retains bounded caller lines by ID across questions. The
+write that stores the task as ended clears it, and an ended task keeps only the replies.
 The task id is minted by the framework; with durable streams on, it is also the id of the
 task's stream, so the row keeps no reference to it. A row found `working` when a new run picks it up
 belonged to a worker that died, unless a handler answered it `Working`: no run holds that one.

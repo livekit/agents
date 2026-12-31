@@ -14359,6 +14359,12 @@ pub mod realtime {
                 "supports_overlapping_speech",
                 |v| v.extract::<bool>(),
             )?,
+            supports_silent_tool_replies: crate::py_values::attr_with(
+                obj,
+                "RealtimeCapabilities",
+                "supports_silent_tool_replies",
+                |v| v.extract::<bool>(),
+            )?,
         })
     }
 
@@ -14381,6 +14387,7 @@ pub mod realtime {
             supports_say,
             auto_turn_reply_generation,
             supports_overlapping_speech,
+            supports_silent_tool_replies,
         } = value;
         let kwargs = ::pyo3::types::PyDict::new(py);
         kwargs.set_item(
@@ -14438,6 +14445,10 @@ pub mod realtime {
         kwargs.set_item(
             "supports_overlapping_speech",
             ::pyo3::IntoPyObjectExt::into_bound_py_any(supports_overlapping_speech, py)?,
+        )?;
+        kwargs.set_item(
+            "supports_silent_tool_replies",
+            ::pyo3::IntoPyObjectExt::into_bound_py_any(supports_silent_tool_replies, py)?,
         )?;
         crate::py_calls::call(
             REALTIME_CAPABILITIES
@@ -21700,7 +21711,12 @@ pub mod storage_class {
         py: Python<'py>,
         value: ::lk_agents_abi::storage::TaskInternal,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let ::lk_agents_abi::storage::TaskInternal { ask, answered } = value;
+        let ::lk_agents_abi::storage::TaskInternal {
+            ask,
+            answered,
+            replies: _,
+            caller_transcript: _,
+        } = value;
         let kwargs = ::pyo3::types::PyDict::new(py);
         kwargs.set_item(
             "ask",
@@ -24891,6 +24907,96 @@ pub mod telemetry {
                     pyo3::sync::PyOnceLock::new();
                 CLASS.import(py, "opentelemetry.trace", "SpanContext")?.as_any()
             },
+            (),
+            Some(&kwargs),
+        )
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/telemetry/report/mod.rs.
+    static RECORDING_REQUEST: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn recording_request_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::telemetry::report::RecordingRequest> {
+        let py = obj.py();
+        if !obj.is_instance(RECORDING_REQUEST.import(
+            py,
+            "livekit.agents._generated.telemetry",
+            "RecordingRequest",
+        )?)? {
+            return Err(super::not_a(obj, "RecordingRequest"));
+        }
+        Ok(::lk_agents_abi::telemetry::report::RecordingRequest {
+            audio: crate::py_values::attr_with(obj, "RecordingRequest", "audio", |v| {
+                if v.is_none() { Ok(None) } else { (v.extract::<bool>()).map(Some) }
+            })?,
+            traces: crate::py_values::attr_with(obj, "RecordingRequest", "traces", |v| {
+                if v.is_none() { Ok(None) } else { (v.extract::<bool>()).map(Some) }
+            })?,
+            logs: crate::py_values::attr_with(obj, "RecordingRequest", "logs", |v| {
+                if v.is_none() { Ok(None) } else { (v.extract::<bool>()).map(Some) }
+            })?,
+            transcript: crate::py_values::attr_with(obj, "RecordingRequest", "transcript", |v| {
+                if v.is_none() { Ok(None) } else { (v.extract::<bool>()).map(Some) }
+            })?,
+            redaction: crate::py_values::attr_with(obj, "RecordingRequest", "redaction", |v| {
+                if v.is_none() { Ok(None) } else { (v.extract::<bool>()).map(Some) }
+            })?,
+        })
+    }
+
+    pub fn recording_request_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::telemetry::report::RecordingRequest,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ::lk_agents_abi::telemetry::report::RecordingRequest {
+            audio,
+            traces,
+            logs,
+            transcript,
+            redaction,
+        } = value;
+        let kwargs = ::pyo3::types::PyDict::new(py);
+        kwargs.set_item(
+            "audio",
+            match audio {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        kwargs.set_item(
+            "traces",
+            match traces {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        kwargs.set_item(
+            "logs",
+            match logs {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        kwargs.set_item(
+            "transcript",
+            match transcript {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        kwargs.set_item(
+            "redaction",
+            match redaction {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        crate::py_calls::call(
+            RECORDING_REQUEST
+                .import(py, "livekit.agents._generated.telemetry", "RecordingRequest")?
+                .as_any(),
             (),
             Some(&kwargs),
         )
@@ -30996,6 +31102,13 @@ pub mod voice_session {
             return Err(super::not_a(obj, "VoiceSessionArgs"));
         }
         Ok(::lk_agents_abi::voice::session::VoiceSessionArgs {
+            record: crate::py_values::attr_with(obj, "VoiceSessionArgs", "record", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (crate::generated::records::telemetry::recording_request_from_py(v)).map(Some)
+                }
+            })?,
             instructions: crate::py_values::attr_with(
                 obj,
                 "VoiceSessionArgs",

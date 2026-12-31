@@ -68,30 +68,29 @@ type Run = lk_agents_abi::OwnedTask<Result<(), RuntimeError>>;
 
 /// Runs the rig's worker after it registered, with `decisions` decisions let through.
 fn running(rig: RuntimeRig, decisions: usize) -> (Rig, Run) {
-    let RuntimeRig {
-        mut runtime,
-        handle,
-        peer,
-        sent,
-        started,
-        decisions: gate,
-        launches,
-        connections,
-        load,
-        launched,
-        ..
-    } = rig;
-    peer.send(register_message("worker")).unwrap();
-    gate.add_permits(decisions);
+    let mut runtime = rig.runtime;
+    rig.peer.send(register_message("worker")).unwrap();
+    rig.decisions.add_permits(decisions);
     let spawner = lk_agents_net::task::TokioSpawner::current();
     let task = lk_agents_abi::SpawnerExt::spawn(&spawner, async move { runtime.run().await });
-    let rig =
-        Rig { handle, peer, sent, started, decisions: gate, launches, connections, load, launched };
+    let rig = Rig {
+        handle: rig.handle,
+        peer: rig.peer,
+        sent: rig.sent,
+        started: rig.started,
+        decisions: rig.decisions,
+        launches: rig.launches,
+        connections: rig.connections,
+        load: rig.load,
+        launched: rig.launched,
+        cancellations: rig.cancellations,
+    };
     (rig, task)
 }
 
 /// The rig's parts a running worker leaves to the test.
 struct Rig {
+    cancellations: UnboundedReceiver<Cancellation>,
     handle: WorkerClient,
     peer: Peer,
     sent: tokio::sync::mpsc::UnboundedReceiver<protocol::WorkerMessage>,
@@ -155,6 +154,11 @@ fn decisions_started(started: &mut tokio::sync::mpsc::UnboundedReceiver<&'static
 async fn close(rig: Rig, task: Run) {
     rig.handle.send(WorkerCommand::Close).unwrap();
     tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap();
+}
+
+fn termination_message(id: &str) -> ServerMessage {
+    let termination = protocol::JobTermination { job_id: id.into() };
+    ServerMessage { message: Some(server_message::Message::Termination(termination)) }
 }
 
 // Catches: a repeated offer or assignment of one job launching it twice.
@@ -578,18 +582,18 @@ async fn invalid_samples_cannot_keep_an_idle_measurement_fresh() {
     close(rig, task).await;
 }
 
+async fn wait_for_snapshot(handle: &WorkerClient, predicate: impl Fn(&Snapshot) -> bool) {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !predicate(&handle.snapshot()) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("worker snapshot did not reach the expected state");
+}
+
 mod generated_sequences {
     use super::*;
-
-    async fn wait_for_snapshot(handle: &WorkerClient, predicate: impl Fn(&Snapshot) -> bool) {
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !predicate(&handle.snapshot()) {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("worker did not settle the generated operation");
-    }
 
     async fn next_host_operation(
         started: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>,
@@ -1076,9 +1080,7 @@ async fn a_kept_job_terminated_before_its_launch_ends_when_it_is_adopted() {
     };
     handle.send(WorkerCommand::MigrateJobs(vec![kept_job(), other.clone()])).unwrap();
     until_sent(&mut sent, |m| matches!(m.message, Some(Sent::MigrateJob(_)))).await;
-    let termination = protocol::JobTermination { job_id: "AJ_1".into() };
-    let termination = server_message::Message::Termination(termination);
-    peer.send(Ok(ServerMessage { message: Some(termination) })).unwrap();
+    peer.send(Ok(termination_message("AJ_1"))).unwrap();
     // The worker reads the termination before the next command.
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert!(terminated.try_recv().is_err(), "the job has no process yet");
@@ -1102,9 +1104,7 @@ async fn a_kept_job_terminated_before_its_token_gets_no_token() {
     let asking = ask(&handle, CLAIMS);
     let request = until_sent(&mut sent, |m| matches!(m.message, Some(Sent::CreateJobToken(_))));
     let Some(Sent::CreateJobToken(request)) = request.await.message else { unreachable!() };
-    let termination = protocol::JobTermination { job_id: "AJ_1".into() };
-    let termination = server_message::Message::Termination(termination);
-    peer.send(Ok(ServerMessage { message: Some(termination) })).unwrap();
+    peer.send(Ok(termination_message("AJ_1"))).unwrap();
     peer.send(answer(&request.request_id, "signed", "")).unwrap();
     let error = asking.await.unwrap().unwrap_err();
     assert!(error.message.contains("terminated the job"), "{error}");
@@ -1230,3 +1230,9 @@ fn token_mode_stops_on_a_server_without_job_tokens_and_a_key_pair_does_not() {
     let (outcome, _) = run_against(token_cfg("APIkey", "thiskeyistotallyunsafe"), 0, false);
     assert!(outcome.is_none(), "a key pair stays registered: {outcome:?}");
 }
+
+#[path = "jobs_thread_tests.rs"]
+mod resolved_thread;
+
+#[path = "jobs_termination_tests.rs"]
+mod termination;

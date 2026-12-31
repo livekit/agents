@@ -19,6 +19,14 @@ if TYPE_CHECKING:
 # The framework's turn instructions the frontend answers.
 ASK = "Ask the person this, in your own words"
 ASK_QUESTIONS = "The work waits for the person's answer to these questions"
+STATUS = "Status of the work you delegated, as of now."
+# Its last words while tasks are open, and once the last one ended.
+STATUS_ENDS = (
+    "This work is not done: never say or imply that it is.",
+    "Never imply this task is still running or that it did more.",
+)
+# What follows it while a task can still take the person's words.
+UNSENT = ("The person's last words were not sent to any task.", "When the person's last words also")
 PROGRESS = "Tell the person how their request is going"
 PROGRESS_TOGETHER = "Tell the person how their requests are going"
 RESULTS = "New results arrived from background tool calls"
@@ -33,6 +41,8 @@ NOTES = (
     "Open questions for this message.",
     "Response routing was unclear or unavailable",
 )
+# The framework's note after a reply the person cut off; a scenario states what is said next.
+UNHEARD = "Your last reply may not have told the user these results:"
 WAITING = "waiting for the person's answer to: "
 # What a tool's output reads while its body runs on after reporting progress.
 UPDATED = re.compile(
@@ -41,11 +51,13 @@ UPDATED = re.compile(
     r"message above\.",
     re.DOTALL,
 )
-RUNNING = (
-    "Remote task ",
-    "The remote request (",
+# What a call reads whose task's state or outcome is on another call.
+NO_OUTCOME = (
     "This request is already tracked by the existing remote task",
+    "Follow-up forwarded to the existing task",
+    "The request (",
 )
+RUNNING = ("Remote task ", "The remote request (", *NO_OUTCOME)
 # What a backend's tool returns to have its model hand a request to a nested backend.
 HAND_OVER = "Hand this request to the {} backend: "
 HANDED_OVER = re.compile(r"Hand this request to the (\S+) backend: (.*)", re.DOTALL)
@@ -70,7 +82,12 @@ def default(
 
 
 def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> list[Any]:
-    last = chat_ctx.items[-1]
+    items = [
+        item
+        for item in chat_ctx.items
+        if not (isinstance(item, ChatMessage) and (item.text_content or "").startswith(UNHEARD))
+    ]
+    last = items[-1]
     instruction = (
         last.text_content or ""
         if isinstance(last, ChatMessage) and last.role in ("system", "developer")
@@ -79,6 +96,15 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
     # Text sessions still ask through this instruction.
     if instruction.startswith(ASK):
         return [instruction.split(": ", 1)[1]]
+    # The status of the tasks comes first; what this reply answers, if anything, follows it.
+    if instruction.startswith(STATUS):
+        end = next(end for end in STATUS_ENDS if end in instruction)
+        instruction = instruction.partition(end)[2].lstrip("\n")
+        if instruction.startswith(UNSENT):
+            instruction = ""
+        if not instruction:
+            items = items[:-1]
+            last = items[-1]
     questions = ""
     if ASK_QUESTIONS in instruction:
         questions = " ".join(asked["question"] for asked in _data(instruction))
@@ -107,7 +133,7 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
         # new work under way is acknowledged, a continued task is not; finished calls are reported
         if not last.output.startswith(RUNNING):
             finished: list[str] = []
-            for item in reversed(chat_ctx.items):
+            for item in reversed(items):
                 if item.type != "function_call_output":
                     break
                 if not item.output.startswith(RUNNING):
@@ -127,8 +153,8 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
     if note := instruction.partition(FORWARDING)[2]:
         names = note.partition("Do not call ")[2].partition(" or resend")[0]
         forwarded.update(names.split(" or "))
-        if forwarded.intersection(tools):
-            raise PolicyFailure(f"the session is forwarding to a tool it still offers: {tools}")
+        if not forwarded.issubset(tools):
+            raise PolicyFailure(f"forwarding to {forwarded} changed the offered tools: {tools}")
     calls = [
         _by_id(task, utterance.text, chat_ctx, tools)
         for task in utterance.answers + utterance.changes
@@ -152,17 +178,24 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
 
 
 def _record(task: Task, chat_ctx: ChatContext) -> str:
-    """What the request shows of `task`: the output of the call that started it."""
+    """What the request shows of `task`: its outcome on the newest call that sent it a message,
+    or, until it ends, the output of the call that started it."""
     calls = {
         item.call_id
         for item in chat_ctx.items
         if item.type == "function_call"
-        and json.loads(item.arguments).get("request") == task.messages[0]
+        and json.loads(item.arguments).get("request") in task.messages
     }
-    for item in chat_ctx.items:
-        if item.type == "function_call_output" and item.call_id in calls:
-            return item.output
-    raise PolicyFailure(f"the request shows no output of the call that started {task}")
+    outputs = [
+        item.output
+        for item in chat_ctx.items
+        if item.type == "function_call_output"
+        and item.call_id in calls
+        and not item.output.startswith(NO_OUTCOME)
+    ]
+    if not outputs:
+        raise PolicyFailure(f"the request shows no output of a call that messaged {task}")
+    return outputs[-1]
 
 
 def _answered(chat_ctx: ChatContext) -> bool:
@@ -211,6 +244,13 @@ def _by_id(
         for item in chat_ctx.items
         if item.type == "function_call_output" and item.call_id in calls
     )
+    # Or the status of the open tasks, at the end of the request, names it.
+    last = chat_ctx.items[-1]
+    status = last.text_content or "" if isinstance(last, ChatMessage) else ""
+    if status.startswith(STATUS) and any(
+        open_.get("task_id") == task.id for open_ in _data(status)
+    ):
+        shown += f'\ntask_id "{task.id}"'
     if task.id not in shown and text is not None:
         return {"call": tool, "arguments": {"request": text}}
     if f'task_id "{task.id}"' not in shown:

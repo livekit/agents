@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::executor::{Connection, Exit, Runner, RunnerExecutor};
 use super::ipc_channel::{ChannelError, SendError, VERSION};
-use super::wire::{Hello, StartJob, ToChild, ToParent, bounded};
+use super::wire::{Hello, ResolvedThread, StartJob, ToChild, ToParent, bounded};
 use lk_agents_abi::worker::ipc::JobRunnerOptions;
 
 #[path = "supervisor_lifecycle.rs"]
@@ -36,7 +36,7 @@ pub struct RunnerFields {
     pub room_id: Option<String>,
 }
 
-/// A line on the `livekit.agents` logger naming the runner (`pid`, `job_id`, `room`, `room_id`)
+/// A line on the `livekit.agents` logger naming the runner (`pid`, `job_id`, `lk.pii.room_name`, `room_id`)
 /// after its own key-values.
 macro_rules! runner_log {
     ($runner:expr, $level:expr $(, $key:ident $(:$capture:tt)? = $value:expr)* ; $($message:tt)+) => {{
@@ -47,7 +47,7 @@ macro_rules! runner_log {
             $($key $(:$capture)? = $value,)*
             pid = runner.pid,
             job_id = runner.job_id.as_deref(),
-            room = runner.room.as_deref(),
+            (lk_agents_abi::telemetry::semconv::protocol::LK_PII_ROOM_NAME) = runner.room.as_deref(),
             room_id = runner.room_id.as_deref();
             $($message)+
         )
@@ -208,6 +208,10 @@ pub trait SupervisorCallbacks: Send + Sync + 'static {
         let refused = ApiError::new(ErrorKind::Auth, "the worker is not in token mode");
         Box::pin(std::future::ready(Err(refused)))
     }
+    /// The runner's job `job_id` resolved `thread`.
+    fn resolved_thread(&self, job_id: &str, thread: ResolvedThread) {
+        let _ = (job_id, thread);
+    }
 }
 
 const QUEUE: usize = 16;
@@ -309,6 +313,10 @@ impl RunnerSupervisor {
         })
     }
 
+    pub(super) fn cleanup_incomplete(&self) -> bool {
+        self.status.with(|s| s.incomplete && !s.cleaned)
+    }
+
     /// Until the supervision is over, or its cleanup was reported incomplete.
     async fn settled(&self) {
         self.status.until(|s| s.cleaned || s.incomplete).await;
@@ -363,7 +371,7 @@ async fn refuse(
     mut commands: mpsc::Receiver<Command>,
     status: signal::Producer<Status>,
 ) {
-    runner_log!(host.runner(), log::Level::Error; "launch failed before starting a runner: {cause}");
+    runner_log!(host.runner(), log::Level::Error, exc_text:% = cause; "launch failed before starting a runner");
     status.modify(|status| status.launched = Some(Err(cause.clone())));
     commands.close();
     while let Some(command) = commands.recv().await {
@@ -888,6 +896,12 @@ impl Driver {
             ToParent::JobAccepted { request_id, error } => self.on_job_accepted(request_id, error),
             ToParent::CreateJobToken { request_id, claims } => {
                 self.create_job_token(request_id, claims)
+            }
+            ToParent::ResolvedThread(thread) => {
+                // Known from before the job is sent: a job can resolve its thread as it starts.
+                if let Some(job_id) = &self.job_id {
+                    self.host.resolved_thread(job_id, thread);
+                }
             }
             ToParent::Ready { .. } => {
                 self.fail_protocol(Arc::new(ProtocolError::Unexpected("unsolicited Ready".into())))

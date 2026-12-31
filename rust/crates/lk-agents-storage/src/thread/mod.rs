@@ -88,14 +88,14 @@ impl Retry {
     /// waits on `clock`.
     pub(crate) fn new(clock: Arc<dyn Clock>, cx: &Cx) -> Self {
         let deadline = crate::deadline::or_default(&*clock);
-        Self::until(clock, deadline, cx)
+        Self::until(clock, deadline, cx, rand::random())
     }
 
     /// Until `deadline`, never past the caller's.
-    pub(crate) fn until(clock: Arc<dyn Clock>, deadline: Ts, cx: &Cx) -> Self {
+    pub(crate) fn until(clock: Arc<dyn Clock>, deadline: Ts, cx: &Cx, seed: u64) -> Self {
         let deadline = crate::deadline::current().map_or(deadline, |outer| outer.min(deadline));
         let epoch = clock.now();
-        let backoff = Backoff::jittered(RETRY_MIN_BACKOFF, RETRY_MAX_BACKOFF, rand::random())
+        let backoff = Backoff::jittered(RETRY_MIN_BACKOFF, RETRY_MAX_BACKOFF, seed)
             .until(Duration::ZERO, deadline.saturating_duration_since(epoch));
         Self { clock, cx: cx.clone(), epoch, deadline, backoff, attempts: 1 }
     }
@@ -174,11 +174,6 @@ impl Resend {
         Self { retry: Retry::new(clock, cx), write }
     }
 
-    /// Until `deadline`, never past the caller's.
-    pub(crate) fn until(clock: Arc<dyn Clock>, deadline: Ts, cx: &Cx, write: StorageWrite) -> Self {
-        Self { retry: Retry::until(clock, deadline, cx), write }
-    }
-
     /// `attempt` under this write's deadline: what its requests' waits inherit.
     pub(crate) async fn attempt<F: Future>(&self, attempt: F) -> F::Output {
         self.retry.attempt(attempt).await
@@ -234,7 +229,7 @@ impl Resend {
                 }
             }
         };
-        log::debug!(target: lk_agents_abi::LOG_TARGET, "write acknowledgment lost, reading back whether it applied: {lost}");
+        log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = lost; "write acknowledgment lost, reading back whether it applied");
         match self.attempt(probe()).await {
             Ok(Some(applied)) => Ok(applied),
             Ok(None) | Err(StorageError::Unavailable(_) | StorageError::Uncertain(_)) => {
@@ -309,12 +304,14 @@ impl Thread {
 
     /// The resends of one `write`, until the caller's deadline.
     pub(crate) fn resend(&self, write: StorageWrite) -> Resend {
-        Resend::new(self.background.clock.clone(), &self.cx, write)
+        self.resend_until(crate::deadline::or_default(self.clock()), write)
     }
 
     /// The resends of one `write`, until `deadline`.
     pub(crate) fn resend_until(&self, deadline: Ts, write: StorageWrite) -> Resend {
-        Resend::until(self.background.clock.clone(), deadline, &self.cx, write)
+        let retry =
+            Retry::until(self.background.clock.clone(), deadline, &self.cx, self.conn.retry_seed());
+        Resend { retry, write }
     }
 
     pub(crate) fn clock(&self) -> &dyn Clock {

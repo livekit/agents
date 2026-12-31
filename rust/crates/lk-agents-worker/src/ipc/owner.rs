@@ -10,13 +10,13 @@ use lk_agents_abi::worker::ipc::{JobCompletion, JobRunnerOptions, JobStatus};
 use lk_agents_abi::worker::ipc_host::{
     self, JobLauncher, LaunchReport, SupervisedJob, WorkerError,
 };
-use lk_agents_abi::worker::job::{RunningJobInfo, StartJob};
+use lk_agents_abi::worker::job::{ResolvedThread, RunningJobInfo, StartJob};
 use lk_agents_net::job_token::JobToken;
 use lk_agents_net::signal;
 
 use super::executor::{RunnerExecutor, ThreadExecutor};
 use super::process::{ProcessExecutor, ProcessReceipt};
-use super::process_pool::JobTokenIssuer;
+use super::process_pool::{JobObserver, JobReport, JobTokenIssuer};
 use super::{
     HEALTH_CHECK_GRACE, Hello, InitError, RunnerFields, RunnerSupervisor, SupervisorCallbacks, secs,
 };
@@ -78,6 +78,10 @@ impl JobSupervisor {
         }
     }
 
+    pub(super) fn cleanup_incomplete(&self) -> bool {
+        self.sup().is_some_and(|sup| sup.cleanup_incomplete())
+    }
+
     pub(crate) fn logger(&self) -> &JobLogger {
         &self.logger
     }
@@ -85,6 +89,12 @@ impl JobSupervisor {
     /// Token mode: the job's token requests go to `issuer`.
     pub(crate) fn with_job_tokens(mut self, issuer: Option<JobTokenIssuer>) -> Self {
         self.logger.job_tokens = issuer;
+        self
+    }
+
+    /// The thread the job resolves goes to `observer`.
+    pub(crate) fn with_observer(mut self, observer: Option<JobObserver>) -> Self {
+        self.logger.observer = observer;
         self
     }
 
@@ -111,7 +121,7 @@ impl ipc_host::JobSupervisor for JobSupervisor {
             options.memory_limit_mb = 0.0;
         }
         let state = Arc::new(Mutex::new(RunnerState::default()));
-        let logger = JobLogger { state: state.clone(), job_tokens: None };
+        let logger = JobLogger { state: state.clone(), job_tokens: None, observer: None };
         let failed =
             |error: lk_agents_net::env::ProcessError| WorkerError::Failed(error.to_string());
         Ok(Self {
@@ -224,7 +234,7 @@ impl ipc_host::JobSupervisor for JobSupervisor {
                 if let Err(error) =
                     launcher.completed(&telemetry::Cx::NONE, &context, completion).await
                 {
-                    log::error!(target: lk_agents_abi::LOG_TARGET, "the job launcher's completion callback raised: {error}");
+                    log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the job launcher's completion callback raised");
                 }
             }
             launched
@@ -350,12 +360,13 @@ impl ipc_host::ThreadLaunch for ThreadLaunch {
     }
 }
 
-/// What the runner's diagnostics name: its process and its job. In token mode, also where the
-/// job's token requests go.
+/// What the runner's diagnostics name: its process and its job. Also where the thread the job
+/// resolves goes and, in token mode, its token requests.
 #[derive(Clone, Default)]
 pub(crate) struct JobLogger {
     pub(crate) state: Arc<Mutex<RunnerState>>,
     pub(crate) job_tokens: Option<JobTokenIssuer>,
+    pub(crate) observer: Option<JobObserver>,
 }
 
 impl SupervisorCallbacks for JobLogger {
@@ -383,6 +394,12 @@ impl SupervisorCallbacks for JobLogger {
                 let refused = ApiError::new(ErrorKind::Auth, "the worker is not in token mode");
                 Box::pin(std::future::ready(Err(refused)))
             }
+        }
+    }
+
+    fn resolved_thread(&self, job_id: &str, thread: ResolvedThread) {
+        if let Some(observer) = &self.observer {
+            observer(job_id, JobReport::Thread(thread));
         }
     }
 }

@@ -351,7 +351,7 @@ impl Delegate {
                     let reported =
                         self.host.progress(&self.cx, &self.context, Some(message), extra, !silent);
                     if let Err(error) = reported.await {
-                        log::warn!(target: lk_agents_abi::LOG_TARGET, "an agent tool's progress was not delivered: {error}");
+                        log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "an agent tool's progress was not delivered");
                     }
                 }
                 Some(RunUpdate::Finished(settled)) => break Ok(*settled),

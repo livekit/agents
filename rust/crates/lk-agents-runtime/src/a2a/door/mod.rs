@@ -13,7 +13,9 @@ use lk_agents_abi::a2a::door::{
 };
 use lk_agents_abi::a2a::turn::TurnHost;
 use lk_agents_abi::errors::HostError;
-use lk_agents_abi::storage::{Storage as _, StorageError, StorageNamespace, TaskState, Unapplied};
+use lk_agents_abi::storage::{
+    Storage as _, StorageError, StorageNamespace, TASK_TERMINAL, TaskState, Unapplied,
+};
 use lk_agents_abi::worker::http::EndpointExchange;
 use lk_agents_core::a2a::auth::{authorize, first_message_scope};
 use lk_agents_core::a2a::rpc::{self, Call, Request, TaskRef};
@@ -667,7 +669,7 @@ impl Inner {
         match after {
             Ok(after) => after.records.is_empty() && !after.closed,
             Err(error) => {
-                log::debug!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, error:% = error; "A2A task stream look-ahead failed");
+                log::debug!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "A2A task stream look-ahead failed");
                 false
             }
         }
@@ -783,8 +785,22 @@ impl Inner {
                 match rpc::follow_up(id.clone(), &task, row.as_ref(), &self.partition_key) {
                     Ok(continuing) => (continuing, asked),
                     Err(refused) => {
-                        thread.close().await;
-                        return Ok(vec![refused]);
+                        // a resend of an admitted message still gets its task's saved result
+                        let receipt = thread
+                            .partition(&self.partition_key)
+                            .task_for_message(&message.message_id)
+                            .await?;
+                        let admitted = receipt.is_some_and(|row| {
+                            row.data.history.iter().any(|sent| {
+                                sent.message_id == message.message_id
+                                    && sent.task_id == message.task_id
+                            })
+                        });
+                        if !admitted {
+                            thread.close().await;
+                            return Ok(vec![refused]);
+                        }
+                        (None, None)
                     }
                 }
             }
@@ -828,7 +844,18 @@ impl Inner {
                 self.options.clone(),
             )
         };
+        let target = message.task_id.clone();
         let result = turn.run_message(message, None).await;
+        // the task ended while its message was admitted, so the refusal names its state
+        let refused = match (&result, target) {
+            (Err(StorageError::Invalid(reason)), Some(task_id)) if reason == TASK_TERMINAL => {
+                let task = TaskRef { id: task_id, context_id: context.clone() };
+                thread.task(&task.id).await.ok().and_then(|row| {
+                    rpc::follow_up(id.clone(), &task, row.as_ref(), &self.partition_key).err()
+                })
+            }
+            _ => None,
+        };
         thread.close().await;
         match result {
             Ok(result) => {
@@ -839,7 +866,7 @@ impl Inner {
             Err(error) => {
                 // Its error follows the events it published.
                 publisher.flush().await;
-                Err(error.into())
+                refused.map_or_else(|| Err(error.into()), |refused| Ok(vec![refused]))
             }
         }
     }

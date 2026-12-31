@@ -1227,6 +1227,17 @@ impl FallbackTts {
         slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
     }
 
+    /// Warm the first member with the options used for an attempt.
+    fn prewarm(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_calls::check_pid()?;
+        let engine = self.engine()?;
+        let cx = crate::py_calls::entry_cx()?;
+        crate::py_calls::detach_in_entry(py, || {
+            <FallbackTtsImpl as ::lk_agents_abi::llm::fallback::FallbackTts>::prewarm(engine, cx)
+        });
+        Ok(())
+    }
+
     /// Which entry most recently served, as a position in the host's list.
     #[getter]
     #[pyo3(name = "_core_active_index")]
@@ -4636,7 +4647,7 @@ impl ::lk_agents_abi::llm::fallback::ChainObserver for ChainObserverProxy {
         ) {
             Ok(value) => value,
             Err(error) => {
-                log::warn!(target: ::lk_agents_abi::LOG_TARGET, "ChainObserver._core_failed failed: {error}");
+                log::warn!(target: ::lk_agents_abi::LOG_TARGET, (::lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "ChainObserver._core_failed failed");
                 return;
             }
         };
@@ -5881,7 +5892,7 @@ impl ::lk_agents_abi::Llm for LlmProxy {
         ) {
             Ok(value) => value,
             Err(error) => {
-                log::warn!(target: ::lk_agents_abi::LOG_TARGET, "Llm._core_failed failed: {error}");
+                log::warn!(target: ::lk_agents_abi::LOG_TARGET, (::lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "Llm._core_failed failed");
                 return;
             }
         };

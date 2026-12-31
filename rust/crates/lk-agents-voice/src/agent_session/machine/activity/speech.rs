@@ -5,11 +5,12 @@ use crate::agent_session::machine::activity::scheduling::{
     PreemptiveDiscard, SpeechId, SpeechKind, VoiceRunParticipation,
 };
 use crate::agent_session::{
-    Answer, ClosePhase, GenerateReplyRequest, IdleWaiter, SayText, SpeechCall, SpeechCommand,
+    ClosePhase, GenerateReplyRequest, IdleWaiter, SayText, SpeechCall, SpeechCommand,
     VoiceCommandOrigin, VoiceDriver,
 };
 use crate::audio_recognition::{EndOfTurnInfo, TurnEdits};
 use crate::events::SessionEvent;
+use crate::experts::Question;
 use crate::generation::TurnOutcome as GenTurnOutcome;
 use crate::generation::{GenEvent, InputCheck, Providers, Replan, ReplyContext, ReplySource};
 use crate::tool_executor::{ToolCompletion, Toolset};
@@ -37,6 +38,8 @@ pub(crate) struct SpeechSpec {
     pub(crate) voice_run: VoiceRunParticipation,
     pub(crate) new_message: Option<ChatMessage>,
     pub(crate) turn_instructions: Option<String>,
+    /// Questions to present with the task status when the request is planned.
+    pub(crate) asks: Vec<Question>,
     pub(crate) source: ReplySource,
     /// Already resolved against the session default: the loop does not re-resolve options.
     pub(crate) allow_interruptions: bool,
@@ -61,6 +64,8 @@ pub(crate) struct SpeechSpec {
     pub(crate) end_of_turn: Option<EndOfTurnInfo>,
     /// The id a host's `say()` / `generate_reply()` answered with: the speech is created under it.
     pub(crate) host_speech: Option<SpeechId>,
+    /// A reply that only presents (progress, a local tool's question) tells no result.
+    pub(crate) presents: bool,
 }
 
 impl SpeechSpec {
@@ -72,6 +77,7 @@ impl SpeechSpec {
             voice_run: kind.voice_run(),
             new_message: None,
             turn_instructions: None,
+            asks: Vec::new(),
             source,
             allow_interruptions,
             add_to_chat_ctx: true,
@@ -85,6 +91,7 @@ impl SpeechSpec {
             host_asked: false,
             end_of_turn: None,
             host_speech: None,
+            presents: false,
         }
     }
 }
@@ -94,7 +101,7 @@ impl super::AgentActivity {
         self.speech_history.finished(speech) && !self.speech_scheduler.contains(speech)
     }
 
-    fn reply_predecessor_settled(&self, speech: SpeechId) -> bool {
+    pub(super) fn reply_predecessor_settled(&self, speech: SpeechId) -> bool {
         self.speech_history.settled(speech)
             || self.speech_scheduler.speech(speech).is_none_or(|handle| handle.done())
     }
@@ -391,15 +398,10 @@ impl VoiceDriver {
             self.emit_eou_metrics(info, Some(preemptive));
             return;
         }
-        let speech = self.start_speech(
+        self.start_speech(
             now,
             SpeechSpec {
-                turn_instructions: Self::ask_instructions(
-                    &self.session.chat_ctx,
-                    &self.session.experts,
-                    &questions,
-                    false,
-                ),
+                asks: questions,
                 new_message: Some(user),
                 chat_ctx,
                 guardrail,
@@ -413,7 +415,6 @@ impl VoiceDriver {
                 )
             },
         );
-        self.session.experts.presenting(speech, questions);
     }
 
     /// Emitted once the reply speech exists so it carries its id; never for a turn with no reply.
@@ -469,7 +470,7 @@ impl VoiceDriver {
     }
 
     /// The single admission point for every speech.
-    pub(crate) fn start_speech(&mut self, now: Ts, spec: SpeechSpec) -> SpeechId {
+    pub(crate) fn start_speech(&mut self, now: Ts, mut spec: SpeechSpec) -> SpeechId {
         let wall = self.step.wall();
         let user_metrics = spec.new_message.as_ref().map(|m| m.metrics.clone());
         let is_reply = matches!(spec.source, ReplySource::Llm);
@@ -501,6 +502,7 @@ impl VoiceDriver {
             on_enter: spec.on_enter,
             running_tool_calls: self.activity.tools.running_tool_calls(),
             expressive,
+            presents: spec.presents,
         };
 
         // A reply created while a speech is being cut waits for that speech's item. One created
@@ -520,6 +522,7 @@ impl VoiceDriver {
         let (id, state) = self.new_speech(spec.host_speech, spec.allow_interruptions);
 
         self.activity.note_speech_agent(id, kind);
+        self.session.experts.presenting(id, std::mem::take(&mut spec.asks));
 
         let realtime = matches!(spec.source, ReplySource::Realtime);
         let opened = if is_reply || realtime {
@@ -538,10 +541,10 @@ impl VoiceDriver {
             None => self.session.ids.mint("item"),
         };
         let request = match &spec.source {
-            ReplySource::Llm
-            | ReplySource::Text(_)
-            | ReplySource::TextStream
-            | ReplySource::Audio { .. } => plan.plan(&record, &instructions, wall),
+            ReplySource::Llm => self.plan_request(id, &plan, spec.tool_choice.as_ref(), &[]),
+            ReplySource::Text(_) | ReplySource::TextStream | ReplySource::Audio { .. } => {
+                plan.plan(&record, &instructions, wall)
+            }
             // No plan: the server decides what to say. The step needs the record and tools; there
             // is no TTS leg, but the words still go on the text stream.
             ReplySource::Realtime => crate::generation::Request {
@@ -695,6 +698,8 @@ impl VoiceDriver {
                 tools_running,
                 item,
                 cut_at,
+                heard,
+                cut_short,
             } => {
                 self.storage_step_spoken(speech);
                 if let Some(position) = cut_at
@@ -707,6 +712,7 @@ impl VoiceDriver {
                 } else {
                     self.activity.tools_in_flight.remove(&speech);
                 }
+                self.step_heard(speech, &heard, interrupted || cut_short);
                 let text = item.as_ref().and_then(|m| m.raw_text_content());
                 self.step_spoken(
                     now,
@@ -735,6 +741,7 @@ impl VoiceDriver {
                     self.say(now, SayText::Text(text), None, true, None);
                 }
             }
+            GenEvent::ModelSkipped { speech } => self.activity.tools.unheard.model_skipped(speech),
             GenEvent::Trace(step) => self.record_trace(step),
             GenEvent::OutputFailed { speech, error } => self.output_failed(now, speech, *error),
             GenEvent::ProviderFailed { speech, leg, recoverable, error } => {
@@ -845,44 +852,6 @@ impl VoiceDriver {
         }
     }
 
-    /// Answers each waiting [`ReplyPlan`](crate::generation::ReplyPlan) whose record is ready, or
-    /// with `None` once its speech is gone or the close passed its edge. `true` when one was.
-    pub(crate) fn settle_reply_plans(&mut self) -> bool {
-        let mut ready = self.settle_canceled_input_plans();
-        let mut waiting = std::collections::VecDeque::new();
-        while let Some((call, plan)) = self.activity.reply_plans.pop_front() {
-            let cancelled = self.session.closing_past_edge()
-                || self
-                    .activity
-                    .speech_scheduler
-                    .speech(plan.speech)
-                    .is_none_or(|s| s.interrupted() || s.done());
-            let committed =
-                plan.after.is_none_or(|after| self.activity.reply_predecessor_settled(after));
-            if !cancelled && (!committed || self.input_capture_pending(plan.speech)) {
-                waiting.push_back((call, plan));
-                continue;
-            }
-            ready = true;
-            if cancelled {
-                self.answer(Some(call), Answer::ReplyPlan(None));
-                continue;
-            }
-            self.activity.speech_scheduler.resume_after_tools(plan.speech);
-            if let Some(message) = plan.spec.new_message.as_ref().filter(|message| {
-                message.role == Role::User
-                    && message.raw_text_content().is_some_and(|text| !text.trim().is_empty())
-            }) {
-                self.begin_input_route(plan.speech, message.clone());
-                self.input_plans.insert(plan.speech, (call, plan));
-                continue;
-            }
-            self.answer(Some(call), Answer::ReplyPlan(Some(self.plan_reply(plan))));
-        }
-        self.activity.reply_plans = waiting;
-        ready
-    }
-
     /// `speaking` and the start of agent speech (which enables interruption) at the same instant,
     /// once per step.
     fn agent_started_speaking(&mut self, now: Ts, speech: SpeechId) {
@@ -966,7 +935,7 @@ impl VoiceDriver {
         if let Some(state) = self.activity.speech_scheduler.speech_mut(speech)
             && let Err(error) = state.mark_generation_done()
         {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, speech = speech.0, error:% = error; "speech step ended without an active generation");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, speech = speech.0, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "speech step ended without an active generation");
         }
         self.record_trace(SpeechStep::StepSpoken { speech, step, interrupted });
         // The step's edge is spent: the next step's first frame is a new one.
@@ -1136,6 +1105,10 @@ impl VoiceDriver {
     }
 
     pub(crate) fn release_speech(&mut self, now: Ts, speech: SpeechId) {
+        // a planned step that never reported spoken ended before a word
+        let state = self.activity.speech_scheduler.speech(speech);
+        let interrupted = state.is_some_and(|s| s.interrupted());
+        self.step_heard(speech, "", interrupted);
         let scheduler = &self.activity.speech_scheduler;
         let retry = scheduler.kind(speech) == Some(SpeechKind::TurnReply)
             || scheduler.speech(speech).is_some_and(|s| s.interrupted());
@@ -1205,6 +1178,7 @@ impl VoiceDriver {
             self.answer(Some(request), answer);
         }
         self.activity.tools.dropped.retain(|(s, _), _| *s != speech);
+        self.release_held_outcomes(speech);
     }
 
     /// A reply the person cut whose words are out and whose tools still run is done now, and the
@@ -1214,10 +1188,8 @@ impl VoiceDriver {
     /// while a VoiceTask awaits the speech. With storage, only persistence waits: the turn keeps
     /// its hold on the partition and commits in turn order.
     pub(crate) fn release_to_running_tools(&mut self, now: Ts, speech: SpeechId) {
-        let running = self.activity.tools_in_flight.contains(&speech)
-            || self.activity.tools.live(speech).next().is_some();
         let in_tools = self.activity.cut_by_person.contains(&speech)
-            && running
+            && self.activity.has_running_tools(speech)
             && !self.activity.is_realtime_speech(speech)
             && self.activity.speech_scheduler.contains(speech)
             && !self.activity.voice_tasks.awaits(speech);

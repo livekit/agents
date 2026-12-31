@@ -896,19 +896,29 @@ speech. Saving backend history does not make that queue durable.
    alone does not establish that the person heard them.
 
 Each source retains its original tool call and remote context/task references. Further
-messages to a working task reuse its observer; a response-handoff acknowledgement cannot
-replace the original final result. A local tool's progress follows the same ordered path.
+messages to a working task reuse its observer, and the newest call that sent one receives the
+task's one final result. A local tool's progress follows the same ordered path.
 
 ### When the fast brain runs
 
 Enqueueing alone does not invoke the model or start competing speech. The session serializes
 presentation with speech, interruption and VoiceTask scheduling. Progress, questions and
-results use presentation-only replies with business tools withheld. A result is written on its
-call when it arrives and told in the deferred reply that local tool results get, which may be
-empty when an earlier reply already told it. For a realtime model that reply's instructions
-also carry the text of each result, local or a backend's, since its server may not hold it.
+results use presentation-only replies with business tools withheld. A result is written on the
+task's newest call when it arrives and told in the deferred reply that local tool results get,
+which may be empty when an earlier reply already told it. For a realtime model that reply's
+instructions also carry the text of each result, local or a backend's, since its server may not
+hold it.
 Presentations do not resume an unresolved parent tool loop or mark its work complete. Normal
 human turns and held-response wake-ups retain their ordinary planning tools.
+
+A tool output that asks for a reply, a local tool's or a backend's result, stays unheard until a reply whose request held it plays to its end with words. When the person, a failed TTS or a failed audio output cuts such a reply, each later model request has a system note, right before the instructions that end it, until the results are told:
+
+- The note lists the unheard results, quotes the last 200 characters the person heard of the cut reply, and asks the model to tell the rest in its own words without making the calls again. History never holds it.
+- A hand-off keeps the unheard results. When the application replaces the history, a result it removed is dropped, and one it edited is quoted as it is now. The person's fourth turn after a result arrived drops it; a turn that is planned ahead and never recorded does not count.
+- A backend's question is asked in an ordinary reply, which gets the note and can tell the results. A reply that only presents progress or a local tool's question gets no note and tells no result, and neither does a guardrail's spoken refusal.
+- Three outputs are never unheard results: a verbatim result, which is said as written; the output of a call that still runs, as a tool's progress, a backend's first output or the receipt of a message to a running task; and the output of a tool that its reply was still waiting for when it was cut.
+- When the model fails in the middle of a reply, the reply counts as played to its end: if the person heard any of its words, its results count as told.
+- A realtime model gets no note.
 
 Remote latency does not delay interruption handling. A new human turn can reach the frontend
 while the remote body runs. The frontend decides whether acknowledgement is useful; there is

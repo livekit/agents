@@ -4,7 +4,7 @@ use livekit_protocol::agent::ChatRole;
 use livekit_protocol::agent::chat_context::{ChatItem, chat_item};
 use serde_json::{Map, Value};
 
-use super::{Ask, StorageError, TaskInternal, TaskState};
+use super::{Ask, StorageError, TaskInternal, TaskReply, TaskState};
 
 /// Decode the persisted protobuf JSON using the same conversion as history loads.
 pub fn decode_stored_item(payload: Map<String, Value>) -> Result<crate::ChatItem, StorageError> {
@@ -15,12 +15,11 @@ pub fn decode_stored_item(payload: Map<String, Value>) -> Result<crate::ChatItem
 }
 
 /// One history item of a partition.
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ItemRow {
     pub id: String,
     /// The A2A `messageId` of the message this item came from, the idempotency key.
-    #[cfg_attr(feature = "serde", serde(default))]
+    #[serde(default)]
     pub message_id: Option<String>,
     /// The `ChatContext.ChatItem`, as protobuf JSON.
     pub payload: ChatItem,
@@ -76,8 +75,7 @@ impl ItemRow {
 /// One A2A task of a partition. The A2A `Task` is
 /// `id = task_id`, `contextId = the thread id`, `status = (status, data.statusMessage, updated_at_ms)`,
 /// plus the fields of `data`.
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TaskRow {
     pub task_id: String,
     pub partition_key: String,
@@ -105,23 +103,21 @@ impl TaskRow {
 
 /// The `data` column: the A2A `Task` fields a row keeps, as v1 protobuf JSON; an absent field is
 /// left out.
-#[derive(Debug, Clone, Default, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TaskData {
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Vec::is_empty"))]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<a2a::Message>,
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifacts: Option<Vec<a2a::Artifact>>,
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Map::is_empty"))]
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub metadata: Map<String, Value>,
     /// `Task.status.message`.
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_message: Option<a2a::Message>,
 }
 
 /// One message received while the partition was running, under the `inbox` policy.
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InboxRow {
     pub id: i64,
     pub partition_key: String,
@@ -147,8 +143,7 @@ impl From<InboxRow> for RoutedInbox {
 
 /// One task row a write upserts: every column but `partition_key`, `pos` and `updated_at_ms`, which the
 /// statement fills.
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct TaskWrite {
     pub task_id: String,
     pub status: TaskState,
@@ -219,9 +214,8 @@ pub const SUBMIT_CHANNEL: &str = "submit";
 /// What `run_ended` records.
 #[crate::host(record(module = "storage_class", extract))]
 #[crate::host(wire_strs)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum RunOutcome {
     Completed,
     #[host(rename = "input-required")]
@@ -307,7 +301,8 @@ pub enum LeaseAfterCommit {
     Keep,
 }
 
-/// What a write changes; everything left `None` keeps the existing row's value.
+/// What a write changes; everything left `None` keeps the existing row's value, except that a
+/// terminal row never keeps an earlier `status_message`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TaskPatch {
     pub message_id: Option<String>,
@@ -316,11 +311,14 @@ pub struct TaskPatch {
     /// Merged over the row's `data.metadata`; an empty map changes nothing.
     pub metadata: Option<Map<String, Value>>,
     pub ask: Option<Ask>,
+    pub caller_transcript: Option<Vec<super::CallerLine>>,
     pub status_message: Option<a2a::Message>,
     pub history: Option<Vec<a2a::Message>>,
     pub artifacts: Option<Vec<a2a::Artifact>>,
     /// The turn answers the row `working`: no run holds it once committed.
     pub answered: bool,
+    /// Added to the row's replies.
+    pub replies: Vec<TaskReply>,
 }
 
 /// The pending transition a task waits on.
@@ -380,8 +378,9 @@ pub fn merge_write(
     if let Some(artifacts) = patch.artifacts {
         data.artifacts = Some(artifacts);
     }
-    if let Some(message) = patch.status_message {
-        data.status_message = Some(message);
+    // a `working` row keeps its question: a canceled reply makes it wait again
+    if patch.status_message.is_some() || status.is_terminal() {
+        data.status_message = patch.status_message;
     }
 
     let ask = if patch.ask.is_none() && (status.is_terminal() || status == TaskState::Working) {
@@ -401,7 +400,20 @@ pub fn merge_write(
         data,
         internal: {
             let answered = patch.answered;
-            (ask.is_some() || answered).then_some(TaskInternal { ask, answered })
+            let base = base.and_then(|b| b.internal.as_ref());
+            let mut replies = base.map_or_else(Vec::new, |internal| internal.replies.clone());
+            replies.extend(patch.replies);
+            // cleared by the database, which decides whether the task really ends
+            let caller_transcript = patch.caller_transcript.unwrap_or_else(|| {
+                base.map_or_else(Vec::new, |internal| internal.caller_transcript.clone())
+            });
+            let kept = !replies.is_empty() || !caller_transcript.is_empty();
+            (ask.is_some() || answered || kept).then_some(TaskInternal {
+                ask,
+                answered,
+                replies,
+                caller_transcript,
+            })
         },
     })
 }
@@ -500,7 +512,6 @@ pub fn timestamp(t: f64) -> pbjson_types::Timestamp {
 
 /// The host's twins: chat items and A2A messages
 /// become their protobuf JSON, which cannot fail for these types.
-#[cfg(feature = "serde")]
 mod host {
     use serde::Serialize;
     use serde_json::Value;
@@ -612,6 +623,27 @@ mod tests {
     }
 
     #[test]
+    fn every_write_carries_the_private_caller_transcript() {
+        let lines = vec![crate::storage::CallerLine {
+            id: "m".into(),
+            text: "Which airport?".into(),
+            from_frontend: true,
+            interrupted: true,
+        }];
+        let patch = TaskPatch { caller_transcript: Some(lines.clone()), ..TaskPatch::default() };
+        let task = merge_write("flight", None, TaskState::InputRequired, patch).unwrap();
+        let resumed =
+            merge_write("flight", Some(&task), TaskState::Working, TaskPatch::default()).unwrap();
+        assert_eq!(resumed.internal.as_ref().unwrap().caller_transcript, lines);
+        for status in
+            [TaskState::Completed, TaskState::Canceled, TaskState::Failed, TaskState::Rejected]
+        {
+            let done = merge_write("flight", Some(&resumed), status, TaskPatch::default()).unwrap();
+            assert_eq!(done.internal.unwrap().caller_transcript, lines);
+        }
+    }
+
+    #[test]
     fn a_later_write_keeps_the_row_and_clears_the_ask_when_terminal_or_working() {
         let base = merge_write(
             "AST_1",
@@ -651,6 +683,19 @@ mod tests {
         assert_eq!(ask(&working), None);
         let again = merge_write("AST_1", Some(&done), TaskState::Working, TaskPatch::default());
         assert!(matches!(again, Err(StorageError::Invalid(m)) if m.contains("is completed")));
+    }
+
+    /// Each reply waits for its own message's request, also after the task ended.
+    #[test]
+    fn a_reply_to_one_follow_up_never_replaces_another() {
+        let reply = |id: &str| TaskReply { message_id: id.into(), text: format!("to {id}") };
+        let mut task = None;
+        for (status, id) in [(TaskState::Working, "m2"), (TaskState::Working, "m3")] {
+            let patch = TaskPatch { replies: vec![reply(id)], ..TaskPatch::default() };
+            task = Some(merge_write("AST_1", task.as_ref(), status, patch).unwrap());
+        }
+        let ended = merge_write("AST_1", task.as_ref(), TaskState::Completed, TaskPatch::default());
+        assert_eq!(ended.unwrap().internal.unwrap().replies, [reply("m2"), reply("m3")]);
     }
 
     #[test]

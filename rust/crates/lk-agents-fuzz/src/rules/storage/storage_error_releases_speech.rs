@@ -7,7 +7,7 @@ use lk_agents_abi::storage::{StorageError, Unapplied};
 use lk_agents_voice::{
     agent_session::machine::activity::scheduling::SpeechId,
     events::SpeechOutcome,
-    trace::{InterruptStep, Step},
+    trace::{CloseAct, CloseStep, InterruptStep, SpeechStep, Step},
 };
 
 pub struct StorageErrorReleasesSpeech;
@@ -16,8 +16,8 @@ impl Rule for StorageErrorReleasesSpeech {
     const CONTRACT: Contract = Contract {
         id: "storage_error_releases_speech",
         guarantee: "Unavailable and VersionConflict settle and abandon receipts release the speech's completion barrier or close the bound call with an error.",
-        examples: &[unavailable_settled, conflict_abandoned, released_after_watchdog, error_closed],
-        counterexamples: &[unavailable_stuck, conflict_stuck],
+        examples: &[unavailable_settled, conflict_abandoned, released_after_watchdog, released_to_tools, released_by_close, error_closed],
+        counterexamples: &[unavailable_stuck, conflict_stuck, released_without_completion],
         probe: None,
     };
 
@@ -42,7 +42,18 @@ impl Rule for StorageErrorReleasesSpeech {
             if timed_out.is_some_and(|ended| ended < *at) {
                 continue;
             }
-            let done = host.speech(*speech).done_announcements().iter().any(|(done, _)| at < done);
+            // An interrupt or close can release the speech while its tools still run. A late
+            // settlement must not require the host to announce SpeechDone twice.
+            let released = r.journal().iter().find_map(|(when, step)| {
+                matches!(step, Step::Speech(SpeechStep::ReleasedToTools { speech: id })
+                    | Step::Close(CloseStep::Performed(CloseAct::Released { speech: id }))
+                    if id.0 == *speech)
+                .then_some(*when)
+            });
+            let done = host.speech(*speech).done_announcements().iter().any(|(done, outcome)| {
+                at < done || (*outcome == SpeechOutcome::Interrupted
+                    && released.is_some_and(|when| when < *done))
+            });
             check.expect(
                 Subject::Speech(*speech),
                 done || r.internal_view().error_close_requested_after(*at),
@@ -99,6 +110,32 @@ fn released_after_watchdog() -> Recording {
             delivered: true,
             result: Err(StorageError::Unavailable(Unapplied::local("outage"))),
         })
+        .done()
+}
+
+fn released_to_tools() -> Recording {
+    Authored::new()
+        .journal(Step::Speech(SpeechStep::ReleasedToTools { speech: SpeechId(1) }))
+        .speech_done(1, SpeechOutcome::Interrupted)
+        .later(1500)
+        .storage(failed(StorageOperation::Settle))
+        .done()
+}
+
+fn released_by_close() -> Recording {
+    Authored::new()
+        .journal(Step::Close(CloseStep::Performed(CloseAct::Released { speech: SpeechId(1) })))
+        .speech_done(1, SpeechOutcome::Interrupted)
+        .later(1500)
+        .storage(failed(StorageOperation::Settle))
+        .done()
+}
+
+fn released_without_completion() -> Recording {
+    Authored::new()
+        .journal(Step::Speech(SpeechStep::ReleasedToTools { speech: SpeechId(1) }))
+        .storage(failed(StorageOperation::Settle))
+        .later(30_000)
         .done()
 }
 

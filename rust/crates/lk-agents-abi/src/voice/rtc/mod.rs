@@ -116,9 +116,8 @@ pub fn silence_frame(samples_per_channel: u32, sample_rate: u32, num_channels: u
 /// `rtc.ConnectionState`. `room_io.py` reads it through `isconnected()`; the third state is what
 /// makes that a lossy read, so both are kept. Crosses as its name (`"connected"`); an `sdk` proxy
 /// reads an SDK number this build has no variant for as `disconnected`, the safe read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Default)]
 #[crate::host(codec(extract, emit, host = "str"))]
 #[crate::host(wire_enum)]
@@ -140,9 +139,10 @@ impl ConnectionState {
 
 /// `rtc.DisconnectReason`, verbatim. Crosses as [`as_str`](Self::as_str)'s name; an SDK number
 /// this build has no variant for reads as `unknown`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(deny_unknown_fields)]
 // `rtc.DisconnectReason`'s member, lower-cased, in wire order.
 #[crate::host(wire_enum(err = UnknownDisconnectReason, msg = UnknownDisconnectReason(s.to_owned())))]
 pub enum DisconnectReason {
@@ -505,12 +505,8 @@ pub struct StreamInfo {
 }
 
 // What a host `io.AudioOutput` answers its `_core_capabilities()` with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(
-    feature = "serde",
-    derive(serde::Serialize, serde::Deserialize),
-    serde(deny_unknown_fields)
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[crate::host(record(
     module = "rtc_wire",
     path = "livekit.agents.voice.io",

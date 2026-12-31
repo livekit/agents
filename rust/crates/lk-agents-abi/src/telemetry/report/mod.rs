@@ -11,6 +11,22 @@ use crate::voice::events::CloseReason;
 
 pub mod records;
 
+/// The recording settings a voice session asks for; `None` leaves one as it is.
+#[crate::host(record(module = "telemetry", extract, emit))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecordingRequest {
+    #[host(default = None)]
+    pub audio: Option<bool>,
+    #[host(default = None)]
+    pub traces: Option<bool>,
+    #[host(default = None)]
+    pub logs: Option<bool>,
+    #[host(default = None)]
+    pub transcript: Option<bool>,
+    #[host(default = None)]
+    pub redaction: Option<bool>,
+}
+
 /// What the session records to LiveKit Cloud. Every part is on unless the session turns it off.
 ///
 /// `redaction = False` never disables project-level redaction; it only declines to ask for it.
@@ -424,7 +440,8 @@ pub trait Tagger: Send + Sized + 'static {
 
 // Public data contracts. Python behavior remains in its adapters.
 
-/// Which recording features are active; keys default to ``True`` when not specified.
+/// Which recording features are active. At ``start()``, omitted keys are on; in
+/// ``update_options()``, they stay as they are.
 #[crate::host(record(
     module = "recording_options",
     path = "livekit.agents.voice.agent_session",

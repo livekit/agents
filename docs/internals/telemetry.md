@@ -36,9 +36,10 @@ everything to Rust.
    telemetry touchpoint is a path that starts with `telemetry::`: no telemetry
    item is imported under a short name. A reader who cares only about the logic
    skips those lines; review rejects a `use` of a telemetry item outside a
-   telemetry module. Telemetry is output only: logic
-   never reads telemetry state, and removing every `telemetry::` line leaves
-   behavior unchanged.
+   telemetry module. Recorded telemetry is output only:
+   logic never reads recorded spans, metrics or exporter state. The resolved
+   thread and channel on `Cx` are shared context, not recorded telemetry:
+   reporting code may read them (the job update does).
 5. **Standards first.** Model requests, tool calls and agent invocations follow
    the OpenTelemetry GenAI semantic conventions ([reference](telemetry-reference.md#standard-conventions)). LiveKit keys extend them only
    where no convention exists.
@@ -63,7 +64,7 @@ everything to Rust.
                                                                                       (traces, metrics)
   session end ──────────────────► session report + recording ────────────────────► Cloud upload
 
-  Python logging, Rust log ─────► stdout (JSON in production) ───────────────────► hosted sidecar
+  Python logging, Rust log ─────► job logs to application OTLP and Cloud (hosted files or OTLP)
 ```
 
 | Signal | Produced in | Cloud | User endpoint | Wire |
@@ -74,7 +75,7 @@ everything to Rust.
 | Worker state | the worker's own gauges, rendered by `lk_agents_net::export::prometheus` | no | no | Prometheus text at `/metrics` on the worker's `prometheus` listener |
 | Report records | `lk_agents_core::telemetry::report` | yes | no | OTLP logs (`chat_history`, `evaluations`) |
 | Session report and recording | `lk_agents_core::telemetry::report`, uploaded by `lk_agents_net::export` | yes | no | report upload |
-| Process logs | `log` facade and Python `logging` | hosted agents, through the sidecar | no | stdout; never OTLP, so self-hosted agents' logs stay out of Cloud |
+| Process logs | `log` facade and Python `logging` | OTLP or hosted collection | yes | job logs follow each destination’s content policy |
 
 ### Spans
 
@@ -256,7 +257,39 @@ setup and close use the thread and channel from the owner’s log scope without 
 `Toolset.for_run` runs in the caller's own code before the run opens its store, so it sees the
 caller's thread.
 
-`Cx.thread` is telemetry only: no storage, routing or delegation code reads it.
+No storage, routing or delegation code reads `Cx.thread`; the job update does.
+
+**The job's thread reaches the server from the same `Cx`.** The server knows only the thread
+its dispatch names. The job process sends its worker `ToParent::ResolvedThread` with the thread
+and channel of the job's root `Cx` at the job's start, and of the primary session's `Cx` when
+that session starts: a primary session on a store bound to another thread replaces the job's.
+It sends only a value that differs from the last one sent, nothing before a thread resolves,
+and a fake job sends none. The worker forwards a valid `AT_` ID of a job it holds in an
+`UpdateJobStatus` that repeats `JS_RUNNING`, because the server applies the status of every
+update, with `thread_id` and `thread_session_channel`. The status updates themselves carry no
+thread. A thread that resolves before the launch receipt waits for it, and the worker drops a
+thread for a job that ended. A2A turns and standalone text runs have no worker job and send
+nothing.
+
+A job treats the thread and channel its dispatch names as already sent, so it reports only a
+value that differs. The supervisor holds the job's id before it sends `StartJob`, so a thread
+resolved during the start is delivered. Delivery is best effort: a full IPC or worker command
+queue, or a job process that exits, can lose a report, and two reports that arrive before the
+launch receipt collapse into the last one. A report unsent when the worker's connection drops is
+lost: the worker does not send it again, and the job reports only its next change. A job kept
+across a dev reload can lose a report sent before the new worker adopts it.
+
+The channel sent is the `Cx`'s, mapped by name to the protocol's enum
+(`worker::job::session_channel`); a name with no value there (`delegation`, a custom one) is
+sent as unspecified. One value is decided for the job update alone: room IO marks
+`RoomIoEvent::ParticipantLinked` with `sip`, the primary session passes it to
+`JobExecution::participant_linked` from its host drain, and once that session links a SIP
+participant and the dispatch names no channel, the job update says `phone`. `sip` is the call's
+direction, inbound or outbound, or none. A later link to another kind restores the session's
+channel. An unlink does not: a caller's hang-up unlinks too, and that job was still a phone
+call. A dispatch that names a channel wins over the link. `Cx` does not follow the link: for
+that call `lk.channel` stays `voice` in logs, spans and Cloud metrics while the job update says
+`phone`. This difference is known and accepted.
 
 **The channel travels the same way.** `lk.channel` is one more field next to the thread: on
 `Cx` (`channel()`, `with_channel()`), in the context variable, in the log scope and in the
@@ -341,7 +374,7 @@ the recording decision separately from the application endpoint's admission.
 | | LiveKit Cloud | User endpoint |
 | --- | --- | --- |
 | Enabled by | hosted or Cloud-connected job | `OTEL_EXPORTER_OTLP_*` or `telemetry.configure(...)` |
-| Signals | traces, metrics, report logs | traces, metrics |
+| Signals | traces, metrics, job logs, report logs | traces, metrics, job logs |
 | Scope | per job: a record is exported only while its job is registered and recording that signal | process |
 | Before the recording decision | spans of the job are held, bounded, and released or dropped with the decision | exported |
 | Content | sent as recorded, keyed for Cloud's redaction ([reference](telemetry-reference.md#cloud-ingest-and-redaction)) | `allow_pii` |
@@ -952,6 +985,11 @@ A key moves to protocol only when a second producer emits it.
 
 **An attribute**: add a field to the span's start or end `Attrs` struct. Its key is new in this
 registry, a protocol shared key, or a GenAI key.
+
+For a renamed field with the same type and meaning, declare `legacy = "old.key"`
+on its `#[attr]`. This writes the same value under both keys and keeps the
+metric and label on the current key. See [the migration table](../telemetry.md#migrating-telemetry-queries).
+When retiring an alias, remove the argument and regenerate the registry.
 
 **A metric**: add `metric = Instrument` to a measured end field, or declare a
 `#[metric]` instrument and record it where its value is computed.

@@ -526,6 +526,8 @@ fn a_say_released_before_its_step_reports_keeps_its_source() {
         tools_running: false,
         item: Some(Box::new(said)),
         cut_at: None,
+        heard: "One moment.".into(),
+        cut_short: false,
     };
     driver.on_generation(Ts::ZERO, spoken);
     let sources: Vec<Source> = driver
@@ -632,11 +634,25 @@ fn initial_session(
 // Catches: a second session in one job recording, or hosting the remote session.
 #[test]
 fn only_the_primary_session_records_or_hosts() {
-    let plan = |primary_taken| SessionStartPlans::plan_session_start(true, primary_taken);
+    let plan = |primary_taken| {
+        SessionStartPlans::plan_session_start(true, primary_taken, Default::default())
+    };
     let first = plan(false);
     assert!(first.is_primary && first.hosting && first.records && first.recording.audio);
     let second = plan(true);
     assert!(!second.is_primary && !second.hosting && !second.records);
+}
+
+// Catches: an override bypasses job policy or turns a secondary session into a recorder.
+#[test]
+fn recording_overrides_respect_job_and_primary() {
+    use lk_agents_abi::telemetry::report::RecordingRequest;
+    let request = RecordingRequest { audio: Some(false), logs: Some(true), ..Default::default() };
+    let plan = |enabled, taken| SessionStartPlans::plan_session_start(enabled, taken, request);
+    let options = plan(true, false).recording;
+    assert!(!options.audio && options.logs && options.traces && options.transcript);
+    assert!(!plan(false, false).records);
+    assert!(!plan(true, true).records);
 }
 
 // Catches: interruption metrics never reaching `metrics_collected`. The detector's verdict carries

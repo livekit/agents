@@ -5,6 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use lk_agents_abi::llm::chat_context::protocol::decode_chat_item;
 use serde_json::Value;
 
+use crate::persistence::session_state::{conversation, snapshot_value};
+use lk_agents_abi::storage::TaskState;
+use lk_agents_abi::storage::thread::TaskPatch;
+use lk_agents_core::a2a::merged_into;
+use lk_agents_core::session::input::{self, Waits};
 use lk_agents_storage::{CommitOptions, Committed, ItemRow, Partition, Run, StorageError};
 
 /// The stored session format. A snapshot of another version is refused, never migrated.
@@ -324,22 +329,60 @@ pub(crate) fn routing_budget(state: &Value) -> Value {
     routing
 }
 
+/// Closes in `state` the answered questions whose every asking task was canceled, and returns them.
+async fn withdraw_canceled(
+    partition: &Partition,
+    state: &mut Value,
+    mut answered: Waits,
+) -> Result<Waits, StorageError> {
+    let mut asking = BTreeSet::new();
+    for task_id in answered.values().flatten() {
+        if partition.checkpoint(task_id).await? != Some(TaskState::Canceled) {
+            asking.insert(task_id.clone());
+        }
+    }
+    answered.retain(|_, tasks| tasks.is_disjoint(&asking));
+    if !answered.is_empty()
+        && let Some(mut saved) = conversation(state)
+    {
+        input::withdraw(&mut saved, answered.keys());
+        *state = snapshot_value(*saved)?;
+    }
+    Ok(answered)
+}
+
 /// A run whose state is the session's routing snapshot: hydrated as it opens, packed as it
 /// writes, its referenced content written once.
 pub struct SessionRun {
     run: Run,
     state: Option<Value>,
+    /// The open questions of the state as last read or written.
+    waits: Waits,
+    /// The tasks whose own turn is still to end them.
+    running: Vec<String>,
 }
 
 impl SessionRun {
     /// A failed read drops `run`, which ends and releases it.
     pub async fn new(run: Run) -> Result<Self, StorageError> {
-        let state = hydrate(run.partition(), run.state().cloned(), run.history()).await?;
-        Ok(Self { run, state })
+        let mut state = hydrate(run.partition(), run.state().cloned(), run.history()).await?;
+        let mut waits = Waits::new();
+        if let Some(state) = &mut state
+            && let Some(saved) = conversation(state)
+        {
+            waits = input::waits(&saved);
+            // the run that saved an answer can end before it checks the task that asked
+            withdraw_canceled(run.partition(), state, input::held(&saved)).await?;
+        }
+        Ok(Self { run, state, waits, running: Vec::new() })
     }
 
     pub fn state(&self) -> Option<&Value> {
         self.state.as_ref()
+    }
+
+    pub fn set_running(&mut self, tasks: Vec<String>) {
+        self.running = tasks;
     }
 
     pub fn set_state(&mut self, state: Value) {
@@ -356,22 +399,68 @@ impl SessionRun {
         Ok(packed)
     }
 
-    /// The history and the routing state, durable without ending the run.
+    /// A task's question is a copy of the one it forwards: the write that closes the original
+    /// completes a task that then waits on no open question, merged into the task whose turn closed
+    /// it. A task that still runs goes on without its question. Returns the local questions that
+    /// the state answers, with the tasks that asked them.
+    async fn end_waits(&mut self, state: &Value) -> Result<Waits, StorageError> {
+        // a run without the lease writes no state
+        let Some(saved) = self.run.lease().and_then(|_| conversation(state)) else {
+            return Ok(Waits::new());
+        };
+        let waits = input::waits(&saved);
+        for (task_id, closed_by) in input::ended_waits(&self.waits, &waits, &saved) {
+            let written = self.run.tasks().writes().iter().any(|write| write.task_id == task_id);
+            if written || self.run.tasks().pending_ask(&task_id).await?.is_none() {
+                continue;
+            }
+            let mut patch = TaskPatch::default();
+            if self.running.contains(&task_id) {
+                self.run.tasks().write(&task_id, TaskState::Working, patch).await?;
+                continue;
+            }
+            // outside an endpoint, a saved conversation still names its last task
+            if let Some(closed_by) = closed_by
+                && !self.run.task_id().is_empty()
+                && self.run.partition().task(&closed_by).await?.is_some()
+            {
+                patch.metadata = Some(merged_into(&closed_by));
+            }
+            self.run.tasks().write(&task_id, TaskState::Completed, patch).await?;
+        }
+        let answered = input::answered(&self.waits, &saved);
+        self.waits = waits;
+        Ok(answered)
+    }
+
+    /// The history and the routing state, durable without ending the run. Returns the state as
+    /// saved: a local question that it answers is closed instead when its task was canceled.
     pub async fn checkpoint(
         &mut self,
-        state: Value,
+        mut state: Value,
         history: Vec<livekit_protocol::agent::chat_context::ChatItem>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<Value, StorageError> {
         let rows: Vec<ItemRow> =
             history.iter().cloned().filter_map(|i| i.item.map(ItemRow::new)).collect();
+        let answered = self.end_waits(&state).await?;
         let packed = self.stage(&state, &rows)?;
         self.run.checkpoint(packed, history).await?;
-        self.state = Some(state);
-        Ok(())
+        // that write completed the task unless a cancel came first: its row tells which one won
+        let canceled = withdraw_canceled(self.run.partition(), &mut state, answered).await?;
+        if !canceled.is_empty() {
+            let packed = self.stage(&state, &rows)?;
+            let history = self.run.history().iter().map(|row| row.payload.clone()).collect();
+            self.run.checkpoint(packed, history).await?;
+            // a caller that still holds the answer is refused again
+            self.waits.extend(canceled);
+        }
+        self.state = Some(state.clone());
+        Ok(state)
     }
 
     pub async fn commit(&mut self, opts: CommitOptions) -> Result<Committed, StorageError> {
         if let Some(state) = self.state.clone() {
+            self.end_waits(&state).await?;
             let rows = self.run.history().to_vec();
             let packed = self.stage(&state, &rows)?;
             self.run.set_state(packed);

@@ -92,6 +92,15 @@ pub struct JobShutdown {
     /// What ended the job.
     #[attr("lk.shutdown.cause")]
     pub cause: ShutdownCause,
+    /// Legacy flag for an explicit application shutdown.
+    #[attr("lk.shutdown.user_initiated")]
+    pub user_initiated: bool,
+}
+
+impl JobShutdown {
+    pub fn new(reason: String, cause: ShutdownCause) -> Self {
+        Self { reason, cause, user_initiated: cause == ShutdownCause::Application }
+    }
 }
 
 /// The application's `on_session_end` callback, when one is registered.
@@ -192,7 +201,7 @@ pub struct WaitForAudioTrackEnd {
 #[event(name = "track_subscribed")]
 #[derive(Attrs)]
 pub struct TrackSubscribed {
-    #[attr(protocol::LK_TRACK_ID)]
+    #[attr(protocol::LK_TRACK_ID, legacy = "lk.track_sid")]
     pub track_id: String,
     #[attr(protocol::LK_TRACK_SOURCE)]
     pub source: String,
@@ -224,6 +233,6 @@ pub struct PublishAudioOutput;
 
 #[derive(Attrs)]
 pub struct PublishAudioOutputEnd {
-    #[attr(protocol::LK_TRACK_ID)]
+    #[attr(protocol::LK_TRACK_ID, legacy = "lk.track_sid")]
     pub track_id: String,
 }

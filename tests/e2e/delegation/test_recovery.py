@@ -21,8 +21,8 @@ TRIP = "Book a flight and a hotel in Lisbon"
 PAY = "Pay for the flight"
 CHARGE = "Charge 240 euros to the card ending 4242"
 CHARGED = "Charged 240 euros."
-# a lease lives 10 s on its holder's clock (`lk-agents-storage/src/thread/mod.rs`, `LeaseTiming`)
-LEASE_TTL = 10.0
+# a lease lives 30 s on its holder's clock (`lk-agents-storage/src/thread/mod.rs`, `LeaseTiming`)
+LEASE_TTL = 30.0
 # a request waits 10 s for its answer, tried 4 times 0.1 s, 2 s and 2 s apart
 # (`lk-agents-abi/src/types/connect.rs`, `DEFAULT_API_CONNECT_OPTIONS`)
 SEND_BUDGET = 4 * 10.0 + 0.1 + 2.0 + 2.0 + 1.0
@@ -141,7 +141,6 @@ async def test_a12_a_backend_that_lost_its_lease_stops_its_turn_and_the_person_i
         assert list(flights.tasks.values()) == [flight]
 
 
-# TODO: needs a livekit-server with livekit/livekit#5160; red on a released server
 async def test_a12_a_hung_up_task_is_continued_on_the_redialed_call(delegation: Delegation) -> None:
     flights = delegation.backend("flights")
     thread = await delegation.thread()
@@ -286,7 +285,6 @@ async def test_a_backends_failure_is_read(delegation: Delegation) -> None:
         assert "No seats are left to Lisbon." in await chat.read()
 
 
-# TODO: needs a livekit-server with livekit/livekit#5160; red on a released server
 async def test_a1_two_answers_to_one_question_reach_its_task_once(delegation: Delegation) -> None:
     flights = delegation.backend("flights")
     thread = await delegation.thread()
@@ -412,7 +410,7 @@ async def test_a10_a_yes_does_not_approve_the_action_with_changed_arguments(
 
 
 @pytest.mark.parametrize("named", ["unknown", "another backend's", "ended"])
-async def test_a11_a_task_id_the_backend_cannot_continue_is_rejected_before_dispatch(
+async def test_a11_only_a_known_ended_task_can_start_a_fresh_follow_up(
     delegation: Delegation, named: str
 ) -> None:
     flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
@@ -433,7 +431,15 @@ async def test_a11_a_task_id_the_backend_cannot_continue_is_rejected_before_disp
             FRONTEND, {"call": "hotels", "arguments": {"request": words, "task_id": task_id}}
         )
         await chat.send(words)
-        assert await chat.read()
-        assert list(hotels.tasks.values()) == [hotel]
+        if named == "ended":
+            follow_up = await hotels.task()
+            assert follow_up.id != hotel.id
+            assert await follow_up.received() == [words]
+            await follow_up.finish("Late checkout added.")
+            assert await chat.read() == "Late checkout added."
+            assert list(hotels.tasks.values()) == [hotel, follow_up]
+        else:
+            assert await chat.read()
+            assert list(hotels.tasks.values()) == [hotel]
         assert await hotel.received(now=True) == ["Book a hotel in Lisbon"]
         assert await flight.received(now=True) == [BOOK_FLIGHT]

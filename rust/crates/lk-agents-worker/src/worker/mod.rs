@@ -12,6 +12,7 @@ use livekit_protocol::{
     self as proto, JobStatus, RegisterWorkerResponse, ServerMessage, WorkerMessage,
 };
 use lk_agents_abi::errors::{ApiError, ErrorKind};
+use lk_agents_abi::worker::job::ResolvedThread;
 use lk_agents_abi::{Clock, Spawner, TimerSet, Ts, WallAnchor};
 use lk_agents_abi::{OwnedTask, SpawnerExt};
 use lk_agents_net::blocking_io::BlockingIo;
@@ -79,6 +80,11 @@ pub enum WorkerCommand {
     JobStatus {
         job_id: JobId,
         status: JobStatus,
+    },
+    /// The job resolved `thread`.
+    ResolvedThread {
+        job_id: JobId,
+        thread: ResolvedThread,
     },
     /// Token mode: asks the server for a token with `claims` for the job `job_id`.
     CreateJobToken {
@@ -300,6 +306,7 @@ pub struct Worker {
     next_slot: u32,
     draining: bool,
     drain_reported: bool,
+    outstanding_reaps: Vec<signal::Cell<bool>>,
     previous_status: Option<crate::WorkerStatus>,
     /// Places the dispatch timeline in unix time.
     wall: WallAnchor,
@@ -723,6 +730,7 @@ enum Completion {
     Load(Option<Result<f32, crate::load::LoadError>>),
     CpuSample(load_driver::CpuSampleResult),
     Done,
+    LaunchCancelled(Slot, LaunchCleanup),
     EndpointDone(u64),
 }
 
@@ -825,6 +833,7 @@ impl Worker {
 
             draining: false,
             drain_reported: false,
+            outstanding_reaps: Vec::new(),
             previous_status: None,
 
             job_token_requests: HashMap::new(),
@@ -877,7 +886,7 @@ impl Worker {
         if let Err(error) =
             host_outcome("endpoint shutdown", async { self.host.stop_endpoints().await }).await
         {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "endpoint shutdown failed; closing the worker transport: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "endpoint shutdown failed; closing the worker transport");
         }
         self.endpoints.clear();
         self.load_pending = false;
@@ -981,6 +990,9 @@ impl Worker {
             WorkerCommand::JobStatus { job_id, status } => {
                 self.on_job_status(job_id, status, outbox)
             }
+            WorkerCommand::ResolvedThread { job_id, thread } => {
+                self.on_resolved_thread(job_id, thread, outbox)
+            }
             WorkerCommand::CreateJobToken { job_id, claims, reply } => {
                 self.request_job_token(job_id, claims, reply, outbox)
             }
@@ -1058,7 +1070,7 @@ impl Worker {
             });
         }
         let delay = retry_delay(*retries);
-        log::warn!(target: lk_agents_abi::LOG_TARGET, url = self.runtime_cfg.server_url.as_str(), transport:? = self.transport.kind(), retry = *retries + 1, max_retry = self.runtime_cfg.max_retry, delay:? = delay; "worker connection failed: {error}");
+        log::warn!(target: lk_agents_abi::LOG_TARGET, url = self.runtime_cfg.server_url.as_str(), transport:? = self.transport.kind(), retry = *retries + 1, max_retry = self.runtime_cfg.max_retry, delay:? = delay, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "worker connection failed");
         connection.retry_after(delay);
         *retries += 1;
         Ok(())
@@ -1094,6 +1106,13 @@ impl Worker {
             Completion::Load(load) => self.complete_user_load(load, outbox),
             Completion::CpuSample(result) => self.complete_cpu_sample(result, outbox),
             Completion::Done => {}
+            Completion::LaunchCancelled(slot, outcome) => {
+                if let LaunchCleanup::TimedOut { reaped } = outcome {
+                    self.outstanding_reaps.retain(|receipt| !receipt.get());
+                    self.outstanding_reaps.push(reaped);
+                }
+                self.drop_pending(slot);
+            }
             Completion::EndpointDone(id) => {
                 self.endpoints.remove(&id);
             }
@@ -1108,6 +1127,13 @@ pub type JobId = String;
 
 pub use lk_agents_abi::errors::{HostError, HostResult};
 
+/// A cleanup deadline ends the cancellation wait, but the pool still owns the child.
+#[derive(Debug)]
+pub enum LaunchCleanup {
+    Finished,
+    TimedOut { reaped: signal::Cell<bool> },
+}
+
 #[async_trait]
 pub trait WorkerHost: Send + Sync {
     /// Whether this worker takes the job.
@@ -1115,6 +1141,12 @@ pub trait WorkerHost: Send + Sync {
 
     /// Returns the LiveKit job ID.
     async fn launch_job(&self, info: RunningJobInfo) -> HostResult<JobId>;
+
+    /// A dropped launch may still own a child that has not acknowledged startup.
+    async fn cancel_launch(&self, id: JobId) -> HostResult<LaunchCleanup> {
+        self.terminate_job(id).await?;
+        Ok(LaunchCleanup::Finished)
+    }
 
     /// Unknown jobs are ignored by the state machine.
     async fn terminate_job(&self, id: JobId) -> HostResult;

@@ -8,7 +8,7 @@ use lk_agents_abi::worker::ipc::{JobRunnerOptions, JobStatus};
 use lk_agents_abi::worker::ipc_host::{
     JobLaunchers, JobSupervisor as _, SupervisedJob, WorkerError,
 };
-use lk_agents_abi::worker::job::RunningJobInfo;
+use lk_agents_abi::worker::job::{ResolvedThread, RunningJobInfo};
 
 use super::owner::JobSupervisor;
 use super::pool::{Executors, LaunchError, PoolOptions, ProcPool, ProcessEvent};
@@ -40,8 +40,17 @@ fn host_error(error: WorkerError) -> HostError {
     }
 }
 
-/// Told each job's status as its process takes it and ends.
-pub type JobObserver = Box<dyn Fn(&RunningJobInfo, JobStatus) + Send + Sync>;
+/// What a job's process reports of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobReport {
+    /// The job's status, as its process takes it and ends.
+    Status(JobStatus),
+    /// The thread the job resolved, each time it resolves a different one.
+    Thread(ResolvedThread),
+}
+
+/// Told each job's reports, with the job id.
+pub type JobObserver = Arc<dyn Fn(&str, JobReport) + Send + Sync>;
 
 /// Token mode: asks the server for a token for a job of this worker. Called with the job id and
 /// the claims (JSON, the payload of an access token).
@@ -67,7 +76,8 @@ impl Executors for HostExecutors {
         let process =
             JobSupervisor::new(&self.env, launcher, self.options.clone(), self.context.clone())
                 .map_err(host_error)?
-                .with_job_tokens(self.job_tokens.clone());
+                .with_job_tokens(self.job_tokens.clone())
+                .with_observer(self.observer.clone());
         Ok(Executor(Arc::new(process)))
     }
 
@@ -91,6 +101,9 @@ impl Executors for HostExecutors {
 
     async fn close(&self, proc: &Executor) -> Result<(), HostError> {
         proc.0.aclose().await;
+        if proc.0.cleanup_incomplete() {
+            return Err(HostError::new("runner cleanup timed out"));
+        }
         Ok(())
     }
 
@@ -115,7 +128,7 @@ impl Executors for HostExecutors {
         if matches!(event, ProcessEvent::Started | ProcessEvent::Closed | ProcessEvent::JobLaunched)
             && let (Some(job), Some(status)) = (proc.0.running_job(), proc.0.status())
         {
-            observer(&job, status);
+            observer(&job.job.id, JobReport::Status(status));
         }
     }
 }
@@ -126,7 +139,7 @@ pub struct ProcessPool {
 }
 
 impl ProcessPool {
-    /// A pool reporting its jobs' status to `observer`. In token mode, the jobs' token requests
+    /// A pool reporting its jobs' status and thread to `observer`. In token mode, the jobs' token requests
     /// go to `job_tokens`.
     pub fn observed(
         env: &ProcessEnv,
@@ -243,10 +256,10 @@ impl crate::server::host::JobPool for ProcessPool {
     }
 
     async fn launch(&self, info: RunningJobInfo) -> Result<(), HostError> {
-        let pool = self.pool.clone();
-        let launched =
-            self.spawner.run(async move { pool.launch_job(info, telemetry::Cx::NONE).await }).await;
-        launched.map_err(|error| match error {
+        // The server already runs on the pool runtime. Keep the reservation in the
+        // worker's future so dropping it retires the process before termination looks
+        // it up. A separately spawned launch could commit after that lookup.
+        self.pool.launch_job(info, telemetry::Cx::NONE).await.map_err(|error| match error {
             LaunchError::Launch(error) => error,
             error => HostError::new(error.to_string()),
         })
@@ -256,6 +269,14 @@ impl crate::server::host::JobPool for ProcessPool {
         if let Some(process) = self.job_process(job_id) {
             process.aclose().await;
         }
+    }
+
+    async fn cancel_launch(&self, job_id: &str) -> crate::LaunchCleanup {
+        if let Some(outcome) = self.pool.wait_for_retiring_job(job_id).await {
+            return outcome;
+        }
+        self.terminate(job_id).await;
+        crate::LaunchCleanup::Finished
     }
 
     fn set_target_idle(&self, target: usize) {
@@ -276,3 +297,7 @@ impl crate::server::host::JobPool for ProcessPool {
         self.spawner.run(async move { pool.aclose().await }).await;
     }
 }
+
+#[cfg(test)]
+#[path = "process_pool_tests.rs"]
+mod tests;

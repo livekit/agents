@@ -36,6 +36,7 @@ impl HostDrain {
                     self.answer(call, runner.api().clone(), &mut answering).await
                 }
                 ev => {
+                    report_link(self.job_run.as_deref(), &ev);
                     let speeches = Arc::clone(&runner.speeches);
                     let Some(wire) = ev.wire(self.anchor, &|id| speeches.object(id)) else {
                         continue;
@@ -113,7 +114,7 @@ impl HostDrain {
             (Some(remote), Some(events), HostWire::Error(error)) => {
                 // The host's record of the error, else the error's own text.
                 let message = events.error_message(error).unwrap_or_else(|e| {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, error = e.to_string().as_str(); "error record unreadable");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = e.to_string().as_str(); "error record unreadable");
                     error.error.to_string()
                 });
                 remote.forward_error(message);
@@ -246,7 +247,7 @@ fn close_toolsets_later(
     let scopes = hooks.toolset_scopes().clone();
     let close = async move {
         if let Err(error) = scopes.release(Some(scope)).await {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "the agent toolsets could not close: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the agent toolsets could not close");
         }
     };
     tasks.spawn(spawner, "agent toolsets close", close);
@@ -275,6 +276,21 @@ fn turn_edits(
         edits.push(TurnEdit::ReplaceItems(items));
     }
     edits
+}
+
+/// Tells the job of a primary session whether the participant it links is a SIP one. An unlink
+/// tells it nothing: a caller who hung up was still on a phone call. A session that is not its
+/// job's primary holds no run.
+pub(super) fn report_link(
+    job_run: Option<&dyn lk_agents_abi::worker::ipc_host::JobExecution>,
+    event: &VoiceHostEvent,
+) {
+    use lk_agents_abi::voice::room_owner::RoomIoEvent;
+    if let (Some(run), VoiceHostEvent::Room(RoomIoEvent::ParticipantLinked { sip, .. })) =
+        (job_run, event)
+    {
+        run.participant_linked(sip.is_some());
+    }
 }
 
 #[cfg(test)]

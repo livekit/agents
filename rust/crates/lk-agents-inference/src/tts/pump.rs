@@ -50,22 +50,20 @@ enum Event {
     Wake,
 }
 
-/// A pooled connection checked out of the pool: dropped unreleased (a stop while opening, a
-/// cancelled pump), it is forgotten by the pool and closed in the background.
+/// A cancelled pump closes its checked-out socket in the background.
 struct Checkout {
-    held: Owned<(u64, Connection)>,
+    held: Owned<Connection>,
     connections: Arc<Mutex<Connections>>,
 }
 
 impl Checkout {
     fn connection(&mut self) -> &mut Connection {
-        &mut self.held.1
+        &mut self.held
     }
 
     /// Back to the pool for the next synthesis, or closed once the client is.
     async fn give_back(self) {
-        let (id, connection) = self.held.into_inner();
-        let refused = self.connections.lock().give_back(id, connection);
+        let refused = self.connections.lock().give_back(self.held.into_inner());
         if let Some(connection) = refused {
             connection.sender.close().await;
         }
@@ -286,11 +284,30 @@ impl Pump {
                 .total_timeout
                 .map(|timeout| self.accepted_at.saturating_add(Duration::from_secs_f64(timeout))),
         );
-        let configuration = connection_configuration(&self.create_frame, &self.headers);
-        let reused = self.reuse_connection(&configuration).await;
+        let configuration =
+            Configuration::new(&self.opts.conn_options, &self.headers, &self.create_frame);
+        let (reused, warming, expired) = {
+            let mut state = self.connections.lock();
+            let now = self.clock.now();
+            let expired = state.prune(&configuration, now);
+            (state.take(&configuration, now), state.warming.get(&configuration).cloned(), expired)
+        };
+        let mut reused = reused.map(|c| self.checkout(c));
+        close_idle(&self.tasks, self.spawner.as_ref(), expired);
         let total_deadline = synthesis.total_deadline;
         let opening = async {
             synthesis.check(self.clock.now())?;
+            if reused.is_none()
+                && let Some(warming) = warming
+            {
+                // Prewarm is optional. Once the wait expires, take any ready socket or open one.
+                let deadline = self.opts.conn_options.pool_deadline(self.accepted_at);
+                lk_agents_abi::before(&*self.clock, deadline, warming.cancelled())
+                    .await
+                    .unwrap_or(());
+                let ready = self.connections.lock().take(&configuration, self.clock.now());
+                reused = ready.map(|c| self.checkout(c));
+            }
             let Some(reused) = reused else {
                 let acquiring = self.clock.now();
                 let (sender, receiver) = open_ws(
@@ -304,8 +321,13 @@ impl Pump {
                 )
                 .await?;
                 let now = self.clock.now();
-                let id = self.connections.lock().opened(now.as_secs_f64());
-                let checkout = self.checkout(id, Connection { sender, receiver, configuration });
+                let checkout = self.checkout(Connection {
+                    sender,
+                    receiver,
+                    configuration,
+                    generation: self.generation,
+                    refreshed: now,
+                });
                 let acquire_time = now.saturating_duration_since(acquiring).as_secs_f64();
                 return Ok((checkout, ConnectionAcquired { acquire_time, reused: false }));
             };
@@ -343,39 +365,19 @@ impl Pump {
     }
 
     /// Holds a connection checked out of the pool until it is given back or closed.
-    fn checkout(&self, id: u64, connection: Connection) -> Checkout {
+    fn checkout(&self, connection: Connection) -> Checkout {
         let background =
             Background::new(self.tasks.clone(), self.spawner.clone(), self.clock.clone());
-        let connections = self.connections.clone();
-        let closer = Box::new(move |(id, connection): (u64, Connection), _deadline| {
-            connections.lock().forget(id);
+        let closer = Box::new(move |connection: Connection, _deadline| {
             Box::pin(async move {
                 connection.sender.close().await;
                 lk_agents_abi::Closed::Clean
             }) as lk_agents_abi::BoxFuture<'static, _>
         });
         Checkout {
-            held: Owned::new(&background, (id, connection), closer),
+            held: Owned::new(&background, connection, closer),
             connections: self.connections.clone(),
         }
-    }
-
-    /// Takes a pooled connection opened for this configuration; the expired ones, and one opened
-    /// for another configuration, are closed.
-    async fn reuse_connection(&self, configuration: &str) -> Option<Checkout> {
-        let (mut reused, mut expired) =
-            self.connections.lock().take(self.clock.now().as_secs_f64());
-        if let Some((id, connection)) =
-            reused.take_if(|(_, connection)| connection.configuration != configuration)
-        {
-            self.connections.lock().forget(id);
-            expired.push(connection);
-        }
-        let reused = reused.map(|(id, connection)| self.checkout(id, connection));
-        for connection in expired {
-            connection.sender.close().await;
-        }
-        reused
     }
 
     /// A completed synthesis gives the connection back while the stream is live; otherwise it

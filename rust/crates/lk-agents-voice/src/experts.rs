@@ -21,7 +21,7 @@ pub struct ExpertTool {
     key: ExpertKey,
     /// A saved remote ID cannot restore the authority of a live tool.
     #[serde(skip)]
-    remote_scope: Option<u64>,
+    pub(crate) remote_scope: Option<u64>,
     /// Used to select a newly detached call from the current installed model tools.
     pub name: String,
 }
@@ -51,14 +51,18 @@ pub struct Floor<'a> {
     pub task: bool,
 }
 
-impl Floor<'_> {
+impl<'a> Floor<'a> {
     fn reaches(&self, tool: &ExpertTool) -> bool {
+        self.installed(tool).is_some()
+    }
+
+    /// The active agent's tool for the work `tool` started: its name can differ.
+    pub(crate) fn installed(&self, tool: &ExpertTool) -> Option<&'a ExpertTool> {
         // Restored events can still be presented by ID. Only live scopes can send a reply.
-        !self.task
-            && self.tools.iter().any(|candidate| {
-                candidate.key == tool.key
-                    && (tool.remote_scope.is_none() || candidate.remote_scope == tool.remote_scope)
-            })
+        self.tools.iter().filter(|_| !self.task).find(|candidate| {
+            candidate.key == tool.key
+                && (tool.remote_scope.is_none() || candidate.remote_scope == tool.remote_scope)
+        })
     }
 }
 
@@ -77,6 +81,18 @@ pub struct Question {
     pub request_id: String,
     pub question: String,
     pub verbatim: bool,
+}
+
+/// A delegation that has not ended, as the frontend's next request reads it.
+#[derive(Debug, PartialEq)]
+pub(crate) struct OpenTask<'a> {
+    pub tool: &'a ExpertTool,
+    /// Known here once the task has asked something.
+    pub task_id: Option<&'a str>,
+    /// What the work waits for, and whether the person was asked. `None` while it runs.
+    pub question: Option<(&'a str, bool)>,
+    /// The message that put the question to the person.
+    pub spoken: Option<&'a str>,
 }
 
 /// The most questions the person hears before their next turn: five waiting questions are not
@@ -118,12 +134,24 @@ struct Delegation {
     requests: BTreeMap<String, Option<InputRequestRef>>,
     /// The latest live input occurrence. Older requests retain only receipt provenance.
     waiting: Option<String>,
-    /// The originating call's pending output is on the record: its outcome can replace it.
+    /// The call's pending output, not a placeholder, is on the record: its outcome can replace it.
     recorded: bool,
     /// Preserve the original running fact while a question occupies the output.
     #[serde(default)]
     running: Option<String>,
     settled: bool,
+    /// The newest later call whose message the task took: the outcome is its output.
+    #[serde(default)]
+    newest: Option<Newest>,
+    /// Its place among the delegations that ended with an outcome, from 1.
+    #[serde(default)]
+    ended: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Newest {
+    output_id: String,
+    recorded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,22 +274,65 @@ impl Experts {
             recorded: false,
             running: None,
             settled: false,
+            newest: None,
+            ended: None,
         };
         self.delegations.insert(output_id.to_owned(), delegation);
         true
     }
 
-    /// The originating call's pending output was committed to the record.
-    pub fn recorded(&mut self, output_id: &str) -> bool {
-        let Some(d) = self.delegations.get_mut(output_id) else { return false };
-        !std::mem::replace(&mut d.recorded, true)
+    /// The task of `output_id` took a later call's message, whose output is `newest`. An ended
+    /// task keeps its outcome where it is.
+    pub fn forwarded(&mut self, output_id: &str, newest: String) {
+        if let Some(d) = self.delegations.get_mut(output_id).filter(|d| !d.settled) {
+            d.newest = Some(Newest { output_id: newest, recorded: false });
+        }
+    }
+
+    /// A call's own output was committed to the record: the delegation whose question or outcome
+    /// may have waited for it.
+    pub fn recorded(&mut self, output_id: &str) -> Option<String> {
+        if let Some(d) = self.delegations.get_mut(output_id) {
+            return (!std::mem::replace(&mut d.recorded, true)).then(|| output_id.to_owned());
+        }
+        self.delegations.iter_mut().find_map(|(id, d)| {
+            let newest = d.newest.as_mut().filter(|newest| newest.output_id == output_id)?;
+            newest.recorded = true;
+            d.settled.then(|| id.clone())
+        })
+    }
+
+    /// The reply that made a call is over and its output is not on the record, so nothing waits for
+    /// it: a lost newest call leaves the outcome to the first one. The delegation to write now.
+    pub fn never_recorded(&mut self, output_id: &str) -> Option<String> {
+        if self.delegations.contains_key(output_id) {
+            return self.recorded(output_id);
+        }
+        self.delegations.iter_mut().find_map(|(id, d)| {
+            d.newest.take_if(|newest| newest.output_id == output_id && !newest.recorded)?;
+            d.settled.then(|| id.clone())
+        })
+    }
+
+    /// The output a delegation's event is written on, and whether it can be written: an outcome on
+    /// the newest call whose message the task took, once the first call's output is on the record
+    /// too, a question on the first call.
+    pub(crate) fn written_on<'a>(&'a self, output_id: &'a str) -> (&'a str, bool) {
+        let Some(d) = self.delegations.get(output_id) else { return (output_id, false) };
+        match d.newest.as_ref().filter(|_| d.settled) {
+            Some(newest) => (&newest.output_id, d.recorded && newest.recorded),
+            None => (output_id, d.recorded),
+        }
     }
 
     /// Either the event or the original call can arrive first. Project the latest
     /// observation once both exist, independently of when it can be spoken. A result leaves the
     /// queue here, unless its verbatim text still waits to be said.
     pub(crate) fn pending_output(&mut self, output_id: &str, output: &str) -> Option<ToolOutcome> {
-        let d = self.delegations.get_mut(output_id).filter(|d| d.recorded)?;
+        if !self.written_on(output_id).1 {
+            return None;
+        }
+        let d = self.delegations.get_mut(output_id)?;
         if d.settled {
             let (at, outcome) =
                 self.queue.iter().enumerate().find_map(|(at, q)| match &q.event {
@@ -299,6 +370,44 @@ impl Experts {
     /// The call's delegation is open and unresolved.
     pub fn owns(&self, output_id: &str) -> bool {
         self.delegations.get(output_id).is_some_and(|d| !d.settled)
+    }
+
+    /// The open delegation behind this output, if the active agent can reach it. A question
+    /// whose answer is held or on its way is no longer open, although it still waits natively.
+    pub(crate) fn open_task(&self, output_id: &str, floor: Floor<'_>) -> Option<OpenTask<'_>> {
+        let d = self.delegations.get(output_id).filter(|d| !d.settled && floor.reaches(&d.tool))?;
+        let asked = self.asked.get(output_id);
+        let spoken = asked.and_then(|a| a.spoken.as_deref()).map(|message| message.id.as_str());
+        let asked = asked.map(|a| (a.question.as_str(), !a.suspended || spoken.is_some()));
+        let queued = || {
+            self.queue.iter().find_map(|q| match &q.event {
+                ExpertInboxEvent::Question { question, .. } if q.output_id == output_id => {
+                    Some((question.as_str(), false))
+                }
+                _ => None,
+            })
+        };
+        let task_id = d.requests.values().flatten().find_map(InputRequestRef::remote);
+        Some(OpenTask {
+            tool: &d.tool,
+            spoken,
+            task_id: task_id.map(|(_, task, _)| task.task_id.as_str()),
+            question: asked.or_else(queued),
+        })
+    }
+
+    /// The active agent's tool for the work behind this output, and when it ended among the
+    /// others. `None` while any delegation is open, until its result is on the record, and until the
+    /// session started to say it if it is verbatim.
+    pub(crate) fn ended_task<'a>(
+        &self,
+        output_id: &str,
+        floor: Floor<'a>,
+    ) -> Option<(u64, &'a ExpertTool)> {
+        let d = self.delegations.get(output_id)?;
+        let open = self.delegations.values().any(|d| !d.settled);
+        let waits = self.queue.iter().any(|q| q.output_id == output_id);
+        d.ended.filter(|_| !open && !waits).zip(floor.installed(&d.tool))
     }
 
     /// The remote task that asked this question, as its native occurrence names it.
@@ -392,12 +501,14 @@ impl Experts {
         true
     }
 
-    /// The delegation ended with `outcome`, which resolves its originating call once recorded.
+    /// The delegation ended with `outcome`, written once the outputs it changes are recorded.
     pub fn outcome(&mut self, output_id: &str, outcome: ToolOutcome) -> bool {
+        let ended = self.delegations.values().filter_map(|d| d.ended).max().unwrap_or_default() + 1;
         let Some(d) = self.delegations.get_mut(output_id).filter(|d| !d.settled) else {
             return false;
         };
         d.settled = true;
+        d.ended = Some(ended);
         d.running = None;
         d.waiting = None;
         self.answered.remove(output_id);
@@ -530,20 +641,21 @@ impl Experts {
         self.pass();
         let awaiting = self.awaiting_person();
         let reaches = |output_id: &str| floor.reaches(&self.delegations[output_id].tool);
+        let recorded = |q: &Queued| self.delegations[&q.output_id].recorded;
         let eligible = |q: &Queued| {
             reaches(&q.output_id)
                 && match &q.event {
-                    ExpertInboxEvent::Exact { .. } => self.delegations[&q.output_id].recorded,
+                    ExpertInboxEvent::Exact { .. } => recorded(q),
                     ExpertInboxEvent::Outcome(outcome) => {
-                        self.delegations[&q.output_id].recorded && verbatim(outcome).is_some()
+                        self.written_on(&q.output_id).1 && verbatim(outcome).is_some()
                     }
                     ExpertInboxEvent::Question { passed, verbatim, .. } => {
-                        (*verbatim || self.delegations[&q.output_id].recorded)
+                        (*verbatim || recorded(q))
                             && self.can_retry_audio(&q.output_id)
                             && self.due(*passed)
                             && self.can_ask(&q.output_id, *verbatim, &awaiting)
                     }
-                    ExpertInboxEvent::Progress(_) => awaiting.is_empty(),
+                    ExpertInboxEvent::Progress(_) => recorded(q) && awaiting.is_empty(),
                 }
         };
         let reoffer = awaiting.is_empty()
@@ -766,6 +878,7 @@ impl Experts {
             match queued.event {
                 ExpertInboxEvent::Progress(text)
                     if !behind.contains(&queued.output_id)
+                        && self.delegations[&queued.output_id].recorded
                         && floor.reaches(&self.delegations[&queued.output_id].tool) =>
                 {
                     updates.push(Update { output_id: queued.output_id, text });
@@ -1052,12 +1165,16 @@ impl Experts {
         self.presentations.keys().copied()
     }
 
+    /// The questions this speech asks, in presentation order.
+    pub(crate) fn questions(&self, speech: SpeechId) -> &[Question] {
+        self.presentations.get(&speech).map_or(&[], Vec::as_slice)
+    }
+
     /// While a tool ran, a question on this speech may have been answered or replaced.
-    pub(crate) fn unanswered(&mut self, speech: SpeechId) -> Option<Vec<Question>> {
-        let questions = self.presentations.get_mut(&speech)?;
+    pub(crate) fn retain_unanswered(&mut self, speech: SpeechId) {
+        let Some(questions) = self.presentations.get_mut(&speech) else { return };
         questions
             .retain(|q| self.asked.get(&q.output_id).is_some_and(|a| a.request_id == q.request_id));
-        Some(questions.clone())
     }
 
     /// The person heard to its end the reply that was told to ask these questions. The router
