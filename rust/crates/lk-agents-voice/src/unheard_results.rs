@@ -30,8 +30,9 @@ pub(crate) struct UnheardResults {
     in_user_turn: bool,
     /// The last message counted; one planned again, or recorded once planned, is the same turn.
     counted: Option<String>,
-    /// The output ids each speech's current step can tell, until the step is judged.
-    replies: BTreeMap<SpeechId, Vec<String>>,
+    /// The outputs each speech's current step can tell, by id with the text its request held,
+    /// until the step is judged.
+    replies: BTreeMap<SpeechId, BTreeMap<String, String>>,
 }
 
 impl UnheardResults {
@@ -43,7 +44,7 @@ impl UnheardResults {
         // a step whose request held the earlier text does not tell this one
         self.results.retain(|r| r.output_id != output.id);
         for about in self.replies.values_mut() {
-            about.retain(|id| *id != output.id);
+            about.remove(&output.id);
         }
         self.results.push(Unheard {
             output_id: output.id.clone(),
@@ -63,12 +64,7 @@ impl UnheardResults {
                 // a history that never held the result, as after a hand-off, did not remove it
                 return !was.iter().any(|item| item.id() == r.output_id);
             };
-            if r.text != output.output {
-                r.text.clone_from(&output.output);
-                for about in self.replies.values_mut() {
-                    about.retain(|id| *id != r.output_id);
-                }
-            }
+            r.text.clone_from(&output.output);
             true
         });
         if self.results.is_empty() {
@@ -121,7 +117,8 @@ impl UnheardResults {
         let items = &request.chat_ctx.items;
         let held =
             |r: &&Unheard| note.is_some() || items.iter().any(|item| item.id() == r.output_id);
-        let about = seen.results.iter().filter(held).map(|r| r.output_id.clone()).collect();
+        let about = seen.results.iter().filter(held);
+        let about = about.map(|r| (r.output_id.clone(), r.text.clone())).collect();
         self.replies.insert(speech, about);
         if let Some(note) = note {
             let items = &mut request.chat_ctx.items;
@@ -148,17 +145,19 @@ impl UnheardResults {
     pub(crate) fn reply_ended(&mut self, speech: SpeechId, text: &str, cut: bool) {
         let Some(about) = self.replies.remove(&speech) else { return };
         self.in_user_turn = false;
-        if !self.results.iter().any(|r| about.contains(&r.output_id)) {
+        if !self.results.iter().any(|r| about.contains_key(&r.output_id)) {
             return;
         }
+        // a result edited since the step was planned is not told
+        let told = |r: &Unheard| about.get(&r.output_id) == Some(&r.text);
         let text = text.trim();
         if cut {
             // a reply cut off before a word adds nothing to what the person heard
             if !text.is_empty() || self.heard.is_none() {
                 self.heard = Some(text.to_owned());
             }
-        } else if !text.is_empty() {
-            self.results.retain(|r| !about.contains(&r.output_id));
+        } else if !text.is_empty() && self.results.iter().any(told) {
+            self.results.retain(|r| !told(r));
             self.heard = None;
         }
     }
@@ -307,6 +306,32 @@ mod tests {
             results.reply_ended(SPEECH, "It failed.", false);
             assert_eq!(results.is_empty(), told, "{text}");
         }
+    }
+
+    /// A cut reply planned before an edit leaves a note with the new text and the words that played.
+    #[test]
+    fn a_cut_reply_planned_before_an_edit_leaves_a_note() {
+        let mut results = UnheardResults::default();
+        failed(&mut results);
+        plan(&mut results);
+        let output = |text| FunctionCallOutput::new("c1_out", "c1", text, false, at(1)).into();
+        results.history_replaced(&[output("FAILED")], &[output("[hidden]")]);
+        results.reply_ended(SPEECH, "Unfortunately,", true);
+        let note = results.note().unwrap_or_default();
+        assert!(note.contains("1. \"[hidden]\"\nThey heard up to: \"Unfortunately,\""), "{note}");
+    }
+
+    /// A reply that plays out after an edit leaves the note an earlier cut gave the edited result.
+    #[test]
+    fn a_reply_planned_before_an_edit_does_not_end_the_note() {
+        let mut results = UnheardResults::default();
+        failed(&mut results);
+        cut(&mut results, "Unfortunately,");
+        plan(&mut results);
+        let output = |text| FunctionCallOutput::new("c1_out", "c1", text, false, at(1)).into();
+        results.history_replaced(&[output("FAILED")], &[output("[hidden]")]);
+        results.reply_ended(SPEECH, "It failed.", false);
+        assert!(results.note().is_some_and(|note| note.contains("1. \"[hidden]\"")));
     }
 
     /// The instructions of a reply end its request, after the note.
