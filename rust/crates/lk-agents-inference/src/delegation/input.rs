@@ -104,8 +104,10 @@ pub async fn classify(
     match &result {
         Ok(route) => log::debug!(target: lk_agents_abi::LOG_TARGET,
             "response routing: {route:?} of {offered:?}"),
-        Err(error) => log::warn!(target: lk_agents_abi::LOG_TARGET,
-            "response routing failed: {error} for {offered:?}"),
+        Err(error) => {
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error;
+            "response routing failed for {offered:?}")
+        }
     }
     (result, ledger.snapshot())
 }

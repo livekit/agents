@@ -118,8 +118,10 @@ fn log_answer(input: &CallRoutingRequest, answer: &Result<CallRoute, ProviderErr
         .collect();
     match answer {
         // Neither sends the call: its tool fails instead.
-        Err(error) => log::warn!(target: lk_agents_abi::LOG_TARGET,
-            "call routing failed: {error}; selected task {selected:?} of {tasks:?}"),
+        Err(error) => {
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error;
+            "call routing failed; selected task {selected:?} of {tasks:?}")
+        }
         Ok(CallRoute::Unclear) => log::warn!(target: lk_agents_abi::LOG_TARGET,
             "call routing: unclear; selected task {selected:?} of {tasks:?}"),
         Ok(route) => log::debug!(target: lk_agents_abi::LOG_TARGET,

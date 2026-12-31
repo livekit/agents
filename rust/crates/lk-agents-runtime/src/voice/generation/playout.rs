@@ -179,7 +179,7 @@ fn clear_sink(shared: &Arc<SessionShared>, speech: SpeechId, out: &dyn AudioOutp
     } else {
         out.clear_buffer();
         if let Err(error) = out.withdraw_capture() {
-            log::error!(target: lk_agents_abi::LOG_TARGET, error = error.to_string().as_str();
+            log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = error.to_string().as_str();
                 "failed to withdraw a refused capture from the audio output");
         }
     }

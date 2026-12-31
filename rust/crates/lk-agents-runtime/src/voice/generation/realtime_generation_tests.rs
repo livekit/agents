@@ -61,6 +61,13 @@ async fn realtime_inference_span_carries_its_usage() {
     m.tokens.output_audio_tokens = Some(40);
     spans.metrics(&runtime.shared.trace, &m);
     spans.end(open, Some("resp_1"));
+    let totals = records.measurements("gen_ai.client.token.usage");
+    assert_eq!(totals.len(), 2);
+    for (m, direction, expected) in [(&totals[0], "input", 120_u64), (&totals[1], "output", 45_u64)]
+    {
+        assert_eq!(m.value, expected.into());
+        assert!(m.labels.contains(&("gen_ai.token.type".into(), Value::String(direction.into()))));
+    }
 
     let spans = records.spans();
     let inference = spans.iter().find(|s| s.name == "realtime_inference").expect("{spans:?}");

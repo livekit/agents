@@ -249,7 +249,8 @@ impl VoiceDriver {
                 self.input_plans.insert(plan.speech, (call, plan));
                 continue;
             }
-            self.answer(Some(call), Answer::ReplyPlan(Some(self.plan_reply(plan))));
+            let reply = self.plan_reply(plan);
+            self.answer(Some(call), Answer::ReplyPlan(Some(reply)));
         }
         self.activity.reply_plans = waiting;
         ready
@@ -419,11 +420,12 @@ impl VoiceDriver {
             }
             instructions.push_str(&observation);
         }
-        self.answer(Some(call), Answer::ReplyPlan(Some(self.plan_reply(plan))));
+        let reply = self.plan_reply(plan);
+        self.answer(Some(call), Answer::ReplyPlan(Some(reply)));
     }
 
     fn plan_reply(
-        &self,
+        &mut self,
         plan: crate::generation::ReplyPlan,
     ) -> Box<crate::generation::PlannedReply> {
         let choice = plan.tool_choice.as_ref();

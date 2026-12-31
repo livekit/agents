@@ -92,7 +92,7 @@ impl SessionServer {
     /// dropped; one that cannot be encoded is logged.
     pub fn send_wire(&self, event: WireEvent, created_at: Option<f64>) {
         let unsent = |error: &dyn std::fmt::Display| {
-            log::error!(target: lk_agents_abi::LOG_TARGET, error = error.to_string().as_str();
+            log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = error.to_string().as_str();
                 "failed to forward a session event to the remote client");
         };
         let ev = match super::encode_wire(event) {
@@ -283,7 +283,7 @@ async fn write_loop(
     // nobody awaits an event, so a failed one is logged rather than raised
     while let Some(msg) = rx.recv().await {
         if let Err(e) = transport.send_message(&msg).await {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, error = e.to_string().as_str(); "failed to send session event");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = e.to_string().as_str(); "failed to send session event");
         }
     }
 }
@@ -298,7 +298,7 @@ async fn recv_loop(
             Ok(Some(msg)) => msg,
             Ok(None) => return,
             Err(e) => {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, error = e.to_string().as_str(); "error processing session message");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = e.to_string().as_str(); "error processing session message");
                 return;
             }
         };
@@ -337,12 +337,12 @@ async fn handle_request(
         Err(e) => Err(e),
     };
     if let Err(e) = outcome {
-        log::warn!(target: lk_agents_abi::LOG_TARGET, request_id = req.request_id.as_str(), error = e.to_string().as_str();
+        log::warn!(target: lk_agents_abi::LOG_TARGET, request_id = req.request_id.as_str(), (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = e.to_string().as_str();
             "error handling session request");
         if let Err(error) =
             transport.send_message(&super::internal_error_response(&req.request_id)).await
         {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, error:% = error, request_id = req.request_id.as_str(); "remote session error response could not be sent");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error, request_id = req.request_id.as_str(); "remote session error response could not be sent");
         }
     }
 }

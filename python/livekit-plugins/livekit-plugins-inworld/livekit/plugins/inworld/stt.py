@@ -310,7 +310,10 @@ class SpeechStream(stt.WebSocketStream[_Event, _Command]):
             if voice_profile := t.get("voiceProfile"):
                 metadata = {"voice_profile": voice_profile}
                 if is_final:
-                    logger.info(f"Inworld voice profile: {voice_profile}")
+                    logger.info(
+                        "received Inworld voice profile",
+                        extra={"lk.pii.voice_profile": voice_profile},
+                    )
             self.report(
                 stt.Transcript(
                     text,

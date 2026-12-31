@@ -195,7 +195,12 @@ impl VoiceDriver {
             telemetry::participant_attrs,
         );
         match left {
-            None => self.telemetry.event(root, telemetry::ParticipantLinked { participant }),
+            None => {
+                if let Some(info) = known {
+                    self.session.sip.extend(info.sip);
+                }
+                self.telemetry.event(root, telemetry::ParticipantLinked { participant });
+            }
             Some(reason) => {
                 let reason = telemetry::disconnect_reason(reason);
                 self.telemetry
@@ -264,9 +269,11 @@ impl VoiceDriver {
             self.telemetry.end(start.span, ());
         }
         if let Some(close) = self.session.closing_span.take() {
-            self.telemetry.end(close, ());
+            let usage = self.session.usage.snapshot();
+            self.telemetry.end(close, telemetry::session::close_usage(&usage.models));
         }
-        self.telemetry.end(root, self.session.blocking.session_end());
+        let sip = self.telemetry.session_sip(&root, std::mem::take(&mut self.session.sip));
+        self.telemetry.end(root, self.session.blocking.session_end(sip));
         let swept = self.telemetry.close_root();
         if swept > 0 {
             log::warn!(

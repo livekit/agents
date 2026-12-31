@@ -215,7 +215,7 @@ impl HostRealtimeLeg {
                 Ok(None) => return,
                 // A malformed event is the plugin's bug; the session goes on.
                 Err(e) => {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, error = e.message.as_str(); "realtime event refused")
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = e.message.as_str(); "realtime event refused")
                 }
             }
         }
@@ -387,7 +387,7 @@ impl RealtimeSession for HostRealtimeLeg {
             // session closes.
             drop(std::mem::take(&mut *self.tasks.lock()));
             if let Err(e) = self.host.aclose(&self.cx).await {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, error = e.message.as_str(); "the realtime session did not close");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = e.message.as_str(); "the realtime session did not close");
             }
         })
     }

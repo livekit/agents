@@ -173,7 +173,8 @@ async def _call_thread(
     except StorageError as e:
         logger.warning(
             "the call's thread could not be resolved; the call runs without it",
-            extra={"error": str(e), "requested_thread_id": job.thread_id},
+            extra={"requested_thread_id": job.thread_id},
+            exc_info=e,
         )
         return None
     if thread is None:

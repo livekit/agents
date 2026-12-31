@@ -73,6 +73,7 @@ pub struct CloudRecording {
     pub traces: bool,
     /// The session report's records.
     pub logs: bool,
+    pub process_logs: bool,
     pub metrics: bool,
     pub redaction: bool,
     pub simulation: Option<Simulation>,
@@ -96,11 +97,12 @@ pub struct Target {
     pub gzip: bool,
 }
 
-/// The application's OTLP/HTTP endpoint: traces and metrics, never report records.
+/// The application's OTLP/HTTP endpoint: traces, logs and metrics, never report records.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AppConfig {
     /// `None` sends no spans.
     pub traces: Option<Target>,
+    pub logs: Option<Target>,
     /// `None` sends no metrics.
     pub metrics: Option<Target>,
     pub temporality: Temporality,
@@ -113,19 +115,21 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    /// Both signals under an OTLP base endpoint, uncompressed and without headers.
+    /// All signals under an OTLP base endpoint, uncompressed and without headers.
     pub fn with_endpoint(endpoint: &str) -> Self {
         let mut config = AppConfig { resource: framework_resource(), ..AppConfig::default() };
         config.set_endpoint(endpoint);
         config
     }
 
-    /// Both signals under an OTLP base endpoint (`.../v1/traces`, `.../v1/metrics`); a signal
+    /// All signals under an OTLP base endpoint (`.../v1/traces`, `.../v1/metrics`); a signal
     /// already configured keeps its headers and compression.
     pub fn set_endpoint(&mut self, endpoint: &str) {
-        for (signal, target) in
-            [(Signal::Traces, &mut self.traces), (Signal::Metrics, &mut self.metrics)]
-        {
+        for (signal, target) in [
+            (Signal::Traces, &mut self.traces),
+            (Signal::Metrics, &mut self.metrics),
+            (Signal::Logs, &mut self.logs),
+        ] {
             let url = signal_url(endpoint, signal);
             match target {
                 Some(target) => target.url = url,
@@ -136,7 +140,7 @@ impl AppConfig {
 
     /// The same headers on every configured signal.
     pub fn set_headers(&mut self, headers: &[(String, String)]) {
-        for target in [&mut self.traces, &mut self.metrics].into_iter().flatten() {
+        for target in [&mut self.traces, &mut self.metrics, &mut self.logs].into_iter().flatten() {
             target.headers = headers.to_vec();
         }
     }
@@ -173,9 +177,10 @@ impl AppConfig {
         let mut config = AppConfig {
             traces: target(Signal::Traces),
             metrics: target(Signal::Metrics),
+            logs: target(Signal::Logs),
             ..AppConfig::default()
         };
-        if config.traces.is_none() && config.metrics.is_none() {
+        if config.traces.is_none() && config.metrics.is_none() && config.logs.is_none() {
             return None;
         }
         if let Some(other) = var("OTEL_EXPORTER_OTLP_PROTOCOL").filter(|p| p != "http/protobuf") {

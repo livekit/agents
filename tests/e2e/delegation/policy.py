@@ -41,6 +41,8 @@ NOTES = (
     "Open questions for this message.",
     "Response routing was unclear or unavailable",
 )
+# The framework's note after a reply the person cut off; a scenario states what is said next.
+UNHEARD = "Your last reply may not have told the user these results:"
 WAITING = "waiting for the person's answer to: "
 # What a tool's output reads while its body runs on after reporting progress.
 UPDATED = re.compile(
@@ -80,7 +82,11 @@ def default(
 
 
 def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> list[Any]:
-    items = chat_ctx.items
+    items = [
+        item
+        for item in chat_ctx.items
+        if not (isinstance(item, ChatMessage) and (item.text_content or "").startswith(UNHEARD))
+    ]
     last = items[-1]
     instruction = (
         last.text_content or ""
