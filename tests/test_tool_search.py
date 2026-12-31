@@ -259,6 +259,149 @@ class TestBM25Specific:
         assert len(results) == 1
         assert results[0].name == expected
 
+    @pytest.mark.parametrize("description", ["Compile C# code", "编译C#代码"])
+    def test_programming_language_term_rejects_other_language(self, description: str):
+        items = [
+            SearchItem(
+                name="compile_csharp",
+                description=description,
+                source=calculator,
+            )
+        ]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(items)
+        assert strategy.search("C++", items, 5) == []
+
+    @pytest.mark.parametrize(
+        ("query", "expected"),
+        [("C++", "compile_cpp"), ("C#", "compile_csharp")],
+    )
+    def test_programming_language_terms_stay_distinct_in_cjk_text(self, query: str, expected: str):
+        items = [
+            SearchItem(
+                name="compile_csharp",
+                description="编译C#代码",
+                source=calculator,
+            ),
+            SearchItem(
+                name="compile_cpp",
+                description="编译C++代码",
+                source=stock_tool,
+            ),
+        ]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(items)
+        results = strategy.search(query, items, 1)
+        assert [r.name for r in results] == [expected]
+
+    def test_letters_after_cpp_plus_stay_searchable(self):
+        """C++Builder is a product name, not a versioned C++ term."""
+        items = [
+            SearchItem(
+                name="build_cpp_builder",
+                description="Build with C++Builder",
+                source=calculator,
+            )
+        ]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(items)
+        assert strategy.search("Builder", items, 5) == items
+        assert strategy.search("C++Builder", items, 5) == items
+
+    def test_cjk_middle_dot_separates_terms(self):
+        """Japanese middle dots are punctuation, not part of a CJK run."""
+        items = [
+            SearchItem(
+                name="schedule_days",
+                description="月・火・水",
+                source=calculator,
+            )
+        ]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(items)
+        for query in ("月", "火", "水"):
+            assert strategy.search(query, items, 5) == items
+
+    def test_truncated_special_term_does_not_emit_bare_prefix(self):
+        """A single trailing plus must not make CO2+ index as CO."""
+        items = [
+            SearchItem(
+                name="check_emissions",
+                description="Measure CO2+ output for the engine",
+                source=calculator,
+            )
+        ]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(items)
+        assert strategy.search("CO", items, 5) == []
+        assert strategy.search("CO2", items, 5) == items
+
+    def test_plus_between_words_keeps_both_terms(self):
+        """email+SMS is two words separated by a plus, not the token email+."""
+        items = [
+            SearchItem(
+                name="notify",
+                description="Send email+SMS notifications",
+                source=calculator,
+            )
+        ]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(items)
+        assert strategy.search("email", items, 5) == items
+        assert strategy.search("SMS", items, 5) == items
+
+    def test_cpp17_keeps_versioned_term_without_cross_language_match(self):
+        items = [
+            SearchItem(
+                name="compile_cpp17",
+                description="Compile C++17 code",
+                source=calculator,
+            )
+        ]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(items)
+        assert strategy.search("C++17", items, 5) == items
+        assert strategy.search("C++", items, 5) == items
+        assert strategy.search("C#17", items, 5) == []
+
+    @pytest.mark.parametrize(
+        ("query", "expected"),
+        [
+            ("天气预报", "get_forecast"),
+            ("天气 预报", "get_forecast"),
+            ("发送消息", "send_message"),
+            ("GitHub", "list_issues"),
+            ("天気予報", "get_weather_jp"),
+        ],
+    )
+    def test_cjk_queries_match_without_spaces(self, query: str, expected: str):
+        items = [
+            SearchItem(
+                name="get_forecast",
+                description="查询指定城市的天气预报",
+                source=forecast_tool,
+            ),
+            SearchItem(
+                name="send_message",
+                description="给联系人发送一条消息",
+                source=calculator,
+            ),
+            SearchItem(
+                name="list_issues",
+                description="列出GitHub仓库里的议题",
+                source=search_papers,
+            ),
+            SearchItem(
+                name="get_weather_jp",
+                description="東京都の天気予報を取得します",
+                source=weather_tool,
+            ),
+        ]
+        strategy = BM25SearchStrategy()
+        strategy.build_index(items)
+        results = strategy.search(query, items, 1)
+        assert [r.name for r in results] == [expected]
+
     def test_cleanup_clears_state(self):
         strategy = BM25SearchStrategy()
         items = _make_items()
@@ -287,6 +430,19 @@ class TestToolSearchToolset:
         assert len(ts.tools) == 1  # still only tool_search
         # Each function tool is its own SearchItem: weather_tool, forecast_tool, stock_tool
         assert len(ts._search_items) == 3
+
+    async def test_search_matches_cjk_description_without_spaces(self):
+        @function_tool
+        async def get_forecast(city: str) -> str:
+            """查询指定城市的天气预报"""
+            return city
+
+        ts = ToolSearchToolset(id="search", tools=[get_forecast])
+        await ts.setup()
+
+        await ts._handle_search({"query": "天气预报"})
+        ctx = ToolContext([ts])
+        assert "get_forecast" in ctx.function_tools
 
     async def test_search_loads_matching_toolset(self):
         ts = ToolSearchToolset(

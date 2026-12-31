@@ -201,8 +201,14 @@ def _get_tool_params(tool: FunctionTool | RawFunctionTool) -> dict[str, str]:
 # and must be kept verbatim when tokenizing keyword queries
 _PROSE_TOKEN = re.compile(r"([^\W_]+)[.,!?;:']*")
 # terms whose punctuation is part of their identity and must not collapse to
-# the bare word (c++ vs c#)
-_SPECIAL_TERM = re.compile(r"[^\W_]+[+#]+")
+# the bare word (c++ vs c#); ++ may carry a version suffix (c++17), while a
+# single + between words (email+SMS) stays a separator
+_TERM_OR_WORD = re.compile(r"(?P<special>[^\W_]+(?:\+\+[0-9]*|#))|(?P<word>[^\W_]+)")
+# kana and Han runs; U+30FB middle dot is punctuation so it separates runs
+_CJK_RUN = re.compile(
+    "([\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ff"
+    "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff]+)"
+)
 
 
 def _keywords(query: str) -> list[str]:
@@ -218,9 +224,29 @@ def _keywords(query: str) -> list[str]:
 def _bm25_tokens(text: str) -> list[str]:
     """Lowercase word tokens (punctuation dropped, underscores split) plus
     punctuation-bearing terms (c++, c#) kept verbatim so distinct terms stay
-    distinct."""
+    distinct. CJK runs become overlapping character bigrams because they are
+    written without spaces."""
     lowered = text.lower()
-    return re.findall(r"[^\W_]+", lowered) + _SPECIAL_TERM.findall(lowered)
+    tokens: list[str] = []
+    for index, part in enumerate(_CJK_RUN.split(lowered)):
+        if not part:
+            continue
+        if index % 2:
+            if len(part) > 1:
+                tokens.extend(part[i : i + 2] for i in range(len(part) - 1))
+            else:
+                tokens.append(part)
+        else:
+            for match in _TERM_OR_WORD.finditer(part):
+                special = match.group("special")
+                if special is None:
+                    tokens.append(match.group("word"))
+                    continue
+                tokens.append(special)
+                base, marker, version = special.partition("++")
+                if marker and version:
+                    tokens.append(base + marker)
+    return tokens
 
 
 class KeywordSearchStrategy:
