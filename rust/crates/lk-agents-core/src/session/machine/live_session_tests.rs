@@ -2,7 +2,7 @@ use super::*;
 use lk_agents_abi::llm::tool_executor::ToolOutcome;
 use lk_agents_abi::text_session::LiveTurnOrigin;
 
-fn origin(id: &str) -> LiveTurnOrigin {
+pub(super) fn origin(id: &str) -> LiveTurnOrigin {
     LiveTurnOrigin {
         request_id: format!("request_{id}"),
         execution_id: format!("AST_{id}"),
@@ -10,7 +10,7 @@ fn origin(id: &str) -> LiveTurnOrigin {
     }
 }
 
-fn last_turn(driver: &Driver) -> (u64, LiveTurnOrigin, bool) {
+pub(super) fn last_turn(driver: &Driver) -> (u64, LiveTurnOrigin, bool) {
     driver
         .effects
         .iter()

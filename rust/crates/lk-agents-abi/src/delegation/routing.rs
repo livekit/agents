@@ -44,6 +44,8 @@ pub enum CallRoute {
     /// The task already covers the call.
     Skip(RemoteTaskRef),
     Continue(RemoteTaskRef),
+    /// The call's own words answer the task: a follow-up, but never new work once it ended.
+    Answer(RemoteTaskRef),
     Respond(InputRequestRef),
     Unclear,
 }

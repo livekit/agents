@@ -283,8 +283,11 @@ The remote tool has an optional `task_id` argument:
 {"request": "Why do you need the date?", "task_id": "booking-42"}
 ```
 
-The task must be known on that configured remote. An open task supplies its saved
-`contextId`. Selecting a task can clarify or correct work. It cannot by itself answer the
+The task must be known on that configured remote. An open task supplies its saved `contextId`. The
+ID of an ended task starts new work in the same conversation, without asking a routing model, also
+when another task is open. Words recognized as the answer to the ended task's own question are the
+exception: they are not a request of their own, and the call reads that the task has ended.
+Selecting a task can clarify or correct work. It cannot by itself answer the
 task's question. Input-occurrence IDs remain framework correlation and do not appear in the
 model's arguments.
 
@@ -309,8 +312,9 @@ waits for an answer, and its own call stays open. A task that ended first report
 instead. The session never sends the answer again by itself.
 
 `DelegationOptions(routing_model=None)` explicitly disables automatic routing. An explicit
-`task_id` then continues open work. Omitting it starts new work. Unknown and foreign
-IDs return tool feedback before dispatch. A card schema cannot declare a business field named
+`task_id` then continues open work. Omitting it starts new work, and so does the ID of a task that
+the backend merged into one that still runs. Unknown and foreign IDs return tool feedback before
+dispatch. A card schema cannot declare a business field named
 `task_id`; the framework strips that reserved argument before sending business data.
 
 New work reuses that remote's saved default A2A context for this conversation, without
@@ -402,6 +406,7 @@ request) so "the export" maps to an ID:
 | Where | What the model reads |
 | --- | --- |
 | A voice call's output while the task runs | `Remote task <id> is running ("<request>"). ... pass task_id "<id>"; never say the ID to the person.` |
+| The same output when the call's `task_id` names an ended task | `Remote task <id> is running as new work, because task "<named id>" has ended ("<request>"). ...` |
 | Before the peer assigned an ID | The request was sent, but has no task ID yet, so it cannot be continued or cancelled by ID. |
 | A realtime call's output while its task waits for an answer | The same question output a text run records |
 | A text run's question output | `waiting for the person's answer to: <question>`, then `Asked by remote task <id>: ... pass task_id "<id>"` |
@@ -413,8 +418,9 @@ request) so "the export" maps to an ID:
 IDs are for tool calls only. Presentation prompts that carry them tell the model never to say
 them; verbatim questions, exact output and spoken results never include them. A finished
 task's result replaces its running fact when it arrives, not when it is spoken: ended work
-cannot be targeted. On a call, the result or failure of a task that took later messages is the
-output of the newest call that sent one, so it does not read as the answer to an older request:
+cannot be continued or cancelled. On a call, the result or failure of a task that took later
+messages is the output of the newest call that sent one, so it does not read as the answer to an
+older request:
 
 | The call | What the model reads once the task ended |
 | --- | --- |
@@ -794,15 +800,29 @@ With a routing model, a change, a correction or an added detail continues the ru
 the backend receives it as one more message. On a `queue` backend the running turn ends first,
 its effects kept, and only the outcome of the turn with the change is sent. A repeat, or a
 question about how the work is going, sends nothing while a running call brings the task's
-result, or its question that the person has not heard yet; otherwise the call is sent. Routing
-never cancels or replaces a task. The call reads:
+result, or its question that the person has not heard yet; otherwise the call is sent. A call judged
+a repeat of submitted, working or ended work is never new work, because it could act twice. A call
+that names a task already known to have ended is not judged: it is new work, even when it repeats.
+Nor is a call judged to answer the task new work. A repeat of a task whose question the person has
+heard goes to that task like a change. A call judged to continue an ended task is new work, so a
+repeat sent as a change can still act twice when its task has ended. Routing never cancels or
+replaces a task. The call reads:
 
 | The call | What the model reads |
 | --- | --- |
 | Its message went to an existing task | `Follow-up forwarded to the existing task.` |
-| It sent nothing, because an open task already covers it | `This request is already tracked by the existing remote task; ...` |
-| The backend refused its message because the task had ended there | The same as for any new work |
+| It sent nothing, because an open or just-ended task already covers it | `This request is already tracked by the existing remote task; ...` |
+| It repeats work that ended at the backend unseen | The outcome of that work, or the outcome or question of the task it was merged into |
+| Its task, or the one it was merged into, still works, and the backend refuses the subscription to it | `The remote agent is still working on this, but its result will not arrive by itself. ...` |
+| The backend refused its message because the task had ended there, even if the frontend had not seen that | The same as for any new work; the task is saved as ended |
 | It passed on the answer to a question of a task that has ended | `the task has ended; start new work without task_id` |
+
+A message becomes new work only when it never left the ended task's queue, or when the backend
+refused it with `UnsupportedOperationError` and a terminal `taskState` in the error data. It then
+goes out once more, with the recent transcript that new work gets. This is also so when the backend
+answered the ended task under another open one: the session never sends the message there itself. If
+the backend refuses the new work too, or after a lost reply or any other error, it is not sent
+again, and the model reads the error.
 
 **Example:** "Find a table Friday for six" becomes "Make it Saturday". Six remains the party
 size, and a Friday result cannot be presented as Saturday's booking. The same task receives
@@ -1075,12 +1095,12 @@ business reply does not authorize another effect.
 a nonrefundable deposit. The earlier "yes" does not approve the changed operation. "No" or
 "How much is the deposit?" does not authorize payment either.
 
-#### A11. A task ID is unknown, terminal or belongs elsewhere
+#### A11. A task ID is unknown, ended or belongs elsewhere
 
 Validation rejects unknown and foreign IDs before dispatch. An explicit follow-up to
-finished work starts a new task as described above. Saved references grant no authority.
-Access requires the configured remote, conversation and current credentials. Distinct remote
-identities at one URL remain separate.
+finished work starts [new work](#select-work-through-the-same-tool). Saved references grant no
+authority. Access requires the configured remote, conversation and current credentials. Distinct
+remote identities at one URL remain separate.
 
 **Example:** The frontend calls the restaurant tool with a task ID belonging to the taxi
 backend. The framework rejects the call before sending anything. A saved restaurant task ID

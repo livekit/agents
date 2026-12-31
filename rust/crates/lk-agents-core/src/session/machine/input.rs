@@ -17,9 +17,18 @@ impl Session {
 
     /// The questions a turn on `execution` can answer. A delegating caller names the task it
     /// answers, so its turn is offered only the questions asked on that task, and never one that
-    /// no task was asked.
-    pub(super) fn offered(&self, execution: &str, delegated: bool) -> Vec<InputCandidate> {
-        let mut offered = crate::delegation::remote::routing::offered(&self.state);
+    /// no task was asked. `message` is the turn's own when it may not be recorded yet.
+    pub(super) fn offered(
+        &self,
+        message: Option<&ChatMessage>,
+        execution: &str,
+        delegated: bool,
+    ) -> Vec<InputCandidate> {
+        use crate::delegation::remote::routing;
+        let mut offered = match message {
+            Some(message) => routing::offered_to(&self.state, message),
+            None => routing::offered(&self.state),
+        };
         offered.retain(|asked| {
             !delegated || input::asked_by(&self.state, &asked.reference).contains(execution)
         });
@@ -34,7 +43,7 @@ impl Session {
         execution: &str,
         delegated: bool,
     ) -> crate::session::live::FrozenHuman {
-        let offered = self.offered(execution, delegated);
+        let offered = self.offered(Some(&message), execution, delegated);
         let (candidates, others): (Vec<_>, Vec<_>) = self
             .input_candidates()
             .into_iter()

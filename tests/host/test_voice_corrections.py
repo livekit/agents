@@ -1,4 +1,5 @@
-"""A person corrects an answer or cancels one of several remote tasks during a voice call."""
+"""A person corrects an answer, asks for more after a task ended, or cancels one of several
+remote tasks during a voice call."""
 
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ from livekit.agents import (
 )
 from livekit.agents.a2a import RemoteAgent
 from livekit.agents.llm import ChatContext, FunctionToolCall
-from livekit.agents.storage import ContextStore
+from livekit.agents.storage import ContextStore, Thread
 from tests.fakes import (
     FakeAudioInput,
     FakeLLM,
@@ -184,6 +185,76 @@ async def test_a_correction_before_dispatch_replaces_the_held_answer(peer: Peer)
         (request,) = saved.remote_agents[peer.url].tasks["ticket"].input_requests.values()
         assert request.state == "responded"
     assert peer.cancelled == []
+
+
+async def test_a_request_after_an_answer_ended_the_task_starts_new_work(
+    peer: Peer, session_store: tuple[ContextStore, Thread]
+) -> None:
+    """On a stored thread, an answer already sent is not offered to the next turn."""
+    login_done = asyncio.Event()  # the login result gets a reply of its own, before the next turn
+
+    def tickets(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        if "printer" in words(message):
+            return [task(message, "printer", "COMPLETED", "Printer ticket opened.")]
+        if "taskId" in message:
+            return [login_done, task(message, "login", "COMPLETED", "Login ticket opened.")]
+        return [task(message, "login", "INPUT_REQUIRED", QUESTION)]
+
+    peer.events = tickets
+    requests = ["Open a ticket for my broken login", "High", "Open one for my printer"]
+
+    def frontend(history: ChatContext) -> str | FunctionToolCall:
+        if "The work waits for the person's answer" in (last_input(history) or ""):
+            return QUESTION
+        if (last_input(history) or "").startswith("New results arrived from background"):
+            return "The login ticket is open."
+        human = latest_human(history) or ""
+        if len(calls(history)) == requests.index(human):
+            return tool_call("tickets", request=human)
+        return f"Handled: {human}"
+
+    routed: list[str] = []
+
+    def route(history: ChatContext) -> FunctionToolCall:
+        proposal = json.loads(last_input(history) or "{}")
+        if "proposed_call" not in proposal:
+            return tool_call("route_input_response", candidates=[0], unclear=False)
+        routed.append(proposal["proposed_call"]["request"])
+        return tool_call("route_remote_call", action="respond", candidate=0, response=0)
+
+    store, thread = session_store
+    microphone = FakeAudioInput()
+    async with VoiceSession(
+        thread=thread,
+        context=store.bind(),
+        delegation=DelegationOptions(routing_model=FakeLLM(route)),
+        vad=FakeVAD(),
+        stt=FakeSTT(requests),
+        turn_handling={"turn_detection": None, "endpointing": {"min_delay": 0.1}},
+        aec_warmup_duration=None,
+    ) as session:
+        session.input.audio = microphone
+        await session.start(ticket_desk(peer, FakeLLM(frontend)))
+        microphone.speak(0.4)
+        await until(lambda: said(session, QUESTION), "the priority question was not asked")
+        microphone.speak(0.4)
+        await until(lambda: said(session, "Handled: High"), "the answer was not sent")
+        login_done.set()
+        async with asyncio.timeout(2):
+            # the next turn starts from the committed state, which must hold the ended task
+            while (await store.load_session()).chat_history.items[-1].text_content != (
+                "The login ticket is open."
+            ):
+                await asyncio.sleep(0.01)
+        microphone.speak(0.4)
+        await until(lambda: said(session, f"Handled: {requests[2]}"), "the last turn did not end")
+
+    assert routed == [], "no call had a task to choose"
+    assert [(words(message), message.get("taskId")) for message in peer.messages] == [
+        (requests[0], None),
+        ("High", "login"),
+        (requests[2], None),
+    ]
 
 
 @pytest.mark.parametrize("acknowledged", [False, True])

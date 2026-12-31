@@ -155,8 +155,6 @@ pub enum AgentClientError {
     InvalidInput(String),
     #[error("{0}")]
     Protocol(String),
-    #[error("the peer refused a follow-up to a terminal task")]
-    TerminalFollowUp,
     #[error("the peer never confirmed that it took this message")]
     Unconfirmed,
     #[error("another pull of this reply is still in flight")]

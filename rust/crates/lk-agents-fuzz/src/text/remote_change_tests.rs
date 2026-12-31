@@ -145,7 +145,9 @@ async fn change(refused: bool) -> (Result<(), AgentClientError>, u32) {
             structured: false,
             input_request: None,
         };
-        let change = driver.input(Some("change"), input, None, Some(origin())).await;
+        let task = reference.clone();
+        let sent = driver.input(Some("change"), task, input, None, Some(origin())).await;
+        let change = sent.map_err(|failure| failure.error);
         end.resolve(());
         let at = clock.now();
         while !refused && *peer.reads.lock() < 2 {

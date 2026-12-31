@@ -2,6 +2,7 @@
 
 use super::*;
 use lk_agents_core::a2a::client::ClientError;
+use lk_agents_core::delegation::remote::ObservationLoss;
 
 /// How long an outcome waits for the read that shows which change the task took last.
 const LAST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -31,7 +32,7 @@ impl Delegation {
         &mut self,
         arguments: Value,
         structured: bool,
-    ) -> Result<Option<Owned<Reply>>, AgentClientError> {
+    ) -> Result<Result<Reply, ClientError>, AgentClientError> {
         let identity = self.interaction.0.lock().policy.snapshot();
         let input = identity.input_request;
         let mut context =
@@ -44,18 +45,7 @@ impl Delegation {
             self.request.shared.clone(),
             context.default_context.take(),
         )?;
-        // Only a refused continuation may restart. A matched answer belongs to its task.
-        let answers = input.is_some();
-        match self.send(message, None, input, context).await {
-            Ok(reply) => {
-                let driver = self.driver.clone();
-                self.claim_reply(reply, Some(driver.call_id())).await
-            }
-            Err(error) if !answers && refused_ended_task(&error) => {
-                Err(AgentClientError::TerminalFollowUp)
-            }
-            Err(error) => Err(error.into()),
-        }
+        Ok(self.send(message, None, input, context).await)
     }
 
     async fn send_context(
@@ -181,14 +171,29 @@ impl Delegation {
         }
         let response_claim = command.response_claim;
         let message = match &command.message {
-            driver::Message::Input(input) => match self.interaction.task_message(input) {
-                Ok(message) => Some(message),
-                Err(error) => {
+            driver::Message::Input { task, input } => {
+                let followed = self.interaction.0.lock().policy.snapshot().pending_task_id;
+                if followed.is_some_and(|id| id != task.task_id) {
+                    // its task was merged into the one now followed, which it never named
                     drop(response_claim);
-                    command.done.resolve(Err(error));
+                    let error = lk_agents_core::session::remote::TASK_ENDED.into();
+                    command.done.not_taken(AgentClientError::InvalidInput(error), false);
                     return Ok(None);
                 }
-            },
+                match self.interaction.task_message(input) {
+                    Ok(message) => Some(message),
+                    Err(error) => {
+                        drop(response_claim);
+                        command.done.resolve(Err(error));
+                        return Ok(None);
+                    }
+                }
+            }
+            driver::Message::Reconcile if reply.is_some() => {
+                // the open stream brings what a read would, and the peer may refuse a new one
+                command.done.resolve(Ok(()));
+                return Ok(None);
+            }
             driver::Message::Resume { .. } | driver::Message::Reconcile => None,
             driver::Message::Cancel { .. } => {
                 unreachable!("task controls are handled before messages")
@@ -204,11 +209,9 @@ impl Delegation {
             close_observation(previous).await?;
         }
         let answers = matches!(&command.message,
-            driver::Message::Input(input) if input.input_request.is_some());
-        let follows_up = matches!(&command.message,
-            driver::Message::Input(input) if input.input_request.is_none());
+            driver::Message::Input { input, .. } if input.input_request.is_some());
         let sent = match command.message {
-            driver::Message::Input(input) => {
+            driver::Message::Input { input, .. } => {
                 let message = message.expect("the message was built before closing the old reply");
                 match self
                     .send_context(message.task_id.as_deref(), input.input_request.as_ref())
@@ -250,11 +253,6 @@ impl Delegation {
         };
         let sent = match sent {
             Ok(Ok(reply)) => self.claim_reply(reply, command.call_id.as_deref()).await,
-            Ok(Err(_)) if refused => Err(if follows_up {
-                AgentClientError::TerminalFollowUp
-            } else {
-                AgentClientError::InvalidInput(lk_agents_core::session::remote::TASK_ENDED.into())
-            }),
             Ok(Err(error)) => Err(error.into()),
             Err(error) => Err(error),
         };
@@ -269,9 +267,9 @@ impl Delegation {
                 command.done.resolve(Ok(()));
                 Ok(Some(settled(facts::FORWARDED)))
             }
-            Err(error) => {
+            Err(mut error) => {
                 let change = message_id.clone().zip(command.call_id.clone()).filter(|_| lost);
-                if !self.commands.is_empty() {
+                if !refused && !self.commands.is_empty() {
                     // A failed input does not discard a different, already-admitted message.
                     let error = change.as_ref().map_or(error, |_| AgentClientError::Unconfirmed);
                     self.unconfirmed.extend(change);
@@ -281,28 +279,41 @@ impl Delegation {
                 // A send may have committed before losing its acknowledgement, or the task may
                 // have ended while the old stream closed. Read it before the sender hears of
                 // the failure, and never send to it again.
-                let asked = self.interaction.0.lock().policy.snapshot().input_request;
+                let asked = self.interaction.0.lock().policy.snapshot();
+                if refused {
+                    *self.driver.refused.lock() = asked.pending_task_id.clone();
+                }
                 let event = self.reconcile_task().await;
                 // only the message's own id in the task's history proves that the peer took it
                 let taken = !refused
                     && message_id.as_ref().is_some_and(|id| {
                         self.journal.as_ref().is_some_and(|read| read.observed_message(id))
                     });
+                let ended = matches!(event, Ok(RemoteEvent::Outcome { .. }));
+                if refused {
+                    error = AgentClientError::InvalidInput(
+                        lk_agents_core::session::remote::TASK_ENDED.into(),
+                    );
+                }
                 // An answer belongs to the task that asked. A follow-up keeps its own error.
-                let ended = answers && matches!(event, Ok(RemoteEvent::Outcome { .. }));
-                let mut error =
-                    if ended { AgentClientError::Ended(Box::new(error)) } else { error };
+                if answers && ended {
+                    error = AgentClientError::Ended(Box::new(error));
+                }
                 if taken {
                     self.unconfirmed.clear();
                     self.call_forwarded(command.call_id.as_deref(), self.driver.call_id());
+                    command.done.resolve(Ok(()));
                 } else if let Some(change) = change
                     && matches!(event, Ok(RemoteEvent::Follow { .. }))
                 {
                     // a peer can take a message before its task shows it
                     self.unconfirmed.push(change);
-                    error = AgentClientError::Unconfirmed;
+                    command.done.resolve(Err(AgentClientError::Unconfirmed));
+                } else if refused {
+                    command.done.not_taken(error, true);
+                } else {
+                    command.done.resolve(Err(error));
                 }
-                command.done.resolve(if taken { Ok(()) } else { Err(error) });
                 // The task still waits on the question the session already has: so does its call.
                 if self.request.live
                     && matches!(event, Ok(RemoteEvent::InputRequired { .. }))
@@ -312,8 +323,13 @@ impl Delegation {
                         .0
                         .lock()
                         .policy
-                        .retain_input_request(asked)
+                        .retain_input_request(asked.input_request)
                         .map_err(protocol)?;
+                    return Ok(None);
+                }
+                let merged = matches!(&event, Ok(RemoteEvent::Follow { task_id, .. })
+                    if asked.pending_task_id.as_ref() != Some(task_id));
+                if !taken && !merged && !ended && !self.commands.is_empty() {
                     return Ok(None);
                 }
                 event.map(Some)
@@ -390,14 +406,55 @@ impl Delegation {
         reply: &mut Option<Owned<Reply>>,
         error: AgentClientError,
     ) -> Result<Option<RemoteEvent>, AgentClientError> {
-        use lk_agents_core::delegation::remote::ObservationLoss;
         if let Some(lost) = reply.take() {
             close_observation(lost).await?;
         }
         let streaming = self.client.offers_streaming();
         let max_retry = self.request.conn_options.max_retry;
-        let mut loss = self.interaction.0.lock().policy.observation_lost(streaming, max_retry);
-        if let ObservationLoss::Resubscribe(task) = loss {
+        let loss = self.interaction.0.lock().policy.observation_lost(streaming, max_retry);
+        self.observe(loss, reply, Err(error)).await
+    }
+
+    /// Goes on with the open task that has this call's work. `None` continues with its stream.
+    pub(super) async fn follow(
+        &mut self,
+        task_id: String,
+        context_id: String,
+        reply: &mut Option<Owned<Reply>>,
+    ) -> Result<Option<RemoteEvent>, AgentClientError> {
+        if let Some(done) = reply.take() {
+            close_observation(done).await?;
+        }
+        if self.followed.last() != Some(&task_id) {
+            if self.followed.contains(&task_id) {
+                return Err(protocol("the remote tasks were merged into each other"));
+            }
+            self.followed.push(task_id.clone());
+        }
+        let task = lk_agents_abi::delegation::remote::RemoteTaskRef { task_id, context_id };
+        if let Some(driver) = self.driver_elsewhere(&task).await? {
+            driver.reconcile().await;
+            return Ok(Some(settled(facts::TRACKED)));
+        }
+        let task =
+            lk_agents_core::a2a::rpc::TaskRef { id: task.task_id, context_id: task.context_id };
+        let next = if self.client.offers_streaming() {
+            ObservationLoss::Resubscribe(task)
+        } else {
+            ObservationLoss::Snapshot(task)
+        };
+        self.observe(next, reply, Ok(settled(facts::UNWATCHED))).await
+    }
+
+    /// Follows a known task on a fresh stream, or reads it once when the peer cannot stream it.
+    /// `unwatched` is what the call ends with when the task still works after that read.
+    async fn observe(
+        &mut self,
+        mut next: ObservationLoss,
+        reply: &mut Option<Owned<Reply>>,
+        unwatched: Result<RemoteEvent, AgentClientError>,
+    ) -> Result<Option<RemoteEvent>, AgentClientError> {
+        if let ObservationLoss::Resubscribe(task) = next {
             let observer = self.observer();
             match self
                 .client
@@ -408,13 +465,46 @@ impl Delegation {
                     *reply = self.claim_reply(followed, None).await?;
                     return Ok(reply.is_none().then(|| settled(facts::TRACKED)));
                 }
-                Err(failure) => loss = ObservationLoss::resubscribe_failed(task, &failure),
+                Err(failure) => match ObservationLoss::resubscribe_failed(task, &failure) {
+                    ObservationLoss::Unknown => return unwatched.and(Err(failure.into())),
+                    read => next = read,
+                },
             }
         }
-        let ObservationLoss::Snapshot(task) = loss else { return Err(error) };
+        let ObservationLoss::Snapshot(task) = next else { return unwatched.map(Some) };
         let observer = self.observer();
         let task = self.client.get_task(task, &self.request.cx, observer).await?;
-        self.interaction.reconciled_lost(a2a::StreamResponse::Task(task))?.ok_or(error).map(Some)
+        match self.interaction.reconciled_lost(a2a::StreamResponse::Task(task))? {
+            None => unwatched.map(Some),
+            event => Ok(event),
+        }
+    }
+
+    /// Reads and saves how a task ended unseen, when the peer refused a message for that reason.
+    /// Each message that waits for the task returns to its own call.
+    pub(super) async fn refused_as_ended(
+        &mut self,
+        error: &ClientError,
+    ) -> Option<Result<RemoteEvent, AgentClientError>> {
+        // a refused message that named no task was already new work: it is never sent again
+        let named = self.interaction.0.lock().policy.snapshot().pending_task_id;
+        if self.request.owner.is_none() || named.is_none() || !refused_ended_task(error) {
+            return None;
+        }
+        *self.driver.refused.lock() = named;
+        let event = self.reconcile_task().await;
+        self.end_commands().await;
+        Some(event)
+    }
+
+    /// Ends this driver: no message that waits for it, or comes later, was taken.
+    pub(super) async fn end_commands(&mut self) {
+        self.commands.close();
+        while let Some(command) = self.commands.recv().await {
+            let failure = self.driver.unsent(&command.message);
+            command.done.not_taken(failure.error, failure.ended);
+        }
+        self.driver.close().await;
     }
 
     /// The ended task's history shows which unconfirmed change it took last: the outcome is that
@@ -441,7 +531,7 @@ impl Delegation {
         }
     }
 
-    async fn reconcile_task(&mut self) -> Result<RemoteEvent, AgentClientError> {
+    pub(super) async fn reconcile_task(&mut self) -> Result<RemoteEvent, AgentClientError> {
         let state = self.interaction.0.lock().policy.snapshot();
         let task = lk_agents_core::a2a::rpc::TaskRef {
             id: state.pending_task_id.ok_or_else(|| protocol("the live task lost its id"))?,

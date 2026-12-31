@@ -37,6 +37,16 @@ pub struct RemoteCallAdmission {
     pub response_claim: Option<std::sync::Arc<RemoteResponseClaim>>,
 }
 
+/// Why a live task did not acknowledge a message.
+#[derive(Debug)]
+pub struct RemoteInputFailure {
+    pub error: AgentClientError,
+    /// The peer definitely never took the message, so sending its words again is safe.
+    pub not_taken: bool,
+    /// The peer said that the message's task has ended, when it refused this or another message.
+    pub ended: bool,
+}
+
 /// The one live native owner of a task's messages and observations. A conversation retains
 /// weak handles only; a restored task reference is never authority to revive an old driver.
 pub trait RemoteTaskDriver: std::any::Any + Send + Sync {
@@ -55,16 +65,17 @@ pub trait RemoteTaskDriver: std::any::Any + Send + Sync {
     fn call_id(&self) -> &str;
 
     /// Resolves after the peer acknowledges the message. Dropping this waiter does not
-    /// retract a message already admitted by the driver. `call_id` is the item ID of the call
-    /// that sends it, none when the session forwards an answer; live only: `origin` is what the
-    /// journal saves.
+    /// retract a message already admitted by the driver, which sends it to `task` only.
+    /// `call_id` is the item ID of the call that sends it, none when the session forwards an
+    /// answer; live only: `origin` is what the journal saves.
     fn input<'a>(
         &'a self,
         call_id: Option<&'a str>,
+        task: crate::delegation::remote::RemoteTaskRef,
         input: DelegationInput,
         response_claim: Option<std::sync::Arc<RemoteResponseClaim>>,
         origin: Option<crate::session::ToolCallRef>,
-    ) -> crate::BoxFuture<'a, Result<(), AgentClientError>>;
+    ) -> crate::BoxFuture<'a, Result<(), RemoteInputFailure>>;
 
     /// Dispatch the immutable operation an owner proved was prepared but never attempted.
     /// It uses the same observation owner and retains the saved message/request identities.

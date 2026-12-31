@@ -3,9 +3,12 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
+use futures_util::TryFutureExt as _;
 use lk_agents_abi::BoxFuture;
 use lk_agents_abi::a2a::client::AgentClientError;
-use lk_agents_abi::a2a::remote::{DelegationInput, RemoteResponseClaim, RemoteTaskDriver};
+use lk_agents_abi::a2a::remote::{
+    DelegationInput, RemoteInputFailure, RemoteResponseClaim, RemoteTaskDriver,
+};
 use lk_agents_abi::session::ToolCallRef;
 use lk_agents_abi::session::control::RemoteCancellation;
 use lk_agents_net::owned::Background;
@@ -17,7 +20,9 @@ pub(super) struct Driver {
     output_id: String,
     sender: mpsc::Sender<Command>,
     call_id: String,
-    configuration: super::configuration::Configuration,
+    pub configuration: super::configuration::Configuration,
+    /// The task that a refusal of the peer says has ended, whatever a read of it shows.
+    pub refused: Mutex<Option<String>>,
     enqueues: Background,
     cancellations: Mutex<
         BTreeMap<lk_agents_abi::delegation::remote::RemoteTaskRef, Weak<dyn RemoteCancellation>>,
@@ -34,7 +39,11 @@ pub(super) struct Command {
 }
 
 pub(super) enum Message {
-    Input(DelegationInput),
+    Input {
+        /// The task the message was admitted for; the driver may follow another one since.
+        task: lk_agents_abi::delegation::remote::RemoteTaskRef,
+        input: DelegationInput,
+    },
     Cancel {
         task: lk_agents_abi::delegation::remote::RemoteTaskRef,
         retry_after: Option<String>,
@@ -48,7 +57,7 @@ pub(super) enum Message {
     },
 }
 
-type Outcome = Arc<Mutex<Option<Result<(), AgentClientError>>>>;
+type Outcome = Arc<Mutex<Option<Result<(), RemoteInputFailure>>>>;
 
 /// Its producer moves with the command. Dropping the driver or an in-flight command ends
 /// the wait, including when the frontend that submitted the message has already gone away.
@@ -67,10 +76,25 @@ impl Completion {
     pub fn resolve(self, outcome: Result<(), AgentClientError>) {
         match self {
             Self::Submission { outcome: stored, done } => {
-                *stored.lock() = Some(outcome);
+                *stored.lock() = Some(outcome.map_err(|error| RemoteInputFailure {
+                    error,
+                    not_taken: false,
+                    ended: false,
+                }));
                 done.resolve(());
             }
             Self::Cancellation { done, .. } => done.resolve(outcome),
+        }
+    }
+
+    /// The peer never took the message; `ended` when it said that the task has ended.
+    pub fn not_taken(self, error: AgentClientError, ended: bool) {
+        match self {
+            Self::Submission { outcome, done } => {
+                *outcome.lock() = Some(Err(RemoteInputFailure { error, not_taken: true, ended }));
+                done.resolve(());
+            }
+            Self::Cancellation { done, .. } => done.resolve(Err(error)),
         }
     }
 }
@@ -91,6 +115,7 @@ impl Driver {
                 sender,
                 call_id,
                 configuration,
+                refused: Mutex::default(),
                 enqueues,
                 cancellations: Mutex::default(),
             }),
@@ -107,13 +132,25 @@ impl Driver {
         }
     }
 
+    /// Why a message that never left this driver failed.
+    pub fn unsent(&self, message: &Message) -> RemoteInputFailure {
+        let refused = matches!(message, Message::Input { task, .. }
+            if self.refused.lock().as_ref() == Some(&task.task_id));
+        let error = if refused {
+            AgentClientError::InvalidInput(lk_agents_core::session::remote::TASK_ENDED.into())
+        } else {
+            ended()
+        };
+        RemoteInputFailure { error, not_taken: true, ended: refused }
+    }
+
     async fn submit(
         &self,
         message: Message,
         call_id: Option<&str>,
         response_claim: Option<Arc<RemoteResponseClaim>>,
         origin: Option<ToolCallRef>,
-    ) -> Result<(), AgentClientError> {
+    ) -> Result<(), RemoteInputFailure> {
         let outcome = Arc::new(Mutex::new(None));
         let (done, receipt) = signal::once();
         self.sender
@@ -125,8 +162,12 @@ impl Driver {
                 response_claim,
             })
             .await
-            .map_err(|_| ended())?;
-        receipt.wait().await.map_err(|_| ended())?;
+            .map_err(|unsent| self.unsent(&unsent.0.message))?;
+        receipt.wait().await.map_err(|_| RemoteInputFailure {
+            error: ended(),
+            not_taken: false,
+            ended: false,
+        })?;
         outcome.lock().take().expect("only the submitting waiter takes a settled outcome")
     }
 }
@@ -153,11 +194,12 @@ impl RemoteTaskDriver for Driver {
     fn input<'a>(
         &'a self,
         call_id: Option<&'a str>,
+        task: lk_agents_abi::delegation::remote::RemoteTaskRef,
         input: DelegationInput,
         response_claim: Option<Arc<RemoteResponseClaim>>,
         origin: Option<ToolCallRef>,
-    ) -> BoxFuture<'a, Result<(), AgentClientError>> {
-        Box::pin(self.submit(Message::Input(input), call_id, response_claim, origin))
+    ) -> BoxFuture<'a, Result<(), RemoteInputFailure>> {
+        Box::pin(self.submit(Message::Input { task, input }, call_id, response_claim, origin))
     }
 
     fn resume<'a>(
@@ -169,12 +211,9 @@ impl RemoteTaskDriver for Driver {
         input_request: Option<lk_agents_abi::session::InputRequestRef>,
         origin: Option<ToolCallRef>,
     ) -> BoxFuture<'a, Result<(), AgentClientError>> {
-        Box::pin(self.submit(
-            Message::Resume { request_id, request, streaming, input_request },
-            Some(call_id),
-            None,
-            origin,
-        ))
+        let message = Message::Resume { request_id, request, streaming, input_request };
+        let sent = self.submit(message, Some(call_id), None, origin);
+        Box::pin(sent.map_err(|failure| failure.error))
     }
 
     fn cancellation(

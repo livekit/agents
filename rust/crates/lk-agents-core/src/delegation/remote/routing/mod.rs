@@ -149,6 +149,19 @@ pub fn request(
             crate::session::remote::known_task(remote, task_id)
         })
         .transpose()?;
+    // words held as the answer to an ended task's own question are not a request of their own
+    if let Some(selected) = &selected_task
+        && ended(remote, &selected.task_id)
+        && offered.iter().any(|candidate| {
+            candidate.response.is_some()
+                && candidate
+                    .reference
+                    .remote()
+                    .is_some_and(|(owner, target, _)| owner == remote_id && target == selected)
+        })
+    {
+        return Err(invalid(crate::session::remote::TASK_ENDED));
+    }
     let mut candidates = Vec::new();
     if let Some(remote) = remote {
         for (task_id, saved) in &remote.tasks {
@@ -236,7 +249,17 @@ pub fn admit(
         {
             Ok(CallAdmission::Skip(task))
         }
-        Some(Ok(CallRoute::Continue(task))) => {
+        // an ended task cannot continue, offered so or ended since: its message is new work
+        Some(Ok(CallRoute::Continue(task)))
+            if ended(remote, &task.task_id)
+                && request.candidates.iter().any(|candidate| candidate.task == task) =>
+        {
+            Ok(CallAdmission::New)
+        }
+        Some(Ok(CallRoute::Answer(task))) if ended(remote, &task.task_id) => {
+            Err(invalid(crate::session::remote::TASK_ENDED))
+        }
+        Some(Ok(CallRoute::Continue(task) | CallRoute::Answer(task))) => {
             validate_task(remote, request, &task)?;
             Ok(CallAdmission::Continue(task))
         }
@@ -268,7 +291,14 @@ pub fn admit(
                         InputRequestState::Responding | InputRequestState::Responded
                     ) && input.human_response_id.as_deref() == Some(offered.id.as_str())
                 })
-                .ok_or_else(|| invalid("the offered input occurrence changed or was consumed"))?;
+                .ok_or_else(|| {
+                    // the end of a task closes the questions that no answer reached
+                    invalid(if ended(remote, &task.task_id) {
+                        crate::session::remote::TASK_ENDED
+                    } else {
+                        "the offered input occurrence changed or was consumed"
+                    })
+                })?;
             let current = state.chat_history.iter().find(|message| {
                 message.id == offered.id && message.role == lk_agents_abi::Role::User
             });
@@ -298,6 +328,12 @@ pub fn admit(
             "the remote call's destination is unclear or routing was unavailable; clarify or retry without guessing a task",
         )),
     }
+}
+
+fn ended(remote: Option<&RemoteAgentState>, task_id: &str) -> bool {
+    remote
+        .and_then(|remote| remote.tasks.get(task_id))
+        .is_some_and(|saved| saved.task.status.state.is_terminal())
 }
 
 fn validate_task(

@@ -55,6 +55,8 @@ class Peer:
         """The id of each task a ``CancelTask`` named."""
         self.refuses: Callable[[Json], Json | None] = lambda message: None
         """The JSON-RPC error a sent message gets instead of a task, if any."""
+        self.refusal_gate: asyncio.Event | None = None
+        """An optional boundary holding each error reply of ``refuses``."""
         self.cancel_reply = "canceled"
         """How a ``CancelTask`` ends: ``canceled``; ``refused`` (not cancelable); ``lost``, which
         cancels the task but drops the reply; or ``lost_unconfirmed``, which drops the reply and
@@ -62,8 +64,9 @@ class Peer:
         self.lose_follow_ups: Literal["refused", "dropped"] | None = None
         """How a message for a known task fails: an error reply, or a closed connection."""
         self.read_gate: asyncio.Event | None = None
-        """An optional boundary holding each reply to a ``GetTask`` of ``task_snapshot``."""
-        self._task_states: dict[str, Json] = {}
+        """An optional boundary holding each reply to a ``GetTask``."""
+        self.task_states: dict[str, Json] = {}
+        """What a ``GetTask`` reads for one task, before ``task_snapshot``."""
         self.received = asyncio.Event()
         self._release = asyncio.Event()
         self._connections: set[asyncio.Task[None]] = set()
@@ -123,17 +126,17 @@ class Peer:
                 return
             state = "WORKING" if self.cancel_reply == "lost_unconfirmed" else "CANCELED"
             result["status"] = {"state": f"TASK_STATE_{state}"}
-            self._task_states[params["id"]] = result
+            self.task_states[params["id"]] = result
             if self.cancel_reply == "canceled":
                 await self._respond(writer, "application/json", _envelope(rpc, result))
             return
-        if rpc["method"] == "GetTask" and params.get("id") in self._task_states:
-            result = self._task_states[params["id"]]
+        if rpc["method"] == "GetTask" and self.read_gate is not None:
+            await self._until(self.read_gate)
+        if rpc["method"] == "GetTask" and params.get("id") in self.task_states:
+            result = self.task_states[params["id"]]
             await self._respond(writer, "application/json", _envelope(rpc, result))
             return
         if rpc["method"] == "GetTask" and self.task_snapshot is not None:
-            if self.read_gate is not None:
-                await self._until(self.read_gate)
             await self._respond(writer, "application/json", _envelope(rpc, self.task_snapshot))
             return
         if (
@@ -162,6 +165,8 @@ class Peer:
         self.messages.append(message)
         self.received.set()
         if (error := self.refuses(message)) is not None:
+            if self.refusal_gate is not None:
+                await self._until(self.refusal_gate)
             body = json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "error": error})
             await self._respond(writer, "application/json", body.encode())
             return
