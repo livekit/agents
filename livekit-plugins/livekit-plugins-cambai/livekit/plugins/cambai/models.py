@@ -41,6 +41,10 @@ OutputFormat = Literal[
 ]
 
 
+# Live transcription modes: "fast" has the lowest latency, "slow" is more accurate
+STTMode = Literal["fast", "slow"]
+
+
 @dataclass
 class _TTSOptions:
     """Internal TTS configuration options."""
