@@ -40,7 +40,7 @@ from livekit.agents.language import LanguageCode
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer, is_given
 
-DEFAULT_MODEL = "streaming-transcription-1"
+DEFAULT_MODEL = "streaming-transcription"
 RECOGNIZE_TIMEOUT_S = 60.0
 MULTISPEAKER_STREAMING_MODELS = frozenset(
     {
@@ -81,8 +81,8 @@ class STT(lk_stt.STT):
     """LiveKit Agents Streaming Speech-to-Text plugin for Trelis.
 
     Supports always-warm causal streaming transcription with native turn detection
-    (``streaming-transcription-1``), live speaker-attributed multi-speaker transcription
-    (``streaming-multispeaker-transcription-1``), and synchronous audio recognition via
+    (``streaming-transcription``), live speaker-attributed multi-speaker transcription
+    (``streaming-multispeaker-transcription``), and synchronous audio recognition via
     ``POST /v1/audio/transcriptions``.
     """
 
@@ -106,8 +106,8 @@ class STT(lk_stt.STT):
         Args:
             api_key: Trelis API key. Defaults to the ``TRELIS_API_KEY`` environment variable.
             base_url: Trelis API root URL.
-            model: Streaming ASR model identifier (``streaming-transcription-1`` or
-                ``streaming-multispeaker-transcription-1``).
+            model: Streaming ASR model identifier (``streaming-transcription`` or
+                ``streaming-multispeaker-transcription``).
             language: Optional ISO-639-1 language hint (for example ``"en"`` or ``"ga"``).
             turn_detection: Turn boundary policy for single-speaker streaming (``"auto"`` or ``"manual"``).
             include_fillers: Whether to retain verbal fillers such as ``"um"`` and ``"uh"``.

@@ -26,7 +26,7 @@ from livekit.plugins import trelis
 
 # Single-speaker 480 ms causal streaming ASR with native turn detection
 stt = trelis.STT(
-    model="streaming-transcription",  # latest: streaming-transcription-1
+    model="streaming-transcription",
     language="en",
     turn_detection="auto",
     include_fillers=False,
@@ -34,25 +34,25 @@ stt = trelis.STT(
 
 # Multi-speaker diarized streaming ASR
 multispeaker_stt = trelis.STT(
-    model="streaming-multispeaker-transcription",  # latest: streaming-multispeaker-transcription-1
+    model="streaming-multispeaker-transcription",
     mode="verbatim",
 )
 ```
 
 ### Features
 
-- Always-warm 480 ms causal streaming across 20 core languages (46 hosted including Irish `ga`) via `streaming-transcription` (latest `streaming-transcription-1`).
+- Always-warm 480 ms causal streaming across 20 core languages (46 hosted including Irish `ga`) via `streaming-transcription`.
 - Native turn-lifecycle mapping (`turn.start` to `START_OF_SPEECH`, `turn.update` to `INTERIM_TRANSCRIPT`, `turn.eager_end` to `PREFLIGHT_TRANSCRIPT`, `turn.end` to `FINAL_TRANSCRIPT` + `END_OF_SPEECH`).
-- Live multi-speaker diarization with `streaming-multispeaker-transcription` (latest `streaming-multispeaker-transcription-1`).
+- Live multi-speaker diarization with `streaming-multispeaker-transcription`.
 - Strict Zero Data Retention (synchronous and streaming traffic runs in memory with zero training).
 
 ## Streaming TTS
 
 `trelis.TTS` inherits `livekit.agents.tts.TTS` and streams audio frames over chunked HTTP from `POST /v1/audio/speech` with automatic model-aware sample rates:
 
-- `streaming-text-to-speech-en` (latest `streaming-text-to-speech-1-en`, aliases `streaming-tts-en`, `tts-en`, `tts-en-1`): `24000` Hz mono PCM16, built-in English voices (`aoife`, `conor`, `claire`, `hannah`, `oliver`, `maya`, `ethan`, `arjun`, or `default`).
-- `tts` (latest `tts-1`, aliases `multilingual-eu-tts`, `text-to-speech`, `text-to-speech-1`): `48000` Hz mono PCM16 across European languages (`en`, `fr`, `es`, `de`, `it`, `pt`, `nl`).
-- `tts-egyptian` (latest `tts-egyptian-1`, aliases `egyptian-arabic-tts`, `text-to-speech-egyptian`): `48000` Hz mono PCM16 for Egyptian Arabic.
+- `streaming-text-to-speech-en` (aliases `streaming-tts-en`, `tts-en`, `tts-en-1`): `24000` Hz mono PCM16, built-in English voices (`aoife`, `conor`, `claire`, `hannah`, `oliver`, `maya`, `ethan`, `arjun`, or `default`).
+- `tts` (aliases `multilingual-eu-tts`, `text-to-speech`, `text-to-speech-1`): `48000` Hz mono PCM16 across European languages (`en`, `fr`, `es`, `de`, `it`, `pt`, `nl`).
+- `tts-egyptian` (aliases `egyptian-arabic-tts`, `text-to-speech-egyptian`): `48000` Hz mono PCM16 for Egyptian Arabic.
 
 ```python
 from livekit.plugins import trelis
@@ -65,7 +65,7 @@ tts = trelis.TTS(
 
 ## Voice Agent (cascaded)
 
-> This is an English-only preview (`cascade`, latest `cascade-1`) of the cascaded voice agent. The [voice agent guide](https://trelis.com/api/voice-agent/) has the price, the voices and the data terms.
+> This is an English-only preview (`cascade`) of the cascaded voice agent. The [voice agent guide](https://trelis.com/api/voice-agent/) has the price, the voices and the data terms.
 
 `trelis.realtime.RealtimeModel` targets `model="cascade"` and exposes Trelis's cascaded voice agent in one realtime model: it listens, decides when the caller has finished, answers, calls your tools and speaks. It stops as soon as the caller interrupts. It replaces separate STT, LLM and TTS plugins in your `AgentSession`, and it needs no turn detection. Leave `vad` unset too, because a second detector holds back the agent's voice.
 

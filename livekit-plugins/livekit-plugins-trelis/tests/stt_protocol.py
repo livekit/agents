@@ -20,7 +20,7 @@ class Trelis(Protocol):
             {
                 "type": "connected",
                 "request_id": "req_test_stream",
-                "model": request.query.get("model", "streaming-transcription-1"),
+                "model": request.query.get("model", "streaming-transcription"),
                 "sample_rate": 16000,
                 "encoding": "pcm_s16le",
                 "channels": 1,

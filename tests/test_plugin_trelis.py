@@ -178,7 +178,7 @@ async def test_stt_recognize(http_session: aiohttp.ClientSession) -> None:
         )
         event = await stt.recognize(_pcm_frame(), conn_options=APIConnectOptions(max_retry=0))
     [form] = forms
-    assert form["model"] == "streaming-transcription-1"
+    assert form["model"] == "streaming-transcription"
     assert form["language"] == "en"
     assert form["file"].filename == "audio.wav"
     assert event.type is lk_stt.SpeechEventType.FINAL_TRANSCRIPT
