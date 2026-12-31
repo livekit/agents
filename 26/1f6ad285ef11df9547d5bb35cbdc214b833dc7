@@ -1,0 +1,47 @@
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/spans_tests.rs
+  s_a5c1a18a41e3d7::t_4021de214a69e4 449-452
+  s_a5c1a18a41e3d7::t_d3dab0f7d36921 413-414,416
+rust/crates/lk-agents-fuzz/tests/regressions/room/mod.rs
+  s_a5c1a18a41e3d7::t_4021de214a69e4 1066-1070,1075-1079,1106-1109
+rust/crates/lk-agents-runtime/src/telemetry.rs
+  s_a5c1a18a41e3d7::t_4021de214a69e4 49-50
+rust/crates/lk-agents-abi/src/telemetry/decl_tests.rs
+  s_a5c1a18a41e3d7::t_4021de214a69e4 167-179
+rust/crates/lk-agents-abi/src/telemetry/spans/user_turn.rs
+  s_a5c1a18a41e3d7::t_4021de214a69e4 7
+  s_a5c1a18a41e3d7::t_67217480cf7fb7 123
+docs/internals/telemetry-reference.md
+  s_a5c1a18a41e3d7::t_b02da1f312b265 124,204,206-207,255
+docs/internals/telemetry.md
+  s_a5c1a18a41e3d7::t_3c2acdebefda17 473,747
+rust/crates/lk-agents-abi/src/telemetry/spans/inference.rs
+  s_a5c1a18a41e3d7::t_cbfb38ac9ef209 219,227
+rust/crates/lk-agents-abi/src/telemetry/spans/job.rs
+  s_a5c1a18a41e3d7::t_1da25ab8497dac 121,134,176-182
+rust/crates/lk-agents-runtime/src/room_io/owner.rs
+  s_a5c1a18a41e3d7::t_7ca9dcc5bcecbe 858-862,864
+rust/crates/lk-agents-voice/src/telemetry/user_turn.rs
+  s_a5c1a18a41e3d7::t_b6c9cba5fe2920 4,406
+rust/otel/registry/attributes.yaml
+  s_a5c1a18a41e3d7::t_894c40194f8474 263-269,429
+rust/otel/registry/spans.yaml
+  s_a5c1a18a41e3d7::t_3f0ca8fc9e9289 861,884,1033,1118
+rust/otel/schema.json
+  s_a5c1a18a41e3d7::t_6a358b6885b230 2750,2799,3091,3606,3892-3893,4113-4118
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "261f6ad285ef11df9547d5bb35cbdc214b833dc7",
+  "prompts": {},
+  "sessions": {
+    "s_a5c1a18a41e3d7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c7d1-3335-78c1-8431-df9b76acde20",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
