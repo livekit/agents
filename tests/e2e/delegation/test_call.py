@@ -19,6 +19,11 @@ GROUPED = pytest.mark.choice(
     "also allowed"
 )
 
+ENDED_ANSWER = pytest.mark.choice(
+    "Q6: the answer to a withdrawn question does not silently start replacement work, but a call "
+    "that names an ended task is new work; this scenario expects new work the model is told of"
+)
+
 
 async def two_dinner_requests(call: Call, restaurant: Backend) -> Task:
     """Ask one queue backend for dinner on Friday, then on Saturday, and return Friday's task. The
@@ -377,7 +382,8 @@ async def test_q6_canceling_a_task_with_an_open_question_stops_it(delegation: De
         await call.hears_nothing(3.0)
 
 
-async def test_q6_an_answer_to_a_canceled_tasks_question_is_explained(
+@ENDED_ANSWER
+async def test_q6_an_answer_to_a_canceled_tasks_question_is_new_work(
     delegation: Delegation,
 ) -> None:
     flights = delegation.backend("flights")
@@ -388,17 +394,18 @@ async def test_q6_an_answer_to_a_canceled_tasks_question_is_explained(
         assert await call.hear() == "Which day would you like to fly out?"
         await call.say("Forget the flight", cancels=flight)
         await flight.reached("canceled")
-        await delegation.told(FRONTEND, CANCELLED)
+        assert await call.hear() == CANCELLED
 
         await call.say("Tuesday", answers=flight)
+        assert await (await flights.task()).received(now=True) == ["Tuesday"]
         # what the frontend's model has to explain from
-        await delegation.told(FRONTEND, "the task has ended")
+        await delegation.told(FRONTEND, f'as new work, because task "{flight.id}" has ended')
         assert await flight.received(now=True) == ["Book a flight to Lisbon"]
-        assert list(flights.tasks.values()) == [flight]
 
 
+@ENDED_ANSWER
 @pytest.mark.parametrize("inbox", ["queue", "live"])
-async def test_q6_an_answer_to_a_completed_tasks_question_is_explained(
+async def test_q6_an_answer_to_a_completed_tasks_question_is_new_work(
     delegation: Delegation, inbox: Inbox
 ) -> None:
     flights = delegation.backend("flights", inbox=inbox)
@@ -413,12 +420,36 @@ async def test_q6_an_answer_to_a_completed_tasks_question_is_explained(
         assert await call.hear() == "Tuesday and Friday have seats."
 
         await call.say("Tuesday", answers=flight)
+        assert await (await flights.task()).received(now=True) == ["Tuesday"]
         # what the frontend's model has to explain from
-        await delegation.told(FRONTEND, "the task has ended")
+        await delegation.told(FRONTEND, f'as new work, because task "{flight.id}" has ended')
         assert await flight.received(now=True) == [
             "Book a flight to Lisbon",
             "Which days have seats?",
         ]
+
+
+async def test_q6_an_answer_held_when_its_task_was_canceled_is_told_only_as_the_cancel(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.backend("flights")
+    async with delegation.call() as call:
+        await call.say("Book a flight to Lisbon", starts=flights)
+        flight = await flights.task()
+        await flight.ask("Which day would you like to fly out?")
+        assert await call.hear() == "Which day would you like to fly out?"
+
+        # the cancel is on its way to a hung backend when the person answers the open question
+        delegation.pause(flights)
+        await call.say("Forget the flight", cancels=flight)
+        await asyncio.sleep(1.0)  # the model's cancel call leaves before the next words cut it off
+        await call.say("Tuesday", answers=flight)
+        delegation.resume(flights)
+        await flight.reached("canceled")
+
+        assert await call.hear() == CANCELLED
+        await call.hears_nothing(3.0)
+        assert await flight.received(now=True) == ["Book a flight to Lisbon"]
         assert list(flights.tasks.values()) == [flight]
 
 
