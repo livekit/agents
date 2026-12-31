@@ -220,21 +220,34 @@ class _FakeWS:
     def __init__(self) -> None:
         self.sent: list[dict] = []
         self.close_calls = 0
-        self._dropped = asyncio.Event()
+        self.incoming: asyncio.Queue = asyncio.Queue()
 
     async def send_str(self, payload: str) -> None:
         self.sent.append(json.loads(payload))
 
     async def receive(self, timeout: float | None = None):
-        await self._dropped.wait()
-        return MagicMock(type=aiohttp.WSMsgType.CLOSED)
+        return await self.incoming.get()
+
+    def result(self, **result) -> None:
+        self.incoming.put_nowait(
+            aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps({"result": result}), "")
+        )
+
+    def drain(self, deadline: str) -> None:
+        detail = {
+            "errorType": "SERVER_DRAINING",
+            "reconnectType": "UNDEFINED",
+            "reconnectTime": None,
+            "serverDraining": {"closeTime": deadline},
+        }
+        self.result(contextId="", status={"code": 0, "details": [detail]})
 
     async def close(self) -> None:
         self.close_calls += 1
-        self._dropped.set()
+        self.drop()
 
     def drop(self) -> None:
-        self._dropped.set()
+        self.incoming.put_nowait(MagicMock(type=aiohttp.WSMsgType.CLOSED))
 
 
 def _tts_with_ws_connect(ws_connect):
@@ -584,3 +597,77 @@ async def test_timed_out_stream_waiter_is_not_failed_later():
     assert conn._closed
     assert waiters[0].cancelled()
     await tts.aclose()
+
+
+async def test_drain_retires_only_after_last_context():
+    ws = _FakeWS()
+    tts = _tts_with_ws_connect(AsyncMock(side_effect=[ws, _FakeWS()]))
+    conn = tts._get_connection()
+    emitter = MagicMock()
+    first, done = conn.create_context(MagicMock(), tts._opts)
+    second, pending = conn.create_context(emitter, tts._opts)
+    await conn.connect(5.0)
+    try:
+        for deadline in ("2030-01-02T03:04:05Z", "2030-01-02T03:03:05Z"):
+            ws.drain(deadline)
+        ws.result(contextId=first, contextClosed={})
+        await asyncio.wait_for(done, 1)
+        replacement = tts._get_connection()
+        assert replacement is not conn
+        await replacement.connect(5.0)
+        assert not ws.close_calls
+        ws.result(contextId=second, audioChunk={"audioContent": "YWJj"})
+        ws.result(contextId=second, contextClosed={})
+        await asyncio.wait_for(pending, 1)
+        emitter.push.assert_called_once_with(b"abc")
+        assert conn._recv_task is not None
+        await asyncio.wait_for(conn._recv_task, 1)
+        assert ws.close_calls
+        assert tts._get_connection() is replacement
+    finally:
+        await tts.aclose()
+
+
+async def test_idle_drain_closes_socket_and_ignores_unrelated_status():
+    ws = _FakeWS()
+    tts = _tts_with_ws_connect(AsyncMock(return_value=ws))
+    conn = tts._get_connection()
+    ctx, done = conn.create_context(MagicMock(), tts._opts)
+    await conn.connect(5.0)
+    try:
+        ws.result(contextId="", status={"code": 0, "details": [{"errorType": "OTHER"}]})
+        ws.result(contextId=ctx, contextClosed={})
+        await asyncio.wait_for(done, 1)
+        assert tts._get_connection() is conn
+        ws.drain("2030-01-02T03:04:05Z")
+        assert conn._recv_task is not None
+        await asyncio.wait_for(asyncio.shield(conn._recv_task), 1)
+        assert ws.close_calls
+        assert tts._get_connection() is not conn
+    finally:
+        await tts.aclose()
+
+
+async def test_provider_shutdown_closes_draining_and_replacement_connections():
+    old_ws, new_ws = _FakeWS(), _FakeWS()
+    tts = _tts_with_ws_connect(AsyncMock(side_effect=[old_ws, new_ws]))
+    conn = tts._get_connection()
+    first, done = conn.create_context(MagicMock(), tts._opts)
+    _, pending = conn.create_context(MagicMock(), tts._opts)
+    try:
+        await conn.connect(5.0)
+        old_ws.drain("2030-01-02T03:04:05Z")
+        # The first context's reply confirms the receive loop processed the notice.
+        old_ws.result(contextId=first, contextClosed={})
+        await asyncio.wait_for(done, 1)
+        replacement = tts._get_connection()
+        assert replacement is not conn
+        await replacement.connect(5.0)
+        assert not old_ws.close_calls
+        assert not pending.done()
+    finally:
+        await tts.aclose()
+
+    assert old_ws.close_calls
+    assert new_ws.close_calls
+    assert pending.cancelled()

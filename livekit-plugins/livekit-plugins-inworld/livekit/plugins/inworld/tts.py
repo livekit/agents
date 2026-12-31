@@ -200,6 +200,7 @@ class _InworldConnection:
 
         # Connection state
         self._closed = False
+        self._draining = False
 
         # Background tasks
         self._connect_task: asyncio.Task[None] | None = None
@@ -287,8 +288,10 @@ class _InworldConnection:
         except asyncio.QueueFull:
             logger.warning("outbound queue full, dropping flush")
 
-    def _release_context(self, context_id: str) -> None:
+    async def _release_context(self, context_id: str) -> None:
         self._contexts.pop(context_id, None)
+        if self._draining and not self._contexts:
+            await self._shutdown()
 
     def close_context(self, context_id: str, *, cancel: bool = False) -> None:
         """Queue a close message for a context.
@@ -431,7 +434,18 @@ class _InworldConnection:
                     if ctx:
                         if ctx.waiter and not ctx.waiter.done():
                             ctx.waiter.set_exception(error)
-                        self._release_context(context_id)
+                        await self._release_context(context_id)
+                    continue
+
+                if not context_id and any(
+                    isinstance(detail, dict) and detail.get("errorType") == "SERVER_DRAINING"
+                    for detail in status.get("details") or []
+                ):
+                    # Stop accepting new contexts immediately, even if another notice
+                    # later announces an earlier closeTime.
+                    self._draining = True
+                    if not self._contexts:
+                        await self._shutdown()
                     continue
 
                 if not ctx:
@@ -517,7 +531,7 @@ class _InworldConnection:
                 if "contextClosed" in result:
                     if ctx.waiter and not ctx.waiter.done():
                         ctx.waiter.set_result(None)
-                    self._release_context(context_id)
+                    await self._release_context(context_id)
                     continue
 
         except Exception as e:
@@ -537,7 +551,7 @@ class _InworldConnection:
                 if ctx.state == _ContextState.CLOSING and now - close_time > 120.0:
                     if ctx.waiter and not ctx.waiter.done():
                         ctx.waiter.set_result(None)
-                    self._release_context(ctx.context_id)
+                    await self._release_context(ctx.context_id)
 
     async def _handle_connection_error(self, error: Exception) -> None:
         """Fail all active contexts, stop the background loops and close the WebSocket."""
@@ -545,9 +559,12 @@ class _InworldConnection:
             if ctx.waiter and not ctx.waiter.done():
                 ctx.waiter.set_exception(error)
         self._contexts.clear()
+        await self._shutdown()
+
+    async def _shutdown(self) -> None:
         self._closed = True
 
-        # called from inside the send or receive loop, which must not cancel itself
+        # The loop initiating shutdown must not cancel itself.
         current = asyncio.current_task()
         for task in (self._send_task, self._recv_task, self._cleanup_task):
             if task and task is not current:
@@ -731,6 +748,7 @@ class TTS(tts.TTS):
         )
 
         self._connection: _InworldConnection | None = None
+        self._connections = weakref.WeakSet[_InworldConnection]()
         self._prewarm_task: asyncio.Task[None] | None = None
         self._streams = weakref.WeakSet[SynthesizeStream]()
         self._client_segmentation = is_given(tokenizer) or retain_format is False
@@ -759,13 +777,14 @@ class TTS(tts.TTS):
         return "Inworld"
 
     def _get_connection(self) -> _InworldConnection:
-        """Return the shared connection, replacing it with a new one once it has closed."""
-        if self._connection is None or self._connection._closed:
+        """Share a connection until it closes or starts draining."""
+        if self._connection is None or self._connection._closed or self._connection._draining:
             self._connection = _InworldConnection(
                 session=self._ensure_session(),
                 ws_url=self._ws_url,
                 authorization=self._authorization,
             )
+            self._connections.add(self._connection)
         return self._connection
 
     def update_options(
@@ -891,9 +910,10 @@ class TTS(tts.TTS):
             await stream.aclose()
 
         self._streams.clear()
-        if self._connection:
-            await self._connection.aclose()
-            self._connection = None
+        for connection in list(self._connections):
+            await connection.aclose()
+        self._connections.clear()
+        self._connection = None
 
     async def list_voices(self, language: str | None = None) -> list[dict[str, Any]]:
         """
