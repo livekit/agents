@@ -33,7 +33,7 @@ from livekit.plugins import fonadalabs, openai, silero
 
 agent = Agent(
     instructions="You are a helpful voice assistant.",
-    stt=fonadalabs.STT(language="hi"),  # Kapture 3.1
+    stt=fonadalabs.STT(model="komet_v4", language="hi"),
     llm=openai.LLM(model="gpt-4o-mini"),
     tts=fonadalabs.TTS(
         model="klone_v3_flash",
