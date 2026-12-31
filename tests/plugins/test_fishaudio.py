@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, get_args
 
-import msgpack  # type: ignore[import-untyped]  # msgpack ships no type information
+import msgpack
 import pytest
 from aiohttp import web
 

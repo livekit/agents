@@ -11,8 +11,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from livekit.agents import APIConnectOptions, APIError, http, tts
-from livekit.plugins.fishaudio import TTS
-from livekit.plugins.fishaudio.tts import USER_AGENT
+from livekit.plugins.fishaudio import TTS, __version__
 from tests.plugins.conftest import Close
 
 if TYPE_CHECKING:
@@ -115,8 +114,8 @@ async def test_both_tts_paths_name_the_plugin_in_the_user_agent() -> None:
         finally:
             await provider.aclose()
 
-    assert user_agents["http"] == USER_AGENT
-    assert user_agents["ws"] == USER_AGENT
+    user_agent = f"livekit-plugins-fishaudio/{__version__}"
+    assert user_agents == {"http": user_agent, "ws": user_agent}
 
 
 PCM = b"\x03\x00" * 2400
@@ -160,19 +159,23 @@ def _sent(connection: Connection) -> list[Wire]:
     return [msgpack.unpackb(message) for message in connection.received]
 
 
-Fish = tuple[TTS, list[tuple[str, str | None, bool]]]
+# the text of every error an `error` event becomes; Fish's own text is only in the detail
+REPORTED = "Fish Audio TTS reported an error"
+
+Fish = tuple[TTS, list[tuple[str, str, str | None, bool]]]
 
 
 @pytest.fixture
 async def fish(ws_peer: WsPeer) -> AsyncIterator[Fish]:
-    """A TTS on the peer, with the (kind, detail, recoverable) of each error it reports."""
+    """A TTS on the peer, with the (text, kind, detail, recoverable) of each error it reports."""
     provider = TTS(api_key="key", output_format="pcm", base_url=ws_peer.url)
-    errors: list[tuple[str, str | None, bool]] = []
+    errors: list[tuple[str, str, str | None, bool]] = []
 
     @provider.on("error")
     def _(event: tts.TTSError) -> None:
         assert isinstance(event.error, APIError)
-        errors.append((event.error.kind, event.error.detail, event.recoverable))
+        error = event.error
+        errors.append((str(error), error.kind, error.detail, event.recoverable))
 
     yield provider, errors
     await provider.aclose()
@@ -202,8 +205,9 @@ async def test_an_error_event_for_a_refused_request_fails_the_stream_without_a_r
     with pytest.raises(APIError) as raised:
         await _say(provider)
 
+    assert str(raised.value) == REPORTED
     assert (raised.value.kind, raised.value.detail) == ("invalid_request", text)
-    assert errors == [("invalid_request", text, False)]
+    assert errors == [(REPORTED, "invalid_request", text, False)]
     assert len(ws_peer.connections) == 1
 
     assert await _say(provider) == PCM
@@ -224,7 +228,7 @@ async def test_an_error_event_fails_a_stream_whose_input_is_still_open(
             async for _ in stream:
                 pass
 
-    assert errors == [("invalid_request", "Reference not found", False)]
+    assert errors == [(REPORTED, "invalid_request", "Reference not found", False)]
 
 
 @pytest.mark.parametrize(
@@ -256,8 +260,15 @@ async def test_any_other_error_event_is_retried_on_a_new_socket(
 
     assert await _say(provider) == PCM
 
-    assert errors == [("server", detail, True)]
+    assert errors == [(REPORTED, "server", detail, True)]
     assert len(ws_peer.connections) == 2
+    # the retry says the whole text, once
+    assert [(m["event"], m.get("text")) for m in _sent(ws_peer.connections[1])] == [
+        ("start", None),
+        ("text", "Hello. "),
+        ("flush", None),
+        ("stop", None),
+    ]
 
 
 async def test_an_error_event_after_audio_fails_the_stream(ws_peer: WsPeer, fish: Fish) -> None:
@@ -280,7 +291,7 @@ async def test_an_error_event_after_audio_fails_the_stream(ws_peer: WsPeer, fish
     with pytest.raises(APIError):
         await _say(provider)
 
-    assert errors == [("server", text, False)]
+    assert errors == [(REPORTED, "server", text, False)]
     assert len(ws_peer.connections) == 1
 
 
