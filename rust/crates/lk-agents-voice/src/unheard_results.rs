@@ -10,7 +10,7 @@ use std::time::SystemTime;
 const HEARD_MAX_CHARS: usize = 200;
 // the note is per request, never saved
 const NOTE_ID: &str = "lk.unheard_results_note";
-// user turns results are kept for at most, so the person can move on from them
+// user turns a result is kept for at most, so the person can move on from it
 const TURNS: u32 = 3;
 
 #[derive(Debug)]
@@ -18,6 +18,7 @@ struct Unheard {
     output_id: String,
     text: String,
     arrived_at: SystemTime,
+    turns: u32,
 }
 
 /// Outputs that ask for a reply, until a reply whose request held them plays to its end with words.
@@ -26,7 +27,6 @@ pub(crate) struct UnheardResults {
     results: Vec<Unheard>,
     /// What the person heard of the reply that left the results, `None` until a reply does.
     heard: Option<String>,
-    turns: u32,
     in_user_turn: bool,
     /// The last message counted; one planned again, or recorded once planned, is the same turn.
     counted: Option<String>,
@@ -49,15 +49,15 @@ impl UnheardResults {
             output_id: output.id.clone(),
             text: output.output.clone(),
             arrived_at: output.created_at,
+            turns: 0,
         });
-        self.turns = 0;
     }
 
-    /// The person said something: the results go after their fourth turn.
+    /// The person said something: each result goes after its own fourth turn.
     pub(crate) fn user_message(&mut self, message: &ChatMessage) {
-        // what the person said before the results arrived is not about them
-        let Some(first) = self.results.first() else { return };
-        if message.created_at < first.arrived_at
+        // what the person said before a result arrived is not about it
+        let about = |r: &Unheard| r.arrived_at <= message.created_at;
+        if !self.results.iter().any(about)
             || message.raw_text_content().is_none_or(|text| text.is_empty())
             || self.counted.as_ref() == Some(&message.id)
         {
@@ -67,9 +67,12 @@ impl UnheardResults {
         // messages with no reply between them are one turn
         if !self.in_user_turn {
             self.in_user_turn = true;
-            self.turns += 1;
-            if self.turns > TURNS {
-                (self.results, self.heard) = (Vec::new(), None);
+            for result in self.results.iter_mut().filter(|r| about(r)) {
+                result.turns += 1;
+            }
+            self.results.retain(|r| r.turns <= TURNS);
+            if self.results.is_empty() {
+                self.heard = None;
             }
         }
     }
@@ -279,6 +282,23 @@ mod tests {
                 user(&mut results, text, 10 * turn as u64 + 3 + i as u64);
             }
             assert_eq!(results.is_empty(), turn == 3, "turn {turn}");
+        }
+    }
+
+    /// A result no request holds, as after a hand-off, goes on its own fourth turn while newer
+    /// ones arrive and are told.
+    #[test]
+    fn a_newer_result_does_not_keep_an_older_one() {
+        let mut results = UnheardResults::default();
+        failed(&mut results);
+        for turn in 1..=4 {
+            user(&mut results, &format!("Balance {turn}?"), 10 * turn);
+            let id = format!("balance_{turn}");
+            let output = FunctionCallOutput::new(id, "c2", "Ten.", false, at(10 * turn + 1));
+            results.add(&output);
+            plan_on(&mut results, &ChatContext::new(vec![output.into()]), 10 * turn + 2);
+            results.reply_ended(SPEECH, "It is ten.", false);
+            assert_eq!(results.is_empty(), turn == 4, "turn {turn}");
         }
     }
 }
