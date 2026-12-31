@@ -1,0 +1,30 @@
+livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/responses/llm.py
+  s_450232a8042895::t_0efd5c023a1e4d 106-107
+tests/test_plugin_openai.py
+  s_450232a8042895::t_0efd5c023a1e4d 304
+livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/llm.py
+  s_450232a8042895::t_0efd5c023a1e4d 140-141
+tests/test_inference_responses.py
+  s_450232a8042895::t_4d041db6c6acd4 280-283
+  s_450232a8042895::t_7b6032d24c8c16 277-279,284-286,321
+tests/test_drop_unsupported_params.py
+  s_450232a8042895::t_0efd5c023a1e4d 25-39,41,43-60
+livekit-agents/livekit/agents/inference/llm.py
+  s_450232a8042895::t_0efd5c023a1e4d 126-130,146-147
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "222fc087ca19589efd46a71b857c7a771b9e47ea",
+  "prompts": {},
+  "sessions": {
+    "s_450232a8042895": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c3fc-88d0-7be2-93eb-1b89433252c9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
