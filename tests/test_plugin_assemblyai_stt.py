@@ -2241,7 +2241,14 @@ async def test_unexpected_close_reports_session_and_close_code(monkeypatch, capl
 
     assert exc_info.value.status_code == 4008
     assert "session expired" in str(exc_info.value.body)
-    assert "session=test-session code=4008" in caplog.text
+    close_records = [
+        record
+        for record in caplog.records
+        if record.getMessage() == "AssemblyAI WebSocket closed unexpectedly"
+    ]
+    assert len(close_records) == 1
+    assert getattr(close_records[0], "session_id", None) == "test-session"
+    assert getattr(close_records[0], "close_code", None) == 4008
 
 
 @pytest.mark.usefixtures("job_process")
