@@ -193,11 +193,11 @@ def validate_model_speaker_compatibility(model: str, speaker: str) -> bool:
     return True
 
 
-# Accepted [min, max] per synthesis parameter. bulbul:v4-flash is stricter than v3, and it is
-# the only model that applies pitch and loudness, so other models place no bound on them.
+# Accepted [min, max] per synthesis parameter. bulbul:v4-flash is the only model that applies
+# pitch and loudness, so other models place no bound on them.
 _PARAM_BOUNDS: dict[str, tuple[float, float]] = {
-    "pace": (0.3, 3.0),
-    "temperature": (0.01, 2.0),
+    "pace": (0.5, 2.0),
+    "temperature": (0.01, 1.0),
 }
 _V4_PARAM_BOUNDS: dict[str, tuple[float, float]] = {
     "pitch": (-0.5, 0.5),
@@ -293,9 +293,9 @@ class SarvamTTSOptions:
         text: The text to synthesize (will be provided by stream adapter)
         speaker: Voice to use for synthesis
         pitch: Voice pitch adjustment (-0.5 to 0.5), bulbul:v4-flash only
-        pace: Speech rate multiplier (0.3 to 3.0; 0.5 to 2.0 for bulbul:v4-flash)
+        pace: Speech rate multiplier (0.5 to 2.0)
         loudness: Volume multiplier (0.1 to 2.5), bulbul:v4-flash only
-        temperature: Sampling temperature (0.01 to 2.0; 0.01 to 1.0 for bulbul:v4-flash).
+        temperature: Sampling temperature (0.01 to 1.0).
             bulbul:v4-flash accepts the value then forces it to 0.6 server-side, so
             setting it there has no effect.
         output_audio_bitrate: Output audio bitrate
@@ -411,10 +411,10 @@ class TTS(tts.TTS):
         num_channels: Number of audio channels (Sarvam outputs mono)
         pitch: Voice pitch adjustment (-0.5 to 0.5, default 0.0). bulbul:v4-flash only;
             other models log a warning and ignore it.
-        pace: Speech rate multiplier (0.3 to 3.0; 0.5 to 2.0 for bulbul:v4-flash)
+        pace: Speech rate multiplier (0.5 to 2.0)
         loudness: Volume multiplier (0.1 to 2.5, default 1.0). bulbul:v4-flash only;
             other models log a warning and ignore it.
-        temperature: Sampling temperature (0.01 to 2.0; 0.01 to 1.0 for bulbul:v4-flash).
+        temperature: Sampling temperature (0.01 to 1.0).
             bulbul:v4-flash accepts the value then forces it to 0.6 server-side, so
             setting it there has no effect.
         dict_id: Custom pronunciation dictionary ID (bulbul:v3 and bulbul:v4-flash)

@@ -47,6 +47,15 @@ _DEFAULT_SAMPLE_RATE: dict[OutputFormat, int] = {
 _REFUSED_REQUEST_PREFIXES = ("Invalid ", "Reference ", "reference_id ")
 
 
+def _warn_if_deprecated_model(model: str) -> None:
+    if model == "s1":
+        logger.warning(
+            "Fish Audio s1 is deprecated and retires on December 31, 2026; after that date "
+            "its requests are served by s3-pro. Use s3-pro instead",
+            extra={"model": model, "replacement_model": "s3-pro"},
+        )
+
+
 @dataclass
 class _TTSOptions:
     model: TTSModels | str
@@ -114,7 +123,7 @@ class TTS(tts.TTS):
 
         Args:
             api_key (NotGivenOr[str]): Fish Audio API key. Reads ``FISH_API_KEY`` if unset.
-            model (TTSModels | str): TTS model to use: ``"s1"``, ``"s2-pro"``, ``"s2.1-pro"``,
+            model (TTSModels | str): TTS model to use: ``"s2-pro"``, ``"s2.1-pro"``,
                 ``"s3-pro"``, or ``"drama-3"``. Defaults to ``"s3-pro"``.
             voice_id (NotGivenOr[str]): Voice model ID. Fish Audio's API refers to this
                 as ``reference_id``; it's the same value either way.
@@ -149,8 +158,7 @@ class TTS(tts.TTS):
                 abbreviations) before synthesis. Defaults to True.
             normalize_loudness (NotGivenOr[bool]): Whether Fish normalizes the output
                 loudness for more consistent volume (Fish ``prosody.normalize_loudness``).
-                S2-Pro family only: on the ``s1`` model the option is dropped with a
-                warning. Unset uses Fish's server default (True).
+                Unset uses Fish's server default (True).
             max_new_tokens (NotGivenOr[int]): Maximum audio tokens Fish generates per
                 text chunk. Unset uses Fish's server default (1024).
             min_chunk_length (NotGivenOr[int]): Minimum characters before Fish splits
@@ -199,9 +207,7 @@ class TTS(tts.TTS):
             raise ValueError("min_chunk_length must be between 0 and 100")
         if is_given(early_stop_threshold) and not 0 <= early_stop_threshold <= 1:
             raise ValueError("early_stop_threshold must be between 0 and 1")
-        if is_given(normalize_loudness) and model == "s1":
-            logger.warning("normalize_loudness is not supported by the s1 model, dropping")
-            normalize_loudness = NOT_GIVEN
+        _warn_if_deprecated_model(model)
 
         self._opts = _TTSOptions(
             model=model,
@@ -318,9 +324,7 @@ class TTS(tts.TTS):
             # connections so the next stream reconnects with the new model. Other
             # options ride in the per-request body and need no reconnect.
             self._pool.invalidate()
-            if model == "s1" and is_given(self._opts.normalize_loudness):
-                logger.warning("normalize_loudness is not supported by the s1 model, dropping")
-                self._opts.normalize_loudness = NOT_GIVEN
+            _warn_if_deprecated_model(model)
         if is_given(voice_id):
             self._opts.voice_id = voice_id
         if is_given(language):
@@ -350,10 +354,7 @@ class TTS(tts.TTS):
         if is_given(normalize):
             self._opts.normalize = normalize
         if is_given(normalize_loudness):
-            if self._opts.model == "s1":
-                logger.warning("normalize_loudness is not supported by the s1 model, dropping")
-            else:
-                self._opts.normalize_loudness = normalize_loudness
+            self._opts.normalize_loudness = normalize_loudness
         if is_given(max_new_tokens):
             if max_new_tokens < 0:
                 raise ValueError("max_new_tokens must be non-negative")

@@ -1349,6 +1349,48 @@ class _BlockingAudioSource(_QueuedAudioSource):
 
 
 @pytest.mark.asyncio
+async def test_audio_output_survives_an_interruption_before_the_track_is_subscribed() -> None:
+    """Speech interrupted while it waits for the subscription must not mute later speech."""
+    frame = rtc.AudioFrame(bytes(2400 * 2), 24000, 1, 2400)  # 100ms
+
+    subscribed = asyncio.Event()
+    publication = SimpleNamespace(sid="TR_audio", wait_for_subscription=subscribed.wait)
+    room = _FakeRoom()
+    room.local_participant.publish_track = AsyncMock(return_value=publication)
+
+    with (
+        patch("livekit.rtc.AudioSource", _FakeAudioSource),
+        patch("livekit.rtc.LocalAudioTrack.create_audio_track"),
+    ):
+        output = _ParticipantAudioOutput(
+            room,
+            sample_rate=24000,
+            num_channels=1,
+            track_publish_options=rtc.TrackPublishOptions(),
+        )
+        start_task = asyncio.create_task(output.start())
+
+        try:
+            interrupted = asyncio.create_task(output.capture_frame(frame))
+            await asyncio.sleep(0)
+            assert not interrupted.done()
+            await utils.aio.cancel_and_wait(interrupted)
+            assert interrupted.cancelled()
+            assert not output.subscribed.done()
+
+            subscribed.set()
+            await start_task
+            assert output.subscribed.done() and not output.subscribed.cancelled()
+
+            await output.capture_frame(frame)
+            await asyncio.sleep(0)
+            assert len(output._audio_source.captured) == 2  # 100ms as two 50ms frames
+        finally:
+            await utils.aio.cancel_and_wait(start_task)
+            await output.aclose()
+
+
+@pytest.mark.asyncio
 async def test_audio_output_playback_started_fires_once_across_pause_resume() -> None:
     """A mid-segment pause/resume (false interruption) must not re-announce playback_started.
 
