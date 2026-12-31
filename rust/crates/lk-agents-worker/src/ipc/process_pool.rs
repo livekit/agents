@@ -101,6 +101,9 @@ impl Executors for HostExecutors {
 
     async fn close(&self, proc: &Executor) -> Result<(), HostError> {
         proc.0.aclose().await;
+        if proc.0.cleanup_incomplete() {
+            return Err(HostError::new("runner cleanup timed out"));
+        }
         Ok(())
     }
 
@@ -263,12 +266,17 @@ impl crate::server::host::JobPool for ProcessPool {
     }
 
     async fn terminate(&self, job_id: &str) {
-        if self.pool.wait_for_retiring_job(job_id).await {
-            return;
-        }
         if let Some(process) = self.job_process(job_id) {
             process.aclose().await;
         }
+    }
+
+    async fn cancel_launch(&self, job_id: &str) -> crate::DrainOutcome {
+        if let Some(outcome) = self.pool.wait_for_retiring_job(job_id).await {
+            return outcome;
+        }
+        self.terminate(job_id).await;
+        crate::DrainOutcome::Finished
     }
 
     fn set_target_idle(&self, target: usize) {

@@ -334,12 +334,12 @@ async fn cancelled_launch_waits_for_its_own_reaping_receipt() {
     let mut launch = Box::pin(pool.launch_job(job("cancelled"), telemetry::Cx::NONE));
     assert!(tokio::time::timeout(Duration::from_millis(1), &mut launch).await.is_err());
     drop(launch);
-    assert!(!pool.wait_for_retiring_job("other").await);
+    assert!(pool.wait_for_retiring_job("other").await.is_none());
     let mut cleanup = Box::pin(pool.wait_for_retiring_job("cancelled"));
     assert!(tokio::time::timeout(Duration::from_secs(1), &mut cleanup).await.is_err());
     assert!(host.closed.lock().contains(&0));
     reaped.send_replace(true);
-    assert!(cleanup.await);
+    assert_eq!(cleanup.await, Some(DrainOutcome::Finished));
     pool.aclose().await;
 }
 

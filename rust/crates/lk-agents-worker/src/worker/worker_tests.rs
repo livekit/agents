@@ -304,6 +304,8 @@ impl Default for HostLoad {
     }
 }
 
+pub(super) type Cancellation = (JobId, tokio::sync::oneshot::Sender<HostResult<DrainOutcome>>);
+
 /// Holds decisions and launches at explicit gates so tests control completion order.
 pub(super) struct GatedHost {
     pub(super) load: Arc<HostLoad>,
@@ -311,8 +313,7 @@ pub(super) struct GatedHost {
     pub(super) started: tokio::sync::mpsc::UnboundedSender<&'static str>,
     pub(super) decisions: Arc<tokio::sync::Semaphore>,
     pub(super) launches: Arc<tokio::sync::Semaphore>,
-    pub(super) terminations: Arc<tokio::sync::Semaphore>,
-    pub(super) terminated: Arc<Mutex<Vec<JobId>>>,
+    cancellations: tokio::sync::mpsc::UnboundedSender<Cancellation>,
     pub(super) dropped: Arc<std::sync::atomic::AtomicUsize>,
     /// Launches fail with a host error.
     pub(super) failing_launches: Arc<std::sync::atomic::AtomicBool>,
@@ -348,12 +349,14 @@ impl WorkerHost for GatedHost {
         }
         Ok(info.job.id)
     }
-    async fn terminate_job(&self, id: JobId) -> HostResult {
-        self.terminated.lock().push(id);
+    async fn terminate_job(&self, _: JobId) -> HostResult {
         self.started.send("terminate").unwrap();
-        let _permit =
-            self.terminations.acquire().await.map_err(|_| HostError::new("termination failed"))?;
         Ok(())
+    }
+    async fn cancel_launch(&self, id: JobId) -> HostResult<DrainOutcome> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.cancellations.send((id, reply)).unwrap();
+        result.await.unwrap()
     }
     async fn user_load(&self) -> Option<HostResult<f32>> {
         if self.load.gated.load(std::sync::atomic::Ordering::SeqCst) {
@@ -377,8 +380,7 @@ pub(super) struct RuntimeRig {
     pub(super) started: tokio::sync::mpsc::UnboundedReceiver<&'static str>,
     pub(super) decisions: Arc<tokio::sync::Semaphore>,
     pub(super) launches: Arc<tokio::sync::Semaphore>,
-    pub(super) terminations: Arc<tokio::sync::Semaphore>,
-    pub(super) terminated: Arc<Mutex<Vec<JobId>>>,
+    pub(super) cancellations: tokio::sync::mpsc::UnboundedReceiver<Cancellation>,
     pub(super) dropped: Arc<std::sync::atomic::AtomicUsize>,
     pub(super) closed: Arc<std::sync::atomic::AtomicUsize>,
     pub(super) failing_launches: Arc<std::sync::atomic::AtomicBool>,
@@ -400,8 +402,7 @@ pub(super) fn runtime_rig_with(max_retry: u32, cfg: WorkerConfig) -> RuntimeRig 
     let (start, started) = tokio::sync::mpsc::unbounded_channel();
     let decisions = Arc::new(tokio::sync::Semaphore::new(0));
     let launches = Arc::new(tokio::sync::Semaphore::new(0));
-    let terminated = Arc::new(Mutex::new(Vec::new()));
-    let terminations = Arc::new(tokio::sync::Semaphore::new(1));
+    let (cancel, cancellations) = tokio::sync::mpsc::unbounded_channel();
     let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let failing_launches = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -424,8 +425,7 @@ pub(super) fn runtime_rig_with(max_retry: u32, cfg: WorkerConfig) -> RuntimeRig 
             started: start,
             decisions: decisions.clone(),
             launches: launches.clone(),
-            terminations: terminations.clone(),
-            terminated: terminated.clone(),
+            cancellations: cancel,
             dropped: dropped.clone(),
             failing_launches: failing_launches.clone(),
         }),
@@ -443,8 +443,7 @@ pub(super) fn runtime_rig_with(max_retry: u32, cfg: WorkerConfig) -> RuntimeRig 
         started,
         decisions,
         launches,
-        terminations,
-        terminated,
+        cancellations,
         dropped,
         closed,
         stall_writes,

@@ -266,7 +266,11 @@ impl Worker {
         {
             self.drain_reported = true;
             self.timers.clear_deadline(WorkerTimer::DrainDeadline);
-            self.drained(DrainOutcome::Finished);
+            self.drained(if self.cleanup_timed_out {
+                DrainOutcome::TimedOut
+            } else {
+                DrainOutcome::Finished
+            });
         }
         self.check_rollover();
     }
@@ -339,7 +343,7 @@ impl Worker {
             Some(M::Termination(t)) => {
                 // "safe to ignore" when we do not hold the job.
                 if self.active.iter().any(|j| j.job.id == t.job_id) {
-                    self.terminate_job(t.job_id, Completion::Done);
+                    self.terminate_job(t.job_id, None);
                 } else if let Some(pending) = self.pending.iter_mut().find(|p| {
                     p.job.id == t.job_id
                         && matches!(&p.state, PendingState::Launching(launch) if !launch.finished())
@@ -348,7 +352,7 @@ impl Worker {
                     pending.state = PendingState::Cancelling;
                     let slot = pending.slot;
                     self.queue(update_job(&t.job_id, JobStatus::JsFailed), outbox);
-                    self.terminate_job(t.job_id, Completion::LaunchCancelled(slot));
+                    self.terminate_job(t.job_id, Some(slot));
                 } else if let Some(terminated) = self.migrating.get_mut(&t.job_id) {
                     // A kept job of a reload that has not launched yet.
                     *terminated = true;
@@ -656,18 +660,22 @@ impl Worker {
         }
     }
 
-    fn terminate_job(&mut self, id: JobId, completion: Completion) {
+    fn terminate_job(&mut self, id: JobId, launch: Option<Slot>) {
         let host = self.host.clone();
         self.operations.push(Box::pin(async move {
             let result = super::host_outcome("job termination", async {
-                host.terminate_job(id.clone()).await
+                if let Some(slot) = launch {
+                    let outcome = host.cancel_launch(id.clone()).await?;
+                    return Ok(Completion::LaunchCancelled(slot, outcome));
+                }
+                host.terminate_job(id.clone()).await?;
+                Ok(Completion::Done)
             }).await.and_then(std::convert::identity);
-            if let Err(error) = result {
+            result.unwrap_or_else(|error| {
                 log::error!(target: lk_agents_abi::LOG_TARGET, job_id = id.as_str(); "failed to terminate job: {error}");
                 // A failed callback cannot confirm cleanup. Leave drain subject to its deadline.
-                return Completion::Done;
-            }
-            completion
+                Completion::Done
+            })
         }));
     }
 
@@ -913,7 +921,7 @@ impl Worker {
         let id = info.job.id.clone();
         self.active.push(info);
         if terminated {
-            self.terminate_job(id, Completion::Done);
+            self.terminate_job(id, None);
         }
     }
 

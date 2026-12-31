@@ -68,30 +68,29 @@ type Run = lk_agents_abi::OwnedTask<Result<(), RuntimeError>>;
 
 /// Runs the rig's worker after it registered, with `decisions` decisions let through.
 fn running(rig: RuntimeRig, decisions: usize) -> (Rig, Run) {
-    let RuntimeRig {
-        mut runtime,
-        handle,
-        peer,
-        sent,
-        started,
-        decisions: gate,
-        launches,
-        connections,
-        load,
-        launched,
-        ..
-    } = rig;
-    peer.send(register_message("worker")).unwrap();
-    gate.add_permits(decisions);
+    let mut runtime = rig.runtime;
+    rig.peer.send(register_message("worker")).unwrap();
+    rig.decisions.add_permits(decisions);
     let spawner = lk_agents_net::task::TokioSpawner::current();
     let task = lk_agents_abi::SpawnerExt::spawn(&spawner, async move { runtime.run().await });
-    let rig =
-        Rig { handle, peer, sent, started, decisions: gate, launches, connections, load, launched };
+    let rig = Rig {
+        handle: rig.handle,
+        peer: rig.peer,
+        sent: rig.sent,
+        started: rig.started,
+        decisions: rig.decisions,
+        launches: rig.launches,
+        connections: rig.connections,
+        load: rig.load,
+        launched: rig.launched,
+        cancellations: rig.cancellations,
+    };
     (rig, task)
 }
 
 /// The rig's parts a running worker leaves to the test.
 struct Rig {
+    cancellations: UnboundedReceiver<Cancellation>,
     handle: WorkerClient,
     peer: Peer,
     sent: tokio::sync::mpsc::UnboundedReceiver<protocol::WorkerMessage>,

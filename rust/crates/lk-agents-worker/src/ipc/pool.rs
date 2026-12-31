@@ -11,6 +11,7 @@ use lk_agents_net::signal;
 use crate::ipc::telemetry;
 use lk_agents_abi::errors::HostError;
 use lk_agents_abi::worker::job::RunningJobInfo;
+use lk_agents_abi::worker::types::DrainOutcome;
 
 use super::process_pool::Executor;
 
@@ -162,8 +163,8 @@ struct Process<P> {
     request: Option<ReservationId>,
     /// The assigned job and reservation. A process retired while reserved keeps both until reaped.
     job: Option<(String, ReservationId)>,
-    /// The host's close returned.
-    closed: bool,
+    /// Close may report incomplete cleanup while the pool still owns the join.
+    close_result: Option<DrainOutcome>,
     /// A join returned the reaping receipt.
     receipt: bool,
     /// A join is running or scheduled.
@@ -548,7 +549,7 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
                 spawned: self.now(),
                 request,
                 job: None,
-                closed: false,
+                close_result: None,
                 receipt: false,
                 joining: false,
             },
@@ -691,13 +692,16 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
         let Some(executor) = st.executor(id) else { return };
         let pool = self.clone();
         self.own(st, async move {
-            if let Err(error) = pool.0.host.close(&executor).await {
+            let result = if let Err(error) = pool.0.host.close(&executor).await {
                 pool.0.host.emit(ProcessEvent::CleanupIncomplete, &executor);
                 pool.0.host.failed(&executor, "error closing process", error);
-            }
+                DrainOutcome::TimedOut
+            } else {
+                DrainOutcome::Finished
+            };
             pool.update(|pool, st| {
                 let Some(process) = st.processes.get_mut(&id) else { return };
-                process.closed = true;
+                process.close_result = Some(result);
                 if process.receipt {
                     pool.release(st, id);
                 } else if !process.joining {
@@ -727,7 +731,7 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
         process.joining = false;
         process.receipt = true;
         self.retire(st, id);
-        if st.processes.get(&id).is_some_and(|process| process.closed) {
+        if st.processes.get(&id).is_some_and(|process| process.close_result.is_some()) {
             self.release(st, id);
         }
     }
@@ -836,17 +840,27 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
     }
 
     /// A cancelled launch can retire its process before the child reports a running job.
-    pub(super) async fn wait_for_retiring_job(&self, job_id: &str) -> bool {
-        let retiring = self.0.state.with(|st| {
+    pub(super) async fn wait_for_retiring_job(&self, job_id: &str) -> Option<DrainOutcome> {
+        let id = self.0.state.with(|st| {
             st.processes.iter().find_map(|(&id, process)| {
                 (process.phase == Phase::Retiring
                     && process.job.as_ref().is_some_and(|(job, _)| job == job_id))
                 .then_some(id)
             })
-        });
-        let Some(id) = retiring else { return false };
-        self.0.state.wait_until(|st| (!st.processes.contains_key(&id)).then_some(())).await;
-        true
+        })?;
+        // A successful close still needs the join receipt. A timeout ends only this wait.
+        let outcome = self
+            .0
+            .state
+            .wait_until(|st| match st.processes.get(&id) {
+                None => Some(DrainOutcome::Finished),
+                Some(process) if process.close_result == Some(DrainOutcome::TimedOut) => {
+                    Some(DrainOutcome::TimedOut)
+                }
+                Some(_) => None,
+            })
+            .await;
+        Some(outcome)
     }
 
     pub async fn join_jobs(&self) {

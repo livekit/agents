@@ -306,6 +306,7 @@ pub struct Worker {
     next_slot: u32,
     draining: bool,
     drain_reported: bool,
+    cleanup_timed_out: bool,
     previous_status: Option<crate::WorkerStatus>,
     /// Places the dispatch timeline in unix time.
     wall: WallAnchor,
@@ -729,7 +730,7 @@ enum Completion {
     Load(Option<Result<f32, crate::load::LoadError>>),
     CpuSample(load_driver::CpuSampleResult),
     Done,
-    LaunchCancelled(Slot),
+    LaunchCancelled(Slot, DrainOutcome),
     EndpointDone(u64),
 }
 
@@ -832,6 +833,7 @@ impl Worker {
 
             draining: false,
             drain_reported: false,
+            cleanup_timed_out: false,
             previous_status: None,
 
             job_token_requests: HashMap::new(),
@@ -1104,7 +1106,10 @@ impl Worker {
             Completion::Load(load) => self.complete_user_load(load, outbox),
             Completion::CpuSample(result) => self.complete_cpu_sample(result, outbox),
             Completion::Done => {}
-            Completion::LaunchCancelled(slot) => self.drop_pending(slot),
+            Completion::LaunchCancelled(slot, outcome) => {
+                self.cleanup_timed_out |= outcome == DrainOutcome::TimedOut;
+                self.drop_pending(slot);
+            }
             Completion::EndpointDone(id) => {
                 self.endpoints.remove(&id);
             }
@@ -1126,6 +1131,12 @@ pub trait WorkerHost: Send + Sync {
 
     /// Returns the LiveKit job ID.
     async fn launch_job(&self, info: RunningJobInfo) -> HostResult<JobId>;
+
+    /// A dropped launch may still own a child that has not acknowledged startup.
+    async fn cancel_launch(&self, id: JobId) -> HostResult<DrainOutcome> {
+        self.terminate_job(id).await?;
+        Ok(DrainOutcome::Finished)
+    }
 
     /// Unknown jobs are ignored by the state machine.
     async fn terminate_job(&self, id: JobId) -> HostResult;

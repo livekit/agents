@@ -231,6 +231,15 @@ impl ipc_host::JobLaunchers for Child {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn termination_waits_for_a_child_that_has_not_acknowledged_start() {
+    cancel_held_start(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancellation_reports_incomplete_cleanup_while_the_pool_keeps_the_child() {
+    cancel_held_start(true).await;
+}
+
+async fn cancel_held_start(miss_deadline: bool) {
     use crate::ipc::process_pool::ProcessPool;
     use crate::server::host::JobPool;
 
@@ -240,7 +249,10 @@ async fn termination_waits_for_a_child_that_has_not_acknowledged_start() {
         &ProcessEnv::current_runtime(),
         Arc::new(Child::HoldStart(Arc::new(started), released)),
         0,
-        thread_options(),
+        JobRunnerOptions {
+            close_timeout: if miss_deadline { 0.1 } else { 5.0 },
+            ..thread_options()
+        },
         CallContext::default(),
         None,
         None,
@@ -254,9 +266,16 @@ async fn termination_waits_for_a_child_that_has_not_acknowledged_start() {
     }
     drop(launch);
     assert!(pool.job_process("held").is_none());
-    let mut termination = pool.terminate("held");
+    let mut termination = pool.cancel_launch("held");
     assert!(futures_util::poll!(&mut termination).is_pending());
-    release.resolve(());
-    within(termination).await;
+    if miss_deadline {
+        assert_eq!(within(termination).await, crate::DrainOutcome::TimedOut);
+        assert_eq!(ipc_host::ProcessPool::processes(&pool).len(), 1);
+        release.resolve(());
+    } else {
+        release.resolve(());
+        assert_eq!(within(termination).await, crate::DrainOutcome::Finished);
+    }
     within(pool.close()).await;
+    assert!(ipc_host::ProcessPool::processes(&pool).is_empty());
 }
