@@ -55,6 +55,8 @@ class Peer:
         """The id of each task a ``CancelTask`` named."""
         self.refuses: Callable[[Json], Json | None] = lambda message: None
         """The JSON-RPC error a sent message gets instead of a task, if any."""
+        self.refusal_gate: asyncio.Event | None = None
+        """An optional boundary holding each error reply of ``refuses``."""
         self.cancel_reply = "canceled"
         """How a ``CancelTask`` ends: ``canceled``; ``refused`` (not cancelable); ``lost``, which
         cancels the task but drops the reply; or ``lost_unconfirmed``, which drops the reply and
@@ -163,6 +165,8 @@ class Peer:
         self.messages.append(message)
         self.received.set()
         if (error := self.refuses(message)) is not None:
+            if self.refusal_gate is not None:
+                await self._until(self.refusal_gate)
             body = json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "error": error})
             await self._respond(writer, "application/json", body.encode())
             return
