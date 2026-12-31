@@ -148,3 +148,57 @@ fn an_ambiguous_old_remote_report_refuses_without_propagating_the_accepted_child
         }
     )));
 }
+
+/// A question that recovery finds belongs to the recovered call's task, not to the message that
+/// waited for the recovery; a call that asked before keeps its task for its next question.
+#[test]
+fn a_recovered_question_records_the_task_of_its_call() {
+    for asked_before in [false, true] {
+        let (config, mut saved, call) = saved_child();
+        let child = saved.active_frame_id.clone();
+        let history = &mut saved.frames.get_mut(&child).unwrap().history;
+        for item in history.iter_mut() {
+            match item {
+                ChatItem::Message(said) if said.role == Role::User => {
+                    agent_run::execution::record(&mut said.extra, "task-7", None);
+                }
+                ChatItem::FunctionCall(saved) if saved.id == call.id && asked_before => {
+                    agent_run::execution::record(&mut saved.extra, "task-6", None);
+                }
+                _ => {}
+            }
+        }
+        let mut driver = Driver::new(config, Some(saved), "Thanks");
+        finish_remote(&mut driver, &call, "TASK_STATE_INPUT_REQUIRED");
+        driver.prepare(json!({"request":"Book a seat"}));
+        let question = lk_agents_abi::session::InputRequestRef::RemoteTask {
+            remote_id: "booking-service".into(),
+            task: lk_agents_abi::delegation::remote::RemoteTaskRef {
+                context_id: "trip".into(),
+                task_id: "booking".into(),
+            },
+            request_id: "booking/input_0".into(),
+        };
+        let running = driver.effects.iter().find_map(|effect| match effect {
+            SessionEffect::Run {
+                effect: agent_run::AgentRunEffect::ToolExecute { call, .. },
+                ..
+            } => Some(*call),
+            _ => None,
+        });
+        driver.run(agent_run::AgentRunEvent::ToolSettled {
+            call: running.unwrap(),
+            report: lk_agents_abi::llm::tool_executor::ToolReport {
+                outcome: ToolOutcome::InputRequired {
+                    question: "Which seat?".into(),
+                    verbatim: false,
+                },
+                input_request: Some(Box::new(question.clone())),
+                transition: None,
+            },
+        });
+        let task = if asked_before { "task-6" } else { "task-7" };
+        let asked = crate::session::input::asked_by(&driver.session.state, &question);
+        assert_eq!(asked, [task.to_owned()].into());
+    }
+}

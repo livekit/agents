@@ -68,9 +68,9 @@ impl Run {
 }
 
 impl SessionCheckpointData {
-    pub async fn commit(self, run: &mut Run) -> Result<Self, StorageError> {
+    pub async fn commit(mut self, run: &mut Run) -> Result<Self, StorageError> {
         let rows = self.history.items.iter().map(encode_chat_item).collect();
-        run.checkpoint(self.state.clone(), rows).await?;
+        self.state = run.checkpoint(self.state, rows).await?;
         Ok(self)
     }
 }

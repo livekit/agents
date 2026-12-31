@@ -2,7 +2,9 @@
 
 use lk_agents_abi::errors::Invalid;
 use lk_agents_abi::session::snapshot::SessionSnapshot;
-use lk_agents_abi::{ChatItem, Role};
+use lk_agents_abi::{ChatItem, ChatMessage, Role};
+
+use crate::agent_run::execution::ASKED_BY_KEY;
 
 pub fn voice(
     state: Option<SessionSnapshot>,
@@ -29,10 +31,21 @@ pub fn voice(
     root.history = history;
     root.visible_dialogue = delivered.clone();
     for message in delivered {
-        match state.chat_history.iter_mut().find(|seen| seen.id == message.id) {
-            Some(seen) => *seen = message,
-            None => state.chat_history.push(message),
-        }
+        save(&mut state.chat_history, message);
     }
     Ok(state)
+}
+
+/// Saves a message over the conversation's copy of it. The tasks of a remote question are
+/// recorded on the conversation's copy alone, so the new one takes them over.
+pub fn save(chat_history: &mut Vec<ChatMessage>, mut message: ChatMessage) {
+    match chat_history.iter_mut().find(|seen| seen.id == message.id) {
+        Some(seen) => {
+            if let Some(asked_by) = seen.extra.remove(ASKED_BY_KEY) {
+                message.extra.insert(ASKED_BY_KEY.into(), asked_by);
+            }
+            *seen = message;
+        }
+        None => chat_history.push(message),
+    }
 }

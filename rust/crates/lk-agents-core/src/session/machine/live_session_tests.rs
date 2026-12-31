@@ -83,6 +83,7 @@ fn a_live_tool_keeps_its_original_result_while_an_independent_turn_completes() {
         .admit_live(
             origin("question"),
             message("human_B", Role::User, "When is check-in?"),
+            true,
             Ts::ZERO,
         )
         .unwrap();
@@ -333,7 +334,12 @@ fn a_completed_child_keeps_its_accepted_output_until_all_owned_bodies_report() {
     );
     let queued = driver
         .session
-        .admit_live(origin("side"), message("side", Role::User, "When is check-in?"), Ts::ZERO)
+        .admit_live(
+            origin("side"),
+            message("side", Role::User, "When is check-in?"),
+            true,
+            Ts::ZERO,
+        )
         .unwrap();
     driver.effects.extend(queued);
     let (turn, _, working) = last_turn(&driver);
@@ -424,7 +430,7 @@ fn losing_a_detached_local_body_retains_unknown_progress_and_refuses_resume() {
     driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
     let effects = driver
         .session
-        .admit_live(origin("retry"), message("retry", Role::User, "Any news?"), Ts::ZERO)
+        .admit_live(origin("retry"), message("retry", Role::User, "Any news?"), true, Ts::ZERO)
         .unwrap();
     assert!(effects.iter().any(|effect| matches!(effect,
         SessionEffect::LiveTurnFinished {result,..} if result.is_err())));
@@ -508,6 +514,7 @@ fn detached_exact_output_is_minted_recorded_and_committed_under_its_original_sou
         .admit_live(
             origin("question"),
             message("human_B", Role::User, "When is check-in?"),
+            true,
             Ts::ZERO,
         )
         .unwrap();
@@ -600,7 +607,12 @@ fn canceling_a_held_task_keeps_an_independent_foreground_reply_alive() {
     let side = origin("independent");
     let effects = driver
         .session
-        .admit_live(side.clone(), message("independent", Role::User, "When is check-in?"), Ts::ZERO)
+        .admit_live(
+            side.clone(),
+            message("independent", Role::User, "When is check-in?"),
+            true,
+            Ts::ZERO,
+        )
         .unwrap();
     driver.effects.extend(effects);
     let foreground = driver.invocation();
@@ -655,7 +667,7 @@ fn a_turn_whose_task_has_a_waiting_message_reports_no_outcome() {
         let mut driver = driver(config(false, ChatHistory::Fresh, false));
         driver.send(SessionEvent::Start(message("first", Role::User, "Friday.")));
         let queued = message("second", Role::User, "Saturday.");
-        driver.session.admit_live(waiting, queued, Ts::ZERO).unwrap();
+        driver.session.admit_live(waiting, queued, true, Ts::ZERO).unwrap();
 
         driver.reply("Booked for Friday.", &[]);
         let (turn, _, working) = last_turn(&driver);
@@ -680,7 +692,7 @@ fn a_question_or_failure_of_an_overtaken_turn_is_no_outcome() {
         driver.send(SessionEvent::Start(message("first", Role::User, "Friday.")));
         let change = LiveTurnOrigin { request_id: "request_change".into(), ..origin("booking") };
         let queued = message("second", Role::User, "Saturday.");
-        driver.session.admit_live(change.clone(), queued, Ts::ZERO).unwrap();
+        driver.session.admit_live(change.clone(), queued, true, Ts::ZERO).unwrap();
 
         if asks {
             driver.reply("", &[("book", json!({"nights":2}))]);
