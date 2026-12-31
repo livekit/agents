@@ -1,0 +1,63 @@
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/tools.rs
+  s_a5c1a18a41e3d7::t_5569b4b8d0275a 314,429,462,570,581
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/reply_run.rs
+  s_a5c1a18a41e3d7::t_5569b4b8d0275a 573-574
+rust/crates/lk-agents-runtime/src/room_io/input.rs
+  s_a5c1a18a41e3d7::t_5569b4b8d0275a 445,452,455-456,461-462,681,684-685,693-694
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/reply_run_tests.rs
+  s_a5c1a18a41e3d7::t_5569b4b8d0275a 96-102,106-108
+python/livekit-agents/livekit/agents/voice/agent_run.py
+  s_a5c1a18a41e3d7::t_5569b4b8d0275a 760-764
+rust/crates/lk-agents-voice/src/tool_executor.rs
+  s_a5c1a18a41e3d7::t_5569b4b8d0275a 140,145-146,148,271-283
+rust/crates/lk-agents-voice/src/agent_session/machine/coordination.rs
+  s_a5c1a18a41e3d7::t_5569b4b8d0275a 9,428,439-440,442
+  s_a5c1a18a41e3d7::t_319377564fa0bb 441
+rust/crates/lk-agents-runtime/src/voice/session/class.rs
+  s_a5c1a18a41e3d7::t_5569b4b8d0275a 206-207,213-216
+  s_a5c1a18a41e3d7::t_e0810614a5aa32 212,217
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/experts.rs
+  s_a5c1a18a41e3d7::t_aa674cb90d2e72 681
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/experts_tests.rs
+  s_a5c1a18a41e3d7::t_523a9ec547215c 299
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/realtime/mod.rs
+  s_a5c1a18a41e3d7::t_908bdb1f64b76f 1067
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/recognition.rs
+  s_a5c1a18a41e3d7::t_37134bb10e2d47 132,140-141,146-169,260,667-673,675,1018,1031-1035
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/scheduling.rs
+  s_a5c1a18a41e3d7::t_47f30027e6b35d 1086-1087,1089-1092
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/spans_tests.rs
+  s_a5c1a18a41e3d7::t_2ce24ba494a619 252
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/speech_tests.rs
+  s_a5c1a18a41e3d7::t_bb3f359940b814 16
+rust/crates/lk-agents-voice/src/agent_session/machine/driver.rs
+  s_a5c1a18a41e3d7::t_f93a2887bcdbc2 721
+rust/crates/lk-agents-voice/src/audio_recognition/machine/end_of_turn.rs
+  s_a5c1a18a41e3d7::t_010b6a970119ef 941
+rust/crates/lk-agents-voice/src/audio_recognition/machine/mod.rs
+  s_a5c1a18a41e3d7::t_9ad1060c607ae7 173-183
+rust/crates/lk-agents-voice/src/audio_recognition/machine/speech.rs
+  s_a5c1a18a41e3d7::t_e6ee414624fdc2 344-345
+rust/crates/lk-agents-voice/src/audio_recognition/mod.rs
+  s_a5c1a18a41e3d7::t_ae90f4c278b9b4 28,369
+rust/crates/lk-agents-voice/src/telemetry/agent_turn.rs
+  s_a5c1a18a41e3d7::t_d9404b63a84852 179-182
+tests/host/test_voice_logs.py
+  s_a5c1a18a41e3d7::t_1ca8596d8ca30f 8-10,95-100,128-213
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ec4514f5ff54f0e83346e5c8c645b3b545bbd1c2",
+  "prompts": {},
+  "sessions": {
+    "s_a5c1a18a41e3d7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c7d1-3335-78c1-8431-df9b76acde20",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
