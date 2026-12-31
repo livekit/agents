@@ -854,7 +854,7 @@ async def test_a_live_turn_that_works_past_the_inbox_poll_completes(a2a_door: Do
     @agent.tool
     async def search(ctx: RunContext) -> str:
         """Search for a room."""
-        await asyncio.sleep(1.5)
+        _core.skip_host_time(1.5)
         return "Room 12"
 
     async with a2a_door(handler_for(agent), inbox="live") as door:
@@ -894,7 +894,7 @@ async def test_a_request_canceled_before_its_turn_leaves_the_running_live_task_a
             await door.post(
                 "/v1", json={"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": cancel}
             )
-            await asyncio.sleep(1.2)
+            _core.skip_host_time(1.2)
             hold.release()
             await until(lambda: booking.reader.done(), "the booking task did not settle", 5)
         taxi_task = await get_task(door, taxi.task["id"], thread)
