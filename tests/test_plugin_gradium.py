@@ -709,6 +709,18 @@ async def test_full_duplex_stream_keeps_listener_reaction_with_its_word(separato
         assert any(pair in text for text in texts)
 
 
+@pytest.mark.parametrize("separator", ["\u00a0", "\u2007", "\u202f"])
+async def test_full_duplex_stream_keeps_no_break_spaces_in_one_message(separator):
+    amount = f"1{separator}234,56\u00a0€"
+    script = f"Votre solde est de {amount}. Merci."
+    chunkings = ((script[:i], script[i:]) for i in range(1, len(script)))
+    for chunks in [(script,), tuple(script), *chunkings]:
+        tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+        await _drain_stream(tts, CONN_OPTS, *chunks)
+        texts = [text for _, text in _sent_lines(ws)]
+        assert " ".join(texts) == script
+
+
 async def test_full_duplex_lowers_expressive_markup_for_each_speaker():
     from livekit.agents.types import USERDATA_TIMED_TRANSCRIPT
 

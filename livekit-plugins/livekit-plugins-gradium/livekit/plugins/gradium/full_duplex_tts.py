@@ -72,7 +72,9 @@ _SCRIPT_TOKEN = re.compile(
     rf"|<(?=[a-zA-Z/])[^>]{{0,{_MAX_CONTROL_CONTENT}}}(?:>|\Z)"
     rf"|\[(?!\[)[^\]]{{0,{_MAX_CONTROL_CONTENT}}}(?:\]|\Z)"
     rf"|(?P<stress>\*\*.{{0,{_MAX_CONTROL_CONTENT}}}?(?:\*\*|\*?\Z))"
-    r"|(?P<space>\s+)|(?P<text>[^<\[*\s]+)|\[\[|\*\*|.",
+    # no-break spaces never end a message; a run of them is one token to keep rescans cheap
+    r"|(?P<space>[^\S\u00a0\u2007\u202f]+)|(?P<text>[^<\[*\s]+)|[\u00a0\u2007\u202f]+"
+    r"|\[\[|\*\*|.",
     re.DOTALL,
 )
 
