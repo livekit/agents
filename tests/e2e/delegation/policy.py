@@ -73,18 +73,33 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
         for backend in utterance.starts:
             if backend.name in tools:
                 calls.append({"start": backend.name, "request": text})
-        # 1d. else the reply the test gave
-        return calls or ([] if utterance.reply is None else [utterance.reply])
+        if calls:
+            return calls
+        # 1d. else the reply the test gave, then each question it was shown and has not asked
+        reply = [] if utterance.reply is None else [utterance.reply]
+        if reply := reply + _unsaid(director, chat_ctx, ("ask",)):
+            return [" ".join(reply)]
+        # 1e. words for a task no tool of this request reaches are on their way: acknowledged
+        return [ACKNOWLEDGEMENT] if utterance.answers + utterance.changes else []
     # 2. text the tools produced that it was shown and has not said is said, in shown order
     if unsaid := _unsaid(director, chat_ctx, ("ask", *REPORTED)):
         return [" ".join(unsaid)]
-    # 3. the output of a call that started new work (it names no task) is acknowledged
-    last = chat_ctx.items[-1]
+    # 3. the output of a call that started new work (it names no task) is acknowledged; an
+    # instruction for this request alone can follow it
+    last = next(
+        (
+            item
+            for item in reversed(chat_ctx.items)
+            if not (isinstance(item, ChatMessage) and item.role in ("system", "developer"))
+        ),
+        None,
+    )
     call = next(
         (
             item
             for item in chat_ctx.items
             if item.type == "function_call"
+            and last is not None
             and last.type == "function_call_output"
             and item.call_id == last.call_id
         ),

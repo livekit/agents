@@ -121,11 +121,11 @@ The models tell intents apart by the exact words and how many times the person s
 
 ## The default rules
 
-Every model answers by the default rules in `policy.py` unless the scenario overrides its reply (next section). A rule reads only text the scenario put in the request (the person's words, what a backend's tool produced, a request or action a tool handed over) and the chat roles, never the framework's wording. The first rule that fits gives the reply; none fitting gives an empty reply, which the timeline shows as `replies [] (no rule fits)`. `agent.py` turns the replies into the framework's tool and routing calls.
+Every model answers by the default rules in `policy.py` unless the scenario overrides its reply (next section). A rule reads only text the scenario put in the request (the person's words, what a backend's tool produced, a request or action a tool handed over) and the chat roles, never the framework's wording. The first rule that fits gives the reply; none fitting gives an empty reply, which the timeline shows as `replies [] (no rule fits)`. `agent.py` turns the replies into the framework's tool and routing calls. It also applies what the framework tells the frontend's model about one request: a tool the session already forwards the words to is not offered to the rules, and a question the status of the open tasks only mentions is not shown.
 
 The frontend's model:
 
-1. Acts on the person's latest words if nothing answered them yet: words that answer or change a task go to that task (or the task above it that the frontend called), words that cancel a task cancel it, words that start work call that backend, else it says the `reply`. It names a task by its ID only once its request showed that ID.
+1. Acts on the person's latest words if nothing answered them yet: words that answer or change a task go to that task (or the task above it that the frontend called), words that cancel a task cancel it, words that start work call that backend, else it says the `reply`, then each question the request asks and it has not said. Words the session forwards to their task by itself need no call: it says "One moment." to them. It names a task by its ID only once its request showed that ID.
 2. Says what a backend's tool produced (a question, update, receipt, result or failure) that it was shown and has not said, in the order shown.
 3. Says "One moment." to the output of a call that names no task, the call that starts new work, also when that call failed.
 
