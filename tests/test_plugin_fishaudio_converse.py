@@ -727,8 +727,10 @@ class _Player:
                 self._cleared.clear()
                 capture = asyncio.create_task(self._capture(message.audio_stream))
                 cleared = asyncio.create_task(self._cleared.wait())
-                await asyncio.wait([capture, cleared], return_when=asyncio.FIRST_COMPLETED)
-                await utils.aio.cancel_and_wait(capture, cleared)
+                try:
+                    await asyncio.wait([capture, cleared], return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    await utils.aio.cancel_and_wait(capture, cleared)
 
     async def _capture(self, audio_stream: Any) -> None:
         await asyncio.sleep(self._start_delay)
@@ -1068,26 +1070,106 @@ async def test_speech_after_a_long_pause_has_a_cushion_again(make_harness, make_
     assert player.heard == [[200, 300], [1100, 1200]]
 
 
-@pytest.mark.parametrize(
-    ("held_back", "heard_at"),
-    [(6000 - 1, 650), (6000, 650), (6000 + 1, 850)],
-    ids=["below", "at", "above"],
-)
-async def test_only_a_pause_held_back_for_over_250_ms_gets_a_cushion(
-    make_harness, make_player, held_back, heard_at
+@pytest.mark.parametrize(("held_back_ms", "cushion_ms"), [(100, 100), (200, 200), (1000, 200)])
+async def test_what_a_pause_held_back_is_put_back_up_to_the_cushion(
+    make_harness, make_player, held_back_ms, cushion_ms
 ):
     harness = make_harness()
     player = make_player(harness)
     reply_id = await _start_reply(harness)
 
-    # 300 ms of the pause are played, the rest comes in uneven frames and is held back
+    # 300 ms of the pause are played, the rest is held back; playout has run dry since
     await _send_audio(harness, (0, _sound(100)), *[(100, _silence(100))] * 3)
-    held = [bytes(2 * samples) for samples in (1120, 1120, held_back - 2240)]
-    await _send_audio(harness, *zip((100, 0, 0), held, strict=True), (250, _sound(100)))
+    await _send_audio(harness, (100, _silence(held_back_ms)), (300, _sound(100)))
     harness.done(reply_id, _ANSWER)
     await asyncio.sleep(3)
 
-    assert player.heard == [[200, 300], [heard_at, heard_at + 100]]
+    assert player.heard == [[200, 300], [700 + cushion_ms, 800 + cushion_ms]]
+
+
+@pytest.mark.parametrize("pause_ms", [400, 500, 800])
+async def test_pauses_keep_their_length_and_the_cushion(make_harness, make_player, pause_ms):
+    harness = make_harness()
+    player = make_player(harness)
+    reply_id = await _start_reply(harness)
+
+    # Fish Audio keeps playing speed, but one frame after each pause comes 150 ms late
+    timeline: list[tuple[int, bytes]] = [(0, _sound(100))]
+    since_last = 100
+    for _ in range(3):
+        timeline += [(since_last, _silence(100))]
+        timeline += [(100, _silence(100))] * (pause_ms // 100 - 1)
+        timeline += [(100, _sound(100)), (250, _sound(100)), (0, _sound(100))]
+        since_last = 50
+    await _send_audio(harness, *timeline)
+    harness.done(reply_id, _ANSWER)
+    await asyncio.sleep(3)
+
+    assert player.lengths() == [100, 300, 300, 300]
+    starts = [start for start, _ in player.heard]
+    first = 300 + pause_ms
+    assert starts == [200, *(first + n * (300 + pause_ms) for n in range(3))]
+
+
+async def test_reply_without_a_cushion_gets_it_at_its_first_long_pause(make_harness, make_player):
+    harness = make_harness()
+    player = make_player(harness)
+    # nobody hears this sound, and the reply goes on from it, so nothing is put in front
+    await _send_audio(harness, (0, _sound(100)))
+    await asyncio.sleep(0.1)
+    harness.session.interrupt()
+    player.clear()
+    player.heard.clear()
+    reply_id = await _start_reply(harness)
+
+    pause = [(100, _silence(100))] * 5
+    timeline = [(100, _sound(100)), *pause, (100, _sound(100)), *pause, (100, _sound(100))]
+    await _send_audio(harness, *timeline)
+    harness.done(reply_id, _ANSWER)
+    await asyncio.sleep(3)
+
+    # the first pause is 200 ms longer, the next one is not
+    assert player.heard == [[200, 300], [1000, 1100], [1600, 1700]]
+
+
+async def test_pauses_that_arrive_at_once_are_not_made_longer(make_harness, make_player):
+    harness = make_harness()
+    player = make_player(harness)
+    reply_id = await _start_reply(harness)
+
+    # Fish Audio catches up: three pauses of 600 ms, all within 0.5 seconds
+    timeline: list[tuple[int, bytes]] = [(0, _sound(100))]
+    for _ in range(3):
+        timeline += [(20, _silence(100))] * 6 + [(20, _sound(100))]
+    await _send_audio(harness, *timeline)
+    harness.done(reply_id, _ANSWER)
+    await asyncio.sleep(3)
+
+    assert player.heard == [[200 + 600 * n, 300 + 600 * n] for n in range(4)]
+
+
+@pytest.mark.parametrize("silence", ["none", "in the same message", "in its own message"])
+async def test_only_a_silent_message_earns_the_next_reply_a_cushion(
+    make_harness, make_player, silence
+):
+    harness = make_harness()
+    player = make_player(harness)
+    first_id = await _start_reply(harness)
+    await _send_audio(harness, (0, _sound(1000)))
+    harness.done(first_id, _ANSWER)
+
+    second_id = await _start_reply(harness)
+    if silence == "in its own message":
+        await _send_audio(harness, (0, _silence(10)))
+    lead_in = _silence(10) if silence == "in the same message" else b""
+    await _send_audio(harness, (20, lead_in + _sound(50)))
+    harness.done(second_id, _ANSWER)
+    await asyncio.sleep(3)
+
+    # the plugin doesn't know that a second of speech is still to be played
+    assert player.lengths() == (
+        [1000, 50] if silence == "in its own message" else [1050 + len(lead_in) // 48]
+    )
 
 
 async def test_empty_audio_does_not_end_a_sound(make_harness, make_player):
