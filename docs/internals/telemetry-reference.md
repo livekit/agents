@@ -121,7 +121,7 @@ keep true:
 | --- | --- |
 | `job_entrypoint`, `agent_session` | containers, never rows; their direct children become rows; `job_entrypoint` events build the Dispatch row |
 | `user_turn`, `agent_turn` | turn rows, numbered in start order; `agent_turn` counts only if a step has a direct-child `agent_speaking` |
-| `user_speaking`, `agent_speaking` | speech bars, overlap and interruption markers (`lk.is_interruption` as a string) |
+| `user_speaking`, `agent_speaking` | speech bars, overlap and interruption markers (`lk.is_interruption` as a boolean) |
 | `llm_node`, `llm_request`, `llm_request_run` | LLM stage; their presence marks a pipeline (not realtime) turn; TTFT and tokens |
 | `tts_node`, `tts_request`, `tts_request_run` | TTS stage; TTFB, characters, audio duration; their presence marks a session as audio |
 | `realtime_inference`, `realtime_metrics` | realtime TTFT and tokens |
@@ -201,10 +201,10 @@ Events, each with its own timestamp and no attributes: `job_received`,
 | `job_shutdown` | `job_entrypoint` | `lk.shutdown.reason` (string, the first reason given), `lk.shutdown.cause` (`application`, `simulation_completed`, `session_closed`, `room_disconnected`, `entrypoint_crashed`, `process_shutdown`; the application's end wins over the session close it causes), `lk.shutdown.user_initiated` (true only for `application`) |
 | `on_session_end` | `job_shutdown` | `lk.callback.name` (string); only when a callback is registered |
 | `session_end_upload` | `job_shutdown` | none |
-| `room_disconnect` | `job_shutdown` | none |
+| `room_disconnect` (kind `CLIENT`) | `job_shutdown` | none |
 | `shutdown_callback` | `job_shutdown` | `lk.callback.name`; one per application callback |
-| `room_connect` | `session_start`, else `job_entrypoint` | `lk.pii.room_name`, `lk.room_id`, `lk.room.auto_subscribe` (`subscribe_all`, `subscribe_none`, `audio_only`, `video_only`), `lk.room.e2ee` (bool); after connecting `lk.participant_id`, `lk.pii.participant_identity`, `lk.room.remote_participant_count` (int) |
-| `wait_for_participant` | `session_start`, else `job_entrypoint` | `lk.room_io.participant_filter` (bool); when found, the participant attributes |
+| `room_connect` (kind `CLIENT`) | `session_start`, else `job_entrypoint` | `lk.pii.room_name`, `lk.room_id`, `lk.room.auto_subscribe` (`subscribe_all`, `subscribe_none`, `audio_only`, `video_only`), `lk.room.e2ee` (bool); after connecting `lk.participant_id`, `lk.pii.participant_identity`, `lk.room.remote_participant_count` (int) |
+| `wait_for_participant` | `session_start`, else `job_entrypoint` | `lk.room_io.participant_filter` (`identity` for an explicit target, otherwise `kind`); when found, the participant attributes |
 | `wait_for_audio_track` | `session_start`, else `agent_session` | `lk.pii.participant_identity`; `lk.first_frame_delay` (s) at the first frame; events `track_subscribed` (`lk.track_id`, `lk.track_sid`, `lk.track_source`), `pre_connect_audio` (`lk.pre_connect_audio.duration`), `first_frame` |
 | `publish_audio_output` | `session_start` | `lk.track_id` (also `lk.track_sid`) after publishing |
 
@@ -252,7 +252,7 @@ and `user_state_changed` (`lk.old_state`, `lk.new_state`),
 | Span | Keys |
 | --- | --- |
 | `user_turn` | start: `lk.user_turn.origin`, participant attributes, `gen_ai.request.model` and `gen_ai.provider.name` (the STT); end: `lk.user_turn.start_estimated` (true for a realtime transcript that opens the turn without an onset), `lk.user_turn.outcome`, `lk.pii.user_transcript`, `lk.transcript_confidence` (double), `lk.transcription_delay` and `lk.end_of_turn_delay` (s, `0` when unmeasured), `lk.provider_request_ids` (string array), `lk.stt.events` (JSON: `received_at`, `type`, `transcript_length` per event), `lk.eou.resume_count` (int, when > 0) |
-| `user_speaking` | participant attributes; `lk.is_interruption` (string `"true"`/`"false"`, every verdict, `"false"` at overlap end when unset), `lk.interruption.probability` (double), `lk.interruption.total_duration`, `lk.interruption.prediction_duration`, `lk.interruption.detection_delay` (s) |
+| `user_speaking` | participant attributes; `lk.is_interruption` (boolean, every verdict, `false` at overlap end when unset), `lk.interruption.probability` (double), `lk.interruption.total_duration`, `lk.interruption.prediction_duration`, `lk.interruption.detection_delay` (s) |
 | `eou_wait` | `lk.eou.source`, `lk.eou.endpointing_delay` (s) at start and on re-arm; at end `lk.eou.outcome` (`committed`, `user_resumed`, `dropped`), `lk.eou.wait_duration` (s), `lk.eou.rearm_count`, `lk.eou.not_committed_count` (int); events `rearmed` (`lk.eou.source`), `user_resumed` |
 | `eou_detection` | `lk.eou.provider` and `lk.eou.model` when known. After the prediction: `lk.pii.chat_ctx` (JSON), `lk.eou.endpointing_delay`, `lk.eou.language`, `lk.eou.source`, `lk.eou.from_cache` (bool), `lk.eou.probability`, `lk.eou.unlikely_threshold` (when known), `lk.eou.detection_delay` (s, streaming detectors); event `superseded` (`lk.eou.outcome`) |
 | `on_user_turn_completed` | `lk.agent_label`; event `stop_response` |

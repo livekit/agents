@@ -410,10 +410,10 @@ fn a_pipeline_turn_with_a_tool_call() {
     assert_eq!(attr(one(&records, "eou_wait"), "lk.eou.outcome"), Some(&st("committed")));
 }
 
-// Catches: a backchannel verdict dropped from `user_speaking`, a verdict written as a native
-// boolean, or an overlap ended without one left unmarked.
+// Catches: a backchannel verdict dropped from `user_speaking`, a verdict written as a
+// string, or an overlap ended without one left unmarked.
 #[test]
-fn every_overlap_verdict_is_written_as_a_string() {
+fn every_overlap_verdict_is_written_as_a_boolean() {
     let mut s = opened();
     let verdict = |is_interruption| {
         Arc::new(OverlappingSpeechEvent {
@@ -446,7 +446,10 @@ fn every_overlap_verdict_is_written_as_a_string() {
         .iter()
         .map(|s| attr(s, "lk.is_interruption").cloned())
         .collect();
-    assert_eq!(verdicts, [Some(st("false")), Some(st("true")), Some(st("false"))]);
+    assert_eq!(
+        verdicts,
+        [Some(Value::Bool(false)), Some(Value::Bool(true)), Some(Value::Bool(false))]
+    );
     assert_eq!(
         attr(named(&records, "user_speaking")[1], "lk.interruption.probability"),
         Some(&Value::Double(0.9))

@@ -118,7 +118,7 @@ pub struct OnSessionEnd {
 pub struct SessionEndUpload;
 
 /// Disconnecting from the room.
-#[span(name = "room_disconnect", parent = JobShutdown)]
+#[span(name = "room_disconnect", parent = JobShutdown, kind = Client)]
 #[derive(Attrs)]
 pub struct RoomDisconnect;
 
@@ -131,7 +131,7 @@ pub struct ShutdownCallback {
 }
 
 /// Connecting the job to its room.
-#[span(name = "room_connect", parent = SessionStart | JobEntrypoint, end = RoomConnectEnd)]
+#[span(name = "room_connect", parent = SessionStart | JobEntrypoint, kind = Client, end = RoomConnectEnd)]
 #[derive(Attrs)]
 pub struct RoomConnect {
     /// The room's subscription mode.
@@ -173,7 +173,13 @@ pub enum AutoSubscribe {
 pub struct WaitForParticipant {
     /// The room input filters participants by identity or kind.
     #[attr("lk.room_io.participant_filter")]
-    pub participant_filter: bool,
+    pub participant_filter: ParticipantFilter,
+}
+
+#[derive(SpanValue, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParticipantFilter {
+    Identity,
+    Kind,
 }
 
 /// Waiting for the linked participant's audio track and its first frame.

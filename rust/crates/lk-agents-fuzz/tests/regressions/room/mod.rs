@@ -1063,12 +1063,20 @@ impl lk_agents_abi::telemetry::record::RecordSink for Spans {
 // publication without its track.
 #[tokio::test]
 async fn the_rooms_startup_runs_under_session_start() {
+    check_startup_spans(None, "kind").await;
+    check_startup_spans(Some("person".into()), "identity").await;
+}
+
+async fn check_startup_spans(participant_identity: Option<ParticipantIdentity>, filter: &str) {
     use lk_agents_abi::telemetry::record::{SpanContext, Value};
     let (room, clock) = fake_room("startup-spans");
     let spans = Arc::new(Spans::default());
     let tracer = lk_agents_telemetry::Tracer::new(spans.clone(), clock.clone(), 1);
-    let config =
-        RoomIoConfig { audio_output: Some(AudioOutputConfig::default()), ..microphone_only() };
+    let config = RoomIoConfig {
+        participant_identity,
+        audio_output: Some(AudioOutputConfig::default()),
+        ..microphone_only()
+    };
     let spawner = Arc::new(TokioSpawner::current());
     let ids = Arc::new(SegmentIds::counting());
     let io = RoomIo::new(room.clone(), clock, spawner, ids, config, None, None);
@@ -1095,6 +1103,10 @@ async fn the_rooms_startup_runs_under_session_start() {
     for span in [&participant, &audio, &publish] {
         assert_eq!(span.parent, Some(6), "{} under session_start", span.name);
     }
+    assert_eq!(
+        attr(&participant, "lk.room_io.participant_filter"),
+        Some(Value::String(filter.into()))
+    );
     assert_eq!(
         attr(&participant, "lk.pii.participant_identity"),
         Some(Value::String("person".into()))

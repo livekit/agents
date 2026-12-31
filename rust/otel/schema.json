@@ -2747,7 +2747,7 @@
     {
       "name": "room_connect",
       "brief": "Connecting the job to its room.",
-      "kind": "internal",
+      "kind": "client",
       "parents": [
         "session_start",
         "job_entrypoint"
@@ -2796,7 +2796,7 @@
     {
       "name": "room_disconnect",
       "brief": "Disconnecting from the room.",
-      "kind": "internal",
+      "kind": "client",
       "parents": [
         "job_shutdown"
       ],
@@ -3088,7 +3088,7 @@
     {
       "name": "tts_fallback_adapter",
       "brief": "A request to a TTS fallback adapter, in place of its `tts_request`; under each attempt, one `tts_request` per instance tried.",
-      "kind": "client",
+      "kind": "internal",
       "parents": [
         "<current>"
       ],
@@ -3603,7 +3603,7 @@
     {
       "name": "tts_stream_adapter",
       "brief": "A request to a stream adapter around a non-streaming TTS, in place of its `tts_request`.",
-      "kind": "client",
+      "kind": "internal",
       "parents": [
         "<current>"
       ],
@@ -3889,9 +3889,8 @@
       "end": [
         {
           "key": "lk.is_interruption",
-          "type": "string",
-          "required": false,
-          "encoding": "bool_string"
+          "type": "boolean",
+          "required": false
         },
         {
           "key": "lk.interruption.probability",
@@ -4111,8 +4110,12 @@
       "start": [
         {
           "key": "lk.room_io.participant_filter",
-          "type": "boolean",
-          "required": true
+          "type": "string",
+          "required": true,
+          "members": [
+            "identity",
+            "kind"
+          ]
         }
       ],
       "end": [

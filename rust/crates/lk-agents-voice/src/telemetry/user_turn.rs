@@ -1,7 +1,7 @@
 use super::participant_attrs;
 use crate::audio_recognition::{EndOfTurnInfo, EouDetected, UserTurnCommitVerdict};
 use lk_agents_abi::Ts;
-use lk_agents_abi::telemetry::decl::{BoolString, Content, Json, Measured, Seconds, SpanContext};
+use lk_agents_abi::telemetry::decl::{Content, Json, Measured, Seconds, SpanContext};
 use lk_agents_abi::telemetry::errors::SpanError;
 use lk_agents_abi::telemetry::spans::agent_turn::ChatContextDict;
 use lk_agents_abi::telemetry::spans::user_turn::{
@@ -403,7 +403,7 @@ fn end_speaking(trace: &mut Trace, ended_at: Ts, speaking: Speaking) {
     let v = speaking.verdict;
     let end = UserSpeakingEnd {
         ended_at,
-        is_interruption: v.map(|v| BoolString(v.interruption)),
+        is_interruption: v.map(|v| v.interruption),
         probability: v.and_then(|v| v.probability),
         total_duration: v.filter(|v| v.probability.is_some()).map(|v| Seconds(v.total)),
         prediction_duration: v.filter(|v| v.probability.is_some()).map(|v| Seconds(v.prediction)),

@@ -4,9 +4,7 @@ use super::agent_turn::ChatContextDict;
 use super::common::ParticipantAttrs;
 use super::session::AgentSession;
 use crate::Ts;
-use crate::telemetry::decl::{
-    Attrs, BoolString, Content, Json, Measured, Seconds, SpanValue, event, span,
-};
+use crate::telemetry::decl::{Attrs, Content, Json, Measured, Seconds, SpanValue, event, span};
 use crate::telemetry::instruments::{
     MODEL_NAME, MODEL_PROVIDER, TurnEndOfTurnDelay, TurnTranscriptionDelay,
 };
@@ -122,7 +120,7 @@ pub struct UserSpeakingEnd {
     pub ended_at: Ts,
     /// The last overlap verdict: the speech interrupted the agent.
     #[attr("lk.is_interruption")]
-    pub is_interruption: Option<BoolString>,
+    pub is_interruption: Option<bool>,
     /// The interruption detector's probability.
     #[attr("lk.interruption.probability")]
     pub probability: Option<f64>,

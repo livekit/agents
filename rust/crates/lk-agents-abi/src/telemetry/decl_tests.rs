@@ -164,3 +164,16 @@ fn roles_carry_their_declarations() {
         )]
     );
 }
+
+// Catches: local adapters counted as remote calls or room operations missing from client traces.
+#[test]
+fn room_calls_and_tts_requests_are_client_spans_and_adapters_are_internal() {
+    use crate::telemetry::spans::inference::{TtsFallbackAdapter, TtsRequest, TtsStreamAdapter};
+    use crate::telemetry::spans::job::{RoomConnect, RoomDisconnect};
+
+    assert_eq!(RoomConnect::KIND, SpanKind::Client);
+    assert_eq!(RoomDisconnect::KIND, SpanKind::Client);
+    assert_eq!(TtsRequest::KIND, SpanKind::Client);
+    assert_eq!(TtsFallbackAdapter::KIND, SpanKind::Internal);
+    assert_eq!(TtsStreamAdapter::KIND, SpanKind::Internal);
+}

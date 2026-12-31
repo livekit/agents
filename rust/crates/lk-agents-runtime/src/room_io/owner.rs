@@ -855,9 +855,13 @@ impl room_owner::RoomIo for RoomIo {
         }
         if let Some(span) = startup.span() {
             let cx = startup.under::<telemetry::SessionStart>(span);
-            let filter = self.config.participant_identity.is_some();
+            let participant_filter = if self.config.participant_identity.is_some() {
+                telemetry::ParticipantFilter::Identity
+            } else {
+                telemetry::ParticipantFilter::Kind
+            };
             let participant =
-                telemetry::start(&cx, telemetry::WaitForParticipant { participant_filter: filter });
+                telemetry::start(&cx, telemetry::WaitForParticipant { participant_filter });
             *self.startup.lock() = Some(Startup { cx, participant: Some(participant) });
         }
         if let Some(pc) = &self.pre_connect {
