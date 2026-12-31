@@ -96,7 +96,8 @@ pub fn parse(arguments: &str, request: &CallRoutingRequest) -> Result<CallRoute,
         })
         .transpose()?;
     match (verdict.action, candidate, verdict.response) {
-        (Action::New, None, None) if request.selected_task.is_none() => Ok(CallRoute::New),
+        // a call that names a task is only ever a message to that task
+        (Action::New, None, None) => Ok(super::without_classifier(request)),
         (Action::Unclear, None, None) => Ok(CallRoute::Unclear),
         // running or ended work covers a request, and a question not heard yet is still to be asked:
         // a skip of any other task sends the call to it
