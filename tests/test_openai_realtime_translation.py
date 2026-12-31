@@ -339,6 +339,54 @@ async def test_a_connection_that_fails_its_restore_is_closed(
         await session.aclose()
 
 
+async def test_connections_the_server_refuses_use_up_the_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conns: list[_FakeWS] = []
+
+    async def _create_ws_conn(self: RealtimeTranslationSession) -> _FakeWS:
+        # every handshake succeeds, then the server turns the session down and hangs up
+        ws = _FakeWS()
+        ws.emit({"type": "session.created", "session": {}})
+        ws.emit({"type": "error", "error": {"type": "invalid_request_error", "code": "refused"}})
+        ws.drop()
+        conns.append(ws)
+        return ws
+
+    monkeypatch.setattr(RealtimeTranslationSession, "_create_ws_conn", _create_ws_conn)
+    session = _model(conn_options=APIConnectOptions(max_retry=2, retry_interval=0)).session()
+    errors: list[TranslationModelError] = []
+    session.on("error", errors.append)
+    try:
+        await _wait_for(lambda: any(not e.recoverable for e in errors))
+        # the stream ends, so whoever reads it is not left waiting
+        async for _ in session.audio_stream:
+            pass
+        assert len(conns) == 3
+    finally:
+        await session.aclose()
+
+
+async def test_a_connection_the_server_answers_on_restores_the_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conns = _connect_hook(monkeypatch)
+    session = _model(conn_options=APIConnectOptions(max_retry=1, retry_interval=0)).session()
+    errors: list[TranslationModelError] = []
+    session.on("error", errors.append)
+    try:
+        # more drops than max_retry, each on a connection that had been working
+        for n in range(1, 4):
+            await _wait_for(lambda n=n: len(conns) == n)
+            conns[-1].emit({"type": "session.updated", "session": {}})
+            conns[-1].drop()
+
+        await _wait_for(lambda: len(conns) == 4)
+        assert all(e.recoverable for e in errors)
+    finally:
+        await session.aclose()
+
+
 async def test_a_retarget_relabels_only_once_the_server_applies_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
