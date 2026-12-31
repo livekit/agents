@@ -913,6 +913,27 @@ impl JobRun {
         })
     }
 
+    /// Sends a host log to this job's Cloud recording, subject to its recording decision.
+    #[pyo3(signature = (record, span))]
+    fn record_log(
+        &self,
+        py: Python<'_>,
+        record: Bound<'_, PyAny>,
+        span: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        crate::py_calls::check_pid()?;
+        let record = crate::generated::records::cli::log_record_from_py(record.as_any())?;
+        let span = span
+            .map(|v| crate::generated::records::telemetry::span_context_from_py(v.as_any()))
+            .transpose()?;
+        crate::py_calls::detached(py, || {
+            <JobRunImpl as ::lk_agents_abi::worker::ipc_host::JobRun>::record_log(
+                &self.0, record, span,
+            )
+        });
+        Ok(())
+    }
+
     /// The session's recording options: the job registers with the exporter's Cloud destination
     /// once, at the first call.
     #[pyo3(signature = (options))]

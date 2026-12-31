@@ -282,7 +282,7 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, bytes]):
         pass  # Full-duplex, continuous streaming
 
     def commit_user_turn(self) -> None:
-        logger.warning("commit_user_turn is not supported by PersonaPlex.")
+        logger.warning("commit_user_turn is not supported by PersonaPlex")
 
     def clear_audio(self) -> None:
         pass  # No server-side audio buffer
@@ -295,7 +295,7 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, bytes]):
         audio_end_ms: int,
         audio_transcript: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
-        logger.debug("truncate is not supported by PersonaPlex.")
+        logger.debug("truncate is not supported by PersonaPlex")
 
     async def update_instructions(self, instructions: str) -> None:
         if self._opts.text_prompt != instructions:
@@ -304,10 +304,10 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, bytes]):
 
     async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
         self._chat_ctx = chat_ctx.copy()
-        logger.debug("PersonaPlex does not support dynamic chat context updates.")
+        logger.debug("PersonaPlex does not support dynamic chat context updates")
 
     async def update_tools(self, tools: list[llm.Tool]) -> None:
-        logger.debug("PersonaPlex does not support tools.")
+        logger.debug("PersonaPlex does not support tools")
 
     def update_options(self, *, tool_choice: NotGivenOr[llm.ToolChoice | None] = NOT_GIVEN) -> None:
         pass

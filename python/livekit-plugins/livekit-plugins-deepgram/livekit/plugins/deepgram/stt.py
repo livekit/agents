@@ -1002,7 +1002,8 @@ def _validate_model(model: str, language: str) -> str:
     }
     if language not in ("en-US", "en") and model in en_only_models:
         logger.warning(
-            f"{model} does not support language {language}, falling back to nova-2-general"
+            "Deepgram model does not support the configured language; falling back to nova-2-general",
+            extra={"model": model, "language": language},
         )
         return "nova-2-general"
     return model

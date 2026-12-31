@@ -382,7 +382,7 @@ impl Handler {
                 && let Ok(output) = &result
                 && let Some(err) = &output.error
             {
-                log::error!(target: lk_agents_abi::LOG_TARGET, partition_key = ctx.partition_key.as_str(); "the a2a_session handler raised; the task fails: {err}");
+                log::error!(target: lk_agents_abi::LOG_TARGET, partition_key = ctx.partition_key.as_str(), (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = err; "the a2a_session handler raised; the task fails");
             }
             result
         }));

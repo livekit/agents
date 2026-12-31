@@ -167,7 +167,11 @@ async def _resolve_region(app_id: str, region: str, conn_options: APIConnectOpti
             raise ValueError("the bootstrap answer names no region")
     except (APIError, ValueError) as e:
         fallback = cached[0] if cached is not None else _FALLBACK_REGION
-        logger.warning(f"Spatius region resolution failed, using {fallback}: {e}")
+        logger.warning(
+            "Spatius region resolution failed, using fallback",
+            extra={"fallback": fallback},
+            exc_info=e,
+        )
         return fallback
     _regions[app_id] = (current, time.monotonic())
     return current
@@ -473,10 +477,7 @@ class AvatarSession(ForwardingAvatarSession):
             if not isinstance(interrupted, bool) or not math.isfinite(playback_position):
                 raise ValueError("invalid playback-finished payload")
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as e:
-            logger.warning(
-                "invalid Spatius playback-finished RPC payload",
-                extra={"payload": data.payload, "error": str(e)},
-            )
+            logger.debug("ignored an invalid Spatius playback-finished RPC payload", exc_info=e)
             return "reject"
         # every notification goes to the output, which does the 1:1 segment accounting and
         # ignores extras on its own
@@ -489,8 +490,8 @@ class AvatarSession(ForwardingAvatarSession):
         logger.warning(
             f"Spatius {event} RPC received from unexpected participant",
             extra={
-                "caller_identity": data.caller_identity,
-                "expected_identity": self.avatar_identity,
+                "lk.pii.caller_identity": data.caller_identity,
+                "lk.pii.expected_identity": self.avatar_identity,
             },
         )
         return False

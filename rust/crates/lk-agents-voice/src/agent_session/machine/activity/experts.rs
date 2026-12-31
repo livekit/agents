@@ -276,7 +276,7 @@ impl VoiceDriver {
             self.try_present_experts(now);
             return;
         }
-        log::warn!(target: lk_agents_abi::LOG_TARGET, "remote response failed: {error}");
+        log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = error; "remote response failed");
         let Some((_, task, _)) = request.remote() else { return };
         let Some(output_id) = self.session.experts.asker(&request) else { return };
         let Some(running) =

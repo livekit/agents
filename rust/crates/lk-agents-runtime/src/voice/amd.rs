@@ -379,7 +379,7 @@ impl AmdSystem {
                         log::debug!(target: lk_agents_abi::LOG_TARGET, "AMD starts listening")
                     }
                     Callee::Missing(error) => {
-                        log::debug!(target: lk_agents_abi::LOG_TARGET, error = error.as_str();
+                        log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = error.as_str();
                         "AMD: call ended before detection could run, settling")
                     }
                 }

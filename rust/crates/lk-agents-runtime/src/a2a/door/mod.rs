@@ -669,7 +669,7 @@ impl Inner {
         match after {
             Ok(after) => after.records.is_empty() && !after.closed,
             Err(error) => {
-                log::debug!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, error:% = error; "A2A task stream look-ahead failed");
+                log::debug!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "A2A task stream look-ahead failed");
                 false
             }
         }

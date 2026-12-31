@@ -34,6 +34,9 @@ pub struct UserTurn {
 
 #[derive(Attrs)]
 pub struct UserTurnEnd {
+    /// A realtime transcript opened the turn without a reported speech onset.
+    #[attr("lk.user_turn.start_estimated")]
+    pub start_estimated: Option<bool>,
     /// How the turn ended.
     #[attr("lk.user_turn.outcome")]
     pub outcome: UserTurnOutcome,
@@ -217,7 +220,14 @@ pub struct UserResumed {
     handle = Manual
 )]
 #[derive(Attrs)]
-pub struct EouDetection;
+pub struct EouDetection {
+    /// Configured end-of-turn detector model.
+    #[attr("lk.eou.model")]
+    pub model: Option<String>,
+    /// Configured end-of-turn detector provider.
+    #[attr("lk.eou.provider")]
+    pub provider: Option<String>,
+}
 
 #[derive(Attrs)]
 pub struct EouDetectionEnd {

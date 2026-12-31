@@ -1504,7 +1504,7 @@ impl ::lk_agents_abi::utils::websocket::WebSocketHost for WebSocketHostProxy {
         ) {
             Ok(value) => value,
             Err(error) => {
-                log::warn!(target: ::lk_agents_abi::LOG_TARGET, "WebSocketHost._core_retrying failed: {error}");
+                log::warn!(target: ::lk_agents_abi::LOG_TARGET, (::lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "WebSocketHost._core_retrying failed");
                 return;
             }
         };

@@ -98,7 +98,7 @@ pub async fn dev_channel(
     if let Err(err) =
         serve_dev_channel(cli_addr, agent_name, url, api_key, api_secret, server).await
     {
-        log::error!(target: lk_agents_abi::LOG_TARGET, "dev channel failed: {err}");
+        log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = err; "dev channel failed");
     }
 }
 
@@ -142,7 +142,7 @@ async fn serve_dev_channel(
                     // next worker tokens on it.
                     result = finish(&mut reload) => {
                         if let Err(err) = result {
-                            log::error!(target: lk_agents_abi::LOG_TARGET, "cannot reload the kept jobs: {err}");
+                            log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = err; "cannot reload the kept jobs");
                         }
                     }
                 }
@@ -197,7 +197,7 @@ fn kept_jobs(
         let mut job = match from_proto(job) {
             Ok(job) => job,
             Err(error) => {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "cannot reload an invalid kept job: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "cannot reload an invalid kept job");
                 continue;
             }
         };
@@ -207,7 +207,7 @@ fn kept_jobs(
             ) {
                 Ok(token) => token,
                 Err(error) => {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, job_id = job.job.id.as_str(); "cannot refresh a kept job's token: {error}");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, job_id = job.job.id.as_str(), (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "cannot refresh a kept job's token");
                     continue;
                 }
             };
