@@ -2,19 +2,18 @@ use super::*;
 use crate::ipc::pool::tests::job;
 use crate::server::host::JobPool;
 use lk_agents_abi::worker::ipc_host::JobLauncher;
-use tokio::sync::Notify;
+use lk_agents_net::signal;
 
-#[derive(Default)]
 struct GatedLaunchers {
-    creating: Notify,
-    release: Notify,
+    creating: signal::Producer<Option<()>>,
+    release: signal::Cell<Option<()>>,
 }
 
 impl JobLaunchers for GatedLaunchers {
     fn create(&self, _: &telemetry::Cx) -> BoxFuture<'_, Result<Arc<dyn JobLauncher>, HostError>> {
         Box::pin(async {
-            self.creating.notify_one();
-            self.release.notified().await;
+            self.creating.set(Some(()));
+            self.release.wait().await.unwrap();
             Err("no process created".into())
         })
     }
@@ -23,10 +22,11 @@ impl JobLaunchers for GatedLaunchers {
 // A launch on a separate task can still take a process after the worker drops its future.
 #[tokio::test(start_paused = true)]
 async fn dropping_a_server_launch_releases_its_reservation_before_the_next_poll() {
-    let launchers = Arc::new(GatedLaunchers::default());
+    let (creating, started) = signal::once();
+    let (release, released) = signal::once();
     let pool = ProcessPool::observed(
         &ProcessEnv::current_runtime(),
-        launchers.clone(),
+        Arc::new(GatedLaunchers { creating, release: released }),
         0,
         JobRunnerOptions {
             thread: false,
@@ -48,12 +48,12 @@ async fn dropping_a_server_launch_releases_its_reservation_before_the_next_poll(
     pool.start().await.unwrap();
     let mut launch = pool.launch(job("waiting"));
     tokio::select! {
-        () = launchers.creating.notified() => {}
+        result = started.wait() => result.unwrap(),
         result = &mut launch => panic!("launch completed before process creation: {result:?}"),
     }
     assert_eq!(pool.pool.jobs_waiting(), 1);
     drop(launch);
     assert_eq!(pool.pool.jobs_waiting(), 0);
-    launchers.release.notify_one();
+    release.resolve(());
     pool.close().await;
 }
