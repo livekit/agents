@@ -20,6 +20,11 @@ pub(crate) fn thread_page_limit(limit: i32) -> i32 {
 /// results are backend-neutral; an `Err` from `batch` never claims a rollback it did not see.
 #[async_trait]
 pub trait ThreadDbConnection: Send + Sync {
+    /// One write's retry jitter. Simulated connections draw from the case's seed.
+    fn retry_seed(&self) -> u64 {
+        rand::random()
+    }
+
     /// A read's rows; changes nothing.
     async fn query(&self, statement: Statement) -> Result<Vec<Row>, StorageError>;
     /// The statements in one transaction, in order, each answered; success means committed.

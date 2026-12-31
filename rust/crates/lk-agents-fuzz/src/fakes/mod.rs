@@ -86,6 +86,8 @@ pub enum Control {
     Prediction(oneshot::Sender<Result<EotPrediction, ProviderError>>),
     Interruption(Arc<interruption::FakeInterruption>),
     Tool(oneshot::Sender<tools::Body>),
+    /// A body that cannot read an answer. Only cancellation ends it.
+    HungTool,
     /// A tool that answered `Detached`; its end comes as a `ToolUpdate` command.
     Running,
     /// One audio segment, which takes the case's playout reports.
@@ -733,7 +735,7 @@ impl Registry {
                 );
                 (accepted, (accepted && detached).then_some(Control::Running))
             }
-            Control::Running => (false, Some(Control::Running)),
+            Control::Running | Control::HungTool => (false, Some(control)),
             Control::Output(playout) => {
                 let segments = playout.reset();
                 self.record_sink(Sink::Reset { output: slot.nth, segments });
