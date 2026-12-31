@@ -48,6 +48,7 @@ from livekit.plugins import (
     telnyx,
     upliftai,
     vakyam,
+    vartaloop,
     xai,
 )
 from tests.fakes import until
@@ -329,6 +330,11 @@ def _vakyam(_: Connection, message: str | bytes) -> list[Frame]:
     return [{"type": "pong"}] if kind == "ping" else []
 
 
+def _vartaloop(_: Connection, message: str | bytes) -> list[Frame]:
+    utterance = {"request_id": json.loads(message)["request_id"]}
+    return [{**utterance, "type": "start"}, PCM, {**utterance, "type": "end"}]
+
+
 def _xai(_: Connection, message: str | bytes) -> list[Frame]:
     kind = json.loads(message)["type"]
     if kind == "text.delta":
@@ -454,6 +460,9 @@ CASES: dict[str, TtsCase] = {
         make=_vakyam_on,
         answer=_vakyam,
         setup=1,
+    ),
+    "vartaloop": TtsCase(
+        make=lambda peer: vartaloop.TTS(api_key="key", base_url=peer.url), answer=_vartaloop
     ),
     "xai": TtsCase(
         make=lambda peer: xai.TTS(api_key="key", websocket_url=peer.ws_url), answer=_xai
