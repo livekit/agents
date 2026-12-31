@@ -1092,6 +1092,11 @@ impl VoiceDriver {
 }
 
 impl super::AgentActivity {
+    /// An interrupted step can clear its in-flight flag while a blocking tool is still running.
+    pub(super) fn has_running_tools(&self, speech: SpeechId) -> bool {
+        self.tools_in_flight.contains(&speech) || self.tools.live(speech).next().is_some()
+    }
+
     /// The tool step is on the record; it no longer holds the activity in `thinking`.
     pub(super) fn tool_step_committed(&mut self, speech: SpeechId) {
         self.speech_history.commit_tools(speech);

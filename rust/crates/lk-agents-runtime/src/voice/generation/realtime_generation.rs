@@ -304,7 +304,11 @@ impl Generation<'_> {
     async fn end_message(&mut self) {
         let tail = self.segment.take().map(|mut segment| segment.finish());
         if let Some(leg) = self.leg.take() {
-            if let Some(tail) = tail {
+            // After a cut the synchronizer has retired this audio. A buffered text
+            // fragment would otherwise become the next speech's first word.
+            if let Some(tail) = tail
+                && !(self.state.has_audio_output() && self.handle.interrupted())
+            {
                 capture(Some(&leg), &tail.shown).await;
             }
             leg.flush();
