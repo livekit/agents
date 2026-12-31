@@ -18,12 +18,8 @@ use crate::a2a::{
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Step {
-    /// Reading the pending question; `named` while it is the one the message continues.
-    Pending {
-        named: bool,
-    },
-    /// Reading the pending question of the partition, which the message taken along answers.
-    Question,
+    /// Reading the open task the message names.
+    Pending,
     Prepare,
     Handle,
     Next,
@@ -57,10 +53,10 @@ pub(super) struct Turning {
 }
 
 impl TaskMachine {
-    /// Starts the turn over `batch`. A `concurrent` run answers no pending question: it holds no
-    /// lease to claim one and may only append to the history. Under `live` only an explicit
-    /// `taskId` continues a task: an unaddressed message is new work with its own task, and a
-    /// waiting question stays pending.
+    /// Starts the turn over `batch`. Only an explicit `taskId` continues a task: an unaddressed
+    /// message is new work with its own task, and a waiting question stays pending. A
+    /// `concurrent` run answers no pending question: it holds no lease to claim one and may only
+    /// append to the history.
     pub(super) fn start_turn(
         &mut self,
         batch: Vec<Message>,
@@ -89,11 +85,13 @@ impl TaskMachine {
             stop: None,
             output: None,
         });
-        if self.policy == Policy::Concurrent || (self.policy == Policy::Live && named.is_none()) {
-            return self.prepare(None);
+        match named {
+            Some(named) if self.policy != Policy::Concurrent => {
+                self.phase = Phase::Turn(Step::Pending);
+                Operation::ReadPending(named)
+            }
+            _ => self.prepare(None),
         }
-        self.phase = Phase::Turn(Step::Pending { named: named.is_some() });
-        Operation::ReadPending(named)
     }
 
     fn turning(&mut self) -> &mut Turning {
@@ -113,7 +111,7 @@ impl TaskMachine {
                 return self.managed_turn(*report, now);
             }
             // the named task ended after the message was admitted: its requests end with it
-            (Step::Pending { named: true }, Completion::Task(None)) => {
+            (Step::Pending, Completion::Task(None)) => {
                 let turn = self.turning();
                 let named = turn.batch.last().and_then(|m| m.task_id.as_deref());
                 let metadata = Some(merged_into(named.expect("a named continuation")));
@@ -126,7 +124,7 @@ impl TaskMachine {
                 self.phase = Phase::Turn(Step::Settle);
                 Operation::Stage(Box::new(Stage { transitions, ..Stage::default() }))
             }
-            (Step::Pending { .. }, Completion::Task(pending)) => {
+            (Step::Pending, Completion::Task(pending)) => {
                 let waiting = pending.as_ref().filter(|row| row.status == TaskState::Submitted);
                 if let Some(message) = waiting.and_then(|row| row.data.history.first()) {
                     let turn = self.turning();
@@ -134,15 +132,6 @@ impl TaskMachine {
                     turn.waiting = Some(message.map_err(Finish::Error)?);
                 }
                 self.prepare(pending.as_ref())
-            }
-            (Step::Question, Completion::Task(question)) => {
-                let turn = self.turning();
-                let waiting = turn.waiting.as_ref().expect("a message taken along");
-                let answer = answer_pending(question.as_ref(), waiting, &turn.answer_task);
-                // merged before the named task is written, so a waiting reply to it holds that task
-                let named = std::mem::replace(&mut turn.staged.transitions, answer.transitions);
-                turn.staged.transitions.extend(named);
-                self.prepared()
             }
             (Step::Prepare, Completion::Done) => self.open_handler(),
             (Step::Handle, Completion::Done) => {
@@ -259,23 +248,10 @@ impl TaskMachine {
         let answer = answer_pending(pending, last, &received);
         turn.answer_task = answer.answer_task.clone();
         turn.continued = answer.continued;
-        if let Some(internal) = pending
-            .filter(|task| task.task_id == turn.answer_task)
-            .and_then(|task| task.internal.as_ref())
-        {
+        if let Some(internal) = pending.and_then(|task| task.internal.as_ref()) {
             turn.caller_transcript.clone_from(&internal.caller_transcript);
         }
         turn.staged = Stage { transitions: answer.transitions, ..Stage::default() };
-        let unaddressed = turn.waiting.as_ref().is_some_and(|message| message.task_id.is_none());
-        if unaddressed && self.policy != Policy::Live {
-            self.phase = Phase::Turn(Step::Question);
-            return Operation::ReadPending(None);
-        }
-        self.prepared()
-    }
-
-    fn prepared(&mut self) -> Operation {
-        let turn = self.turning();
         if turn.staged == Stage::default() {
             return self.open_handler();
         }

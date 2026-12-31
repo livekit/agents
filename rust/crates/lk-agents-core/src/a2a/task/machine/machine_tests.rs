@@ -45,11 +45,7 @@ fn settlement(m: &mut TaskMachine, pending: Option<TaskRow>, output: HandlerOutp
     let mut op = step(m, Completion::Done);
     loop {
         op = match op {
-            Operation::ReadPending(named) => {
-                let read =
-                    |row: &TaskRow| named.is_some() || row.status == TaskState::InputRequired;
-                step(m, Completion::Task(pending.clone().filter(read)))
-            }
+            Operation::ReadPending(_) => step(m, Completion::Task(pending.clone())),
             Operation::Stage(staged) if staged.end.is_some() => return *staged,
             Operation::Stage(_) | Operation::Handle(_) => step(m, Completion::Done),
             Operation::Next(_) => {
@@ -190,7 +186,7 @@ fn batch_preserves_the_callers_continuation_target() {
         Operation::ReadWorking
     ));
     let pending = step(&mut m, Completion::Tasks(Vec::new()));
-    assert_eq!(pending, Operation::ReadPending(Some("waiting".into())));
+    assert_eq!(pending, Operation::ReadPending("waiting".into()));
 }
 
 /// A2A_SEED=310 (worker_lost_only_when_it_died, Task): a turn that lost the database abandoned
@@ -201,7 +197,7 @@ fn storage_failure_in_the_turn_fails_the_receipt_before_releasing_the_lane() {
     let mut m = machine(Policy::Queue);
     m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
     m.pending = Some(4);
-    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(None));
+    assert!(matches!(step(&mut m, Completion::Done), Operation::Handle(_)));
     let offline = StorageError::Unavailable(Unapplied::local("offline"));
     assert!(matches!(
         operation(at(&mut m, Duration::ZERO, Err(offline))),
@@ -286,7 +282,7 @@ fn recovery_fails_exactly_the_orphans() {
             if failed.iter().map(|f| f.0.as_str()).eq(["dead"])),
         "{fail:?}"
     );
-    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(None));
+    assert!(matches!(step(&mut m, Completion::Done), Operation::Handle(_)));
 }
 
 #[test]
@@ -690,14 +686,37 @@ fn an_overtaken_correction_of_a_merged_task_ends_on_the_task_it_named() {
     assert_eq!(step(&mut m, done), Operation::ReadTask("merged".into()));
 }
 
-/// A message whose named task ended while it waited runs nothing: its row points at that task.
+/// A message without a task id is new work, and the waiting question is not read.
 #[test]
-fn a_message_to_a_task_that_ended_meanwhile_does_not_run() {
-    for policy in [Policy::Queue, Policy::Reject, Policy::Live] {
-        let mut m = continuing(policy, Some("ended"));
+fn an_unaddressed_message_leaves_the_waiting_task_waiting() {
+    for channel in [crate::a2a::A2A_CHANNEL, crate::a2a::DELEGATION_CHANNEL] {
+        let mut m = machine(Policy::Queue);
+        m.message.channel = channel.into();
         m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
         m.pending = Some(1);
-        assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(Some("ended".into())));
+        let Operation::Handle(handle) = step(&mut m, Completion::Done) else {
+            panic!("the message opens its own handler")
+        };
+        assert_eq!(handle.task_id, "receipt", "{channel}");
+    }
+}
+
+/// A message whose named task ended while it waited runs nothing and answers no other question:
+/// its row points at that task.
+#[test]
+fn a_message_to_a_task_that_ended_meanwhile_does_not_run() {
+    use crate::a2a::{A2A_CHANNEL, DELEGATION_CHANNEL};
+    for (policy, channel) in [
+        (Policy::Queue, A2A_CHANNEL),
+        (Policy::Queue, DELEGATION_CHANNEL),
+        (Policy::Reject, A2A_CHANNEL),
+        (Policy::Live, A2A_CHANNEL),
+    ] {
+        let mut m = continuing(policy, Some("ended"));
+        m.message.channel = channel.into();
+        m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
+        m.pending = Some(1);
+        assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending("ended".into()));
         let Operation::Stage(staged) = step(&mut m, Completion::Task(None)) else {
             panic!("the message's row is settled without a handler")
         };
@@ -786,6 +805,41 @@ fn a_receipt_answered_working_is_answered() {
     let effects = at(&mut m, Duration::ZERO, Ok(Completion::Task(Some(row))));
     let [A2aTaskEffect::Finished(Ok(answer))] = effects.as_slice() else { panic!("{effects:?}") };
     assert_eq!(answer.task.as_ref().map(|t| t.status), Some(TaskState::Working));
+}
+
+/// An answer naming a task and the next request without one drain as two turns: the first
+/// continues the named task.
+#[test]
+fn an_answer_drains_apart_from_the_next_request() {
+    use lk_agents_abi::storage::thread::RoutedInbox;
+    for kind in [None, Some(crate::a2a::DELEGATION_CHANNEL)] {
+        let mut m = machine(Policy::Batch);
+        m.phase = Phase::Inbox;
+        m.pending = Some(1);
+        let row = |id: i64, target: Option<&str>| {
+            let mut message = m.message.to_a2a();
+            message.task_id = target.map(str::to_owned);
+            message.metadata = kind.map(|kind| {
+                [(lk_agents_abi::a2a::metadata::KIND_KEY.to_owned(), kind.into())].into()
+            });
+            let row = InboxRow {
+                id,
+                partition_key: "partition_key".into(),
+                task_id: format!("task-{id}"),
+                message_id: format!("message-{id}"),
+                message,
+                received_at_ms: 0,
+            };
+            RoutedInbox { row, endpoint: None }
+        };
+        let rows = vec![row(1, Some("asked")), row(2, None)];
+        assert!(matches!(step(&mut m, Completion::Inbox(rows)), Operation::Open { .. }));
+        let mut op = step(&mut m, opened(false, false));
+        while let Operation::Pickup(_) = op {
+            op = step(&mut m, Completion::Picked(Some(TaskState::Submitted)));
+        }
+        assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending("asked".into()));
+    }
 }
 
 #[test]

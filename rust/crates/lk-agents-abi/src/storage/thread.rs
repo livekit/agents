@@ -301,7 +301,8 @@ pub enum LeaseAfterCommit {
     Keep,
 }
 
-/// What a write changes; everything left `None` keeps the existing row's value.
+/// What a write changes; everything left `None` keeps the existing row's value, except that a
+/// terminal row never keeps an earlier `status_message`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TaskPatch {
     pub message_id: Option<String>,
@@ -375,8 +376,9 @@ pub fn merge_write(
     if let Some(artifacts) = patch.artifacts {
         data.artifacts = Some(artifacts);
     }
-    if let Some(message) = patch.status_message {
-        data.status_message = Some(message);
+    // a `working` row keeps its question: a canceled reply makes it wait again
+    if patch.status_message.is_some() || status.is_terminal() {
+        data.status_message = patch.status_message;
     }
 
     let ask = if patch.ask.is_none() && (status.is_terminal() || status == TaskState::Working) {

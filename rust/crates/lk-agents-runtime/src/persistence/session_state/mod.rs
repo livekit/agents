@@ -221,6 +221,14 @@ fn decode(value: Value) -> Result<Envelope, StorageError> {
     Ok(envelope)
 }
 
+/// The conversation of a saved state; application state holds none.
+pub(crate) fn conversation(state: &Value) -> Option<Box<SessionSnapshot>> {
+    match Envelope::deserialize(state).ok()?.state {
+        State::Conversation { state } => Some(state),
+        State::Empty => None,
+    }
+}
+
 pub fn snapshot_value(state: SessionSnapshot) -> Result<Value, StorageError> {
     serde_json::to_value(Envelope {
         version: 1,
@@ -250,10 +258,7 @@ pub(crate) fn voice_value(
     let delivered = dialogue(&history);
     frame.visible_dialogue = delivered.clone();
     for message in delivered {
-        match state.chat_history.iter_mut().find(|seen| seen.id == message.id) {
-            Some(seen) => *seen = message,
-            None => state.chat_history.push(message),
-        }
+        lk_agents_core::session::history::save(&mut state.chat_history, message);
     }
     serde_json::to_value(Envelope { version: 1, state: State::Conversation { state } })
         .map_err(invalid)

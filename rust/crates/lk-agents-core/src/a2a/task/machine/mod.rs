@@ -105,8 +105,8 @@ pub enum Operation {
         reason: TaskReason,
         failed: Vec<(String, a2a::Message)>,
     },
-    /// The named continuation target, or the newest pending question for an implicit reply.
-    ReadPending(Option<String>),
+    /// The open task the message names, in the open run, or the open one it was merged into.
+    ReadPending(String),
     /// Applies history edits, task rows, journal entries and, once the turn settled, how it
     /// ended to the open run; nothing is committed.
     Stage(Box<Stage>),
