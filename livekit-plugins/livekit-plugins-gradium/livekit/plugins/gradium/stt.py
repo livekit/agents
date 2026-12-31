@@ -619,6 +619,8 @@ class SpeechStream(stt.SpeechStream):
 
                 try:
                     if type_ == "text":
+                        # read the fields first: a malformed frame must not open a turn
+                        text, start_s = data["text"], data["start_s"]
                         words_received = True
                         speech_end = 0.0
                         if flush_replied:
@@ -630,12 +632,12 @@ class SpeechStream(stt.SpeechStream):
                             flush_replied = False
                             confirmed_steps = 0
                         if not buffered_text:
-                            utterance_start = data["start_s"] + self.start_time_offset
+                            utterance_start = start_s + self.start_time_offset
                         if speaking is False:
                             speaking = True
                             start_event = stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH)
                             self._event_ch.send_nowait(start_event)
-                        buffered_text.append(data["text"])
+                        buffered_text.append(text)
                         # The agent treats an interim as the whole partial utterance (it
                         # replaces the previous one), not as a delta.
                         event = stt.SpeechEvent(

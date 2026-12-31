@@ -1347,3 +1347,19 @@ async def test_stream_times_out_on_hung_connect():
             await _collect_until(stream, lambda ev: False)
     finally:
         await stream.aclose()
+
+
+async def test_a_malformed_text_frame_does_not_open_a_turn():
+    """A frame that cannot be used must not start a turn that then ends empty."""
+    bad = {"type": "text", "start_s": 0.1}  # no text
+    stt, _, _ = _make_stt([READY, bad])
+
+    stream = stt.stream(conn_options=CONN_OPTS)
+    stream.push_frame(_audio_frame())
+    stream.end_input()
+    try:
+        events = await _collect_until(stream, lambda ev: False)
+    finally:
+        await stream.aclose()
+
+    assert [ev.type for ev in events if ev.type != SpeechEventType.RECOGNITION_USAGE] == []
