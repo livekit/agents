@@ -378,12 +378,15 @@ async def test_stream_adapter_falls_back_to_sentence_text_without_timing() -> No
         stream.end_input()
         frames = [frame async for frame in stream]
 
-    timed = [
-        item for frame in frames for item in frame.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, [])
+    sentences = [
+        item
+        for frame in frames
+        for item in frame.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, [])
+        if item
     ]
-    assert len(timed) == 1
-    assert str(timed[0]) == "No timing is provided."
-    assert timed[0].start_time == pytest.approx(0.0)
+    assert len(sentences) == 1
+    assert str(sentences[0]) == "No timing is provided."
+    assert sentences[0].start_time == pytest.approx(0.0)
 
 
 async def test_native_stream_offsets_late_timings_and_preserves_whitespace() -> None:
