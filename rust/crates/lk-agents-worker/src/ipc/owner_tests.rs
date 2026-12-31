@@ -10,7 +10,7 @@ use crate::ipc::pool::tests::job;
 use crate::ipc::wire::{ToChild, ToParent};
 
 /// How the scripted child ends.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone)]
 enum Child {
     /// It shuts down when asked.
     Obedient,
@@ -18,6 +18,8 @@ enum Child {
     Vanishes,
     /// It shuts down when asked, but the host drops its launch without reporting the return.
     Unreported,
+    /// It receives StartJob but exits without acknowledging it.
+    HoldStart(Arc<signal::Producer<Option<()>>>, signal::Cell<Option<()>>),
 }
 
 /// Starts a job thread the script answers for, and records its completions.
@@ -36,7 +38,7 @@ impl JobLauncher for Launcher {
         endpoint: i64,
         launch: Arc<dyn LaunchReport>,
     ) -> BoxFuture<'a, Result<(), HostError>> {
-        let child = self.child;
+        let child = self.child.clone();
         Box::pin(async move {
             tokio::spawn(serve(endpoint, launch, child));
             Ok(())
@@ -65,8 +67,13 @@ async fn serve(endpoint: i64, launch: Arc<dyn LaunchReport>, child: Child) {
             ToChild::Hello(_) => ToParent::Ready { error: None },
             ToChild::Ping { sent_ms } => ToParent::Pong { sent_ms },
             ToChild::StartJob { request_id, .. } => {
+                if let Child::HoldStart(started, release) = &child {
+                    started.set(Some(()));
+                    release.wait().await.unwrap();
+                    break;
+                }
                 channel.send(ToParent::JobAccepted { request_id, error: None }).await.unwrap();
-                if child == Child::Vanishes {
+                if matches!(child, Child::Vanishes) {
                     break;
                 }
                 continue;
@@ -82,7 +89,7 @@ async fn serve(endpoint: i64, launch: Arc<dyn LaunchReport>, child: Child) {
         channel.send(reply).await.unwrap();
     }
     channel.close().await;
-    if child == Child::Unreported {
+    if matches!(child, Child::Unreported) {
         return;
     }
     let launch: Arc<dyn Any + Send + Sync> = launch;
@@ -96,18 +103,7 @@ fn thread(child: Child) -> (JobSupervisor, Arc<Launcher>) {
 
 fn thread_with(child: Child, panics: bool) -> (JobSupervisor, Arc<Launcher>) {
     let launcher = Arc::new(Launcher { child, completions: Mutex::new(Vec::new()), panics });
-    let options = JobRunnerOptions {
-        thread: true,
-        initialize_timeout: 5.0,
-        close_timeout: 5.0,
-        memory_warn_mb: 0.0,
-        memory_limit_mb: 0.0,
-        ping_interval: 2.5,
-        ping_timeout: 60.0,
-        high_ping_threshold: 0.5,
-        http_proxy: None,
-        asyncio_debug: false,
-    };
+    let options = thread_options();
     let env = ProcessEnv::current_runtime();
     let sup = JobSupervisor::new(&env, launcher.clone(), options, CallContext::default()).unwrap();
     (sup, launcher)
@@ -203,4 +199,64 @@ async fn a_panicking_completion_handler_still_ends_join() {
     within(sup.aclose()).await;
     assert!(!within(sup.join()).await, "the launcher never heard of the run");
     assert_eq!(launcher.completions.lock().len(), 1);
+}
+
+fn thread_options() -> JobRunnerOptions {
+    JobRunnerOptions {
+        thread: true,
+        initialize_timeout: 5.0,
+        close_timeout: 5.0,
+        memory_warn_mb: 0.0,
+        memory_limit_mb: 0.0,
+        ping_interval: 2.5,
+        ping_timeout: 60.0,
+        high_ping_threshold: 0.5,
+        http_proxy: None,
+        asyncio_debug: false,
+    }
+}
+
+impl ipc_host::JobLaunchers for Child {
+    fn create(&self, _: &telemetry::Cx) -> BoxFuture<'_, Result<Arc<dyn JobLauncher>, HostError>> {
+        Box::pin(async {
+            let launcher = Launcher {
+                child: self.clone(),
+                completions: Mutex::new(Vec::new()),
+                panics: false,
+            };
+            Ok(Arc::new(launcher) as Arc<dyn JobLauncher>)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn termination_waits_for_a_child_that_has_not_acknowledged_start() {
+    use crate::ipc::process_pool::ProcessPool;
+    use crate::server::host::JobPool;
+
+    let (started, received) = signal::once();
+    let (release, released) = signal::once();
+    let pool = ProcessPool::observed(
+        &ProcessEnv::current_runtime(),
+        Arc::new(Child::HoldStart(Arc::new(started), released)),
+        0,
+        thread_options(),
+        CallContext::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    within(pool.start()).await.unwrap();
+    let mut launch = pool.launch(job("held"));
+    tokio::select! {
+        result = within(received.wait()) => result.unwrap(),
+        result = &mut launch => panic!("unexpected launch receipt: {result:?}"),
+    }
+    drop(launch);
+    assert!(pool.job_process("held").is_none());
+    let mut termination = pool.terminate("held");
+    assert!(futures_util::poll!(&mut termination).is_pending());
+    release.resolve(());
+    within(termination).await;
+    within(pool.close()).await;
 }

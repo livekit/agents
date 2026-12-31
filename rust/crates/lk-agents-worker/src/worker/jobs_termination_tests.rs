@@ -3,7 +3,9 @@ use super::*;
 // Catches a termination lost while an assigned job waits for its process.
 #[tokio::test(start_paused = true)]
 async fn termination_cancels_only_the_matching_launch() {
-    let (mut rig, task) = running(runtime_rig(), 0);
+    let fresh = runtime_rig();
+    let terminated = fresh.terminated.clone();
+    let (mut rig, task) = running(fresh, 0);
     for id in ["stop", "keep"] {
         rig.accept(id).await;
         assert_eq!(rig.started.recv().await, Some("decision"));
@@ -20,6 +22,7 @@ async fn termination_cancels_only_the_matching_launch() {
     rig.peer.send(Ok(assignment_message("stop"))).unwrap();
     until_sent(&mut rig.sent, |m| job_status(m, "stop") == Some(JobStatus::JsFailed)).await;
     assert_eq!(rig.started.recv().await, Some("terminate"));
+    assert_eq!(&*terminated.lock(), &["stop"]);
     rig.launches.add_permits(2);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(rig.handle.snapshot().active_jobs, 1);
@@ -67,5 +70,20 @@ async fn drain_waits_for_cancelled_launch_cleanup() {
     assert_eq!(rig.handle.snapshot().drain_outcome, None);
     drop(cleanup);
     rig.handle.drain(None).await.unwrap();
+    close(rig, task).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_launch_cleanup_cannot_report_a_successful_drain() {
+    let fresh = runtime_rig();
+    fresh.terminations.close();
+    let (mut rig, task) = running(fresh, 0);
+    rig.accept("last").await;
+    rig.peer.send(Ok(assignment_message("last"))).unwrap();
+    assert_eq!(rig.started.recv().await, Some("decision"));
+    assert_eq!(rig.started.recv().await, Some("launch"));
+    rig.peer.send(Ok(termination_message("last"))).unwrap();
+    assert_eq!(rig.started.recv().await, Some("terminate"));
+    assert_eq!(rig.handle.drain(Some(Duration::from_secs(1))).await, Err(DrainError::TimedOut));
     close(rig, task).await;
 }

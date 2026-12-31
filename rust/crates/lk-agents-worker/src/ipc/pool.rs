@@ -160,7 +160,7 @@ struct Process<P> {
     spawned: Ts,
     /// The reservation this process is created, initialized or reserved for.
     request: Option<ReservationId>,
-    /// For a cancelled launch, keep the job through reaping so termination can await cleanup.
+    /// The assigned job and reservation. A process retired while reserved keeps both until reaped.
     job: Option<(String, ReservationId)>,
     /// The host's close returned.
     closed: bool,

@@ -664,6 +664,8 @@ impl Worker {
             }).await.and_then(std::convert::identity);
             if let Err(error) = result {
                 log::error!(target: lk_agents_abi::LOG_TARGET, job_id = id.as_str(); "failed to terminate job: {error}");
+                // A failed callback cannot confirm cleanup. Leave drain subject to its deadline.
+                return Completion::Done;
             }
             completion
         }));
