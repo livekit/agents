@@ -174,6 +174,9 @@ class TestWaitForParticipant:
 
 @pytest.mark.usefixtures("livekit_server")
 class TestWaitForTrackPublication:
+    # With many rooms connecting at once on macOS, the publisher's offer can exceed
+    # the server's ICE candidate limit. Isolate only the tests that publish audio.
+    @pytest.mark.no_concurrent
     async def test_published_after(self):
         """Observer waits, publisher publishes audio track -> returns publication."""
         name = _room_name()
@@ -186,6 +189,7 @@ class TestWaitForTrackPublication:
                 result = await asyncio.wait_for(task, timeout=TIMEOUT)
                 assert result.kind == rtc.TrackKind.KIND_AUDIO
 
+    @pytest.mark.no_concurrent
     async def test_already_published(self):
         """Track already published before wait -> returns immediately."""
         name = _room_name()
