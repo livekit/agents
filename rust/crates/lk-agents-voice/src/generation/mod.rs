@@ -291,8 +291,8 @@ impl PlanSpec {
         record: &ChatContext,
         instructions: &str,
         pending: &[ChatItem],
-        task_status: Option<&str>,
-        unsent: Option<&str>,
+        facts: Option<&str>,
+        rule: Option<&str>,
         now: SystemTime,
     ) -> Request {
         let instructions = self.instructions.as_deref().unwrap_or(instructions);
@@ -340,7 +340,7 @@ impl PlanSpec {
         inject_running_tool_calls(&mut ctx, &self.running_tool_calls);
 
         let turn = self.turn_instructions.as_deref();
-        let last: Vec<_> = task_status.into_iter().chain(turn).chain(unsent).collect();
+        let last: Vec<_> = facts.into_iter().chain(turn).chain(rule).collect();
         let last = last.join("\n");
         let planned = planning::plan_request(planning::RequestSnapshot {
             history: &ctx.items,

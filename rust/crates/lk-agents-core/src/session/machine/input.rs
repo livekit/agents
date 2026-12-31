@@ -74,7 +74,7 @@ impl Session {
         let crate::session::live::FrozenHuman { message, candidates, offered, history, .. } = human;
         if candidates.is_empty() || message.raw_text_content().unwrap_or_default().trim().is_empty()
         {
-            self.invoke_offered(Some(message), Some(offered), Vec::new(), now, effects);
+            self.invoke_offered(Some(message), Some(offered), Vec::new(), None, now, effects);
         } else {
             let request_id = self.mint("input_route");
             effects.push(super::SessionEffect::RouteInput(crate::session::InputRoutingRequest {
@@ -163,7 +163,8 @@ impl Session {
         effects: &mut Vec<super::SessionEffect>,
     ) {
         // The current agent receives the same human message exactly once and a private
-        // framework observation. It does not lose the conversational floor to the detector.
+        // framework observation, which ends one request and is not stored. It does not lose the
+        // conversational floor to the detector.
         let note = match admission.observation {
             InputObservation::Note(note) | InputObservation::Unclear(note) => note,
             InputObservation::None => String::new(),
@@ -173,14 +174,10 @@ impl Session {
                 input::unrouted(&admission.offered, tools.iter(), |_| false)
             }
         };
-        if !note.is_empty() {
-            let id = self.mint("input_route");
-            let observation = ChatMessage::text(id, Role::System, note, self.stamp(now));
-            self.active_frame_mut().history.push(observation.into());
-        }
         self.phase = Phase::NotStarted;
         let offered = crate::delegation::remote::routing::refresh_offered(&self.state, offered);
-        self.invoke_offered(Some(message), Some(offered), Vec::new(), now, effects);
+        let note = Some(note).filter(|note| !note.is_empty());
+        self.invoke_offered(Some(message), Some(offered), Vec::new(), note, now, effects);
     }
 
     pub fn input(&mut self, command: SessionInputCommand) -> Result<(), StorageError> {

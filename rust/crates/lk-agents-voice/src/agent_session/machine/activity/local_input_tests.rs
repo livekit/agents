@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent_session::machine::activity::experts::tests::lookup_reply;
 use crate::agent_session::tests::{agent_update, driver};
 use lk_agents_abi::session::{AgentInputRequest, InputRoute, ToolCallRef};
 use lk_agents_abi::{ChatItem, FunctionCall, Ts};
@@ -130,6 +131,15 @@ fn a_side_question_does_not_consume_a_local_approval_occurrence() {
         ),
         "the source waiting outcome remains immutable"
     );
+
+    // The reply to that message reads what the answer means for the call. Nothing is stored.
+    let speech = SpeechId(7);
+    let plan = crate::generation::PlanSpec { new_message: Some(answer), ..Default::default() };
+    driver.activity.tools.replies.insert(speech, lookup_reply(plan));
+    let context = driver.session.chat_ctx.agent_chat_ctx();
+    let note = lk_agents_core::approval::answered_text("book", "Yes, book it.");
+    assert_eq!(driver.approval_notes(speech, &context), [note]);
+    assert!(context.items.iter().all(|i| i.as_message().is_none_or(|m| m.role != Role::System)));
 }
 
 #[test]

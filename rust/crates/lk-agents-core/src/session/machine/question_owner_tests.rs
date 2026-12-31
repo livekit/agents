@@ -1,6 +1,7 @@
 //! Which tasks a question was asked on, and so which messages can answer it.
 
 use super::*;
+use std::collections::BTreeSet;
 
 /// A delegated message is offered only its own task's question; a direct one is offered every one.
 #[test]

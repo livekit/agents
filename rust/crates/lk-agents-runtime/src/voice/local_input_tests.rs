@@ -192,11 +192,11 @@ async fn held_local_response(revise: bool) {
     let written = crate::voice::conversation::checkpointed(&runtime.conversation_work).await;
     runtime.conversation_advanced(written, runtime.shared.time.read());
     receipt.wait().await.unwrap().unwrap();
-    let notice_id = "human-answer/approval/canonical-call";
-    assert!(
-        !runtime.shared.chat_ctx.get().items.iter().any(|item| item.id() == notice_id),
-        "the new agent cannot receive another agent's approval"
-    );
+    let instructed = |runtime: &VoiceRuntime| {
+        let items = &runtime.shared.chat_ctx.get().items;
+        items.iter().any(|item| item.as_message().is_some_and(|m| m.role == Role::System))
+    };
+    assert!(!instructed(&runtime), "the new agent cannot receive another agent's approval");
     if revise {
         assert!(
             runtime
@@ -222,10 +222,7 @@ async fn held_local_response(revise: bool) {
         );
     } else {
         select(&mut runtime, "agent", None);
-        assert!(
-            runtime.shared.chat_ctx.get().items.iter().any(|item| item.id() == notice_id),
-            "the accepted owner receives its private approval observation"
-        );
+        assert!(!instructed(&runtime), "an approval is told in one request and not stored");
     }
     assert!(
         runtime.shared.chat_ctx.get().items.iter().any(

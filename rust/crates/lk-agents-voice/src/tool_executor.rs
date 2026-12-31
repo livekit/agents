@@ -13,7 +13,7 @@ use std::time::SystemTime;
 pub const REPLY_AT_TAIL: &str = "New results arrived from background tool calls (call_ids: {call_ids}).\nSummarize the results naturally. Do NOT repeat information you have already told the user.";
 
 /// The reference's `REPLY_INSTRUCTIONS_MAYBE_COVERED`.
-pub const REPLY_MAYBE_COVERED: &str = "New results arrived from background tool calls (call_ids: {call_ids}).\nYou may have already mentioned them in your most recent replies.\nIf you already told the user everything in these results, reply with an empty response (no text at all).\nOtherwise, summarize only what you have not said yet, with a natural transition.\nNever repeat information you have already told the user.";
+pub const REPLY_MAYBE_COVERED: &str = "New results arrived from background tool calls (call_ids: {call_ids}).\nYou may have already mentioned them in your most recent replies.\nIf you already told the user everything in these results, say nothing: end your reply at once, without a word.\nOtherwise, summarize only what you have not said yet, with a natural transition.\nNever repeat information you have already told the user.";
 
 pub const MISSING_TOOL_OUTPUT: &str = "the tool executor did not report a result";
 

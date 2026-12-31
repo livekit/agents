@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::SystemTime;
 
 use crate::agent_session::machine::activity::scheduling::SpeechId;
 use lk_agents_abi::llm::tool_executor::ToolOutcome;
 use lk_agents_abi::session::InputRequestRef;
+use lk_agents_abi::{ChatContext, ChatItem, Role};
 use lk_agents_core::tool_outcome::verbatim;
 use serde::{Deserialize, Serialize};
 
@@ -89,8 +91,9 @@ pub(crate) struct OpenTask<'a> {
     pub tool: &'a ExpertTool,
     /// Known here once the task has asked something.
     pub task_id: Option<&'a str>,
-    /// What the work waits for, and whether the person was asked. `None` while it runs.
-    pub question: Option<(&'a str, bool)>,
+    /// The open question that the person heard. One that waits, or that another speech asks now,
+    /// is left out: a model that reads it asks it too, and the person hears it twice.
+    pub asked: Option<&'a str>,
     /// The message that put the question to the person.
     pub spoken: Option<&'a str>,
 }
@@ -146,6 +149,9 @@ struct Delegation {
     /// Its place among the delegations that ended with an outcome, from 1.
     #[serde(default)]
     ended: Option<u64>,
+    /// When the outcome was written: its output keeps the time of the call's first output.
+    #[serde(default)]
+    written_at: Option<SystemTime>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -276,6 +282,7 @@ impl Experts {
             settled: false,
             newest: None,
             ended: None,
+            written_at: None,
         };
         self.delegations.insert(output_id.to_owned(), delegation);
         true
@@ -378,21 +385,14 @@ impl Experts {
         let d = self.delegations.get(output_id).filter(|d| !d.settled && floor.reaches(&d.tool))?;
         let asked = self.asked.get(output_id);
         let spoken = asked.and_then(|a| a.spoken.as_deref()).map(|message| message.id.as_str());
-        let asked = asked.map(|a| (a.question.as_str(), !a.suspended || spoken.is_some()));
-        let queued = || {
-            self.queue.iter().find_map(|q| match &q.event {
-                ExpertInboxEvent::Question { question, .. } if q.output_id == output_id => {
-                    Some((question.as_str(), false))
-                }
-                _ => None,
-            })
-        };
+        let asking = self.presentations.values().flatten().any(|q| q.output_id == output_id);
+        let asked = asked.filter(|a| !asking && (!a.suspended || spoken.is_some()));
         let task_id = d.requests.values().flatten().find_map(InputRequestRef::remote);
         Some(OpenTask {
             tool: &d.tool,
             spoken,
             task_id: task_id.map(|(_, task, _)| task.task_id.as_str()),
-            question: asked.or_else(queued),
+            asked: asked.map(|a| a.question.as_str()),
         })
     }
 
@@ -408,6 +408,22 @@ impl Experts {
         let open = self.delegations.values().any(|d| !d.settled);
         let waits = self.queue.iter().any(|q| q.output_id == output_id);
         d.ended.filter(|_| !open && !waits).zip(floor.installed(&d.tool))
+    }
+
+    pub(crate) fn outcome_written(&mut self, output_id: &str, at: SystemTime) {
+        if let Some(d) = self.delegations.get_mut(output_id) {
+            d.written_at = Some(at);
+        }
+    }
+
+    /// Whether the person heard a whole reply that started once the outcome was written.
+    pub(crate) fn outcome_told(&self, output_id: &str, context: &ChatContext) -> bool {
+        let Some(at) = self.delegations.get(output_id).and_then(|d| d.written_at) else {
+            return true;
+        };
+        context.items.iter().filter_map(ChatItem::as_message).any(|reply| {
+            reply.role == Role::Assistant && !reply.interrupted && reply.created_at >= at
+        })
     }
 
     /// The remote task that asked this question, as its native occurrence names it.

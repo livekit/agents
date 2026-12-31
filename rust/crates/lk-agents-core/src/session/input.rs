@@ -226,12 +226,9 @@ pub fn route(
                 ),
             }
         }
-        Some(Ok(InputRoute::NoMatch)) => InputObservation::Note(
-            "This message was not recognized as a response \
-            to a presented input request. Handle it as the current agent. Leave those \
-            requests pending; do not forward it automatically as an answer."
-                .into(),
-        ),
+        // The agent handles the message as any other. A note would stay in the history and
+        // speak of questions that are no longer open.
+        Some(Ok(InputRoute::NoMatch)) => InputObservation::None,
         Some(Ok(InputRoute::Unrouted)) => InputObservation::Unrouted,
         _ => InputObservation::Unclear(
             "Response routing was unclear or unavailable. Handle the message and clarify \

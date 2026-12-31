@@ -527,9 +527,10 @@ fn an_answer_without_a_repeated_call_consumes_the_child_approval() {
             let mut next = first.reconstruct(answer);
             next.route_answer();
             let request = next.request().1;
-            assert!(request.items.iter().any(|i| matches!(i,
-                ChatItem::Message(message) if message.role == Role::System
-                    && message.raw_text_content().as_deref() == Some(approval::answered_text("book", answer).as_str()))));
+            let end = request.items.last().and_then(ChatItem::as_message).unwrap();
+            assert_eq!(end.role, Role::System);
+            let end = end.raw_text_content().unwrap();
+            assert!(end.starts_with(&approval::answered_text("book", answer)), "{end}");
             let mut later = if delegate {
                 next.reply("", &[("details", json!({"nights":1}))]);
                 next.prepare(json!({"nights":1}));

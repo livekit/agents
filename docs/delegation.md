@@ -457,28 +457,28 @@ already forwarded stays in the tool list; a call to it is acknowledged and not s
 realtime model reads its own copy of the history, so its calls' outputs still carry the open
 question.
 
-The status shows only what the reply's context shows, so text that an application hides from a
-reply stays hidden. Each open task has a `can_send` flag. When the reply asks a task's question,
-the question carries the flag and the task is omitted from the status list. The flag is true
-when the model can still send relevant details from the person's message to that remote task.
-Local tasks, unavailable tools and messages already handled by session routing get `false`.
-Once a call targets a task, only that task's flag changes, even if another task uses the same
-tool. The next reply starts with a fresh decision for the new message.
+The block shows only what the reply's context shows, so text that an application hides from a
+reply stays hidden. It gives facts as JSON, then one rule:
 
-While no task has the person's last words and one can still take them, the request ends with
-that fact. It asks for a short sentence that tells the person to wait, and a call with those
-words, in one reply: a call without words leaves the person in silence. A question that arrives
-while the person speaks is asked in the reply to them. That request ends the same way, so words
-that give something new are sent first.
+| State | The end of the request |
+| --- | --- |
+| Work runs | `Work in progress: [...]`: per task its `tool`, `task_id` and `request`; `asked`, the open question, once the person heard it; `has_last_message` once the task has the person's last message; `"takes_messages": false` if it takes none now |
+| The person's message is not sent yet, and a tool can take it | A rule to call the right tool with a new detail, answer, correction or request in this reply, after one short sentence |
+| No message is left to send | A reminder that the running work is not done |
+| A question waits | The question, and a rule to ask it in this reply |
+| The last work ended, and the person has not heard a whole reply since | The result or the failure, and a rule to tell it |
+| The person answered a read-back | That the call has not run yet, and how to run it, until it ran |
 
-When no delegation is open, the status repeats the result of the task that ended last if the
-model can call its tool in the reply to the person. When the result is the output of a later
-call, that call's request is shown as `last_update` beside the task's first request, so the
-result does not read as the answer to the first one. The original output can be far back in the
-history. The status says only that this task ended and did not receive the person's later words.
-An unrelated function tool can still be running. While any delegation is open, even one omitted
-from the status because the reply asks its question, no ended task is shown. A verbatim result
-is shown only once the session has started to say it.
+A question that another speech asks at that moment is left out, so the person does not hear it
+twice. Work that ended is not mentioned once the person heard its result. While any delegation is
+open, no ended work is mentioned. A verbatim result is shown only once the session has started to
+say it. Once a call targets a task, only that task's entry changes, even if another task uses the
+same tool. The next reply starts with a fresh decision for the new message.
+
+The block belongs to one request and is never saved, in a voice session and in a text session, so
+the history has no instruction that was true only for an earlier reply. A note on how the person's
+message was routed belongs to the same block. Only a realtime model reads such a note from its
+history, since its server takes no other instruction.
 
 Beside the remote tool, `.as_tool()` offers a sibling `cancel_<tool name>` tool for the person's
 "stop that" requests:

@@ -419,6 +419,26 @@ impl VoiceDriver {
             .collect()
     }
 
+    /// What the end of this reply's request says of the read-backs that the person answered, as
+    /// long as the answer still lets the call run.
+    pub(super) fn approval_notes(
+        &self,
+        speech: SpeechId,
+        context: &lk_agents_abi::ChatContext,
+    ) -> Vec<String> {
+        let Some(reply) = self.activity.tools.replies.get(&speech) else { return Vec::new() };
+        let answered = self.reply_input_answers(speech, &reply.input_scope);
+        lk_agents_core::approval::answered_notes(&context.items, |id| {
+            answered.contains(id).then_some(())?;
+            self.session
+                .local_inputs
+                .answers
+                .values()
+                .find_map(|answers| answers.get(id))
+                .map(|said| said.raw_text_content().unwrap_or_default())
+        })
+    }
+
     fn local_response_current(&self, response: &ChatMessage) -> bool {
         self.session.chat_ctx.items().any(
             |item| matches!(item, lk_agents_abi::ChatItem::Message(current) if same_human_version(current, response)),
@@ -520,9 +540,12 @@ impl VoiceDriver {
                         .or_default()
                         .insert(call_id.clone(), message.clone());
                     self.replies_answered();
+                    // A pipeline reply reads it at the end of its request, while it is true.
+                    let realtime = self.activity.realtime().is_some();
                     let notice = self.session.chat_ctx.items().find_map(|item| match item {
                         lk_agents_abi::ChatItem::FunctionCall(call)
-                            if &call.id == call_id
+                            if realtime
+                                && &call.id == call_id
                                 && lk_agents_core::approval::mark(call)
                                     == Some(lk_agents_abi::llm::tool_executor::Approval::Asked) =>
                         {

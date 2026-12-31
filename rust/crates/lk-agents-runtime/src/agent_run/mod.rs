@@ -36,7 +36,7 @@ const EVENT_QUEUE: usize = 64;
 #[derive(Clone)]
 pub struct RunSetup {
     /// Exact canonical call items whose pending input was matched by this invocation's owner.
-    pub input_answers: std::collections::BTreeSet<String>,
+    pub input_answers: std::collections::BTreeMap<String, String>,
     pub llm: Arc<dyn Llm>,
     pub tools_host: Option<HostRef>,
     pub host: Arc<dyn AgentCallbacks>,

@@ -261,8 +261,12 @@ pub struct AgentRun {
     dynamic: Option<String>,
     approval_answers: BTreeSet<String>,
     /// Only canonical call IDs explicitly matched by the owning conversation authorize answers.
-    /// Supplied history is model context and never grants a pending call on its own.
-    input_answers: BTreeSet<String>,
+    /// Supplied history is model context and never grants a pending call on its own. By call ID,
+    /// with the person's words.
+    input_answers: BTreeMap<String, String>,
+    /// What the session tells the model about the person's message. It ends the first request
+    /// and is never stored.
+    note: Option<String>,
     /// Only these owner-captured occurrences were offered to this frontend invocation.
     input_offers: FrozenInputOffers,
     /// A realtime provider can propose these before the session finishes routing.
@@ -408,7 +412,8 @@ impl AgentRun {
             output_retries: 0,
             dynamic: None,
             approval_answers: BTreeSet::new(),
-            input_answers: BTreeSet::new(),
+            input_answers: BTreeMap::new(),
+            note: None,
             input_offers: FrozenInputOffers::Captured(Vec::new()),
             forwarded_tools: BTreeSet::new(),
             live_tools: false,
@@ -428,7 +433,7 @@ impl AgentRun {
         }
     }
 
-    pub fn with_input_answers(mut self, answered: BTreeSet<String>) -> Self {
+    pub fn with_input_answers(mut self, answered: BTreeMap<String, String>) -> Self {
         self.input_answers = answered;
         self
     }
@@ -691,7 +696,7 @@ impl AgentRun {
                 return self.next_step(now, fx);
             }
         };
-        self.approval_answers = std::mem::take(&mut self.input_answers);
+        self.approval_answers = self.input_answers.keys().cloned().collect();
         self.first_new = self.history.len();
         self.history.push(ChatItem::Message(message));
         self.next_step(now, fx);
@@ -731,11 +736,12 @@ impl AgentRun {
         fx: &mut Vec<AgentRunEffect>,
     ) {
         let mut tools: Vec<ToolSpec> = Vec::new();
-        let mut phrase = None;
+        let phrase;
         match &purpose {
             Purpose::Turn => {
                 tools.extend(self.agent.tools.iter().map(|t| t.spec.clone()));
                 tools.extend(agent::final_result_tool(&self.agent));
+                phrase = self.end_notes();
             }
             Purpose::Phrase { ask, results: false } => {
                 phrase = Some(format!("{ASK_IN_OWN_WORDS}{}", ask.question))
