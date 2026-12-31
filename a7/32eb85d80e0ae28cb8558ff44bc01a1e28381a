@@ -1,0 +1,84 @@
+livekit-agents/livekit/agents/job.py
+  h_a827ab16c3c189 315-319
+livekit-agents/livekit/agents/stt/clock.py
+  h_a827ab16c3c189 156,159-160,163
+livekit-agents/livekit/agents/stt/stt.py
+  h_a827ab16c3c189 558,562-564,566-570
+livekit-agents/livekit/agents/telemetry/traces.py
+  h_a827ab16c3c189 583-590,1174
+livekit-plugins/livekit-plugins-aws/README.md
+  h_a827ab16c3c189 6,13,15,17,19,22-23,73,75,92,94-95,97,103,108,113,128,132,180,203,218
+livekit-plugins/livekit-plugins-aws/livekit/plugins/aws/experimental/realtime/__init__.py
+  h_a827ab16c3c189 2
+livekit-plugins/livekit-plugins-aws/livekit/plugins/aws/experimental/realtime/events.py
+  h_a827ab16c3c189 105,235,377-382,425
+livekit-plugins/livekit-plugins-aws/livekit/plugins/aws/experimental/realtime/realtime_model.py
+  h_a827ab16c3c189 70,327,329,341-343,363-367,400,413,444,457,1888,2217,2221-2222,2247,2269,2338
+livekit-plugins/livekit-plugins-aws/tests/test_nova_sonic_turn_detection.py
+  h_a827ab16c3c189 2,4-6,8-9,53,56,62,64-68,70-71,75-76,78-79,81,83-84,86-87,89,91-118,120-121,123-125
+livekit-plugins/livekit-plugins-gradium/livekit/plugins/gradium/stt.py
+  h_a827ab16c3c189 60-85,354-364,646,743-752
+livekit-plugins/livekit-plugins-mistralai/README.md
+  h_a827ab16c3c189 157-158,165,171,175,177-179
+livekit-plugins/livekit-plugins-mistralai/livekit/plugins/mistralai/models.py
+  h_a827ab16c3c189 3-36,57,62,131-132
+livekit-plugins/livekit-plugins-mistralai/livekit/plugins/mistralai/tts.py
+  h_a827ab16c3c189 5,8,10,14,30-31,33,42,51,54,64,69,79,81,83,85,87-88,90-92,95-97,100,105-109,112-116,120-130,145,156-163,173-175,177-183,185,188,193-194,198,206,208-209,212,228,230-231,234-235,237-273,275-290,293,299-300,303-304,307-311,326,336-337,351,355-356,374,381,397-400,402-404,406,408,410,414-416,419-421,423-431,433-437,444-446,449,453-454,468,482,484-487,490-491,495-504,507-512,514-519,521,525,529-550,552-555,560,578-595,607-626,629-642,644,658-659
+livekit-plugins/livekit-plugins-mistralai/pyproject.toml
+  h_a827ab16c3c189 26-27
+livekit-plugins/livekit-plugins-openai/README.md
+  h_a827ab16c3c189 18-37
+livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/llm.py
+  h_a827ab16c3c189 106
+livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/models.py
+  h_a827ab16c3c189 9,21-23
+livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/responses/llm.py
+  h_a827ab16c3c189 80
+livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/tts.py
+  h_a827ab16c3c189 20,25,28,34,36,40,44,49-50,57,96,112-119,128-150,152-154,178-185,196-208,218,220,231,300-301,304-310,312-314,426-595
+livekit-plugins/livekit-plugins-openai/pyproject.toml
+  h_a827ab16c3c189 28
+livekit-plugins/livekit-plugins-sarvam/livekit/plugins/sarvam/_utils.py
+  h_a827ab16c3c189 3,10-15,18-58
+livekit-plugins/livekit-plugins-sarvam/livekit/plugins/sarvam/llm/client.py
+  h_a827ab16c3c189 26,45-48,104,107,192-193,203-204,214-226,243-265,285-288,324-326,387-388,412-417
+livekit-plugins/livekit-plugins-sarvam/livekit/plugins/sarvam/models.py
+  h_a827ab16c3c189 81-89,355-363,394-402
+livekit-plugins/livekit-plugins-sarvam/livekit/plugins/sarvam/stt.py
+  h_a827ab16c3c189 55,523-524,991-994,996-997,1010-1011,1013-1018,1082,1139-1140,1145,1320,1323-1324,1326-1331,1351-1352,1388-1391,1405-1417,1447-1449,1455-1456,1476-1516,1549,1560-1572,1622,1667,1679,1681,1684-1691,1694-1697,1704,1706,1716-1722,1724-1728,1741-1744,1778-1784,1909-1910,1998-1999
+livekit-plugins/livekit-plugins-sarvam/livekit/plugins/sarvam/stt_streaming.py
+  h_a827ab16c3c189 23,36,50,78-80,244,246-247,281-283,317-318,457-465,469-474,478-479,509-510,565,571-574,594,605-606,631-639,647-663,926-934,937,939-948,954-966,983-1075,1085-1092,1103,1133,1135,1145,1223-1244,1261-1262,1266-1272,1279-1290,1292-1321,1333-1337,1418,1430-1431
+livekit-plugins/livekit-plugins-sarvam/livekit/plugins/sarvam/tts.py
+  h_a827ab16c3c189 196-197,199-200,296,298,414,417
+livekit-plugins/livekit-plugins-sarvam/tests/test_speech_timing.py
+  h_a827ab16c3c189 31,98-129,301-302
+tests/fake_sarvam_ws.py
+  h_a827ab16c3c189 1-84
+tests/test_plugin_gradium_stt.py
+  h_a827ab16c3c189 284-307
+tests/test_plugin_openai.py
+  h_a827ab16c3c189 12,20-22,24-25,48-52,104-112,114-115,124-125,136-143,210,213-214,226,249-255,364-679
+tests/test_plugin_sarvam_llm.py
+  h_a827ab16c3c189 3-4,8,23,60-90,119-216,334-380
+tests/test_plugin_sarvam_stt.py
+  h_a827ab16c3c189 7,9,12,25,29-31,35-36,53-55,282-285,1676-1960
+tests/test_plugin_sarvam_stt_streaming.py
+  h_a827ab16c3c189 18,20,47,78-80,2223-2337,2669-2933
+tests/test_plugin_sarvam_tts.py
+  h_a827ab16c3c189 104-123,156-172,226-227,229,233
+tests/test_recording.py
+  h_a827ab16c3c189 1775-1885
+uv.lock
+  h_a827ab16c3c189 4004,4010-4011,4108,4121,5026,5038,5040,5537-5541
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a732eb85d80e0ae28cb8558ff44bc01a1e28381a",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
