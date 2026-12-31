@@ -13,7 +13,7 @@ import aiohttp
 import pytest
 
 from livekit import rtc
-from livekit.agents import APIConnectOptions, APIStatusError
+from livekit.agents import APIConnectOptions, APIStatusError, APITimeoutError
 from livekit.agents.stt import SpeechEventType
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
@@ -970,21 +970,70 @@ async def test_flush_send_on_a_closed_socket_raises_the_retryable_close_error():
         await stream.aclose()
 
 
+class HangingSession:
+    """A server that never completes the websocket handshake."""
+
+    async def ws_connect(self, url: str, **kwargs: Any) -> FakeWebSocket:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+
+async def test_stream_times_out_on_hung_connect():
+    from livekit.plugins.gradium import STT
+
+    stt = STT(api_key="test-key", http_session=HangingSession())  # type: ignore[arg-type]
+    stream = stt.stream(conn_options=APIConnectOptions(max_retry=0, timeout=0.2))
+    stream.push_frame(_audio_frame())
+    try:
+        with pytest.raises(APITimeoutError):
+            await _collect_until(stream, lambda ev: False)
+    finally:
+        await stream.aclose()
+
+
 @pytest.mark.no_concurrent
-async def test_internal_reconnect_reanchors_audio_clock(monkeypatch):
-    from livekit.agents import APIConnectOptions
+async def test_reconnect_reanchors_audio_clock(monkeypatch):
+    """A retry after the server drops the socket re-anchors the audio clock."""
     from livekit.plugins.gradium.stt import STT
 
     from .stt_reconnect import ReconnectClock
 
     clock = ReconnectClock(monkeypatch)
     provider = STT(api_key="test-key", http_session=clock)
-    stream = provider.stream(conn_options=APIConnectOptions(max_retry=0))
+    stream = provider.stream(conn_options=APIConnectOptions(max_retry=1))
+
+    def drop_socket() -> None:
+        clock.sockets[-1].incoming.put_nowait(
+            aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1011, "server restart")
+        )
+
     try:
-        await clock.check(stream, lambda: stream.update_options(buffer_size_seconds=0.1))
+        await clock.check(stream, drop_socket)
     finally:
         await stream.aclose()
         await provider.aclose()
+
+
+async def test_update_options_keeps_the_socket_and_the_utterance():
+    """`buffer_size_seconds` does not affect the live session, so changing it must not
+    reconnect: a reconnect dropped the words buffered so far."""
+    stt, session, _ = _make_stt([READY, _text("hello", 0.1)], after_eos=[_text("world", 0.4), EOS])
+
+    stream = stt.stream(conn_options=CONN_OPTS)
+    stream.push_frame(_audio_frame())
+    try:
+        await _collect_until(stream, lambda ev: ev.type == SpeechEventType.INTERIM_TRANSCRIPT)
+        stt.update_options(buffer_size_seconds=0.1)
+        stream.push_frame(_audio_frame())
+        stream.end_input()
+        events = await _collect_until(stream, lambda ev: False, timeout=5.0)
+    finally:
+        await stream.aclose()
+
+    assert len(session.connects) == 1
+    finals = [ev for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT]
+    assert [ev.alternatives[0].text for ev in finals] == ["hello world"]
+    assert stream._opts.buffer_size_seconds == 0.1
 
 
 async def test_end_input_sends_eos_and_finalizes_pending_text():
