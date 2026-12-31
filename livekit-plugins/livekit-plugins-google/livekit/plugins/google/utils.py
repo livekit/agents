@@ -7,8 +7,11 @@ from typing import Any, ClassVar
 
 from pydantic import TypeAdapter, ValidationError
 from pydantic.alias_generators import to_camel
+from websockets.exceptions import InvalidStatus
 
+import google.auth.exceptions
 from google.genai import types
+from google.genai.errors import APIError, ClientError
 from livekit.agents import llm
 from livekit.agents.llm import utils as llm_utils
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
@@ -18,6 +21,37 @@ from .log import logger
 from .tools import GeminiTool
 
 __all__ = ["create_tools_config"]
+
+# websocket close codes for a setup the server refuses: invalid argument, policy violation
+_SETUP_REJECTED_CLOSE_CODES = (1007, 1008)
+# client errors a retry can get past: a timeout, rate limiting, and a request cancelled in transit
+_RETRYABLE_CLIENT_CODES = frozenset({408, 429, 499})
+_TRANSIENT_AUTH_ERRORS = (
+    google.auth.exceptions.TransportError,
+    google.auth.exceptions.TimeoutError,
+)
+
+
+def _is_setup_error(e: Exception) -> bool:
+    """Whether a connection that never opened failed on its setup, which a retry repeats."""
+    if isinstance(e, ClientError):
+        return e.code not in _RETRYABLE_CLIENT_CODES
+    if isinstance(e, APIError):
+        return e.code in _SETUP_REJECTED_CLOSE_CODES
+    if isinstance(e, InvalidStatus):
+        # an HTTP refusal of the websocket upgrade, e.g. a 404 for a model or version the
+        # endpoint does not serve
+        status = e.response.status_code
+        return 400 <= status < 500 and status not in _RETRYABLE_CLIENT_CODES
+    if isinstance(e, google.auth.exceptions.GoogleAuthError):
+        # bad credentials stay bad, but a refresh lost on the network is worth another try
+        transient = (
+            e.retryable
+            or isinstance(e, _TRANSIENT_AUTH_ERRORS)
+            or isinstance(e.__cause__, _TRANSIENT_AUTH_ERRORS)
+        )
+        return not transient
+    return isinstance(e, (ValueError, TypeError))
 
 
 def create_tools_config(

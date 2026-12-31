@@ -442,12 +442,13 @@ def test_transient_setup_failures_are_retried() -> None:
     assert _is_setup_error(google.auth.exceptions.DefaultCredentialsError("no credentials"))
 
     # a websocket upgrade refused with a client error, e.g. a 404 for an unserved model or
-    # version, fails the same way every time; rate limiting and server errors pass
+    # version, fails the same way every time; timeouts, rate limiting and server errors pass
     def _refused(status: int) -> InvalidStatus:
         return InvalidStatus(Response(status, "x", Headers()))
 
     assert _is_setup_error(_refused(404))
     assert _is_setup_error(_refused(403))
+    assert not _is_setup_error(_refused(408))
     assert not _is_setup_error(_refused(429))
     assert not _is_setup_error(_refused(503))
 

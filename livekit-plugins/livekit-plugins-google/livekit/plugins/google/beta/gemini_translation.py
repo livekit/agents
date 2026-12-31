@@ -18,13 +18,9 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from typing import Literal
 
-from websockets.exceptions import InvalidStatus
-
 import google.auth.credentials
-import google.auth.exceptions
 from google.auth._default_async import default_async
 from google.genai import Client as GenAIClient, types
-from google.genai.errors import APIError, ClientError
 from google.genai.live import AsyncSession
 from livekit import rtc
 from livekit.agents import APIConnectionError, utils
@@ -47,6 +43,7 @@ from livekit.agents.types import (
 from livekit.agents.utils import audio as audio_utils, is_given
 
 from ..log import logger
+from ..utils import _is_setup_error
 from ..version import __version__
 
 GeminiTranslationModels = Literal["gemini-3.5-live-translate-preview", "gemini-4-live-translate"]
@@ -65,39 +62,6 @@ INPUT_AUDIO_SAMPLE_RATE = 16000
 INPUT_AUDIO_CHANNELS = 1
 OUTPUT_AUDIO_SAMPLE_RATE = 24000
 OUTPUT_AUDIO_CHANNELS = 1
-
-# websocket close codes for a setup the server refuses: invalid argument, policy violation
-_SETUP_REJECTED_CLOSE_CODES = (1007, 1008)
-
-
-# client errors a retry can get past: rate limiting, and a request cancelled in transit
-_RETRYABLE_CLIENT_CODES = frozenset({429, 499})
-_TRANSIENT_AUTH_ERRORS = (
-    google.auth.exceptions.TransportError,
-    google.auth.exceptions.TimeoutError,
-)
-
-
-def _is_setup_error(e: Exception) -> bool:
-    """Whether a connection that never opened failed on its setup, which a retry repeats."""
-    if isinstance(e, ClientError):
-        return e.code not in _RETRYABLE_CLIENT_CODES
-    if isinstance(e, APIError):
-        return e.code in _SETUP_REJECTED_CLOSE_CODES
-    if isinstance(e, InvalidStatus):
-        # an HTTP refusal of the websocket upgrade, e.g. a 404 for a model or version the
-        # endpoint does not serve
-        status = e.response.status_code
-        return 400 <= status < 500 and status not in _RETRYABLE_CLIENT_CODES
-    if isinstance(e, google.auth.exceptions.GoogleAuthError):
-        # bad credentials stay bad, but a refresh lost on the network is worth another try
-        transient = (
-            e.retryable
-            or isinstance(e, _TRANSIENT_AUTH_ERRORS)
-            or isinstance(e.__cause__, _TRANSIENT_AUTH_ERRORS)
-        )
-        return not transient
-    return isinstance(e, (ValueError, TypeError))
 
 
 @dataclass
