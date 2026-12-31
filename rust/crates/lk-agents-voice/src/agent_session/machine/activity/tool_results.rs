@@ -7,6 +7,7 @@ use crate::tool_executor::{Delivery, Handling, StepEnd, ToolFollowUp, ToolsExecu
 use crate::trace::{CoreStep, ToolStep};
 use lk_agents_abi::{ChatItem, Ts};
 use lk_agents_core::agent_run::AgentRunContinuation;
+use lk_agents_core::delegation::remote::facts;
 use std::collections::BTreeMap;
 
 // AgentRun selects the tool outcome; voice only adds floor and interruption constraints.
@@ -111,10 +112,11 @@ impl VoiceDriver {
         self.finish_tool_results(handling, true);
     }
 
-    /// Lists a result the person must hear. A realtime server is sent no note on it, so a
-    /// realtime session lists none.
+    /// Lists a result the person must hear, which the receipt of a message to a running task is
+    /// not. A realtime server is sent no note on it, so a realtime session lists none.
     pub(super) fn must_hear(&mut self, output: &lk_agents_abi::FunctionCallOutput) {
-        if self.activity.realtime().is_none() {
+        let receipt = matches!(output.output.as_str(), facts::FORWARDED | facts::TRACKED);
+        if !receipt && self.activity.realtime().is_none() {
             self.activity.tools.unheard.add(output);
         }
     }

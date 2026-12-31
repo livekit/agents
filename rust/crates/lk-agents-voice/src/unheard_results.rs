@@ -35,10 +35,15 @@ pub(crate) struct UnheardResults {
 }
 
 impl UnheardResults {
-    /// An output that asks for a reply is a result, listed once.
+    /// An output that asks for a reply is a result, listed once with the text it has now.
     pub(crate) fn add(&mut self, output: &FunctionCallOutput) {
-        if !output.reply_required || self.results.iter().any(|r| r.output_id == output.id) {
+        if !output.reply_required {
             return;
+        }
+        // a step whose request held the earlier text does not tell this one
+        self.results.retain(|r| r.output_id != output.id);
+        for about in self.replies.values_mut() {
+            about.retain(|id| *id != output.id);
         }
         self.results.push(Unheard {
             output_id: output.id.clone(),
@@ -211,6 +216,18 @@ mod tests {
         results.reply_ended(SPEECH, "Checking.", true);
         assert_eq!(results.note(), None);
         assert_eq!(results.results.len(), 1);
+    }
+
+    /// A result written over an earlier output is not told by the reply that held the earlier one.
+    #[test]
+    fn a_result_written_over_an_output_takes_its_place() {
+        let mut results = UnheardResults::default();
+        results.add(&FunctionCallOutput::new("c1_out", "c1", "Not confirmed.", false, at(1)));
+        plan(&mut results);
+        failed(&mut results);
+        results.reply_ended(SPEECH, "I will check.", false);
+        let note = cut(&mut results, "It").unwrap();
+        assert!(note.contains("1. \"FAILED\"") && !note.contains("Not confirmed."), "{note}");
     }
 
     /// The note quotes the last 200 characters of what was heard.

@@ -759,6 +759,17 @@ fn a_verbatim_result_is_not_listed() {
     assert!(driver.activity.tools.unheard.is_empty(), "{:?}", driver.activity.tools.unheard);
 }
 
+/// A change's receipt is no result; the task's result, written over it, is.
+#[test]
+fn a_changed_tasks_result_is_listed_and_its_receipt_is_not() {
+    let mut driver = delegating(&["a"]);
+    start_change(&mut driver, "a", "new-call-item"); // the call `tool_step` ends
+    tool_step(&mut driver, value(facts::FORWARDED, false));
+    assert!(driver.activity.tools.unheard.is_empty(), "{:?}", driver.activity.tools.unheard);
+    finish(&mut driver, "a", value("Table at seven.", false));
+    assert!(!driver.activity.tools.unheard.is_empty(), "{}", output(&driver, "new-call-item"));
+}
+
 /// A realtime server is sent no note, so a realtime session lists no result.
 #[test]
 fn a_realtime_session_lists_no_result() {
