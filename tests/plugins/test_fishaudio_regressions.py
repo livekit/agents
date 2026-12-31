@@ -318,3 +318,23 @@ async def test_a_refused_language_leaves_every_option_as_it_was(
     [connection] = ws_peer.connections
     sent = _sent(connection)
     assert sent[: len(sent) // 2] == sent[len(sent) // 2 :]
+
+
+async def test_a_retry_takes_the_language_set_since_the_first_attempt(
+    ws_peer: WsPeer, fish: Fish
+) -> None:
+    """The framework asks every TTS plugin for a new provider stream on each attempt, so a retry
+    takes the options of that moment."""
+    provider, errors = fish
+    provider.update_options(language="en")
+    _fails_then_speaks(ws_peer, {"event": "error", "error": "Failed to decode message"})
+
+    @provider.on("error")
+    def _(_event: tts.TTSError) -> None:
+        provider.update_options(language="es")
+
+    assert await _say(provider) == PCM
+
+    assert len(errors) == 1
+    starts = [_sent(connection)[0] for connection in ws_peer.connections]
+    assert [start["request"]["language"] for start in starts] == ["en", "es"]
