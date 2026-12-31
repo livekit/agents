@@ -21,7 +21,13 @@ from websockets.datastructures import Headers
 from websockets.exceptions import InvalidStatus
 from websockets.http11 import Response
 
-from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, APITimeoutError
+from livekit.agents import (
+    APIConnectionError,
+    APIConnectOptions,
+    APIError,
+    APIStatusError,
+    APITimeoutError,
+)
 from livekit.agents.llm import CacheBreakpoint, ChatContext, Tool, function_tool
 from livekit.agents.llm.chat_context import Instructions
 from livekit.agents.voice.generation import mark_instructions_cache_boundary, update_instructions
@@ -155,9 +161,12 @@ async def test_chat_wire_default_model_accepts_function_tools() -> None:
         (True, {}, None, True),
         (True, {"reasoning_effort": "low"}, None, True),
         (False, {"reasoning_effort": "low"}, "low", False),
-        (True, {"extra_body": {"reasoning_effort": "low"}}, "low", False),
+        (False, {"model": "gpt-5.2"}, "none", True),
+        (False, {"model": "gpt-5.2", "reasoning_effort": "low"}, "low", False),
+        (False, {"model": "gpt-5.4-mini", "reasoning_effort": "none"}, "none", True),
+        (True, {"extra_body": {"reasoning_effort": "low"}}, None, True),
         (False, {"extra_body": {"reasoning_effort": "low"}}, "low", False),
-        (True, {"extra_body": {"model": "gpt-5"}}, None, False),
+        (False, {"extra_body": {"model": "gpt-5"}}, "minimal", False),
     ],
 )
 async def test_chat_wire_sampling_follows_effective_effort(
@@ -174,6 +183,169 @@ async def test_chat_wire_sampling_follows_effective_effort(
     else:
         assert "temperature" not in body
         assert "top_p" not in body
+
+
+_RAW_TOOLS = [{"type": "function", "function": {"name": "ping"}}]
+
+
+async def _reasoning_request(
+    model: str,
+    *,
+    tools: list[Tool] | None = None,
+    extra_kwargs: dict[str, Any] | None = None,
+    reasoning_effort: str | None = None,
+) -> tuple[dict[str, Any], int, APIError | None]:
+    captured: dict[str, Any] = {}
+    requests = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        captured.update(json.loads(request.content))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_SSE)
+
+    client = openai.AsyncClient(
+        api_key="k", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    kwargs: dict[str, Any] = {"model": model, "client": client}
+    if reasoning_effort is not None:
+        kwargs["reasoning_effort"] = reasoning_effort
+    instance = LLM(**kwargs)
+    stream = instance.chat(chat_ctx=_chat_ctx(), tools=tools, extra_kwargs=extra_kwargs or {})
+    error: APIError | None = None
+    try:
+        try:
+            async for _ in stream:
+                pass
+        except APIError as exc:
+            error = exc
+    finally:
+        await stream.aclose()
+        await instance.aclose()
+        await client.close()
+    return captured, requests, error
+
+
+@pytest.mark.parametrize(
+    ("tools", "extra_kwargs"),
+    [
+        ([ping], {}),
+        (None, {"tools": _RAW_TOOLS}),
+        (
+            None,
+            {
+                "tools": [],
+                "extra_body": {"tools": _RAW_TOOLS, "reasoning_effort": "high"},
+            },
+        ),
+    ],
+    ids=["tool-context", "raw-tools", "nested-tools"],
+)
+async def test_astra_function_tools_fail_before_sending(
+    tools: list[Tool] | None, extra_kwargs: dict[str, Any]
+) -> None:
+    _, requests, error = await _reasoning_request(
+        "gpt-6.3-astra", tools=tools, extra_kwargs=extra_kwargs
+    )
+
+    assert requests == 0
+    assert error is not None
+    assert error.retryable is False
+    assert "openai.responses.LLM" in str(error)
+
+
+@pytest.mark.parametrize(
+    ("model", "tools", "extra_kwargs", "explicit", "expected_effort"),
+    [
+        ("gpt-6.3-astra", None, {}, False, "low"),
+        ("gpt-6.3-astra", None, {"reasoning_effort": "high"}, False, "high"),
+        ("gpt-6.3-astra", None, {"model": "gpt-6-luna"}, False, "none"),
+        ("gpt-6-luna", None, {"extra_body": {"model": "gpt-6.3-astra"}}, False, "low"),
+        ("gpt-6.3-astra", None, {"model": "gpt-4.1"}, False, None),
+        ("gpt-5.4", [ping], {}, False, None),
+        ("gpt-4.1", [ping], {"model": "gpt-5.4"}, False, None),
+        (
+            "gpt-4.1",
+            [ping],
+            {"extra_body": {"model": "gpt-5.2"}},
+            False,
+            "none",
+        ),
+        ("gpt-5.2", [ping], {}, True, "high"),
+        (
+            "gpt-5.4",
+            None,
+            {
+                "extra_body": {
+                    "model": "gpt-5.2",
+                    "tools": _RAW_TOOLS,
+                    "reasoning_effort": "low",
+                }
+            },
+            False,
+            "low",
+        ),
+        ("gpt-5.4", None, {"tools": _RAW_TOOLS}, False, None),
+        ("gpt-5.2", [ping], {"extra_body": {"tools": []}}, False, "none"),
+        ("gpt-5.4", [ping], {"model": "gpt-5.1"}, False, "none"),
+        (
+            "gpt-6-luna",
+            None,
+            {
+                "extra_body": {
+                    "model": "openai/gpt-5.4-mini",
+                    "tools": _RAW_TOOLS,
+                    "reasoning_effort": "high",
+                }
+            },
+            False,
+            None,
+        ),
+        ("gpt-6.3-astra", [ping], {"tools": []}, False, "low"),
+        ("gpt-6.3-astra", [ping], {"extra_body": {"tools": []}}, False, "low"),
+        ("gpt-6-luna", None, {}, True, "high"),
+        ("gpt-6-luna", [ping], {}, True, "none"),
+        ("gpt-6-luna", None, {"tools": _RAW_TOOLS}, True, "none"),
+        (
+            "gpt-6-luna",
+            [ping],
+            {"extra_body": {"reasoning_effort": "high"}},
+            True,
+            "none",
+        ),
+        (
+            "gpt-6.3-astra",
+            None,
+            {"extra_body": {"model": "gpt-6-luna", "tools": _RAW_TOOLS}},
+            False,
+            "none",
+        ),
+        (
+            "gpt-6-luna",
+            [ping],
+            {"tools": [{"type": "custom", "name": "ping"}]},
+            True,
+            "high",
+        ),
+    ],
+)
+async def test_reasoning_effort_uses_final_model_and_tools(
+    model: str,
+    tools: list[Tool] | None,
+    extra_kwargs: dict[str, Any],
+    explicit: bool,
+    expected_effort: str | None,
+) -> None:
+    body, requests, error = await _reasoning_request(
+        model,
+        tools=tools,
+        extra_kwargs=extra_kwargs,
+        reasoning_effort="high" if explicit else None,
+    )
+
+    assert error is None
+    assert requests == 1
+    assert body.get("reasoning_effort") == expected_effort
 
 
 async def test_chat_wire_carries_breakpoint_and_cache_options_for_gpt_5_6() -> None:
