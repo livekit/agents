@@ -8,6 +8,7 @@ import pytest
 from livekit.agents import vad
 from livekit.agents.inference import VAD as InferenceVAD
 from livekit.local_inference import VAD as NativeVAD, VAD_WINDOW_SAMPLES
+from livekit.plugins import silero
 from livekit.plugins.silero import onnx_model
 
 from . import utils
@@ -220,3 +221,22 @@ async def test_plugin_checkpoint_matches_inference_vad() -> None:
         windows += 1
 
     assert windows > 100, "test audio too short to be meaningful"
+
+
+@pytest.mark.parametrize("threshold", [0.0, -0.1])
+@pytest.mark.parametrize("on_stream", [False, True])
+async def test_silero_rejects_invalid_deactivation_update(
+    threshold: float, on_stream: bool
+) -> None:
+    detector = silero.VAD.load(activation_threshold=0.5, deactivation_threshold=0.3)
+    stream = detector.stream()
+    try:
+        target = stream if on_stream else detector
+        with pytest.raises(ValueError, match="deactivation_threshold must be greater than 0"):
+            target.update_options(activation_threshold=0.7, deactivation_threshold=threshold)
+
+        for obj in (detector, stream):
+            assert obj._opts.activation_threshold == 0.5
+            assert obj._opts.deactivation_threshold == 0.3
+    finally:
+        await stream.aclose()
