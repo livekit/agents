@@ -194,9 +194,7 @@ def drop_unsupported_params(
                 result.pop("reasoning_effort", None)
 
         effort = extra_body.get("reasoning_effort", result.get("reasoning_effort"))
-        keep_sampling = (openai_model == "gpt-5.4" and (effort or "none") == "none") or (
-            requires_none_with_tools and effort == "none"
-        )
+        keep_sampling = effort == "none" or (openai_model == "gpt-5.4" and effort is None)
     else:
         keep_sampling = _reasoning_effort_is_none(model_name, result, chat=False)
 

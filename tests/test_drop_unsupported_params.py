@@ -246,7 +246,7 @@ def test_drop_unsupported_params(model: str, params: dict[str, Any], expected: d
         (
             "openai/gpt-5.2",
             {"temperature": 0.2, "reasoning_effort": "none"},
-            {"reasoning_effort": "none"},
+            {"temperature": 0.2, "reasoning_effort": "none"},
         ),
     ],
 )
