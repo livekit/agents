@@ -1128,7 +1128,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                         )
                     room_options.audio_input = False
 
+                fallback_audio_output_options: room_io.AudioOutputOptions | None = None
                 if self.output.audio is not None:
+                    fallback_audio_output_options = room_options.get_audio_output_options()
                     if room_options.audio_output:
                         logger.warning(
                             "kept the configured output.audio instead of using room audio output"
@@ -1142,7 +1144,12 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                         )
                     room_options.text_output = False
 
-                self._room_io = room_io.RoomIO(room=room, agent_session=self, options=room_options)
+                self._room_io = room_io.RoomIO(
+                    room=room,
+                    agent_session=self,
+                    options=room_options,
+                    _fallback_audio_output_options=fallback_audio_output_options,
+                )
                 # passed, not made current: RoomIO's tasks live for the whole session
                 await self._room_io.start(trace_context=self._session_start_context)
 
