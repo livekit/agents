@@ -137,7 +137,8 @@ class LLM(llm.LLM):
         ``api_key`` must be set to your OpenAI API key, either using the argument or by setting the
         ``OPENAI_API_KEY`` environmental variable.
 
-        The default model is GPT-5.4. For GPT-5.4, the SDK warns and ignores
+        The default model is GPT-5.4. For known OpenAI models before GPT-5.6, the SDK
+        warns and ignores
         ``prompt_cache_options``.
 
         ``prompt_cache_breakpoints`` sends each :class:`livekit.agents.llm.CacheBreakpoint` in the

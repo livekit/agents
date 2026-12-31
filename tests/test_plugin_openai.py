@@ -301,7 +301,7 @@ async def test_explicit_llm_model_overrides_both_defaults() -> None:
 
 
 @pytest.mark.parametrize("request_body", [_chat_wire_body, _responses_body])
-@pytest.mark.parametrize("model", [None, "gpt-5.4", "gpt-5.6-luna"])
+@pytest.mark.parametrize("model", [None, "gpt-4.1", "gpt-5.4", "gpt-5.5", "gpt-5.6-luna"])
 @pytest.mark.parametrize("per_call", [False, True])
 async def test_cache_options_follow_model(request_body, model, per_call, caplog) -> None:
     options = {"ttl": "30m"}

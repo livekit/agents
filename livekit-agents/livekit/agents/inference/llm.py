@@ -123,6 +123,11 @@ _KEPT_AT_EFFORT_NONE: dict[str, set[str]] = {
 # models that don't support reasoning_effort when function tools are present
 _REASONING_EFFORT_TOOL_INCOMPATIBLE_PREFIXES: set[str] = {"gpt-5.2", "gpt-5.4"}
 
+# Match older OpenAI families without guessing the capabilities of unversioned aliases.
+_PRE_56_OPENAI_MODEL = re.compile(
+    r"^(?:openai/)?(?:gpt-(?:3\.5|4o?|4\.[15]|5(?:\.[0-5])?|oss-(?:20|120)b)|o[134])(?:-|$)"
+)
+
 _MODEL_THINK_TAGS = {
     "google/gemma-4-31b-it": ("<|channel>thought", "<channel|>"),
 }
@@ -138,8 +143,8 @@ def drop_unsupported_params(
     (possibly empty). Responses omits it and uses the nested reasoning object.
     """
     model_name = model.split("/")[-1] if "/" in model else model
-    if model in ("gpt-5.4", "openai/gpt-5.4") and "prompt_cache_options" in params:
-        logger.warning("Ignoring prompt_cache_options because gpt-5.4 does not support them.")
+    if "prompt_cache_options" in params and _PRE_56_OPENAI_MODEL.match(model):
+        logger.warning("Ignoring prompt_cache_options because %s does not support them.", model)
         params = {k: v for k, v in params.items() if k != "prompt_cache_options"}
     if tools and any(
         model_name.startswith(p) for p in _REASONING_EFFORT_TOOL_INCOMPATIBLE_PREFIXES

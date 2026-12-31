@@ -22,11 +22,42 @@ _GPT6_SAMPLING = {
 
 
 @pytest.mark.parametrize("tools", [None, []])
-def test_gpt_54_cache_options_on_inference(tools: list[Any] | None) -> None:
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gpt-3.5-turbo",
+        "gpt-4o-mini",
+        "openai/gpt-4.1",
+        "gpt-5",
+        "gpt-5.2-chat-latest",
+        "openai/gpt-5.4-mini",
+        "gpt-5.5-2026-04-23",
+        "o3-pro",
+        "openai/gpt-oss-120b",
+    ],
+)
+def test_pre_56_cache_options(model: str, tools: list[Any] | None) -> None:
     params = {"prompt_cache_options": {"ttl": "30m"}, "prompt_cache_key": "test"}
-    assert drop_unsupported_params("openai/gpt-5.4", params, tools) == {"prompt_cache_key": "test"}
+    assert drop_unsupported_params(model, params, tools) == {"prompt_cache_key": "test"}
     assert "prompt_cache_options" in params
-    assert drop_unsupported_params("openai/gpt-5.4-mini", params, tools) == params
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gpt-5.6",
+        "openai/gpt-5.6-luna",
+        "gpt-5.10",
+        "gpt-6-luna",
+        "other/gpt-5.4",
+        "chat-latest",
+        "custom",
+        "gpt-50",
+    ],
+)
+def test_other_models_keep_cache_options(model: str) -> None:
+    params = {"prompt_cache_options": {"ttl": "30m"}}
+    assert drop_unsupported_params(model, params) == params
 
 
 @pytest.mark.parametrize(
