@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import collections
+import contextlib
 import dataclasses
 import json
 import os
@@ -780,5 +781,11 @@ class SpeechStream(stt.SpeechStream):
         if self._opts.log_level is not None:
             setup_msg["log_level"] = self._opts.log_level
 
-        await ws.send_str(json.dumps(setup_msg))
+        try:
+            await ws.send_str(json.dumps(setup_msg))
+        except Exception:
+            # the caller never gets the socket, so nothing else would close it
+            with contextlib.suppress(Exception):
+                await ws.close()
+            raise
         return ws
