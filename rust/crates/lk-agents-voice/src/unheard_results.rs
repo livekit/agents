@@ -285,6 +285,26 @@ mod tests {
         }
     }
 
+    /// A message that cuts a reply is planned as its answer starts, and again once the cut reply
+    /// is recorded: it is one turn.
+    #[test]
+    fn a_message_planned_again_counts_one_turn() {
+        let mut results = UnheardResults::default();
+        failed(&mut results);
+        for turn in 1..=4 {
+            plan(&mut results);
+            let said = ChatMessage::text(format!("user_{turn}"), Role::User, "Sorry?", at(9));
+            let spec = PlanSpec { new_message: Some(said), ..Default::default() };
+            let answer = SpeechId(1 + turn);
+            let mut request = spec.plan(&ChatContext::new(Vec::new()), "", at(9));
+            results.plan(answer, &spec, &mut request, at(9));
+            results.reply_ended(SPEECH, "The", true);
+            results.plan(answer, &spec, &mut request, at(9));
+            assert_eq!(results.is_empty(), turn == 4, "turn {turn}");
+            results.reply_ended(answer, "It", true);
+        }
+    }
+
     /// A result no request holds, as after a hand-off, goes on its own fourth turn while newer
     /// ones arrive and are told.
     #[test]

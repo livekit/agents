@@ -619,67 +619,6 @@ fn the_next_request_hears_of_a_cut_off_deferred_reply_and_the_record_does_not() 
     }
 }
 
-/// The request a plan waits for, once the person's words are routed.
-fn planned(driver: &mut VoiceDriver, plan: crate::agent_session::RequestId) -> Option<String> {
-    let mut request = None;
-    loop {
-        let effects = driver.handle(None, NOW);
-        if effects.is_empty() {
-            return request;
-        }
-        for effect in effects {
-            match effect {
-                VoiceEffect::CaptureInputOffers { speech, request, .. } => {
-                    driver.input_offers(speech, request, Vec::new());
-                }
-                VoiceEffect::RouteInput { speech, request_id, .. } => {
-                    let admission = Some(Ok(Default::default()));
-                    driver.input_routed(speech, request_id, admission, Default::default());
-                }
-                VoiceEffect::Answer(id, crate::agent_session::Answer::ReplyPlan(Some(reply)))
-                    if id == plan =>
-                {
-                    request = Some(format!("{:?}", reply.request.chat_ctx.items));
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-/// A message that cuts a reply is planned as its answer starts, and again once the cut reply is
-/// recorded: it is one turn, so the results are dropped on the person's fourth.
-#[test]
-fn a_message_planned_again_counts_one_turn() {
-    let mut driver = delegating(&["a"]);
-    finish(&mut driver, "a", value("Table at seven.", false));
-    replies(&mut driver);
-    let told = driver.activity.speech_scheduler.current_speech();
-    let mut cut = told.expect("the result is told");
-    let mut noted = Vec::new();
-    for turn in 1..=4 {
-        driver.force_interrupt_speech(Ts::ZERO, cut, InterruptCause::Host);
-        let at = UNIX_EPOCH + std::time::Duration::from_secs(turn);
-        let user =
-            ChatMessage::text(format!("user_{turn}"), lk_agents_abi::Role::User, "Sorry?", at);
-        let new = SpeechSpec::new(SpeechKind::GenerateReply, ReplySource::Llm, true);
-        let new = SpeechSpec { new_message: Some(user.clone()), ..new };
-        let speech = driver.start_speech(Ts::ZERO, new);
-        let spec = crate::generation::PlanSpec { new_message: Some(user), ..Default::default() };
-        let plan =
-            crate::generation::ReplyPlan { speech, after: Some(cut), spec, tool_choice: None };
-        let call = crate::agent_session::RequestId(900 + turn);
-        driver.on_generation(Ts::ZERO, GenEvent::Plan { call, plan: Box::new(plan) });
-        assert_eq!(planned(&mut driver, call), None, "the cut reply is not recorded yet");
-        driver.on_generation(Ts::ZERO, spoken(cut, "Your table", true, false));
-        end_reply(&mut driver, cut);
-        let request = planned(&mut driver, call).expect("the reply is planned again");
-        noted.push(request.contains("may not have told"));
-        cut = speech;
-    }
-    assert_eq!(noted, [true, true, true, false]);
-}
-
 /// After a hand-off, a reply whose request lacks the old agent's result does not tell it, also
 /// when it tells a newer one.
 #[test]
