@@ -22,7 +22,7 @@ from hotel_db import (
 from instructions import build_instructions
 from policies import build_lookup_policy_tool
 from run_artifacts import dump_run_artifacts
-from suggested_replies import SuggestedReplies
+from suggested_replies import suggestion_instructions
 from tools_restaurant import RestaurantToolsMixin
 from tools_rooms import RoomToolsMixin
 from tools_services import ServicesToolsMixin, record_followup
@@ -48,6 +48,7 @@ from livekit.agents.evals import (
     task_completion_judge,
     tool_use_judge,
 )
+from livekit.agents.voice import SuggestedReplies
 
 load_dotenv(".env.local")
 
@@ -195,7 +196,12 @@ async def hotel_receptionist_agent(ctx: JobContext) -> None:
         max_tool_steps=5,
     )
 
-    SuggestedReplies(session, ctx.room, llm=inference.LLM("google/gemma-4-31b-it")).attach()
+    SuggestedReplies(
+        session,
+        ctx.room,
+        llm=inference.LLM("google/gemma-4-31b-it"),
+        instructions=suggestion_instructions(),
+    ).attach()
 
     await session.start(agent=HotelReceptionistAgent(), room=ctx.room)
 

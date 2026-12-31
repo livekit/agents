@@ -46,6 +46,7 @@ from .room_io import (
 )
 from .run_result import RunOutputOptions
 from .speech_handle import SpeechHandle
+from .suggested_replies import SuggestedReplies, Suggestion
 from .transcription import TranscriptSynchronizer, text_transforms
 from .turn import CommitUserTurnResult
 
@@ -97,6 +98,8 @@ __all__ = [
     "_ParticipantStreamTranscriptionOutput",
     "text_transforms",
     "AudioRecognition",
+    "SuggestedReplies",
+    "Suggestion",
 ]
 
 # Cleanup docs of unexported modules
