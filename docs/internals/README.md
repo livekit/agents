@@ -46,6 +46,10 @@ It covers shared ownership and bindings with existing legacy protocols; a new
 Protobuf session protocol is deferred and TBD. Its proposed API and unresolved
 decisions are separate from current contracts.
 
+[Multi-turn AMD](../proposals/amd.md) proposes answering-machine detection as a machine that
+gates each reply through effects and turn-keyed answers, ported from the Python
+implementation's spec.
+
 [Delegation integration](../proposals/delegation.md) plans the port of Long's delegation
 stack into the Rust rewrite, including answer routing, live execution, shared text/voice
 ownership, third-party A2A interoperability and the acceptance matrix. Open decisions
