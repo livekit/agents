@@ -1661,6 +1661,17 @@ async def test_a_follow_up_that_arrives_while_another_reads_the_end_is_its_own_w
         await both_are_new_work(session)
 
 
+def taxi_later(judging: Hang) -> FakeLLM:
+    """Routes both follow-ups to the task, the taxi one only when `judging` is released."""
+
+    def route(history: ChatContext) -> Any:
+        proposal = routing_input(history)
+        verdict = call_route(proposal, "continue", "remote-task")
+        return verdict if "A hotel" in str(proposal["proposed_call"]) else [judging, verdict]
+
+    return FakeLLM(route)
+
+
 @pytest.mark.parametrize("sendable", [True, False], ids=["queued-during-the-read", "unsendable"])
 async def test_a_result_is_not_lost_when_a_message_fails_with_another_queued(
     peer: Peer, sendable: bool
@@ -1668,14 +1679,8 @@ async def test_a_result_is_not_lost_when_a_message_fails_with_another_queued(
     """The hotel message fails as its task ends. The taxi message arrives while that end is read,
     or it arrives before the failure and has no words to send."""
     judging, gate = Hang(), asyncio.Event()
-
-    def route(history: ChatContext) -> Any:
-        proposal = routing_input(history)
-        verdict = call_route(proposal, "continue", "remote-task")
-        return verdict if "A hotel" in str(proposal["proposed_call"]) else [judging, verdict]
-
     async with two_follow_ups_desk(
-        peer, called_back=False, routing_model=FakeLLM(route), taxi=None if sendable else {}
+        peer, called_back=False, routing_model=taxi_later(judging), taxi=None if sendable else {}
     ) as session:
         peer.read_gate, peer.refusal_gate = (gate, None) if sendable else (None, gate)
         error = {"code": -32603, "message": "internal error"}
@@ -1692,10 +1697,38 @@ async def test_a_result_is_not_lost_when_a_message_fails_with_another_queued(
         await until(
             lambda: call_outputs(session)[0].output == "Booked for Friday", "the result was lost"
         )
-        await until(lambda: len(call_outputs(session)) == 3, "a follow-up never ended")
+        told = "A taxi is booked" if sendable else "missing field `request`"
+        await until(lambda: call_outputs(session)[-1].output == told, "the taxi call never ended")
         hotel, taxi = call_outputs(session)[1:]
         assert hotel.is_error and taxi.is_error is not sendable
-        assert taxi.output == ("A taxi is booked" if sendable else "missing field `request`")
+
+
+async def test_a_question_is_not_lost_when_a_message_fails_with_another_queued(
+    peer: Peer,
+) -> None:
+    """The read after the failed hotel message shows a question. The taxi message, queued by then,
+    has no words to send."""
+    judging, gate = Hang(), asyncio.Event()
+    async with two_follow_ups_desk(
+        peer, called_back=False, routing_model=taxi_later(judging), taxi={}
+    ) as session:
+        peer.read_gate = gate
+        error = {"code": -32603, "message": "internal error"}
+        peer.refuses = lambda message: error if "taskId" in message else None
+        [asks] = travel_task({"contextId": "remote-context"}, "remote-task", "Which day?")
+        peer.task_snapshot = asks["task"]
+        turn = asyncio.ensure_future(session.generate_reply(user_input="Two more"))
+        await judging.started.wait()
+        await until(lambda: "GetTask" in peer.methods, "the task was never read")
+        judging.release()
+        # nothing outside shows that the second message is queued
+        await asyncio.sleep(0.2)
+        gate.set()
+        await turn
+        llm: Any = session.current_agent.llm
+        await until(
+            lambda: any("Which day?" in str(to_ask(h)) for h in llm.requests), "never asked"
+        )
 
 
 async def test_a_follow_up_queued_as_its_task_is_merged_is_not_a_change_of_the_other_task(

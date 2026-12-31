@@ -786,14 +786,16 @@ impl Delegation {
                 .map_err(host_error)?;
         }
         loop {
+            let unwatched = reply.is_none() && self.commands.is_empty() && {
+                let state = self.interaction.0.lock().policy.snapshot();
+                // a session keeps the reference of a question for as long as it is open
+                state.phase != InteractionPhase::InputRequired
+                    || (self.journal.is_some() && state.input_request.is_none())
+            };
             let mut event = if let Some(event) = initial.take() {
                 event
-            } else if reply.is_none()
-                && self.commands.is_empty()
-                && self.interaction.0.lock().policy.snapshot().phase
-                    != InteractionPhase::InputRequired
-            {
-                // no stream and no queued message can bring the outcome of this task
+            } else if unwatched {
+                // no stream, queued message or answer can bring the outcome of this task
                 self.reconcile_task().await?
             } else {
                 // Only reads race here. A consumed update's host delivery and journal write
