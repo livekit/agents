@@ -817,6 +817,7 @@ async def test_s2_a_result_after_a_confirmed_cancel_is_not_presented(
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
+        await call.acknowledgement()
         await flight.work(0.5)
 
         await call.say("Forget the flight", cancels=flight)

@@ -117,7 +117,8 @@ class VoiceClient:
             self.timeline.add("person", f"hears {hearing.text!r} (passed over)")
 
     async def hears_nothing(self, seconds: float) -> None:
-        """Nothing starts playing for `seconds`: the window a negative assertion needs."""
+        """Nothing plays that the person has not read yet, up to `seconds` from now: the window a
+        negative assertion needs. Speech that started earlier counts, so none goes unnoticed."""
         try:
             hearing = await self.timeline.bounded(self._opened(), "", timeout=seconds)
         except ActorFailure:

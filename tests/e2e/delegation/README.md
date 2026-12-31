@@ -91,7 +91,7 @@ The models tell intents apart by the exact words and how many times the person s
 - `await call.hear()` returns the next utterance the person heard whole, passing over the frontend's acknowledgement of new work ("One moment.").
 - `speech = await call.hearing(within=...)` returns the next utterance as it starts; `await speech.heard("Which day")` returns once those words were heard, the moment to cut in.
 - `await call.acknowledgement()` returns the acknowledgement as it starts, for backend events that land during it.
-- `await call.hears_nothing(seconds)` asserts a quiet window; `call.talked_over()` lists when the frontend played audio over the person.
+- `await call.hears_nothing(seconds)` asserts a quiet window; an utterance that started before it and no step read counts too, so read what the person is due first (`acknowledgement()` for a "One moment."); `call.talked_over()` lists when the frontend played audio over the person.
 - `call.heard` is every utterance the person received, in order, including an acknowledgement `hear()` passed over.
 
 `Chat`, the framework's chat with what the person's words mean:
