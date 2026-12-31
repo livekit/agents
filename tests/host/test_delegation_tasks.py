@@ -8,7 +8,7 @@ import functools
 import json
 import re
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import timedelta
@@ -34,9 +34,9 @@ from livekit.agents import (
     function_tool,
     persisted,
 )
-from livekit.agents._generated.a2a_metadata import MERGED_INTO
+from livekit.agents._generated.a2a_metadata import KIND, MERGED_INTO
 from livekit.agents.a2a import RemoteAgent
-from livekit.agents.llm import ChatContext, FunctionCallOutput, FunctionToolCall
+from livekit.agents.llm import ChatContext, FunctionCallOutput, FunctionToolCall, Tool
 from livekit.agents.storage import ContextStore
 from livekit.agents.voice.events import ToolCallEnded, ToolExecutionUpdatedEvent
 from tests.fakes import (
@@ -48,6 +48,7 @@ from tests.fakes import (
     FakeTTS,
     FakeVAD,
     Hang,
+    Reply,
     before_status,
     last_input,
     task_status,
@@ -1388,11 +1389,25 @@ def task_streams(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
     return bool(request.param == "1")
 
 
+class Hotel(BaseModel):
+    name: str
+
+
+def merging_desk(*replies: Reply, tools: Sequence[Tool] = ()) -> Agent:
+    """A desk whose child agent asks. The next message ends that child, so the task that asked is
+    merged into that message's, and the desk goes on with ``replies``."""
+    chosen = tool_call("final_result", name="any")
+    llm = FakeLLM(["Which hotel?", chosen] * 2)
+    child = Agent(name="hotel", instructions="Ask.", output_type=Hotel, llm=llm)
+    llm = FakeLLM([tool_call("hotel"), *replies])
+    return Agent(name="clerk", instructions="Book.", tools=[child.as_tool(), *tools], llm=llm)
+
+
 @pytest.mark.parametrize("other", ["ended", "asks", "merged", "works"])
 async def test_a_repeat_after_a_call_back_reads_the_task_its_work_was_merged_into(
     task_streams: bool, a2a_door: Any, other: str
 ) -> None:
-    """The task asks, unseen, and another caller's request takes that question over."""
+    """The task asks, unseen, and another caller's request ends the child agent that asked."""
     turns: list[Any] = []
     closed, taken, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     store = ContextStore()
@@ -1404,17 +1419,14 @@ async def test_a_repeat_after_a_call_back_reads_the_task_its_work_was_merged_int
         await release.wait()
         return "reserved"
 
-    model = FakeLLM([tool_call("reserve"), "Booked for Friday"])
-    clerk = Agent(name="clerk", instructions="Book.", tools=[reserve], llm=model)
+    before = {"works": [tool_call("reserve")], "ended": []}.get(other, [tool_call("hotel")])
+    clerk = merging_desk(*before, "Booked for Friday", tools=[reserve])
 
     async def book(ctx: Any) -> Any:
         turns.append(ctx)
         if len(turns) == 1:
             await closed.wait()
-        elif other == "works":
-            return await clerk.run(ctx.message, context=ctx.store.bind())
-        asks = len(turns) == 1 or other == "asks" or (other == "merged" and len(turns) == 2)
-        return InputRequired("Which hotel?") if asks else "Booked for Friday"
+        return await clerk.run(ctx.message, context=ctx.store.bind())
 
     async def take_over(words: str) -> None:
         await door.post("/v1", json=message_send(words, words, context_id=turns[0].thread.id))
@@ -1426,7 +1438,7 @@ async def test_a_repeat_after_a_call_back_reads_the_task_its_work_was_merged_int
             first = call_outputs(session)[0].output.split()[2]
         closed.set()
         taking = asyncio.ensure_future(take_over("Any hotel"))
-        await until(taken.is_set, "no request took the question over")
+        await until(taken.is_set, "no request ended the child agent")
         if other == "merged":
             await take_over("The Ritz")
         sent = len(turns)
@@ -1452,8 +1464,8 @@ async def test_a_repeat_after_a_call_back_reads_the_task_its_work_was_merged_int
 async def test_a_running_call_keeps_its_result_when_a_merged_task_leads_to_its_own(
     a2a_door: Any, inbox: str, words: str
 ) -> None:
-    """The first task asks, and the hotel request takes that question over. Then a repeat after a
-    call back, or a change in the same call, names the first task."""
+    """The first task asks, and the hotel request ends the child agent that asked. Then a repeat
+    after a call back, or a change in the same call, names the first task."""
     turns: list[Any] = []
     closed, taken, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
@@ -1464,14 +1476,13 @@ async def test_a_running_call_keeps_its_result_when_a_merged_task_leads_to_its_o
         await release.wait()
         return "reserved"
 
-    model = FakeLLM([tool_call("reserve"), "Booked the hotel", "Changed to Saturday"])
-    clerk = Agent(name="clerk", instructions="Book.", tools=[reserve], llm=model)
+    replies = (tool_call("reserve"), "Booked the hotel", "Changed to Saturday")
+    clerk = merging_desk(*replies, tools=[reserve])
 
     async def book(ctx: Any) -> Any:
         turns.append(ctx)
         if len(turns) == 1:
             await closed.wait()
-            return InputRequired("Which city?")
         return await clerk.run(ctx.message, context=ctx.store.bind())
 
     def route(proposal: dict[str, Any]) -> FunctionToolCall:
@@ -1515,7 +1526,8 @@ async def test_a_call_whose_task_is_merged_as_it_ends_gets_the_other_tasks_resul
         remote = RemoteAgent(url, name="travel", token="t")
         async with travel_desk(remote, "new", None, store=store) as session:
             [saved] = (await store.load_session()).remote_agents[url].tasks.values()
-            also = message_send("A hotel", context_id=saved.task.context_id)
+            also: Any = message_send("A hotel", context_id=saved.task.context_id)
+            also["params"]["message"]["metadata"] = {KIND: "delegation"}
             await door.post("/v1", json=also)
             await until(
                 lambda: call_outputs(session)[0].output == "Booked: Book Friday\nA hotel",

@@ -4,6 +4,9 @@ use lk_agents_abi::session::{
     AgentInputRequest, InputRequestRef, InputRequestState, SessionInputCommand,
 };
 
+#[path = "question_owner_tests.rs"]
+mod question_owner;
+
 fn routing_id(session: &Session) -> String {
     let Phase::Routing { request_id, .. } = &session.phase else {
         panic!("the model has no input classification to answer")
@@ -81,7 +84,26 @@ fn local_question(session: &mut Session) -> InputRequestRef {
     InputRequestRef::Agent { agent_id: agent_id.value, request_id: "name".into() }
 }
 
+/// Presents questions that the current turn asked.
 fn present(driver: &mut Driver, requests: Vec<InputRequestRef>) {
+    let state = &mut driver.session.state;
+    for item in state.frames.values_mut().flat_map(|frame| frame.input_requests.values_mut()) {
+        if agent_run::execution::recorded(&item.source_message.extra).is_none() {
+            let extra = &mut item.source_message.extra;
+            agent_run::execution::record(extra, &state.execution_id, None);
+        }
+    }
+    let execution = state.execution_id.clone();
+    present_unasked(driver, requests.clone());
+    let state = &mut driver.session.state;
+    let heard = state.chat_history.iter_mut().find(|said| said.id == "heard").unwrap();
+    for request in requests.into_iter().filter(|request| request.remote().is_some()) {
+        agent_run::execution::keep(&mut heard.extra, request, [execution.clone()].into());
+    }
+}
+
+/// Presents questions that no task was asked, as a call does.
+fn present_unasked(driver: &mut Driver, requests: Vec<InputRequestRef>) {
     driver.send(SessionEvent::DialogueDelivered {
         invocation_id: driver.invocation(),
         message: message("heard", Role::Assistant, "What is your name, and which day?"),
@@ -112,7 +134,7 @@ fn a_live_message_is_not_offered_the_answer_an_earlier_message_already_sent() {
     driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
 
     let next = message("next", Role::User, "Find a hotel");
-    driver.session.admit_live(origin("hotel"), next, Ts::ZERO).unwrap();
+    driver.session.admit_live(origin("hotel"), next, false, Ts::ZERO).unwrap();
     assert_eq!(driver.session.phase.invocation().unwrap().run.input_offers(), []);
 }
 
@@ -604,6 +626,49 @@ fn routing_precedes_the_current_agents_turn_and_checkpoints_the_selected_respons
     }));
 }
 
+/// On a live owner that a delegated request opened, a turn resumed after a child agent is
+/// offered the questions its own kind of caller can answer.
+#[test]
+fn a_live_turn_resumed_after_a_child_keeps_its_own_kind_of_caller() {
+    let origin = |id: &str| lk_agents_abi::text_session::LiveTurnOrigin {
+        request_id: id.into(),
+        execution_id: id.into(),
+        task_ids: vec![id.into()],
+    };
+    for (delegated, offered) in [(false, 1), (true, 0)] {
+        let config = config(false, ChatHistory::Fresh, false);
+        let session = Session::new(config.clone(), super::input(None)).unwrap();
+        let session = session.with_live(origin("opener"));
+        let mut driver = Driver { session, config, effects: Vec::new(), auto_release: true };
+        driver.send(SessionEvent::Start(message("hello", Role::User, "Hello")));
+        let name = local_question(&mut driver.session);
+        let root = driver.session.state.root_frame_id.clone();
+        let input =
+            driver.session.state.frames.get_mut(&root).unwrap().input_requests.get_mut("name");
+        agent_run::execution::record(&mut input.unwrap().source_message.extra, "opener", None);
+        present(&mut driver, vec![name]);
+        driver.reply("Hi.", &[]);
+        driver.send(SessionEvent::LiveTurnCommitted { turn: 1, result: Ok(()) });
+
+        let next = message("next", Role::User, "Book a room");
+        let effects = driver.session.admit_live(origin("next"), next, delegated, Ts::ZERO).unwrap();
+        driver.effects.extend(effects);
+        if matches!(driver.session.phase, Phase::Routing { .. }) {
+            driver.send(SessionEvent::InputRouted {
+                request_id: routing_id(&driver.session),
+                result: Some(Ok(InputRoute::Matched(Vec::new()))),
+                usage: Default::default(),
+            });
+        }
+        driver.reply("", &[("book", json!({"nights":2}))]);
+        driver.prepare(json!({"nights":2}));
+        driver.accepted(json!({"reference":"R1"}));
+        assert_eq!(driver.session.state.active_frame_id, root);
+        let run = &driver.session.phase.invocation().unwrap().run;
+        assert_eq!(run.input_offers().len(), offered, "delegated: {delegated}");
+    }
+}
+
 #[test]
 fn routing_exposes_reservations_only_after_the_whole_group_is_accepted() {
     for stale in [false, true] {
@@ -875,5 +940,6 @@ fn an_interrupted_prompt_is_recorded_only_for_the_request_the_caller_answered() 
     let admission = input::route(state, &user, &offered, Some(Ok(verdict))).unwrap();
     assert_eq!(admission.requests, [reference]);
     assert_eq!(admission.offered[0].presentation, heard);
-    assert_eq!(admission.offered[0].response.as_ref(), Some(&user));
+    let response = admission.offered[0].response.as_ref().unwrap();
+    assert!(input::same_human_version(response, &user));
 }

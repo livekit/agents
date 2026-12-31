@@ -19,16 +19,12 @@ fn machine() -> TaskMachine {
 fn admit(machine: &mut TaskMachine, task: &str) -> String {
     let mut wire = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text(task)]);
     wire.message_id = format!("wire_{task}");
-    machine.start_turn(
+    let Operation::Handle(handle) = machine.start_turn(
         vec![Message::from_a2a(&wire, 0.0, None).unwrap()],
         vec![task.into()],
         Path::Main,
         Duration::ZERO,
-    );
-    let Some(Operation::Handle(handle)) = machine
-        .turn_step(Step::Pending { named: false }, Completion::Task(None), Duration::ZERO)
-        .unwrap()
-    else {
+    ) else {
         panic!("a source opens its own handler")
     };
     assert_eq!(
@@ -171,8 +167,7 @@ fn an_unaddressed_message_opens_its_own_task_without_answering_a_waiting_questio
         Duration::ZERO,
     );
 
-    // A queue or batch message would read the waiting question and complete it `mergedInto`
-    // this one; under live only an explicit taskId continues a task.
+    // under live only an explicit taskId continues a task
     let Operation::Handle(handle) = first else {
         panic!("the unaddressed message opens its own handler, got {first:?}")
     };
@@ -193,7 +188,7 @@ fn an_explicit_task_id_still_reads_the_question_it_continues() {
         Duration::ZERO,
     );
 
-    assert_eq!(first, Operation::ReadPending(Some("task_asked".into())));
+    assert_eq!(first, Operation::ReadPending("task_asked".into()));
 }
 
 #[test]

@@ -171,8 +171,9 @@ stream does not exist yet, keeps nothing, and the stream is closed there; a ques
 follow-up asks beside a running tool is one it may not hold. The caller needs read
 on the thread. An event the stream failed to
 keep is still sent, without an `id:`, and the stream is closed there, so a reader never resumes
-across a gap. A task can also end without its stream closing, when it is canceled or its worker
-is lost. Either way a subscription from a cursor ends with the task's stored status, without an
+across a gap. A task can also end without its stream closing, when it is canceled, its worker
+is lost, or its question closes outside its own turn. In each case a subscription from a cursor ends
+with the task's stored status, without an
 `id:` (one without a cursor to a task that had already ended, or whose stream is closed, has it in
 the `Task` it begins with); a
 task that ended while the stream was open is noticed within one long-poll, and ends it after five
@@ -201,14 +202,38 @@ fabricate a tool invocation. Question wording follows the
 - A message with the `taskId` of a waiting or working task selects that work, subject to
   validation.
 - Without a task ID, conversation routing may recognize and dispatch an answer to its
-  original waiting task. Unrelated input stays conversational. Neither case creates a
-  replacement task or automatically completes/merges the waiting work.
+  original waiting task. Unrelated input stays conversational and leaves the waiting task
+  waiting. An answer, once saved for a local question or delivered to a remote task,
+  completes a task that then waits on no open question, as
+  described below.
 - Multiple waiting tasks retain separate input-request identities and destinations.
 
-The previous per-message implementation completed a waiting task with `livekit/mergedInto`
-when an unaddressed reply created a replacement task. Remove that substitution in the new
-lifecycle; it is not the identity model for durable work. Legacy merged records remain
-readable. Batching requests is also distinct from merging business-task identities.
+Under every request policy, a message without `taskId` is new work with its own task, and the
+endpoint never picks a waiting task for it: only an explicit `taskId` continues one. What the
+conversation then does with the message decides which waiting tasks end: one, several or none.
+With a routing model, its result tells which questions the message answers. With
+`routing_model=None`, the agent's model sees the open remote questions and forwards the answer
+with the remote task's ID, and a waiting child agent takes the message itself. The agent's own
+`InputRequired` question then stays open until a message names its task. A tool approval needs a
+routing model, in a call too: without one its question is asked again after every answer, and its
+task waits until a client cancels it. A handler that saves no conversation has no question to close: its waiting task ends only when a client
+names it or cancels it. Batching requests is distinct from merging business-task identities.
+
+Under every policy, a waiting task's question is a copy of the one that its
+remote task, child agent or own tool asked: when no original is open any more, the waiting task
+completes,
+also when the turn that closed the last one then fails or is canceled. `livekit/mergedInto` names
+the task that answered it or ended the child agent; an answer given outside the endpoint, as in a
+call, or a question that closed without an answer, names none. A question that no message showed closes when the same call
+asks again. When a waiting task is canceled, the question of its own tool or child agent takes no
+answer any more: the next message that answers it approves nothing, and the agent has to ask again.
+A cancel that comes after the answer was saved is refused when that answer completed the task;
+otherwise the task is canceled and the approved tool can still run. The question of a remote task stays open,
+since the remote agent owns it. Without a routing model nothing records that a message was
+an answer, so the task completes without `livekit/mergedInto`. Under every policy, a desk's saved conversation offers a
+delegated message only the pending questions of the task it names. On `batch`,
+messages share a turn only when they name the same task, or when none names a task; a delegated
+message shares none with a direct one.
 
 Native noncompleted `RunResult` outcomes take precedence over application output. A final
 completed result becomes an artifact only when an actual task owns it; otherwise it becomes

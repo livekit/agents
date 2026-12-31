@@ -219,8 +219,6 @@ impl RunSummary {
 
 /// How many rows a lookup by id or `messageId` scans.
 pub const LOOKUP_LIMIT: i64 = 500;
-/// How many `input-required` rows `pending_ask` scans.
-pub const PENDING_ASK_LIMIT: i64 = 50;
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -320,6 +318,10 @@ impl Run {
     }
     pub fn id(&self) -> &str {
         &self.run_id
+    }
+    /// The task an A2A endpoint's run serves; empty for a call or a standalone session.
+    pub fn task_id(&self) -> &str {
+        &self.task_id
     }
     pub fn closed(&self) -> bool {
         self.closed
@@ -645,6 +647,11 @@ impl Drop for Run {
     }
 }
 
+fn asks(row: &TaskRow) -> bool {
+    row.status == TaskState::InputRequired
+        && row.internal.as_ref().is_some_and(|internal| internal.ask.is_some())
+}
+
 /// The partition's task rows as this run writes them.
 pub struct Tasks {
     partition_key: Partition,
@@ -711,43 +718,24 @@ impl Tasks {
         }
     }
 
-    /// An addressed open task or pending question; a merged task stands for the task it was
-    /// merged into. Only a question can be implicit.
-    pub async fn continuation(
-        &self,
-        task_id: Option<&str>,
-    ) -> Result<Option<TaskRow>, StorageError> {
-        if let Some(task_id) = task_id {
-            let mut named =
-                self.find(|row| row.task_id == task_id, self.partition_key.task(task_id)).await?;
-            if let Some(owner) =
-                named.as_ref().and_then(|row| row.data.metadata.get(MERGED_INTO_KEY)?.as_str())
-            {
-                named =
-                    self.find(|row| row.task_id == owner, self.partition_key.task(owner)).await?;
-            }
-            return Ok(named.filter(|row| {
-                matches!(row.status, TaskState::Submitted | TaskState::Working)
-                    || (row.status == TaskState::InputRequired
-                        && row.internal.as_ref().is_some_and(|internal| internal.ask.is_some()))
-            }));
-        }
+    /// The task, when it waits on a question.
+    pub async fn pending_ask(&self, task_id: &str) -> Result<Option<TaskRow>, StorageError> {
+        let row = self.find(|row| row.task_id == task_id, self.partition_key.task(task_id)).await?;
+        Ok(row.filter(asks))
+    }
 
-        if let Some(rows) = self.snapshot() {
-            return Ok(rows
-                .iter()
-                .find(|r| {
-                    r.status == TaskState::InputRequired
-                        && r.internal.as_ref().is_some_and(|i| i.ask.is_some())
-                })
-                .cloned());
+    /// The task, or the one it was merged into, when that is open.
+    pub async fn continuation(&self, task_id: &str) -> Result<Option<TaskRow>, StorageError> {
+        let mut named =
+            self.find(|row| row.task_id == task_id, self.partition_key.task(task_id)).await?;
+        if let Some(owner) =
+            named.as_ref().and_then(|row| row.data.metadata.get(MERGED_INTO_KEY)?.as_str())
+        {
+            named = self.find(|row| row.task_id == owner, self.partition_key.task(owner)).await?;
         }
-        Ok(self
-            .partition_key
-            .tasks(Some(TaskState::InputRequired), PENDING_ASK_LIMIT)
-            .await?
-            .into_iter()
-            .find(|r| r.internal.as_ref().is_some_and(|i| i.ask.is_some())))
+        Ok(named.filter(|row| {
+            matches!(row.status, TaskState::Submitted | TaskState::Working) || asks(row)
+        }))
     }
 
     /// Insert or update one row: what the patch leaves `None` keeps the existing row's value, but a

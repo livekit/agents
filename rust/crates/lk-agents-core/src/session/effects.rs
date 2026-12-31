@@ -22,6 +22,8 @@ pub enum SessionEffect {
     },
     /// A consistent accepted state before subsequent model/tool work.
     Checkpoint(Box<super::SessionSnapshot>),
+    /// Saves an admitted answer before its agent is given it; `InputSaved` tells what was saved.
+    SaveInput(Box<super::SessionSnapshot>),
     /// Classify presented questions before starting the current agent's turn. The runtime
     /// calls the configured separate model; the core admits its result against current state.
     RouteInput(super::InputRoutingRequest),
