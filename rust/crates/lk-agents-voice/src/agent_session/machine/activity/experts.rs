@@ -5,7 +5,6 @@ use crate::agent_session::machine::activity::scheduling::{
     PreemptiveDiscard, SpeechId, SpeechKind, VoiceRunParticipation,
 };
 use crate::agent_session::machine::activity::speech::SpeechSpec;
-use crate::agent_session::machine::activity::tools::Tells;
 use crate::agent_session::{ToolUpdate, VoiceDriver};
 use crate::events::{SessionEvent, ToolEndStatus, ToolLifecycle};
 use crate::experts::{ExpertTool, Floor, Presentation, Question};
@@ -380,13 +379,9 @@ impl VoiceDriver {
                             format!("{PRESENT_PROGRESS_TOGETHER}{}", json!(updates))
                         }
                     };
-                    if let Some(speech) = self.reply_with_instructions(
-                        now,
-                        instructions,
-                        None,
-                        outside,
-                        Tells::NoResult,
-                    ) {
+                    if let Some(speech) =
+                        self.reply_with_instructions(now, instructions, None, outside, true)
+                    {
                         self.session.experts.announcing(speech, updates);
                     }
                 }
@@ -663,10 +658,8 @@ impl VoiceDriver {
         let outside = VoiceRunParticipation::Outside;
         if self.activity.realtime().is_some() {
             let Some(instructions) = self.ask_instructions(&questions, true, &[]) else { return };
-            let tells = Tells::NoResult;
-            if let Some(speech) =
-                self.reply_with_instructions(now, instructions, None, outside, tells)
-            {
+            let speech = self.reply_with_instructions(now, instructions, None, outside, true);
+            if let Some(speech) = speech {
                 self.session.experts.presenting(speech, questions);
             }
             return;
