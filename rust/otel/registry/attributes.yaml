@@ -426,7 +426,7 @@ groups:
       - {id: lk.interruption.prediction_duration, type: double, stability: development, brief: Seconds the interruption prediction took., annotations: {livekit: {unit: s}}}
       - {id: lk.interruption.probability, type: double, stability: development, brief: The interruption detector's probability.}
       - {id: lk.interruption.total_duration, type: double, stability: development, brief: Seconds of overlapping speech., annotations: {livekit: {unit: s}}}
-      - {id: lk.is_interruption, type: boolean, stability: development, brief: "The last overlap verdict: the speech interrupted the agent."}
+      - {id: lk.is_interruption, type: string, stability: development, brief: "The last overlap verdict: the speech interrupted the agent.", annotations: {livekit: {encoding: bool_string}}}
       - {id: lk.pii.user_transcript, type: string, stability: development, brief: The user's transcript., annotations: {livekit: {sensitivity: pii}}}
       - {id: lk.stt.events, type: string, stability: development, brief: The transcript events in arrival order., annotations: {livekit: {encoding: json}}}
       - {id: lk.transcript_confidence, type: double, stability: development, brief: The STT's confidence in the transcript.}

@@ -121,7 +121,7 @@ keep true:
 | --- | --- |
 | `job_entrypoint`, `agent_session` | containers, never rows; their direct children become rows; `job_entrypoint` events build the Dispatch row |
 | `user_turn`, `agent_turn` | turn rows, numbered in start order; `agent_turn` counts only if a step has a direct-child `agent_speaking` |
-| `user_speaking`, `agent_speaking` | speech bars, overlap and interruption markers (`lk.is_interruption` as a boolean) |
+| `user_speaking`, `agent_speaking` | speech bars, overlap and interruption markers (`lk.is_interruption` as a string) |
 | `llm_node`, `llm_request`, `llm_request_run` | LLM stage; their presence marks a pipeline (not realtime) turn; TTFT and tokens |
 | `tts_node`, `tts_request`, `tts_request_run` | TTS stage; TTFB, characters, audio duration; their presence marks a session as audio |
 | `realtime_inference`, `realtime_metrics` | realtime TTFT and tokens |
@@ -252,7 +252,7 @@ and `user_state_changed` (`lk.old_state`, `lk.new_state`),
 | Span | Keys |
 | --- | --- |
 | `user_turn` | start: `lk.user_turn.origin`, participant attributes, `gen_ai.request.model` and `gen_ai.provider.name` (the STT); end: `lk.user_turn.start_estimated` (true for a realtime transcript that opens the turn without an onset), `lk.user_turn.outcome`, `lk.pii.user_transcript`, `lk.transcript_confidence` (double), `lk.transcription_delay` and `lk.end_of_turn_delay` (s, `0` when unmeasured), `lk.provider_request_ids` (string array), `lk.stt.events` (JSON: `received_at`, `type`, `transcript_length` per event), `lk.eou.resume_count` (int, when > 0) |
-| `user_speaking` | participant attributes; `lk.is_interruption` (boolean, every verdict, `false` at overlap end when unset), `lk.interruption.probability` (double), `lk.interruption.total_duration`, `lk.interruption.prediction_duration`, `lk.interruption.detection_delay` (s) |
+| `user_speaking` | participant attributes; `lk.is_interruption` (string `"true"`/`"false"`, every verdict, `"false"` at overlap end when unset), `lk.interruption.probability` (double), `lk.interruption.total_duration`, `lk.interruption.prediction_duration`, `lk.interruption.detection_delay` (s) |
 | `eou_wait` | `lk.eou.source`, `lk.eou.endpointing_delay` (s) at start and on re-arm; at end `lk.eou.outcome` (`committed`, `user_resumed`, `dropped`), `lk.eou.wait_duration` (s), `lk.eou.rearm_count`, `lk.eou.not_committed_count` (int); events `rearmed` (`lk.eou.source`), `user_resumed` |
 | `eou_detection` | `lk.eou.provider` and `lk.eou.model` when known. After the prediction: `lk.pii.chat_ctx` (JSON), `lk.eou.endpointing_delay`, `lk.eou.language`, `lk.eou.source`, `lk.eou.from_cache` (bool), `lk.eou.probability`, `lk.eou.unlikely_threshold` (when known), `lk.eou.detection_delay` (s, streaming detectors); event `superseded` (`lk.eou.outcome`) |
 | `on_user_turn_completed` | `lk.agent_label`; event `stop_response` |

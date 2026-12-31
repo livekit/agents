@@ -3889,8 +3889,9 @@
       "end": [
         {
           "key": "lk.is_interruption",
-          "type": "boolean",
-          "required": false
+          "type": "string",
+          "required": false,
+          "encoding": "bool_string"
         },
         {
           "key": "lk.interruption.probability",

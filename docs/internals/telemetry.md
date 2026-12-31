@@ -470,7 +470,7 @@ type, which changes the generated schema.
 | `Option<T>` | omitted when `None` | Values that do not always exist |
 | `Seconds` | double, seconds | Every duration and delay |
 | `Measured<T>` | `T`, or the declared `unmeasured =` encoding (`omit` by default, `0`, `-1`) | Values that may be impossible to compute |
-| `BoolString` | string `"true"` / `"false"` | Booleans consumers read as strings (`connection_reused`) |
+| `BoolString` | string `"true"` / `"false"` | Booleans consumers read as strings (`lk.is_interruption`) |
 | `bool` session flags | native boolean on every span and log record, never only on the resource | `lk.redaction.enabled`, `lk.simulation.enabled`, which Cloud reads per record |
 | `Content<T>`, `GenAiContent<T>` | the value, or removed by redaction | User content: transcripts, responses, tool arguments and output |
 | `Json<T>` | a JSON string of `T` | Structured blobs consumers parse (`lk.llm_metrics`) |
@@ -744,7 +744,7 @@ evidence, not the time the core learned about it:
 ```text
 user_turn
 ├── user_speaking            one per speech segment; every overlap verdict on it (lk.is_interruption
-│                            true or false, the last verdict wins)
+│                            "true" or "false", the last verdict wins)
 ├── eou_wait                 end of speech to the decision; events rearmed, user_resumed
 │   └── eou_detection        one prediction; event superseded when a newer one replaces it
 ├── user_speaking            the resumed speech, in the same turn
