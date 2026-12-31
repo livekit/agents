@@ -631,6 +631,10 @@ class STT(stt.STT):
                 endpointing_sensitivity=endpointing_sensitivity,
                 custom_prompt_config=custom_prompt_config,
             )
+            if is_given(location):
+                # location is not a stream option; reconnect so the stream picks up a client
+                # for the new endpoint instead of staying on the old one.
+                stream._reconnect_event.set()
 
     def _get_merged_keywords(self) -> list[tuple[str, float]]:
         # Google biases via (phrase, boost) pairs; the session hook carries no per-term weight,

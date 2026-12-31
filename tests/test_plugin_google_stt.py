@@ -967,3 +967,29 @@ async def test_stream_threshold_only_update_does_not_reconnect():
         assert stream._reconnect_event.is_set()
     finally:
         await stream.aclose()
+
+
+async def test_location_update_reconnects_streams(mock_google_adc):
+    """A location change has no stream option, so the STT must reconnect its streams itself."""
+    from livekit.plugins.google import STT
+
+    stt = STT()
+    stream = SpeechStream(
+        stt=_FakeSTT(),
+        conn_options=APIConnectOptions(max_retry=0, retry_interval=0),
+        pool=_FakeConnectionPool(object()),
+        recognizer_cb=lambda client: "",
+        config=_default_stt_options(),
+    )
+    stt._streams.add(stream)
+    try:
+        stream._reconnect_event.clear()
+        stt.update_options(min_confidence_threshold=0.9)
+        assert not stream._reconnect_event.is_set()
+
+        stt.update_options(location="europe-west3")
+        assert stt._location == "europe-west3"
+        assert stream._reconnect_event.is_set()
+    finally:
+        stt._streams.discard(stream)
+        await stream.aclose()
