@@ -58,6 +58,22 @@ pub fn routing_request(
     })
 }
 
+/// The human message that now answers this remote question. A later one can replace it until
+/// the answer is prepared.
+pub fn human_response<'a>(
+    state: &'a SessionSnapshot,
+    reference: &InputRequestRef,
+) -> Option<&'a str> {
+    let (remote, task, request) = reference.remote()?;
+    state
+        .remote_agents
+        .get(remote)
+        .and_then(|remote| remote.tasks.get(&task.task_id))
+        .filter(|saved| saved.task.context_id == task.context_id)
+        .and_then(|saved| saved.input_requests.get(request))
+        .and_then(|input| input.human_response_id.as_deref())
+}
+
 pub fn validate_dispatch(
     state: &SessionSnapshot,
     command: &lk_agents_abi::delegation::remote::RemoteCommand,
@@ -71,17 +87,7 @@ pub fn validate_dispatch(
     else {
         return Ok(());
     };
-    let InputRequestRef::RemoteTask { remote_id, task, request_id } = reference else {
-        return Ok(());
-    };
-    let response = state
-        .remote_agents
-        .get(remote_id)
-        .and_then(|remote| remote.tasks.get(&task.task_id))
-        .filter(|saved| saved.task.context_id == task.context_id)
-        .and_then(|task| task.input_requests.get(request_id))
-        .and_then(|input| input.human_response_id.as_deref());
-    if let Some(id) = response {
+    if let Some(id) = human_response(state, reference) {
         let human = canonical(&state.chat_history, id, Role::User)?;
         if send.message.text() != human.raw_text_content().as_deref() {
             return Err(invalid(
