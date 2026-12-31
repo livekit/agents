@@ -54,18 +54,21 @@ impl UnheardResults {
     }
 
     /// The application replaced the history `was` with `now`: a result it removed goes, and one it
-    /// edited has its new text.
+    /// edited has its new text, which no step planned before tells.
     pub(crate) fn history_replaced(&mut self, was: &[ChatItem], now: &[ChatItem]) {
         self.results.retain_mut(|r| {
-            if !was.iter().any(|item| item.id() == r.output_id) {
-                return true;
-            }
             let Some(ChatItem::FunctionCallOutput(output)) =
                 now.iter().find(|item| item.id() == r.output_id)
             else {
-                return false;
+                // a history that never held the result, as after a hand-off, did not remove it
+                return !was.iter().any(|item| item.id() == r.output_id);
             };
-            r.text.clone_from(&output.output);
+            if r.text != output.output {
+                r.text.clone_from(&output.output);
+                for about in self.replies.values_mut() {
+                    about.retain(|id| *id != r.output_id);
+                }
+            }
             true
         });
         if self.results.is_empty() {
@@ -279,6 +282,31 @@ mod tests {
         results.reply_ended(SPEECH, "I will check.", false);
         let note = cut(&mut results, "It").unwrap();
         assert!(note.contains("1. \"FAILED\"") && !note.contains("Not confirmed."), "{note}");
+    }
+
+    /// A result the history lacked takes the text it comes back with.
+    #[test]
+    fn a_result_given_back_edited_is_quoted_as_it_is_now() {
+        let mut results = UnheardResults::default();
+        failed(&mut results);
+        let edited = FunctionCallOutput::new("c1_out", "c1", "[hidden]", false, at(1));
+        results.history_replaced(&[], &[edited.into()]);
+        let note = cut(&mut results, "The").unwrap();
+        assert!(note.contains("1. \"[hidden]\""), "{note}");
+    }
+
+    /// A reply planned before the history was replaced tells a result only if its text stayed.
+    #[test]
+    fn a_reply_planned_before_an_edit_does_not_tell_the_edited_result() {
+        for (text, told) in [("FAILED", true), ("[hidden]", false)] {
+            let mut results = UnheardResults::default();
+            failed(&mut results);
+            plan(&mut results);
+            let output = |text| FunctionCallOutput::new("c1_out", "c1", text, false, at(1)).into();
+            results.history_replaced(&[output("FAILED")], &[output(text)]);
+            results.reply_ended(SPEECH, "It failed.", false);
+            assert_eq!(results.is_empty(), told, "{text}");
+        }
     }
 
     /// The instructions of a reply end its request, after the note.
