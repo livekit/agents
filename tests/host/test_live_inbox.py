@@ -286,6 +286,51 @@ async def test_an_answered_question_leaves_its_task_to_the_tool_that_still_runs(
     assert booking.answer()[-1] == "Booked reservation R1."
 
 
+async def test_a_handler_that_only_writes_does_not_keep_the_waiting_task(a2a_door: Door) -> None:
+    """The tool's question ends the turn of a message whose handler has not returned yet."""
+    gate, released, finish = (asyncio.Event() for _ in range(3))
+
+    def reply(chat_ctx: ChatContext) -> Reply:
+        first = chat_ctx.items[-1].type == "message" and last_said(chat_ctx) == "Reserve a room."
+        return tool_call("reserve") if first else "Noted."
+
+    agent = Agent(name="desk", instructions="Help.", llm=FakeLLM(reply))
+
+    @agent.tool
+    async def reserve(ctx: RunContext) -> InputRequired:
+        """Reserve the room."""
+        await ctx.update("Checking.")
+        await gate.wait()
+        return InputRequired("Single or double?")
+
+    answers = tool_call("route_input_response", candidates=[0], unclear=False)
+    run = handler_for(agent, DelegationOptions(routing_model=FakeLLM(lambda _: answers)))
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        result = await run(ctx)  # type: ignore[misc]
+        if ctx.messages[0].message_id == "m-early":
+            released.set()
+            await finish.wait()
+        return result
+
+    async with (
+        a2a_door(handler, inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(booking.progress, "the tool did not start")
+        task, thread = str(booking.task["id"]), str(booking.task["contextId"])
+        body = send("When is check-in?", "m-early", context_id=thread, task_id=task)
+        async with streaming(door, body) as early:
+            await until(early.progress, "no reply beside the tool")
+            gate.set()
+            await until(released.is_set, "the question did not release the early handler")
+            await door.post("/v1", json=send("The double.", "m-answer", context_id=thread))
+            closed = await get_task(door, task, thread)
+            finish.set()
+            assert closed["status"]["state"] == "TASK_STATE_COMPLETED"  # type: ignore[index]
+            await asyncio.wait_for(asyncio.gather(booking.reader, early.reader), timeout=5)
+
+
 async def test_a_follow_up_to_a_live_agent_is_a_turn_beside_its_running_tool(
     a2a_door: Door,
 ) -> None:
