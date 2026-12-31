@@ -115,6 +115,7 @@ pub(crate) fn start_job(
             SessionIdentity {
                 room_id: known(&room.sid),
                 job_id: known(&job.id),
+                run_id: None,
                 room_name: known(&room.name),
                 agent_name: known(&job.agent_name),
                 thread_id: thread.and_then(known),

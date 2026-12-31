@@ -64,7 +64,7 @@ pub(crate) struct LiveControl {
 }
 
 pub(crate) struct LiveInput {
-    recording: Option<Arc<dyn RunRecording>>,
+    recording: Option<Arc<dyn SessionRecording>>,
     pub output: Option<crate::agent_run::output::Target>,
     /// The turn's own context: its runs' thread and channel, not the session's first turn's.
     pub cx: telemetry::Cx,
@@ -74,7 +74,7 @@ pub(crate) struct LiveInput {
 }
 
 pub(super) struct LiveRequest {
-    pub recording: Option<Arc<dyn RunRecording>>,
+    pub recording: Option<Arc<dyn SessionRecording>>,
     pub output: Option<crate::agent_run::output::Target>,
     pub cx: telemetry::Cx,
     pub request: TextSessionRequest,
@@ -249,7 +249,7 @@ impl Driver {
             return self.session.handle(SessionEvent::PersistenceFailed(error), self.clock.now());
         }
         if working && let (Some(recording), Ok(turn)) = (&request.recording, result.as_ref()) {
-            recording.progress(&turn.result);
+            recording.add(&turn.result);
         }
         let update = if !working {
             let output = self.output.take();
@@ -299,7 +299,7 @@ impl Driver {
             if let (Some(recording), TextSessionUpdate::Finished(settled)) =
                 (request.recording.take(), update)
             {
-                recording.finish_run(&settled.turn.result);
+                recording.add(&settled.turn.result);
             }
             request.updates.send(update.clone()).await;
         }
@@ -376,8 +376,7 @@ impl Driver {
                 if let (Some(recording), TextSessionUpdate::Finished(_)) =
                     (request.recording.take(), &update)
                 {
-                    recording
-                        .finish_run(&self.session.turn_without_output(Usage::default()).result);
+                    recording.add(&self.session.turn_without_output(Usage::default()).result);
                 }
                 request.updates.send(update.clone()).await;
                 released.push(id.clone());
@@ -397,7 +396,7 @@ pub(super) fn attach(
     clock: Arc<dyn Clock>,
     output: Option<crate::agent_run::output::Target>,
     cx: telemetry::Cx,
-    recording: Option<Arc<dyn RunRecording>>,
+    recording: Option<Arc<dyn SessionRecording>>,
 ) -> Result<(runner::Updates, runner::Control), Invalid> {
     let live = port.live.as_ref().ok_or_else(|| {
         Invalid("this active conversation does not accept live endpoint turns".into())

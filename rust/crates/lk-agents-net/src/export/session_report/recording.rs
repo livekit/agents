@@ -208,9 +208,24 @@ async fn open(path: &str) -> Option<(std::fs::File, u64)> {
         .ok()
 }
 
+/// `MetricsRecordingHeader`'s fields for an A2A session, which the pinned `livekit-protocol` lacks.
+// TODO(AGT-4337): set them on `MetricsRecordingHeader` once the pin has them.
+#[derive(Clone, PartialEq, Message)]
+pub(super) struct TextRunHeader {
+    #[prost(string, tag = "12")]
+    pub thread_id: String,
+    #[prost(string, tag = "13")]
+    pub channel: String,
+    #[prost(string, tag = "14")]
+    pub run_id: String,
+}
+
+/// The most of a channel an upload names: the caller chooses it.
+const CHANNEL_BYTES: usize = 256;
+
 pub(super) fn encode_header(h: &RecordingHeader) -> Vec<u8> {
     let millis = h.start_time_millis;
-    MetricsRecordingHeader {
+    let mut header = MetricsRecordingHeader {
         room_id: h.room_id.clone(),
         job_id: h.job_id.clone(),
         duration: h.duration_millis,
@@ -223,7 +238,18 @@ pub(super) fn encode_header(h: &RecordingHeader) -> Vec<u8> {
         }),
         ..Default::default()
     }
-    .encode_to_vec()
+    .encode_to_vec();
+    if let Some(run) = &h.text_run {
+        let channel = &run.channel[..run.channel.floor_char_boundary(CHANNEL_BYTES)];
+        let run = TextRunHeader {
+            thread_id: run.thread_id.clone(),
+            channel: channel.to_owned(),
+            run_id: run.run_id.clone(),
+        };
+        // Concatenated protobuf messages decode as one.
+        header.extend(run.encode_to_vec());
+    }
+    header
 }
 
 /// A `google.rpc.Status` body's `RetryInfo` delay, in milliseconds.

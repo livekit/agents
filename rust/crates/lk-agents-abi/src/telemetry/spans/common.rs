@@ -18,6 +18,9 @@ pub struct SessionIdentity {
     /// The job id: Cloud's consumers find a job's records by it.
     #[attr("job_id")]
     pub job_id: Option<String>,
+    /// The A2A session, which has no job: one handler call, answering one request or batch.
+    #[attr("lk.a2a.run_id")]
+    pub run_id: Option<String>,
     #[attr(protocol::LK_PII_ROOM_NAME)]
     pub room_name: Option<Content<String>>,
     #[attr(protocol::LK_AGENT_NAME)]

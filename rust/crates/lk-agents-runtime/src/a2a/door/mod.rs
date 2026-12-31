@@ -121,7 +121,10 @@ impl A2ADoor for Door {
                 Arc::new(super::recording::Target {
                     cloud,
                     version,
-                    defaults: config.record,
+                    options: lk_agents_core::telemetry::report::recording_options(
+                        config.server_record,
+                        config.record,
+                    ),
                     tasks: Arc::new(TaskSet::default()),
                     clock: env.clock.clone(),
                     spawner: spawner.clone(),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
@@ -10,7 +11,9 @@ import httpx
 import pytest
 from aiohttp import web
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord
+from opentelemetry.proto.trace.v1.trace_pb2 import Span
 
 from livekit.agents import (
     Agent,
@@ -65,13 +68,20 @@ def report_logs(uploads: dict[str, list[bytes]]) -> Iterator[LogRecord]:
                 yield from scope.log_records
 
 
+def spans(uploads: dict[str, list[bytes]]) -> list[Span]:
+    return [
+        span
+        for body in uploads.get("traces", [])
+        for resource in ExportTraceServiceRequest.FromString(body).resource_spans
+        for scope in resource.scope_spans
+        for span in scope.spans
+    ]
+
+
 @pytest.mark.parametrize(
-    ("server_record", "session_record", "signals", "mode", "markers"),
+    ("server_record", "endpoint_record", "signals", "mode", "markers"),
     [
         (None, None, {"recordings", "logs", "traces"}, "session", {"handler", "model"}),
-        (False, None, {"recordings", "logs"}, "enable", {"model"}),
-        (True, None, set(), "disable", set()),
-        (False, None, {"traces", "logs"}, "enable_traces", set()),
         (
             {"redaction": True},
             {"transcript": False},
@@ -85,6 +95,8 @@ def report_logs(uploads: dict[str, list[bytes]]) -> Iterator[LogRecord]:
         (False, None, set(), "direct", set()),
         (True, False, set(), "session", set()),
         (False, True, {"recordings", "logs", "traces"}, "session", {"handler", "model"}),
+        (False, {"transcript": True}, {"recordings", "logs"}, "session", set()),
+        (False, {"audio": True}, set(), "session", set()),
         ({"traces": False}, {"logs": False}, {"recordings", "logs"}, "session", set()),
         (True, {"transcript": False}, {"logs", "traces"}, "session", {"handler", "model"}),
     ],
@@ -93,7 +105,7 @@ async def test_a2a_recording(
     thread_storage: Storage,
     uploads: dict[str, list[bytes]],
     server_record: bool | RecordingOptions | None,
-    session_record: bool | RecordingOptions | None,
+    endpoint_record: bool | RecordingOptions | None,
     signals: set[str],
     mode: str,
     markers: set[str],
@@ -110,19 +122,13 @@ async def test_a2a_recording(
         endpoint="desk",
         description="Answers questions.",
         inbox="live" if mode == "live" else "queue",
+        record=endpoint_record,
     )
     async def desk(ctx: A2ASessionContext) -> object:
         logger = logging.getLogger("test.a2a")
         logger.warning("handler marker")
 
         def reply(_: object) -> str:
-            if mode == "enable":
-                session.update_options(record={"transcript": True})
-                session.update_options(record={"logs": True})
-            if mode == "enable_traces":
-                session.update_options(record={"traces": True})
-            if mode == "disable":
-                session.update_options(record=False)
             logger.warning("model marker")
             return "A recorded answer."
 
@@ -131,8 +137,7 @@ async def test_a2a_recording(
             return "A recorded answer."
         if mode == "agent":
             return await agent.run(ctx.message)
-        session = TextSession(agent=agent, record=session_record)
-        return await session.run(ctx.message, context=ctx.store.bind())
+        return await TextSession(agent=agent).run(ctx.message, context=ctx.store.bind())
 
     async with serving(server) as base_url, httpx.AsyncClient() as client:
         logging.getLogger("test.a2a").warning("worker marker")
@@ -151,6 +156,78 @@ async def test_a2a_recording(
         (body,) = uploads["recordings"]
         assert b"A question." in body and b"A recorded answer." in body
         assert b"audio/ogg" not in body
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_session_with_two_runs_uploads_once(
+    thread_storage: Storage, uploads: dict[str, list[bytes]], fails: bool
+) -> None:
+    server = AgentServer(
+        storage=thread_storage,
+        agent_name="front-desk",
+        api_key="APItest",
+        api_secret="secret-secret-secret-secret-secret",
+    )
+
+    @server.a2a_session(endpoint="desk", description="Help.")
+    async def desk(ctx: A2ASessionContext) -> object:
+        def say(reply: str) -> FakeLLM:
+            def respond(_: object) -> str:
+                logging.getLogger("test.a2a").warning("log %s", reply)
+                return reply
+
+            return FakeLLM(respond)
+
+        first = Agent(name="triage", instructions="Route.", llm=say("triage reply"))
+        second = Agent(name="billing", instructions="Bill.", llm=say("billing reply"))
+        await first.run(ctx.message)
+        result = await second.run(ctx.message)
+        if fails:
+            raise ValueError("after both runs")
+        return result
+
+    async with serving(server) as base_url, httpx.AsyncClient() as client:
+        body = message_send("A question.")
+        body["params"]["message"]["metadata"] = {
+            "https://livekit.io/a2a/ext/agents/v1/channel": "sms"
+        }  # type: ignore[index]
+        response = await client.post(f"{base_url}/desk/v1", json=body)
+        thread = response.json()["result"]["task"]["contextId"]
+
+    (upload,) = uploads["recordings"]
+    for marker in (b"A question.", b"triage reply", b"billing reply"):
+        assert upload.count(marker) == 1
+    (run_id,) = set(re.findall(rb"run_[A-Za-z0-9]{12}", upload))
+    header = upload.split(b"\r\n\r\n", 1)[1].split(b"\r\n--", 1)[0]
+    # Fields 12 to 14 of `MetricsRecordingHeader`, which the installed protocol lacks.
+    assert header.endswith(b"\x62\x0f" + thread.encode() + b"\x6a\x03sms" + b"\x72\x10" + run_id)
+    assert b"AJ_" not in upload
+
+    assert [span.name for span in spans(uploads)].count("agent_run") == 2
+    records = [*spans(uploads), *report_logs(uploads)]
+    for reply in ("triage reply", "billing reply"):
+        assert [r.body.string_value for r in report_logs(uploads)].count(f"log {reply}") == 1
+    for record in records:
+        attributes = {a.key: a.value.string_value for a in record.attributes}
+        assert attributes["lk.a2a.run_id"] == run_id.decode()
+        assert (attributes["lk.thread_id"], attributes["lk.channel"]) == (thread, "sms")
+        assert not {"job_id", "lk.job_id", "room_id"} & attributes.keys()
+    (usage,) = [
+        a.value.array_value.values
+        for r in report_logs(uploads)
+        if r.body.string_value == "session report"
+        for a in r.attributes
+        if a.key == "usage"
+    ]
+    assert (
+        sum(
+            field.value.int_value
+            for model in usage
+            for field in model.kvlist_value.values
+            if field.key == "requests"
+        )
+        == 2
+    )
 
 
 @pytest.mark.parametrize("mode", ["bound", "explicit", "live", "direct", "replay"])
@@ -196,12 +273,11 @@ async def test_a2a_reports_only_new_items_on_a_shared_thread(
     records = [
         r.SerializeToString() for r in report_logs(uploads) if r.body.string_value == "chat item"
     ]
-    expected_inputs = inputs[:1] if mode == "replay" else inputs
-    assert len(records) == len(expected_inputs) + 2
+    assert len(records) == len(inputs) + 2
     transcripts = uploads["recordings"]
     assert len(transcripts) == 2
     for payloads in (records, transcripts):
-        for marker in (*expected_inputs, "first reply", "second reply"):
+        for marker in (*inputs, "first reply", "second reply"):
             assert sum(marker.encode() in payload for payload in payloads) == 1
 
 
@@ -519,9 +595,8 @@ async def test_failed_door_close_still_closes_thread_server(
     assert server._thread_server is None
 
 
-@pytest.mark.parametrize("record_side", [True, False])
-async def test_live_routing_uses_the_side_requests_recording(
-    thread_storage: Storage, uploads: dict[str, list[bytes]], record_side: bool
+async def test_live_routing_records_under_the_side_request(
+    thread_storage: Storage, uploads: dict[str, list[bytes]]
 ) -> None:
     from .test_live_inbox import BookingService, front_desk, send, streaming
 
@@ -542,12 +617,7 @@ async def test_live_routing_uses_the_side_requests_recording(
 
     @server.a2a_session(endpoint="desk", description="Help.", inbox="live")
     async def desk(ctx: A2ASessionContext) -> object:
-        side = ctx.message.text_content == "When is check-in?"
-        session = TextSession(
-            agent=agent,
-            delegation=DelegationOptions(routing_model=router),
-            record=record_side if side else not record_side,
-        )
+        session = TextSession(agent=agent, delegation=DelegationOptions(routing_model=router))
         return await session.run(ctx.message, context=ctx.store.bind())
 
     async with (
@@ -570,42 +640,21 @@ async def test_live_routing_uses_the_side_requests_recording(
         await until(lambda: booking.reader.done(), "booking did not settle")
 
     assert len(router.requests) == 1
-    assert any(r.body.string_value == "routing marker" for r in report_logs(uploads)) is record_side
-    assert any(b"side-router" in body for body in uploads.get("traces", [])) is record_side
 
+    def run_ids(marker: bytes) -> set[str]:
+        return {
+            attribute.value.string_value
+            for record in [*spans(uploads), *report_logs(uploads)]
+            if marker in record.SerializeToString()
+            for attribute in record.attributes
+            if attribute.key == "lk.a2a.run_id"
+        }
 
-async def test_a2a_logs_follow_each_run_in_one_handler(
-    thread_storage: Storage, uploads: dict[str, list[bytes]]
-) -> None:
-    server = AgentServer(
-        storage=thread_storage,
-        agent_name="desk",
-        api_key="test",
-        api_secret="secret-secret-secret-secret-secret",
-    )
-    logger = logging.getLogger("test.a2a")
-
-    @server.a2a_session(endpoint="desk", description="Help.")
-    async def desk(ctx: A2ASessionContext) -> object:
-        def private(_: object) -> str:
-            logger.warning("private run")
-            return "first"
-
-        def public(_: object) -> str:
-            logger.warning("second run")
-            return "second"
-
-        first = TextSession(
-            agent=Agent(name="one", instructions="Help.", llm=FakeLLM(private)), record=False
-        )
-        second = TextSession(agent=Agent(name="two", instructions="Help.", llm=FakeLLM(public)))
-        await first.run(ctx.message)
-        return await second.run(ctx.message)
-
-    async with serving(server) as url, httpx.AsyncClient() as client:
-        response = await client.post(f"{url}/desk/v1", json=message_send("hello"))
-        assert "second" in response.text
-
-    messages = [record.body.string_value for record in report_logs(uploads)]
-    assert "private run" not in messages
-    assert messages.count("second run") == 1
+    (side_body,) = [
+        body
+        for body in uploads["recordings"]
+        if b"When is check-in?" in body and b"Reserve a room." not in body
+    ]
+    (side_run,) = run_ids(b"routing marker")
+    assert side_run.encode() in side_body
+    assert run_ids(b"side-router") == {side_run}

@@ -115,6 +115,7 @@ async fn frozen(host: Arc<dyn TurnHost>) -> (Store, Door, Arc<lk_agents_abi::Vir
 
 fn config() -> DoorConfig {
     DoorConfig {
+        server_record: None,
         record: None,
         partition_key: "desk".into(),
         holder: "door-worker".into(),
@@ -1249,7 +1250,7 @@ async fn shutdown_waits_for_a_report_past_the_door_cleanup_deadline() {
             api_key: "test".into(),
             api_secret: "test".into(),
         },
-        defaults: None,
+        options: Default::default(),
         version: String::new(),
         tasks: Arc::default(),
         clock: door.inner.clock.clone(),

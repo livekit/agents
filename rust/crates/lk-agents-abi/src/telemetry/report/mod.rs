@@ -186,6 +186,17 @@ pub struct SessionReport {
     #[host(default = None)]
     pub audio_recording_started_at: Option<f64>,
     pub sdk_version: String,
+    /// Set for an A2A session, whose job and room IDs are empty.
+    #[host(skip)]
+    pub text_run: Option<TextRun>,
+}
+
+/// What identifies an A2A session to Cloud.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextRun {
+    pub thread_id: String,
+    pub run_id: String,
+    pub channel: String,
 }
 
 /// The job a session report is made for, and the SDK that made it.
@@ -221,6 +232,7 @@ pub struct RecordingHeader {
     pub redaction_enabled: bool,
     /// [`SessionSummary`] as JSON, at most [`SESSION_SUMMARY_BYTES`].
     pub session_summary: String,
+    pub text_run: Option<TextRun>,
 }
 
 /// The process's LiveKit Cloud identity: the agent and its deployment, `None` when self-hosted.

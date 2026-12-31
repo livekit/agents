@@ -361,7 +361,6 @@ impl TurnHost for ManagedHandler {
             *host.runner.lock() = Some(Arc::downgrade(&runner));
             let mut updates = runner
                 .run(TextSessionRequest {
-                    record: None,
                     output: None,
                     session_sink: Some(binding.clone()),
                     session_id: format!("session_{}", ctx.thread_id),

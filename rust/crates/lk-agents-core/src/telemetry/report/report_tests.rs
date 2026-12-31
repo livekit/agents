@@ -118,6 +118,7 @@ fn report() -> SessionReport {
         audio_recording_path: Some("/tmp/recording.ogg".into()),
         audio_recording_started_at: Some(1_700_000_000.25),
         sdk_version: "2.0.0".into(),
+        text_run: None,
     }
 }
 

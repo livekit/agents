@@ -147,6 +147,7 @@ pub(crate) fn identity(job: &str) -> SessionIdentity {
     SessionIdentity {
         room_id: Some(format!("RM_{job}")),
         job_id: Some(job.to_owned()),
+        run_id: None,
         room_name: Some("private-room".into()),
         agent_name: Some("front-desk".into()),
         thread_id: (job == "AJ_1").then(|| "AT_1".into()),

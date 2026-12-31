@@ -40,6 +40,7 @@ fn identity(process: &ProcessIdentity, job: &SessionIdentity) -> common::Session
         room_id: job.room_id.clone(),
         lk_job_id: job.job_id.clone(),
         job_id: job.job_id.clone(),
+        run_id: job.run_id.clone(),
         room_name: job.room_name.clone().map(Content),
         agent_name: job.agent_name.clone(),
         cloud_agent_id: process.cloud_agent_id.clone(),

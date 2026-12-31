@@ -97,7 +97,7 @@ pub struct SessionWrite {
 
 /// What the handler reports through.
 pub struct HandlerTurn {
-    recording: Option<super::recording::HandlerRecording>,
+    recording: Option<Arc<super::recording::Recording>>,
     task_id: String,
     /// A turn that ended reads no more reports: a checkpoint then counts as a go-ahead and a
     /// session write as refused, through their dropped reply.
@@ -125,11 +125,8 @@ impl HandlerTurn {
 }
 
 impl HandlerPort for HandlerTurn {
-    fn start_recording(
-        &self,
-        request: Option<lk_agents_abi::telemetry::report::RecordingRequest>,
-    ) -> Option<Arc<dyn lk_agents_abi::a2a::turn::RunRecording>> {
-        self.recording.as_ref()?.start(request)
+    fn recording(&self) -> Option<Arc<dyn lk_agents_abi::a2a::turn::SessionRecording>> {
+        Some(self.recording.clone()?)
     }
 
     fn caller_transcript(&self, message_id: &str) -> Option<&[(usize, String)]> {
@@ -353,7 +350,7 @@ impl Handler {
         host: Arc<dyn TurnHost>,
         cx: crate::telemetry::Cx,
         ctx: lk_agents_abi::a2a::turn::TurnContext,
-        recording: Option<super::recording::HandlerRecording>,
+        recording: Option<Arc<super::recording::Recording>>,
         policy: lk_agents_abi::a2a::options::Policy,
         managed: Arc<ManagedOwner>,
         spawner: Arc<dyn lk_agents_abi::Spawner>,
@@ -384,7 +381,7 @@ impl Handler {
         // The handler's own scope: its channel can differ from the turn's first message's.
         let scope = crate::net::task::LogScope::of(&cx);
         let cx = match &turn.recording {
-            Some(recording) => recording.handler_context(cx),
+            Some(recording) => cx.with_job(Some(recording.key().clone())),
             None => cx,
         };
         let call = Box::pin(crate::net::task::in_log_scope(scope, async move {
@@ -393,7 +390,7 @@ impl Handler {
             // its final output, including admissions waiting for bounded report capacity.
             admitted.wait_output_admissions().await;
             if let (Some(recording), Ok(output)) = (&admitted.recording, &result) {
-                recording.finish_handler(&ctx, output);
+                recording.finish(&ctx, output);
             }
             // Closing a cancelled handler polls it to completion but discards its output.
             if !signal.is_cancelled()

@@ -15,7 +15,6 @@ from .agent_run import SayOutcome
 from .chat_items import ChatItem
 from .connect import APIConnectOptions
 from .delegation import DelegationOptions
-from .telemetry import RecordingRequest
 from .text_session import (
     LocalAgentTool,
     TextSessionAgent,
@@ -34,8 +33,6 @@ class TextSessionRunner:
         max_depth: int,
         delegation: DelegationOptions | None = None,
     ) -> Self: ...
-    def update_recording(self, record: RecordingRequest) -> None:
-        """Update the current run's Cloud recording settings."""
     def run(self, request: TextSessionRequest) -> TextSessionUpdates:
         """Runs the one request a runner serves; a second is refused."""
     def run_stream(

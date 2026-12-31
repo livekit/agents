@@ -121,14 +121,19 @@ another's data.
 ## LiveKit Cloud
 
 Cloud recording defaults to on for RTC and A2A. A2A requires a Cloud
-observability endpoint and project API key and secret. Each completed A2A
-run reports its new messages and usage. The report and transcript exclude
+observability endpoint and project API key and secret. Each A2A session, one
+call of the endpoint's handler, uploads once when the handler returns: its
+message, then the new messages and usage of every run it completed, or the
+handler's own reply when it ran none. The report and transcript exclude
 item IDs already in the thread's saved partition history. A new message with
-the same text and a different ID still counts. A direct handler reply uses
-the server defaults. Standalone text runs have no Cloud recording target.
+the same text and a different ID still counts. Standalone text runs have no
+Cloud recording target.
+
+An A2A session has no room or job. Its `lk.thread_id` and a new `lk.a2a.run_id`
+identify its report, logs, spans and metrics.
 
 Set `AgentServer(record=...)` for all sessions. Override it with
-`VoiceSession.start(record=...)` or `TextSession(record=...)`. A boolean
+`VoiceSession.start(record=...)` or `a2a_session(record=...)`. A boolean
 sets all signals. A dictionary changes only the supplied keys. Only the
 primary RTC session can record, and the job must allow recording.
 
@@ -140,10 +145,7 @@ session.update_options(record={"audio": True})  # Upload the whole call at sessi
 session.update_options(record={"audio": False})  # Skip the upload if this stays off.
 ```
 
-Both session types accept `update_options(record=...)`. For text, updates
-apply to active and future runs of that session.
-
-For RTC, updates before startup override the server defaults. Explicit settings
+An A2A endpoint's settings are fixed for all its sessions. For RTC, updates before startup override the server defaults. Explicit settings
 in `start(record=...)` take precedence. If recording is being initialized or
 another recording update is in progress, a new recording update raises an error.
 

@@ -6666,6 +6666,11 @@
           "required": false
         },
         {
+          "key": "lk.a2a.run_id",
+          "type": "string",
+          "required": false
+        },
+        {
           "key": "lk.pii.room_name",
           "type": "string",
           "required": false,

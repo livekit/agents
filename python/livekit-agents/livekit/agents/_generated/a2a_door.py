@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 
 @dataclass(kw_only=True, slots=True)
 class DoorConfig:
+    server_record: RecordingRequest | None = None
+    """The server's recording settings, which `record` overrides for this endpoint."""
     record: RecordingRequest | None = None
     partition_key: str
     holder: str
