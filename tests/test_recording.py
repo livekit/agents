@@ -1621,6 +1621,34 @@ def test_meter_provider_resource_carries_no_job_identity() -> None:
     assert resource.attributes["lk.agent_name"] == "test-agent"
 
 
+def test_tts_usage_records_reported_tokens_with_model_attributes() -> None:
+    from livekit.agents.metrics.base import Metadata, TTSMetrics
+    from livekit.agents.telemetry import otel_metrics
+
+    ev = TTSMetrics(
+        label="tts",
+        request_id="req",
+        timestamp=1.0,
+        ttfb=0.1,
+        duration=1.0,
+        audio_duration=0.5,
+        cancelled=False,
+        characters_count=5,
+        streamed=True,
+        metadata=Metadata(model_provider="example", model_name="speech"),
+    )
+    with (
+        patch.object(otel_metrics, "_tts_input_tokens") as inputs,
+        patch.object(otel_metrics, "_tts_output_tokens") as outputs,
+    ):
+        otel_metrics.collect_usage(ev.model_copy(update={"input_tokens": 7}))
+        otel_metrics.collect_usage(ev.model_copy(update={"output_tokens": 23}))
+
+    attrs = {"model_provider": "example", "model_name": "speech"}
+    inputs.add.assert_called_once_with(7, attributes=attrs)
+    outputs.add.assert_called_once_with(23, attributes=attrs)
+
+
 def test_metric_measurements_carry_job_identity() -> None:
     """Usage metrics are stamped with the job's identity and session metadata —
     the same per-job fields that ride on spans and logs."""
