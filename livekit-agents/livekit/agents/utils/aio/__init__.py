@@ -1,4 +1,4 @@
-from . import debug, duplex_unix, itertools
+from . import duplex_unix, itertools
 from .channel import Chan, ChanClosed, ChanReceiver, ChanSender
 from .counter import AsyncAtomicCounter
 from .interval import Interval, interval
@@ -22,7 +22,6 @@ __all__ = [
     "TaskSet",
     "WaitGroup",
     "WebSocketMonitor",
-    "debug",
     "cancel_and_wait",
     "duplex_unix",
     "itertools",
