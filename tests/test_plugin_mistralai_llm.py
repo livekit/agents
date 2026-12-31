@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import inspect
 import types
 from collections.abc import Callable
 from typing import Any
 
 import httpx2 as httpx
 import pytest
+from mistralai.client.conversations import Conversations
 from mistralai.client.errors import (
     HTTPValidationError,
     HTTPValidationErrorData,
@@ -311,5 +313,18 @@ class TestReasoningEffort:
             completion_args = conversations.requests[0]["completion_args"]
             assert completion_args.reasoning_effort == "none"
             assert completion_args.temperature == 0.2
+        finally:
+            await model.aclose()
+
+    @pytest.mark.asyncio
+    async def test_extra_kwargs_temperature_is_sent_in_completion_args(self) -> None:
+        conversations = _FakeConversations(lambda _: _no_events())
+        model = _model(conversations=conversations, temperature=0.2)
+
+        try:
+            await _run(model, extra_kwargs={"temperature": 0.0})
+            request = conversations.requests[0]
+            inspect.signature(Conversations.start_stream_async).bind(None, **request)
+            assert request["completion_args"].temperature == 0.0
         finally:
             await model.aclose()

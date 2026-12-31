@@ -241,6 +241,19 @@ class LLM(llm.LLM):
             elif resolved_tool_choice in ("auto", "none"):
                 completion_args["tool_choice"] = resolved_tool_choice
 
+        # start_stream_async() only takes these inside completion_args
+        for param in (
+            "max_tokens",
+            "temperature",
+            "top_p",
+            "presence_penalty",
+            "frequency_penalty",
+            "random_seed",
+            "reasoning_effort",
+        ):
+            if param in extra:
+                completion_args[param] = extra.pop(param)
+
         # completion_args passed through extra_kwargs win over the configured options
         caller_args = extra.get("completion_args")
         if isinstance(caller_args, CompletionArgs):
