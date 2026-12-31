@@ -501,6 +501,7 @@ class SpeechStream(stt.SpeechStream):
         self._model_endpoint = model_endpoint
         self._session = http_session
         self._speech_duration: float = 0
+        self._speaking = False
 
         # keep a list of final transcripts to combine them inside the END_OF_SPEECH event
         self._final_events: list[SpeechEvent] = []
@@ -662,6 +663,12 @@ class SpeechStream(stt.SpeechStream):
                         segments[-1].get("end_time", 0.0) if segments else 0.0
                     ) + self.start_time_offset
 
+                    if text and not self._speaking:
+                        self._speaking = True
+                        self._event_ch.send_nowait(
+                            stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH)
+                        )
+
                     if not is_final:
                         if text:
                             event = stt.SpeechEvent(
@@ -698,6 +705,12 @@ class SpeechStream(stt.SpeechStream):
                             )
                             self._final_events.append(event)
                             self._event_ch.send_nowait(event)
+
+                        if self._speaking:
+                            self._speaking = False
+                            self._event_ch.send_nowait(
+                                stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH)
+                            )
 
                     if msg_type == "transcription" or "transcript" in data or "segments" in data:
                         self._mark_provider_progress()
