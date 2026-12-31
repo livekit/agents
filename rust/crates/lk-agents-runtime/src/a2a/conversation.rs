@@ -1,4 +1,5 @@
 use super::*;
+use lk_agents_core::a2a::task::machine::TaskEnding;
 use std::future::Future;
 
 enum OwnerRead<T> {
@@ -11,13 +12,25 @@ impl Turn {
     pub(super) async fn cancel_live_tasks(
         &self,
         call: &mut Call,
-        tasks: Vec<String>,
+        sources: Vec<(String, String)>,
     ) -> Result<Completion, StorageError> {
         let unowned = match call.managed.commands() {
-            Some(owner) => self.owner_receipt(call, owner.cancel_live_tasks(tasks)).await?,
-            None => tasks,
+            Some(owner) => self.owner_receipt(call, owner.cancel_live_tasks(sources)).await?,
+            None => sources.into_iter().map(|(source, _)| source).collect(),
         };
         Ok(Completion::CancelledLive(unowned))
+    }
+
+    pub(super) async fn end_live_task(
+        &self,
+        call: &mut Call,
+        ending: TaskEnding,
+    ) -> Result<Completion, StorageError> {
+        let released = match call.managed.commands() {
+            Some(owner) => self.owner_receipt(call, owner.end_live_task(ending)).await?,
+            None => Vec::new(),
+        };
+        Ok(Completion::EndedTask(released))
     }
 
     pub(super) async fn prepare_dialogue(

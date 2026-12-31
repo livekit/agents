@@ -35,6 +35,10 @@ pub enum Policy {
     /// two tasks is sampled too; after its turn a task draws a new priority. It explores
     /// production runtime task interleavings, including I/O cancellation and cleanup.
     TaskBridge,
+    /// The task bridge over the channel's own order: only the order of tasks is sampled, so an
+    /// event never overtakes one that was sent before it. Outside [`Policy::ALL`]: a case asks
+    /// for it when what it pins is the order two tasks send in.
+    TaskOrder,
 }
 
 impl Policy {
@@ -58,7 +62,7 @@ impl Policy {
     fn sampling(self) -> Sampling {
         match self {
             Policy::Arrival => Sampling::Arrival,
-            Policy::BasicPos | Policy::TaskBridge => Sampling::BasicPos,
+            Policy::BasicPos | Policy::TaskBridge | Policy::TaskOrder => Sampling::BasicPos,
         }
     }
 }
@@ -83,6 +87,7 @@ pub enum Next {
 
 pub struct Queue {
     sched: Sched<Source, Item>,
+    policy: Policy,
     /// What was dispatched, in order, folded: two runs that dispatched the same steps in the same
     /// order agree on it.
     order: u64,
@@ -180,6 +185,7 @@ fn label(event: &VoiceRuntimeEvent) -> &'static str {
             VoiceEvent::LocalInputDelivered(_) => "LocalInputDelivered",
             VoiceEvent::LocalInputCandidates(_) => "LocalInputCandidates",
             VoiceEvent::RemoteInputRetired { .. } => "RemoteInputRetired",
+            VoiceEvent::CallForwarded { .. } => "CallForwarded",
             VoiceEvent::RemoteResponseFailed { .. } => "RemoteResponseFailed",
         },
     }
@@ -200,6 +206,8 @@ enum Source {
     Leg(Leg),
     Kind(Discriminant<VoiceEvent>),
     Event(Discriminant<VoiceRuntimeEvent>),
+    /// The one channel every event is sent on, under [`Policy::TaskOrder`].
+    Channel,
     /// The microphone's frames channel.
     Frames,
 }
@@ -238,6 +246,7 @@ impl Queue {
         let rng = Rng::with_seed(schedule ^ POLICY_STREAM.rotate_left(32));
         Queue {
             sched: Sched::new(policy.sampling(), rng, &[POOL]),
+            policy,
             order: ORDER_SEED,
             trail: CURRENT.with_borrow(Arc::clone),
         }
@@ -245,7 +254,11 @@ impl Queue {
 
     pub fn push(&mut self, event: VoiceRuntimeEvent) {
         let kind = label(&event);
-        let arrival = self.sched.push(Source::of(&event), Item::Event(Box::new(event)));
+        let source = match self.policy {
+            Policy::TaskOrder => Source::Channel,
+            _ => Source::of(&event),
+        };
+        let arrival = self.sched.push(source, Item::Event(Box::new(event)));
         self.trail.lock().unwrap().pending.insert(arrival, kind);
     }
 

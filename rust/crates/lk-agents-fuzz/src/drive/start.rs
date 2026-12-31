@@ -23,7 +23,8 @@ impl Run {
         )));
         let time = Timebase::of_clock(wall_clock.clone());
         let stamps = Stamps::new(time.clone());
-        let gate = (policy == Policy::TaskBridge).then(|| Arc::new(super::queue::Gate::new()));
+        let gate = matches!(policy, Policy::TaskBridge | Policy::TaskOrder)
+            .then(|| Arc::new(super::queue::Gate::new()));
         let tasks = Arc::new(Tasks {
             runtime: tokio::runtime::Handle::current(),
             stamps: stamps.clone(),

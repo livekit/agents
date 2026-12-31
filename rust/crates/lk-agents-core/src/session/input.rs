@@ -510,7 +510,7 @@ pub fn waits(state: &SessionSnapshot) -> Waits {
 }
 
 /// The executions of `before` that no longer wait on an open question, each with the execution
-/// that closed its question. A human turn without an execution, as in a call, names none.
+/// that answered its question, else the one that saves. An answer given in a call names none.
 pub fn ended_waits(
     before: &Waits,
     now: &Waits,
@@ -518,15 +518,14 @@ pub fn ended_waits(
 ) -> BTreeMap<String, Option<String>> {
     let mut ended = BTreeMap::new();
     for (question, asked_by) in before {
-        let closed_by = match (occurrence(state, question), question) {
-            (Some((InputRequestState::Open | InputRequestState::Responding, _)), _) => continue,
-            (Some((InputRequestState::Responded, Some(answer))), _) => {
+        let closed_by = match occurrence(state, question) {
+            Some((InputRequestState::Open | InputRequestState::Responding, _)) => continue,
+            Some((InputRequestState::Responded, Some(answer))) => {
                 let said = state.chat_history.iter().find(|said| said.id == answer);
                 said.and_then(|said| execution::recorded(&said.extra))
             }
-            // the turn that ended a child agent took its questions with it
-            (None, InputRequestRef::Agent { .. }) => Some(state.execution_id.clone()),
-            _ => None,
+            // the turn that saves closed it: asked again, forwarded, or its agent ended
+            _ => Some(state.execution_id.clone()),
         };
         for execution in asked_by {
             if !now.values().any(|waiting| waiting.contains(execution)) {

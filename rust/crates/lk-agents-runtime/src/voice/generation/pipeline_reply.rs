@@ -315,7 +315,7 @@ async fn pipeline_reply_task_impl(
             shared.report(GenEvent::GuardrailReplacement { speech: handle.id(), text });
         }
     }
-    let forwarded_text_empty = finished.outcome.forwarded_text.is_empty();
+    let forwarded_text_empty = finished.outcome.forwarded_text.trim().is_empty();
     let next = run_tools(shared, handle, ctx, tools, forwarded_text_empty).await;
     if matches!(next, Some(StepNext::Done))
         && let Some(action) = &ctx.plan.guardrail

@@ -241,6 +241,65 @@ async fn a_subscription_settling_a_terminal_task_begins_at_once() {
     store.close().await;
 }
 
+static OVERTAKEN_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+host!(OvertakenHost, |ctx, turn| {
+    let friday = ctx.batch.last().and_then(|message| message.parts.first()).is_some_and(|part| {
+        matches!(part, lk_agents_abi::a2a::client::MessagePart::TextPart { text, .. } if text == "Friday")
+    });
+    if friday {
+        turn.token("Friday".into()).await;
+        OVERTAKEN_GATE.acquire().await.unwrap().forget();
+        HandlerOutput { input_required: Some("Which Friday?".into()), ..Default::default() }
+    } else {
+        turn.token("Saturday".into()).await;
+        HandlerOutput { output: Some(json!("Saturday")), ..Default::default() }
+    }
+});
+
+/// A subscription to a corrected task reads what its first request got: the overtaken turn's text,
+/// then the outcome in its place, never the overtaken question.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_to_a_corrected_task_reads_its_one_outcome() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(OvertakenHost));
+    let first = door.dispatch(body("SendStreamingMessage", json!({"message": {"messageId": "first", "role": "ROLE_USER", "parts": [{"text": "Friday"}]}})), principal(true), None, None, None, None, None).await;
+    let mut sent = Vec::new();
+    while sent.len() < 2 {
+        sent.push(frame_of(&first.next().await.unwrap().unwrap()));
+    }
+    let task = sent[0].1["task"].clone();
+    let correction = door.dispatch(body("SendStreamingMessage", json!({"message": {"messageId": "correction", "contextId": task["contextId"], "taskId": task["id"], "role": "ROLE_USER", "parts": [{"text": "Saturday"}]}})), principal(true), None, None, None, None, None).await;
+    // announced: the correction is saved before the turn it overtakes ends
+    let announced = frame_of(&correction.next().await.unwrap().unwrap());
+    assert_eq!(announced.1["task"]["id"], task["id"]);
+    OVERTAKEN_GATE.add_permits(1);
+    while let Some(frame) = correction.next().await.unwrap() {
+        assert_eq!(frame_of(&frame).0, None);
+    }
+    while let Some(frame) = first.next().await.unwrap() {
+        sent.push(frame_of(&frame));
+    }
+    let text = |event: &Value| event.pointer("/artifactUpdate/artifact/parts/0/text").cloned();
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert_eq!(text(&sent[1].1), Some(json!("Friday")));
+    assert_eq!(text(&sent[2].1), Some(json!("Saturday")));
+    assert_eq!(state(&sent[3].1), Some("TASK_STATE_COMPLETED"));
+
+    let mut from = json!({"id": task["id"], "contextId": task["contextId"]});
+    let snapshot = frames(&door, "SubscribeToTask", from.clone()).await;
+    assert_eq!(snapshot.len(), 1);
+    let artifacts = snapshot[0].1["task"]["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0]["parts"][0]["text"], "Saturday");
+    for (offset, rest) in [("-1", &sent[..]), (sent[1].0.as_deref().unwrap(), &sent[2..])] {
+        from["offset"] = json!(offset);
+        assert_eq!(frames(&door, "SubscribeToTask", from.clone()).await, rest);
+    }
+    door.aclose().await;
+    store.close().await;
+}
+
 /// A request without a `taskId` leaves the waiting task's stream at its question, for the answer
 /// that names the task.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

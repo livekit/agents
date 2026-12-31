@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use livekit_protocol::agent::ChatRole;
 use livekit_protocol::agent::chat_context::chat_item;
+use lk_agents_abi::a2a::metadata::INTERRUPTED_KEY;
 use lk_agents_abi::storage::journal::JournalEvent;
 use serde_json::json;
 
@@ -444,6 +445,85 @@ async fn a_cancel_never_overwrites_a_terminal_task(backend: Backend) {
     fx.cleanup(&[&s]).await;
 }
 
+/// A cancel keeps only the replies of what the framework stored, whatever else is there.
+async fn a_cancel_keeps_only_the_replies(backend: Backend) {
+    let fx = backend.fixture(None).await;
+    let s = fx.thread().await;
+    let partition_key = s.partition(PARTITION_KEY);
+    let reply = json!({"message_id": "m2", "text": "Noted."});
+    for (task_id, internal, kept) in [
+        ("AST_1", json!({"answered": true, "other": 1, "replies": [reply]}), Some("Noted.")),
+        ("AST_2", json!({"answered": true, "other": 1}), None),
+    ] {
+        partition_key.submit(&submitted(task_id)).await.unwrap();
+        let sql =
+            format!("UPDATE tasks SET internal = jsonb('{internal}') WHERE task_id = '{task_id}'");
+        s.conn().batch(vec![crate::sql::Statement::raw(sql)]).await.unwrap();
+        let canceled = partition_key.cancel_task(task_id, Default::default()).await.unwrap();
+        let left = canceled.unwrap().internal.map(|i| (i.answered, i.replies[0].text.clone()));
+        assert_eq!(left, kept.map(|text| (false, text.to_owned())));
+    }
+    fx.cleanup(&[&s]).await;
+}
+
+/// A task that ends without a message of its own does not show an earlier turn's reply.
+async fn a_task_that_ends_drops_its_earlier_status_message(backend: Backend) {
+    let fx = backend.fixture(None).await;
+    let s = fx.thread().await;
+    let partition_key = s.partition(PARTITION_KEY);
+    for (task_id, cancel) in [("AST_1", false), ("AST_2", true)] {
+        let reply = crate::thread::run::agent_message(Vec::new(), task_id, "msg_reply".into());
+        let progress = TaskPatch { status_message: Some(reply), ..TaskPatch::default() };
+        let ends = [(TaskState::Working, progress), (TaskState::Completed, TaskPatch::default())];
+        for (status, patch) in ends.into_iter().take(if cancel { 1 } else { 2 }) {
+            let options = RunOptions::new(format!("{task_id}_{}", status.as_str()), task_id);
+            let mut run = partition_key.open(options, &crate::Holder::new("test")).await.unwrap();
+            run.tasks().write(task_id, status, patch).await.unwrap();
+            run.commit(CommitOptions::default()).await.unwrap();
+        }
+        if cancel {
+            partition_key.cancel_task(task_id, Default::default()).await.unwrap();
+        }
+
+        let row = partition_key.task(task_id).await.unwrap().unwrap();
+        assert!(row.terminal());
+        assert_eq!(row.data.status_message, None, "{:?}", row.status);
+    }
+    fx.cleanup(&[&s]).await;
+}
+
+/// The answer, question or failure of a turn does not end a task whose change waits for its turn.
+async fn a_commit_keeps_a_changing_task_open(backend: Backend) {
+    let fx = backend.fixture(None).await;
+    let s = fx.thread().await;
+    let partition_key = s.partition(PARTITION_KEY);
+    let ask = Some(lk_agents_abi::storage::Ask::default());
+    let interrupted = Some([(INTERRUPTED_KEY.to_owned(), true.into())].into_iter().collect());
+    for (n, status, patch) in [
+        (1, TaskState::Completed, TaskPatch::default()),
+        (2, TaskState::Failed, TaskPatch::default()),
+        (3, TaskState::InputRequired, TaskPatch { ask, ..TaskPatch::default() }),
+        (4, TaskState::Rejected, TaskPatch::default()),
+        (5, TaskState::Canceled, TaskPatch { metadata: interrupted, ..TaskPatch::default() }),
+        (6, TaskState::Working, TaskPatch { answered: true, ..TaskPatch::default() }),
+    ] {
+        let (task_id, run_id) = (format!("AST_{n}"), format!("r{n}"));
+        let mut run = partition_key
+            .open(RunOptions::new(&run_id, &task_id), &crate::Holder::new("test"))
+            .await
+            .unwrap();
+        run.tasks().write(&task_id, status, patch).await.unwrap();
+        let changing = vec![task_id.clone()];
+        run.commit(CommitOptions { changing, ..CommitOptions::default() }).await.unwrap();
+
+        let row = partition_key.task(&task_id).await.unwrap().unwrap();
+        assert_eq!(row.status, TaskState::Working, "{status:?}");
+        assert!(row.internal.is_none_or(|i| i.ask.is_none() && !i.answered));
+        assert!(row.data.metadata.is_empty(), "{:?}", row.data.metadata);
+    }
+    fx.cleanup(&[&s]).await;
+}
+
 /// A client's cancel during the run wins: the run's commit lands its history but cannot
 /// move the canceled row, in either race order.
 async fn a_commit_never_overwrites_a_canceled_task(backend: Backend) {
@@ -473,8 +553,8 @@ async fn a_commit_never_overwrites_a_canceled_task(backend: Backend) {
     fx.cleanup(&[&s1, &s2]).await;
 }
 
-/// A row a turn answered `working` (its handler's `Working` outcome) is no run's: a pickup leaves
-/// it as the turn answered it rather than failing it as a dead holder's.
+/// A row a turn answered `working` (its handler's `Working` outcome) is no run's: a pickup and a
+/// failure leave it as the turn answered it.
 async fn a_pickup_leaves_a_row_answered_working(backend: Backend) {
     let fx = backend.fixture(None).await;
     let s = fx.thread().await;
@@ -489,9 +569,43 @@ async fn a_pickup_leaves_a_row_answered_working(backend: Backend) {
     run.commit(CommitOptions::default()).await.unwrap();
 
     assert_eq!(partition_key.pickup("AST_1").await.unwrap(), None, "no dead holder's row");
+    let failed = crate::thread::run::agent_message(Vec::new(), "AST_1", "msg_failed".into());
+    let lost = lk_agents_abi::storage::thread::TaskReason::WorkerLost;
+    assert!(!partition_key.fail_orphan("AST_1", lost, &failed).await.unwrap());
     let row = partition_key.task("AST_1").await.unwrap().unwrap();
     assert_eq!(row.status, TaskState::Working);
     assert!(row.internal.is_some_and(|i| i.answered));
+    fx.cleanup(&[&s]).await;
+}
+
+/// A row whose history another message's turn extended had its turn: no pickup runs it again,
+/// whether that turn left it `submitted` or `working`.
+async fn a_pickup_leaves_a_row_another_turn_extended(backend: Backend) {
+    let fx = backend.fixture(None).await;
+    let s = fx.thread().await;
+    let partition_key = s.partition(PARTITION_KEY);
+    for (id, status) in [("AST_1", TaskState::Working), ("AST_2", TaskState::Submitted)] {
+        partition_key.submit(&submitted(id)).await.unwrap();
+        let mut run = partition_key
+            .open(RunOptions::new(format!("r_{id}"), id), &crate::Holder::new("test"))
+            .await
+            .unwrap();
+        let message = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text("hi")]);
+        let history = Some(vec![message.clone(), message]);
+        let extended = TaskPatch { history, ..TaskPatch::default() };
+        run.tasks().write(id, status, extended).await.unwrap();
+        run.commit(CommitOptions::default()).await.unwrap();
+
+        assert_eq!(partition_key.pickup(id).await.unwrap(), None);
+        let claim = RunOptions {
+            pickup: TaskPickup::Claim,
+            ..RunOptions::new("claim_".to_owned() + id, id)
+        };
+        let mut run = partition_key.open(claim, &crate::Holder::new("test")).await.unwrap();
+        assert!(!run.picked_up());
+        run.abandon(RunOutcome::Failed, "unused").await.unwrap();
+        assert_eq!(partition_key.task(id).await.unwrap().unwrap().status, status);
+    }
     fx.cleanup(&[&s]).await;
 }
 
@@ -677,7 +791,11 @@ crate::contract!(
     a_concurrent_run_refuses_to_edit_or_delete_loaded_history,
     an_item_id_of_another_partition_fails_the_commit_without_mutation,
     a_cancel_never_overwrites_a_terminal_task,
+    a_cancel_keeps_only_the_replies,
+    a_task_that_ends_drops_its_earlier_status_message,
+    a_commit_keeps_a_changing_task_open,
     a_pickup_leaves_a_row_answered_working,
+    a_pickup_leaves_a_row_another_turn_extended,
     a_task_stored_as_ended_loses_its_caller_transcript,
     a_commit_never_overwrites_a_canceled_task,
     a_concurrent_write_keeps_a_row_canceled_mid_turn,

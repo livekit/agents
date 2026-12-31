@@ -241,6 +241,19 @@ impl Publisher {
         .await;
     }
 
+    /// The stored reply to the message it answers, announcing the task of a resent one: only
+    /// `accepted` makes its events the task's stream's to keep.
+    pub async fn reply(&self, task_id: &str, text: String) {
+        let event = TurnEvent::Progress { task_id: task_id.into(), text, reply_required: true };
+        self.publish(task_id, false, false, |publication| {
+            let now = unix_now_ms();
+            let announced = publication.announce(task_id, &self.context, now);
+            let reply = publication.event(&event, &self.context, shortuuid("msg_"), now);
+            announced.into_iter().chain(reply).collect()
+        })
+        .await;
+    }
+
     /// A source-owned exact output. Success means this local A2A observer boundary accepted
     /// the frame, or the task's stream kept it for the observer to resume, not that a frontend
     /// spoke it. Missing, closed or detached observers are failures, and an output refused before

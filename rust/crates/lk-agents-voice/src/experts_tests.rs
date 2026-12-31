@@ -394,6 +394,20 @@ fn retained_records_restore_without_presenting_a_delivered_occurrence_again() {
     assert_eq!(restored.next(floor(&tools)), None);
 }
 
+/// The newest call is saved, and a record saved without it keeps the outcome on its first call.
+#[test]
+fn a_saved_record_keeps_its_newest_call() {
+    let mut experts = opened();
+    experts.forwarded("call_1", "call_2".into());
+    let mut saved = serde_json::to_value(&experts).unwrap();
+    for outcome_on in ["call_2", "call_1"] {
+        let mut restored: Experts = serde_json::from_value(saved.clone()).unwrap();
+        restored.outcome("call_1", ToolOutcome::Failed("Refund declined".into()));
+        assert_eq!(restored.written_on("call_1").0, outcome_on);
+        saved["delegations"]["call_1"].as_object_mut().unwrap().remove("newest");
+    }
+}
+
 #[test]
 fn an_outcome_resolves_the_originating_call_only_once_its_pending_output_is_recorded() {
     let tools = [refunds()];
@@ -401,12 +415,12 @@ fn an_outcome_resolves_the_originating_call_only_once_its_pending_output_is_reco
     experts.outcome("call_1", ToolOutcome::Failed("Refund declined".into()));
     assert_eq!(experts.next(floor(&tools)), None);
     assert_eq!(experts.pending_output("call_1", "working"), None);
-    assert!(experts.recorded("call_1"));
+    assert!(experts.recorded("call_1").is_some());
     assert_eq!(
         experts.pending_output("call_1", "working"),
         Some(ToolOutcome::Failed("Refund declined".into()))
     );
-    assert!(!experts.recorded("call_1"));
+    assert!(experts.recorded("call_1").is_none());
     assert_eq!(experts.next(floor(&tools)), None, "the deferred tool reply tells it");
 }
 

@@ -24,6 +24,8 @@ pub(crate) struct Tools {
     pub(crate) running: Vec<Running>,
     /// Ended delegations, by output id, until their result is recorded.
     pub(crate) ended: BTreeMap<String, Running>,
+    /// The outputs an outcome can wait for, with the reply that made each call.
+    pub(crate) awaited: BTreeMap<String, SpeechId>,
     /// Update pairs batched for the next deferred reply.
     pub(crate) pending: Vec<Pending>,
     pub(crate) reply: Option<ToolReply>,

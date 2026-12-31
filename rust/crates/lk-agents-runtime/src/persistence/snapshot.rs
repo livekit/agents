@@ -358,6 +358,8 @@ pub struct SessionRun {
     state: Option<Value>,
     /// The open questions of the state as last read or written.
     waits: Waits,
+    /// The tasks whose own turn is still to end them.
+    running: Vec<String>,
 }
 
 impl SessionRun {
@@ -372,11 +374,15 @@ impl SessionRun {
             // the run that saved an answer can end before it checks the task that asked
             withdraw_canceled(run.partition(), state, input::held(&saved)).await?;
         }
-        Ok(Self { run, state, waits })
+        Ok(Self { run, state, waits, running: Vec::new() })
     }
 
     pub fn state(&self) -> Option<&Value> {
         self.state.as_ref()
+    }
+
+    pub fn set_running(&mut self, tasks: Vec<String>) {
+        self.running = tasks;
     }
 
     pub fn set_state(&mut self, state: Value) {
@@ -395,7 +401,8 @@ impl SessionRun {
 
     /// A task's question is a copy of the one it forwards: the write that closes the original
     /// completes a task that then waits on no open question, merged into the task whose turn closed
-    /// it. Returns the local questions that the state answers, with the tasks that asked them.
+    /// it. A task that still runs goes on without its question. Returns the local questions that
+    /// the state answers, with the tasks that asked them.
     async fn end_waits(&mut self, state: &Value) -> Result<Waits, StorageError> {
         // a run without the lease writes no state
         let Some(saved) = self.run.lease().and_then(|_| conversation(state)) else {
@@ -408,6 +415,10 @@ impl SessionRun {
                 continue;
             }
             let mut patch = TaskPatch::default();
+            if self.running.contains(&task_id) {
+                self.run.tasks().write(&task_id, TaskState::Working, patch).await?;
+                continue;
+            }
             // outside an endpoint, a saved conversation still names its last task
             if let Some(closed_by) = closed_by
                 && !self.run.task_id().is_empty()

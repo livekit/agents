@@ -268,7 +268,8 @@ and the full campaigns; it needs cargo-nextest.
 `Arrival` uses the baseline source ordering, `BasicPos` samples event-source and task-pool
 turns, and `TaskBridge` also samples individual bridged task turns. These are scheduling
 policies, not three different generators. Neither sampling policy explores every possible
-interleaving. Core transitions and their internal signal order stay synchronous.
+interleaving. A regression can ask for `TaskOrder`, which samples task turns but keeps events in
+the order they were sent. Core transitions and their internal signal order stay synchronous.
 
 Add `VOICE_TRACE=1` for applied inputs and `VOICE_JOURNAL=1` for journal output. `VOICE_HANG_S`
 controls an independent real-time watchdog; it aborts a stuck process, real time does not

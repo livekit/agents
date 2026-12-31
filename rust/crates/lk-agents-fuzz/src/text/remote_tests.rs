@@ -544,11 +544,14 @@ impl lk_agents_abi::a2a::remote::DelegationHost for Presenter {
                 database.lose_next_write_acknowledgement();
             }
             let answer = self.answer.clone().unwrap();
+            let task = task.clone();
             self.background.as_ref().unwrap().spawn("fixture remote answer", async move {
                 // This fixture loses the response after its business operation commits.
                 assert!(
                     driver
                         .input(
+                            Some("change"),
+                            task,
                             lk_agents_abi::a2a::remote::DelegationInput {
                                 arguments: json!({"request": answer}),
                                 structured: false,
@@ -1144,3 +1147,6 @@ mod completed_child;
 
 #[path = "remote_stream_tests.rs"]
 mod lost_stream;
+
+#[path = "remote_change_tests.rs"]
+mod unconfirmed_change;

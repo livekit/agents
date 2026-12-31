@@ -201,6 +201,8 @@ async fn bound_cancel(cancel_reply: CancelReply, queue_continuation: bool) {
         assert!(
             driver
                 .input(
+                    Some("change"),
+                    RemoteTaskRef { task_id: "booking".into(), context_id: "trip".into() },
                     DelegationInput {
                         arguments: json!({"request":"Actually Saturday"}),
                         structured: false,

@@ -76,9 +76,9 @@ pub struct PendingAnswer {
 
 /// Correlate an incoming message with transport tasks. The conversation owner recognizes a
 /// human response; transport admission never turns arbitrary input into a tool result.
-/// Continuing the waiting task (`taskId`) makes it the answer, working again with the message
-/// appended to its history, and merges the row the message came in under into it; a message that
-/// names no waiting task answers under its own.
+/// Continuing an open task (`taskId`, or the task it was merged into) makes it the answer,
+/// working again with the message appended to its history, and merges the row the message came in
+/// under into it; a message that names no open task answers under its own.
 pub fn answer_pending(
     pending: Option<&TaskRow>,
     last: &Message,
@@ -90,11 +90,12 @@ pub fn answer_pending(
         continued: None,
     };
     let Some(pending) = pending else { return out };
-    let Some(ask) = pending.internal.as_ref().and_then(|internal| internal.ask.as_ref()) else {
+    let ask = pending.internal.as_ref().and_then(|internal| internal.ask.as_ref());
+    if ask.is_none() && !matches!(pending.status, TaskState::Submitted | TaskState::Working) {
         return out;
-    };
+    }
     out.answer_task = pending.task_id.clone();
-    out.continued = Some(ask.clone());
+    out.continued = ask.cloned();
     out.transitions.push(TaskTransition {
         task_id: received_task.to_owned(),
         status: TaskState::Completed,
@@ -151,8 +152,6 @@ pub struct Settle<'a> {
     pub stop: Option<Stop>,
     /// The answer row was already canceled by a client when the turn yielded.
     pub answer_canceled: bool,
-    /// A progress report leaves the managed handler running.
-    pub managed_working: bool,
     /// The question of the task the message continued ([`PendingAnswer::continued`]).
     pub continued: Option<&'a Ask>,
     /// A question becomes the partition's pending one, the next message's to answer; not under a run
@@ -186,6 +185,7 @@ pub fn settle(s: Settle<'_>) -> Result<Settlement, StorageError> {
         interrupted: s.stop.is_some() || out.interrupted,
     };
     let answer = s.answer_task.to_owned();
+    // before the answer's row: its write looks for messages that name a task merged into it
     settled.merge_batch(s.batch, s.task_ids, &answer);
     if s.stop == Some(Stop::ClientCanceled) || (settled.interrupted && s.answer_canceled) {
         return Ok(settled.client_canceled(answer, s.answer_canceled, s.continued));
@@ -196,7 +196,8 @@ pub fn settle(s: Settle<'_>) -> Result<Settlement, StorageError> {
     let base = match received {
         true => TaskPatch {
             message_id: Some(last.message_id.clone()),
-            history: Some(s.batch.iter().map(Message::to_a2a).collect()),
+            // the receive stored a lone message, and a continuation appends to it
+            history: (s.batch.len() > 1).then(|| s.batch.iter().map(Message::to_a2a).collect()),
             ..TaskPatch::default()
         },
         false => TaskPatch::default(),
@@ -217,7 +218,7 @@ pub fn settle(s: Settle<'_>) -> Result<Settlement, StorageError> {
     let status_message = text.map(|t| agent_text(&answer, t, s.ids.status_message.clone()));
     let patch = TaskPatch { status_message, metadata, ..base };
     if let Some(status) = out.status {
-        return settled.transport_status(status, answer, patch, s.managed_working);
+        return settled.transport_status(status, answer, patch);
     }
     Ok(settled.completed(answer, output, patch, s.ids.artifact))
 }
@@ -376,7 +377,6 @@ impl Settlement {
         status: TaskState,
         answer: String,
         patch: TaskPatch,
-        managed_working: bool,
     ) -> Result<Self, StorageError> {
         self.outcome = match status {
             TaskState::Rejected => RunOutcome::Rejected,
@@ -387,8 +387,7 @@ impl Settlement {
                 )));
             }
         };
-        let patch =
-            TaskPatch { answered: status == TaskState::Working && !managed_working, ..patch };
+        let patch = TaskPatch { answered: status == TaskState::Working, ..patch };
         self.transitions.push(TaskTransition { task_id: answer, status, patch });
         Ok(self)
     }
@@ -474,6 +473,7 @@ pub fn result_for(record: TaskRow, thread_id: &str, run_id: Option<&str>) -> Tur
         task: record,
         thread_id: thread_id.to_owned(),
         run_id: run_id.map(str::to_owned),
+        overtaken: false,
     }
 }
 
@@ -565,7 +565,6 @@ mod tests {
         let batch = [msg("m1", "where"), msg("m2", "are you")];
         let task_ids = ["AST_1".to_owned(), "AST_2".to_owned()];
         settle(Settle {
-            managed_working: false,
             batch: &batch,
             task_ids: &task_ids,
             answer_task: "AST_2",
@@ -583,6 +582,33 @@ mod tests {
 
     fn statuses(s: &Settlement) -> Vec<(&str, TaskState)> {
         s.transitions.iter().map(|t| (t.task_id.as_str(), t.status)).collect()
+    }
+
+    /// The receive stored a lone message, and a continuation may have appended to it since.
+    #[test]
+    fn only_a_batch_of_several_messages_writes_its_tasks_history() {
+        let batch = [msg("m1", "where"), msg("m2", "are you")];
+        let task_ids = ["AST_1".to_owned(), "AST_2".to_owned()];
+        let history = |n: usize| {
+            let settled = settle(Settle {
+                batch: &batch[..n],
+                task_ids: &task_ids[..n],
+                answer_task: &task_ids[n - 1],
+                user_message: crate::a2a::batch_to_chat_message(&batch[..n], 2.0, "item".into()),
+                out: &HandlerOutput { output: Some(json!("here")), ..HandlerOutput::default() },
+                stop: None,
+                answer_canceled: false,
+                continued: None,
+                partition_question: true,
+                now: 2.0,
+                ids: ids(),
+            });
+            let answer = settled.unwrap().transitions.pop().unwrap();
+            let messages = answer.patch.history?;
+            Some(messages.into_iter().map(|m| m.message_id).collect::<Vec<_>>())
+        };
+        assert_eq!(history(1), None);
+        assert_eq!(history(2), Some(vec!["m1".to_owned(), "m2".to_owned()]));
     }
 
     /// A handler's `Rejected` and `Working` set those task states with their text as the status message; neither completes with an artifact.
@@ -715,7 +741,6 @@ mod tests {
         pending.transitions.iter().cloned().for_each(&mut write);
         let batch = [answer.clone()];
         let settled = settle(Settle {
-            managed_working: false,
             batch: &batch,
             task_ids: &["AST_receipt".to_owned()],
             answer_task: &pending.answer_task,

@@ -170,7 +170,6 @@ fn explicit_task_selection_does_not_implicitly_consume_its_latest_held_answer() 
         )
         .is_err()
     );
-    assert!(super::request(&state, REMOTE, ENDPOINT, json!({}), Some("unknown"), &[]).is_err());
     assert!(super::request(&state, REMOTE, "https://foreign.test", json!({}), None, &[]).is_err());
 }
 
@@ -259,14 +258,8 @@ fn a_forwarded_answer_is_recognized_once_while_the_same_turn_can_still_start_new
         admit(&state, &after_completion, Some(Ok(CallRoute::Respond(reference.clone())))).unwrap(),
         expected
     );
-    assert!(
-        admit(
-            &state,
-            &after_completion,
-            Some(Ok(CallRoute::Continue(reference.remote().unwrap().1.clone())))
-        )
-        .is_err()
-    );
+    let forwarded = offered(&state);
+    assert!(request(&state, REMOTE, ENDPOINT, json!({}), Some("flight"), &forwarded).is_err());
     assert!(super::request(&state, REMOTE, ENDPOINT, json!({}), Some("flight"), &[]).is_err());
     state.chat_history.push(message("later", Role::User, "Another trip"));
     let next = super::request(&state, REMOTE, ENDPOINT, json!({}), Some("flight"), &[]).unwrap();
@@ -348,7 +341,7 @@ fn an_answer_verdict_continues_a_task_that_holds_no_answer() {
     for selected in [None, Some(task.clone())] {
         request.selected_task = selected;
         for verdict in verdicts {
-            assert_eq!(parse(verdict, &request).unwrap(), CallRoute::Continue(task.clone()));
+            assert_eq!(parse(verdict, &request).unwrap(), CallRoute::Answer(task.clone()));
         }
     }
     request.selected_task = Some(RemoteTaskRef { task_id: "another".into(), ..task });
@@ -374,6 +367,127 @@ fn owner_authored_captures_overwrite_model_metadata_and_survive_function_call_ro
     assert_eq!(captured_offers(&restored).unwrap(), offered);
     call.extra.insert(INPUT_OFFERS_KEY.into(), json!({"request_id":"invented"}));
     assert!(captured_offers(&call).is_err());
+}
+
+/// The flight search while it still runs.
+fn running() -> (SessionSnapshot, CallRoutingRequest) {
+    let (mut state, _) = reserved();
+    observe(&mut state, status("TASK_STATE_WORKING"));
+    let request = routing(&state, "Find a flight to Rome");
+    (state, request)
+}
+
+fn status(state: &str) -> serde_json::Value {
+    json!({"task":{"id":"flight", "contextId":"trip", "status":{"state":state}}})
+}
+
+fn skip(request: &CallRoutingRequest) -> Result<CallRoute, lk_agents_abi::errors::Invalid> {
+    parse(r#"{"action":"skip", "candidate":0, "response":null}"#, request)
+}
+
+#[test]
+fn a_skip_is_admitted_even_when_its_task_ends_while_the_model_judges() {
+    let (mut state, request) = running();
+    let task = request.candidates[0].task.clone();
+    let route = skip(&request).unwrap();
+    assert_eq!(route, CallRoute::Skip(task.clone()));
+
+    for ended in [false, true] {
+        if ended {
+            observe(&mut state, status("TASK_STATE_COMPLETED"));
+        }
+        let admission = admit(&state, &request, Some(Ok(route.clone()))).unwrap();
+        assert_eq!(admission, CallAdmission::Skip(task.clone()));
+    }
+}
+
+#[test]
+fn a_skip_of_a_task_that_waits_for_input_continues_it() {
+    let (state, _) = reserved();
+    let request = routing(&state, "Saturday");
+    let task = request.candidates[0].task.clone();
+    assert_eq!(skip(&request).unwrap(), CallRoute::Continue(task));
+}
+
+#[test]
+fn an_ended_task_is_new_work_when_named_and_when_it_ends_while_the_model_judges() {
+    let (mut state, judged) = running();
+    let task = judged.candidates[0].task.clone();
+    state.chat_history.push(message("later", Role::User, "Saturday"));
+    let named = |state: &SessionSnapshot, offered: &[InputCandidate]| {
+        request(state, REMOTE, ENDPOINT, json!({"request":"Saturday"}), Some("flight"), offered)
+    };
+    for end in ["COMPLETED", "FAILED", "CANCELED", "REJECTED"] {
+        let mut state = state.clone();
+        observe(&mut state, status(&format!("TASK_STATE_{end}")));
+        let call = named(&state, &[]).unwrap();
+        assert_eq!((call.selected_task.as_ref(), call.candidates.len()), (None, 0), "{end}");
+        let route = Some(Ok(CallRoute::Continue(task.clone())));
+        assert_eq!(admit(&state, &judged, route).unwrap(), CallAdmission::New, "{end}");
+    }
+
+    // the words held as the answer to the task's own question are not a request of their own
+    let (reserved, _) = reserved();
+    let held = offered(&reserved);
+    observe(&mut state, status("TASK_STATE_COMPLETED"));
+    let refused = named(&state, &held).unwrap_err();
+    assert!(refused.to_string().contains(crate::session::remote::TASK_ENDED), "{refused}");
+}
+
+/// What a verdict on a task that its forwarded answer has ended is admitted as. The answer keeps
+/// the ended task among the candidates.
+fn admitted_on_an_ended_candidate(verdict: &str) -> CallAdmission {
+    let (mut state, reference) = reserved();
+    apply(&mut state, send("answer", "Friday. Also find a hotel.", Some(reference)));
+    apply(&mut state, RemoteInput::DispatchStarted { request_id: "answer".into() });
+    let ended = serde_json::from_value(status("TASK_STATE_COMPLETED")).unwrap();
+    let response = Box::new(A2AResponse::Stream(ended));
+    apply(&mut state, RemoteInput::Response { request_id: "answer".into(), response });
+    let request = routing(&state, "One person");
+    assert_eq!(request.candidates[0].state, a2a::TaskState::Completed);
+    admit(&state, &request, Some(Ok(parse(verdict, &request).unwrap()))).unwrap()
+}
+
+#[test]
+fn continuing_an_ended_candidate_is_new_work() {
+    let verdict = r#"{"action":"continue", "candidate":0, "response":null}"#;
+    assert_eq!(admitted_on_an_ended_candidate(verdict), CallAdmission::New);
+}
+
+#[test]
+fn skipping_an_ended_candidate_sends_nothing() {
+    let verdict = r#"{"action":"skip", "candidate":0, "response":null}"#;
+    assert!(matches!(admitted_on_an_ended_candidate(verdict), CallAdmission::Skip(_)));
+}
+
+#[test]
+fn an_answer_whose_task_ends_before_it_is_sent_reads_that_the_task_ended() {
+    let (mut state, reference) = reserved();
+    let judged = routing(&state, "Saturday");
+    observe(&mut state, status("TASK_STATE_COMPLETED"));
+    let refused = admit(&state, &judged, Some(Ok(CallRoute::Respond(reference)))).unwrap_err();
+    assert!(refused.to_string().contains(crate::session::remote::TASK_ENDED), "{refused}");
+}
+
+#[test]
+fn an_answer_in_the_calls_own_words_follows_an_open_task_and_is_refused_by_an_ended_one() {
+    let (mut state, judged) = running();
+    let task = judged.candidates[0].task.clone();
+    let route = parse(r#"{"action":"respond","candidate":0,"response":null}"#, &judged).unwrap();
+    let admitted = admit(&state, &judged, Some(Ok(route.clone()))).unwrap();
+    assert_eq!(admitted, CallAdmission::Continue(task));
+    observe(&mut state, status("TASK_STATE_COMPLETED"));
+    let refused = admit(&state, &judged, Some(Ok(route))).unwrap_err();
+    assert!(refused.to_string().contains(crate::session::remote::TASK_ENDED), "{refused}");
+}
+
+#[test]
+fn a_skip_of_a_task_whose_question_was_not_heard_leaves_the_question() {
+    let (mut state, _) = reserved();
+    observe(&mut state, question("question_2", "Which airport?"));
+    let request = routing(&state, "Is it booked?");
+    let task = request.candidates[0].task.clone();
+    assert_eq!(skip(&request).unwrap(), CallRoute::Skip(task));
 }
 
 #[test]

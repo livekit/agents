@@ -260,6 +260,10 @@ impl VoiceDriver {
         self.record_effect(VoiceEffect::Closing);
         // Tools are cancelled before the models close.
         self.cancel_running_tools(now);
+        // the close does not wait for a reply that was cut while its tools ran
+        for speech in self.activity.outliving_tools.clone() {
+            self.release_held_outcomes(speech);
+        }
         self.record_effect(VoiceEffect::EotClose);
         if let Some(rt) = rt {
             self.record_effect(VoiceEffect::CloseRealtimeSession(rt));
