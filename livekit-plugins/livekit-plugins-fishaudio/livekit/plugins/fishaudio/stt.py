@@ -28,7 +28,6 @@ from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer, is_given
 from livekit.agents.utils.aio.websocket import WebSocketCloseError
-from livekit.agents.voice import SpeechHandle
 from livekit.agents.voice.agent_session import AgentSession
 from livekit.agents.voice.audio_recognition import _STTPipelineContextVar
 from livekit.agents.voice.events import ConversationItemAddedEvent
@@ -127,9 +126,11 @@ class STT(stt.STT):
         With ``turn_detection="stt"``, Fish Audio is also told when the agent is speaking, so a
         short acknowledgement such as "mm-hm" doesn't end the reply. This needs the default
         ``turn_detection_mode``, ``"auto"``. How soon a real interruption stops the agent
-        depends on the session's interruption settings. The agent counts as speaking from the
-        moment it starts on a reply, except while the reply takes more than 2 seconds to be
-        heard. This covers the job's primary session, the first one started.
+        depends on the session's interruption settings. The agent counts as speaking while a
+        reply plays, and for up to 2 seconds before that while it prepares one. Once
+        the LLM's output before a tool call has ended and played, the agent does not count as
+        speaking while the same reply waits for the tool and prepares what comes next, because
+        "yeah" may be an answer. This covers the job's primary session, the first one started.
         Pass ``vad=None`` to the session as well, or its VAD pauses the agent for a few seconds
         when it hears an acknowledgement of 0.5 seconds or more. If the session's audio output
         can't pause, the VAD ends the reply instead.
@@ -342,16 +343,13 @@ class SpeechStream(stt.SpeechStream):
         # whether the agent speaks, for the audio pushed last and at the sender's place in it
         self._agent_speaks = False
         self._sent_agent_speaks = False
-        # the agent's reply, its last step, and since when the user has waited for its audio
-        self._reply: SpeechHandle | None = None
-        self._reply_step = 0
-        self._waiting_since: float | None = None
 
     def push_frame(self, frame: rtc.AudioFrame) -> None:
         self._check_input_not_ended()
         self._check_not_closed()
         speaks = self._agent_is_speaking()
-        if speaks != self._agent_speaks:
+        # a frame with another sample rate is rejected below, so it must not change the flag
+        if speaks != self._agent_speaks and self._pushed_sr in (0, frame.sample_rate):
             # queued with the audio, so it applies from this frame on whenever that is sent
             self._agent_speaks = speaks
             self._input_ch.send_nowait(_AgentSpeaking(speaks))  # type: ignore[arg-type]
@@ -372,43 +370,26 @@ class SpeechStream(stt.SpeechStream):
             or audio is None
             or not session.output.audio_enabled
         ):
-            self._waiting_since = None
             return False
 
-        # A reply that was prepared before the user's turn ended isn't current until then. While
-        # a tool runs there is no current reply, but the last one isn't done.
-        last_reply, last_step = self._reply, self._reply_step
-        reply = session.current_speech or last_reply
+        # None once the agent waits for a tool: what it said before may be a question
+        reply = session.current_speech
         if reply is None or reply.done() or reply.interrupted:
-            self._reply = self._waiting_since = None
             return False
-        self._reply, self._reply_step = reply, reply.num_steps
 
         # Not the "speaking" state: the session leaves it when its VAD pauses the reply, although
         # Fish Audio is still judging what the user says, and when another reply queues up.
         if audio._pending_playback_count > 0:
-            self._waiting_since = None
             return True
 
-        if reply._authorized_at is None:
-            # silent on purpose: the session holds it back for min_consecutive_speech_delay
-            self._reply = self._waiting_since = None
-            return False
-
-        # The reply isn't heard yet, or it has a gap. Another reply starts a new wait. The next
-        # step of the same one, after a tool call, does so only if the last wait is over: the
-        # user has heard nothing in between.
-        now = time.perf_counter()
-        if reply is not last_reply and reply.num_steps == 1:
-            # not the first frame: the stream can be newer than the reply, or had no audio
-            self._waiting_since = reply._authorized_at
-        elif (
-            self._waiting_since is None
-            or reply is not last_reply
-            or (reply.num_steps != last_step and now - self._waiting_since >= _MAX_REPLY_WAIT)
-        ):
-            self._waiting_since = now
-        return now - self._waiting_since < _MAX_REPLY_WAIT
+        # The user waits for the reply. After a tool call they may have heard the start of it and
+        # answer that, so only the first step counts. A reply is not authorized while the session
+        # holds it back for min_consecutive_speech_delay.
+        return (
+            reply.num_steps == 1
+            and reply._authorized_at is not None
+            and time.perf_counter() - reply._authorized_at < _MAX_REPLY_WAIT
+        )
 
     def _ends_turns_of(self, session: AgentSession) -> bool:
         """Whether this stream hears the user of ``session`` and decides when a turn ends.
@@ -426,6 +407,8 @@ class SpeechStream(stt.SpeechStream):
             activity._audio_recognition._stt_pipeline is self._pipeline
             # the mode in use; the settings of the agent and the session can differ from it
             and activity._turn_detection == "stt"
+            # the other modes don't tell an acknowledgement from an interruption
+            and self._opts.turn_detection_mode == "auto"
         )
 
     async def _run(self) -> None:

@@ -25,7 +25,7 @@ from livekit.agents.stt import FallbackAdapter, SpeechEvent, SpeechEventType
 from livekit.agents.testing import fake_job_context
 from livekit.agents.utils.aio.channel import ChanEmpty
 from livekit.agents.voice.events import ConversationItemAddedEvent
-from livekit.plugins.fishaudio import STT
+from livekit.plugins.fishaudio import STT, TurnDetectionMode
 from livekit.plugins.fishaudio.stt import SpeechStream, _close_code_to_status
 
 from .fake_io import FakeAudioInput, FakeAudioOutput
@@ -1113,49 +1113,101 @@ async def test_a_reply_prepared_on_a_prediction_is_not_speech(job: JobContext):
 
 
 @pytest.mark.virtual_time
-@pytest.mark.parametrize(("preamble", "tool_duration"), [("", 1.4), ("Let me look.", 4.0)])
-async def test_a_tool_result_starts_a_new_wait_only_after_the_last(
-    job: JobContext, preamble: str, tool_duration: float
-):
+@pytest.mark.parametrize("moment", ["tool", "muted", "result", "new stream"])
+async def test_a_question_before_a_tool_call_can_be_answered(job: JobContext, moment: str):
     @function_tool
     async def look_up() -> str:
-        await asyncio.sleep(tool_duration)
+        await asyncio.sleep(0.5 if moment in ("result", "new stream") else 10.0)
         return "A table is free."
 
     call = FunctionToolCall(name="look_up", arguments="{}", call_id="1")
     llm = FakeLLM(
         fake_responses=[
             FakeLLMResponse(
-                input="Book a table.", content=preamble, ttft=0.1, duration=0.1, tool_calls=[call]
+                input="Book a table.", content="For two?", ttft=0.1, duration=0.1, tool_calls=[call]
             ),
-            FakeLLMResponse(input="A table is free.", content="Done.", ttft=1.5, duration=1.5),
+            FakeLLMResponse(input="A table is free.", content="Done.", ttft=8.0, duration=8.0),
+        ]
+    )
+    server = FishServer()
+    session = await _start_session(
+        STT(api_key="test-key", http_session=server),
+        llm=llm,
+        agent=Agent(instructions="", tools=[look_up]),
+    )
+    ws = await _connected(server)
+    transcripts: list[str] = []
+    session.on("user_input_transcribed", lambda ev: transcripts.append(ev.transcript))
+
+    # the question has played after 1.1 seconds
+    reply = session.generate_reply(user_input="Book a table.")
+    if moment == "muted":
+        await asyncio.sleep(0.7)
+        session.input.set_audio_enabled(False)
+        await asyncio.sleep(4.0)
+        session.input.set_audio_enabled(True)
+        await asyncio.sleep(0.1)
+    elif moment == "new stream":
+        await asyncio.sleep(4.0)
+        session.clear_user_turn()
+        ws = await _connected(server, 2)
+        await asyncio.sleep(0.1)
+    else:
+        await asyncio.sleep(1.3)
+    assert session.agent_state == "thinking"
+    assert _flags(ws) == ([] if moment == "new stream" else [True, False])
+
+    await _user_says(ws, "Yeah.", turn_index=0, acknowledges=True)
+    await asyncio.sleep(0.5)
+    assert transcripts == ["Yeah."]
+    assert reply.interrupted
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_the_reply_to_a_tool_result_is_speech_once_it_plays(job: JobContext):
+    @function_tool
+    async def look_up() -> str:
+        return "A table is free."
+
+    call = FunctionToolCall(name="look_up", arguments="{}", call_id="1")
+    llm = FakeLLM(
+        fake_responses=[
+            FakeLLMResponse(
+                input="Book a table.", content="", ttft=0.1, duration=0.1, tool_calls=[call]
+            ),
+            FakeLLMResponse(input="A table is free.", content="Done.", ttft=1.0, duration=1.0),
         ]
     )
     session, ws = await _start_fish_session(llm=llm, agent=Agent(instructions="", tools=[look_up]))
-    replies = []
-    session.on("speech_created", lambda ev: replies.append(ev.speech_handle))
-    tools_done = asyncio.Event()
-    session.on("function_tools_executed", lambda _: tools_done.set())
 
-    await _user_says(ws, "Book a table.", turn_index=0, acknowledges=False)
-    await tools_done.wait()
-    await asyncio.sleep(0.8)
-    assert session.agent_state == "thinking"
-    if tool_duration < 2.0:
-        # nothing has been heard for 2 seconds, although the tool returned in between
-        assert _flags(ws) == [True, False]
-    else:
-        # the agent has the result and prepares the second part of its reply
-        assert _flags(ws) == [True, False, True]
-        # the first wait began when the preamble of 1 second had played
-        start, end, _ = _flag_positions(ws)
-        assert end - start == pytest.approx(3100, abs=80)
-        await _user_says(ws, "Mm-hm.", turn_index=1, acknowledges=True)
-
-    await replies[0]
+    reply = session.generate_reply(user_input="Book a table.")
+    await wait_until(lambda: session.agent_state == "speaking")
     await asyncio.sleep(0.1)
-    assert len(replies) == 1 and not replies[0].interrupted
+    assert _flags(ws) == [True, False, True]
+    await _user_says(ws, "Mm-hm.", turn_index=0, acknowledges=True)
+    await reply
+    assert not reply.interrupted
+    await asyncio.sleep(0.1)
     assert _flags(ws) == [True, False, True, False]
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_a_rejected_frame_does_not_report_speech(job: JobContext):
+    session, ws = await _start_fish_session()
+    stream = session.stt._streams.copy().pop()
+    session.input.set_audio_enabled(False)
+    session.say("Hello.")
+    await wait_until(lambda: session.agent_state == "speaking")
+    with pytest.raises(ValueError, match="sample rate"):
+        stream.push_frame(rtc.AudioFrame(bytes(960), 24000, 1, 480))
+    await asyncio.sleep(0.1)
+    assert _flags(ws) == []
+
+    stream.push_frame(_silence(20))
+    await asyncio.sleep(0.1)
+    assert _flags(ws) == [True]
     await session.aclose()
 
 
@@ -1254,6 +1306,19 @@ async def test_agent_speech_is_reported_only_if_the_stt_ends_turns(
     await session.say("Hello.")
     await asyncio.sleep(0.1)
     assert _flags(ws) == ([True, False] if told else [])
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("mode", ["vad", "manual"])
+async def test_agent_speech_is_reported_only_in_auto_mode(job: JobContext, mode: TurnDetectionMode):
+    server = FishServer()
+    stt = STT(api_key="test-key", http_session=server, turn_detection_mode=mode)
+    session = await _start_session(stt)
+    ws = await _connected(server)
+    await session.say("Hello.")
+    await asyncio.sleep(0.1)
+    assert _flags(ws) == []
     await session.aclose()
 
 
