@@ -1468,13 +1468,16 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
             ),
         )
 
-    def _insert_item(self, item: llm.ChatItem) -> None:
+    def _insert_item(self, item: llm.ChatItem, *, update: bool = False) -> None:
         now = time.time()
         for item_id, added_at in list(self._unacked_items.items()):
             if now - added_at > _UNACKED_ITEM_TTL:
                 del self._unacked_items[item_id]
         self._unacked_items[item.id] = now
-        self._chat_ctx.insert(item)
+        if update:
+            self._chat_ctx._upsert_item(item)
+        else:
+            self._chat_ctx.insert(item)
 
     def _insert_message(self, reply: _Reply, message: llm.ChatMessage) -> None:
         first_call: llm.FunctionCall | None = None
@@ -1482,6 +1485,21 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
             found = self._chat_ctx.get_by_id(reply.first_call_id)
             if isinstance(found, llm.FunctionCall):
                 first_call = found
+        # after a handoff the conversation can already have what the framework recorded of this
+        # reply: that message is updated where it is, unless the app made it something else
+        recorded = self._chat_ctx.get_by_id(message.id)
+        if isinstance(recorded, llm.ChatMessage) and recorded.role == "assistant":
+            # Keep an app rewrite that cannot be progress from this reply.
+            if (
+                len(recorded.content) != 1
+                or not isinstance(recorded.content[0], str)
+                or not recorded.content[0]
+                or not reply.sent_text.startswith(recorded.content[0])
+            ):
+                return
+            self._insert_item(message, update=True)
+            return
+
         if first_call is None:
             self._insert_item(message)
             return

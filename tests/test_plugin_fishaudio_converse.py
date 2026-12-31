@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -9,7 +10,15 @@ import msgpack
 import pytest
 
 from livekit import rtc
-from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, llm, utils
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    APIConnectionError,
+    APIConnectOptions,
+    APIStatusError,
+    llm,
+    utils,
+)
 from livekit.agents.utils.aio.channel import ChanEmpty
 from livekit.plugins.fishaudio.realtime import ConverseModel, ConverseSession
 from livekit.plugins.fishaudio.realtime.converse_model import (
@@ -20,6 +29,7 @@ from livekit.plugins.fishaudio.realtime.converse_model import (
     _text_rules_prompt,
 )
 
+from .fake_io import FakeAudioOutput
 from .fake_llm import FakeLLM, FakeLLMResponse
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
@@ -28,6 +38,7 @@ _QUESTION = "What time do you open?"
 _ANSWER = "We open at nine. Anything else?"
 _HEARD = "We open at nine."
 _UNHEARD = " Anything else?"
+_PROVIDER_FORMATS = ("openai", "openai.responses", "anthropic", "google", "aws", "mistralai")
 
 
 class _Harness:
@@ -917,6 +928,140 @@ async def test_agent_starting_on_the_session_does_not_inherit_the_first_turn(mak
     await harness.session._update_session(chat_ctx=llm.ChatContext.empty())
 
     assert harness.session.chat_ctx.items == []
+
+
+@llm.function_tool
+async def look_up() -> str:
+    """Look up the opening hours."""
+    return "Nine."
+
+
+@asynccontextmanager
+async def _interrupted_reply(make_harness, *responses):
+    """An agent whose reply the app interrupted, before Fish Audio reports what was heard."""
+    model = make_harness(*responses).session._realtime_model
+    async with AgentSession(llm=model) as session:
+        session.output.audio = FakeAudioOutput()
+        front = Agent(instructions="Front desk.", tools=[look_up])
+        await session.start(front)
+        assert session._activity is not None
+        assert isinstance(session._activity._rt_session, ConverseSession)
+        harness = _Harness(session._activity._rt_session)
+
+        harness.committed(approved_eager_id=None)
+        await _settle()
+        reply_id = harness.frames()[0]["reply_id"]
+        harness.event("reply.started", reply_id=reply_id, at_ms=0)
+        harness.session._on_audio(_sound(600))
+        harness.event("reply.progress", reply_id=reply_id, spoken_chars=len("We open"))
+        await _settle()
+        await session.interrupt()
+        yield session, front, harness, reply_id
+
+
+@pytest.mark.parametrize("calls_tool", [False, True])
+async def test_reply_reported_after_a_handoff_is_in_the_conversation_once(make_harness, calls_tool):
+    tool_call = llm.FunctionToolCall(name="look_up", arguments="{}", call_id="c1")
+    response = _response(_QUESTION, _ANSWER, tool_calls=[tool_call] if calls_tool else [])
+    async with _interrupted_reply(make_harness, response) as (session, front, harness, reply_id):
+        # the app hands over what the framework recorded so far
+        chat_ctx = front.chat_ctx.copy()
+        recorded = chat_ctx.items[-1]
+        assert recorded.type == "message" and recorded.text_content == "We open"
+        session.update_agent(Agent(instructions="Billing.", chat_ctx=chat_ctx, tools=[look_up]))
+        await _settle()
+
+        # only then Fish Audio reports all that was heard
+        harness.done(reply_id, _HEARD, _UNHEARD, status="interrupted", by="client")
+
+        converse_ctx = harness.session.chat_ctx
+        # none of the built-in formats takes two assistant messages under one ID
+        for provider_format in _PROVIDER_FORMATS:
+            converse_ctx.to_provider_format(provider_format)
+        replies = [item for item in converse_ctx.messages() if item.role == "assistant"]
+        assert [(reply.id, reply.text_content) for reply in replies] == [(recorded.id, _HEARD)]
+        sent, _ = converse_ctx.to_provider_format("openai")
+        assert [message["role"] for message in sent] == (
+            ["user", "assistant", "tool"] if calls_tool else ["user", "assistant"]
+        )
+        # the message object the agents share is not changed
+        assert recorded.text_content == "We open"
+
+
+@pytest.mark.parametrize("app_edit", ["redaction", "separate answer"])
+async def test_reply_the_app_rewrote_for_a_handoff_is_kept(make_harness, monkeypatch, app_edit):
+    requests: list[llm.ChatContext] = []
+    chat = FakeLLM.chat
+
+    def _chat(self, *, chat_ctx, **kwargs):
+        requests.append(chat_ctx.copy())
+        return chat(self, chat_ctx=chat_ctx, **kwargs)
+
+    monkeypatch.setattr(FakeLLM, "chat", _chat)
+    responses = [_response(_QUESTION, _ANSWER), _response("Hello?", "Billing here.")]
+    async with _interrupted_reply(make_harness, *responses) as (session, front, harness, reply_id):
+        # the app hands over other words under the reply's ID
+        chat_ctx = front.chat_ctx.copy()
+        recorded = chat_ctx.items.pop()
+        assert recorded.type == "message" and recorded.text_content == "We open"
+        text = "[redacted]"
+        if app_edit == "separate answer":
+            chat_ctx.add_message(role="user", content="Are you open on Sunday?")
+            text = "No, we are closed."
+        chat_ctx.items.append(recorded.model_copy(update={"content": [text]}))
+        session.update_agent(Agent(instructions="Billing.", chat_ctx=chat_ctx))
+        await _settle()
+
+        harness.done(reply_id, _HEARD, _UNHEARD, status="interrupted", by="client")
+        requests.clear()
+        harness.committed("Hello?", approved_eager_id=None, turn_id="t1")
+        await _settle()
+
+        # the next request has the app's words and not what was heard
+        [request] = requests
+        replies = [item for item in request.messages() if item.role == "assistant"]
+        assert [(reply.id, reply.text_content) for reply in replies] == [(recorded.id, text)]
+        for provider_format in _PROVIDER_FORMATS:
+            payload = str(request.to_provider_format(provider_format)[0])
+            assert payload.count(text) == 1
+            assert "We open" not in payload
+
+
+@pytest.mark.parametrize("app_item", ["note", "tool call"])
+async def test_item_the_app_put_under_the_reply_id_is_not_replaced(make_harness, app_item):
+    harness = make_harness(_response(_QUESTION, _ANSWER))
+    harness.committed(approved_eager_id=None)
+    await _settle()
+    reply_id = harness.frames()[0]["reply_id"]
+    message_id = harness.session._replies[reply_id].message_id
+    harness.event("reply.started", reply_id=reply_id, at_ms=0)
+    harness.session._on_audio(_sound(600))
+
+    # the app hands over a conversation with something else under the reply's ID
+    chat_ctx = harness.session.chat_ctx.copy()
+    if app_item == "note":
+        chat_ctx.add_message(role="user", content="The agent was cut off.", id=message_id)
+    else:
+        call = llm.FunctionCall(id=message_id, call_id="c1", name="look_up", arguments="{}")
+        output = llm.FunctionCallOutput(call_id="c1", output="Nine.", is_error=False)
+        chat_ctx.items.extend([call, output])
+    given = list(chat_ctx.items)
+    await harness.session._update_session(chat_ctx=chat_ctx)
+    harness.done(reply_id, _HEARD, _UNHEARD, status="interrupted", by="client")
+
+    # what was heard is added by its time, and the app's items stay as they are
+    converse_ctx = harness.session.chat_ctx
+    heard = [item for item in converse_ctx.messages() if item.role == "assistant"]
+    assert [(item.id, item.text_content) for item in heard] == [(message_id, _HEARD)]
+    assert [item for item in converse_ctx.items if item is not heard[0]] == given
+    for provider_format in _PROVIDER_FORMATS:
+        converse_ctx.to_provider_format(provider_format)
+    sent, _ = converse_ctx.to_provider_format("openai")
+    if app_item == "note":
+        assert [message["content"] for message in sent] == [_QUESTION, "The agent was cut off."]
+    else:
+        assert [message["role"] for message in sent] == ["user", "assistant", "tool"]
+        assert sent[1]["content"] == _HEARD
 
 
 async def test_update_chat_ctx_can_drop_old_turns(make_harness):
