@@ -99,7 +99,25 @@ def _frontend(
     # except a question the status only mentions
     if unsaid := _unsaid(director, chat_ctx, ("ask", *REPORTED), mentioned):
         return [" ".join(unsaid)]
-    # 3. the output of a call that started new work (it names no task) is acknowledged; an
+    # 3. the output of a call that failed, or of one that is no backend's tool (a cancel), is said
+    # as it was shown, unless it holds text a tool produced, which rule 2 says
+    replies = [_text(i) for i in chat_ctx.items if i.type == "message" and i.role == "assistant"]
+    called = {item.call_id: item.name for item in chat_ctx.items if item.type == "function_call"}
+    outcomes = [
+        item.output
+        for item in chat_ctx.items
+        if item.type == "function_call_output"
+        and item.output
+        and (item.is_error or called.get(item.call_id) not in director.backends)
+        and not any(text in item.output for text, _ in director.produced)
+    ]
+    if due := [
+        outcome
+        for outcome in dict.fromkeys(outcomes)
+        if sum(outcome in reply for reply in replies) < outcomes.count(outcome)
+    ]:
+        return [" ".join(due)]
+    # 4. the output of a call that started new work (it names no task) is acknowledged; an
     # instruction for this request alone can follow it
     last = next(
         (

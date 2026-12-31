@@ -252,7 +252,7 @@ async def test_s2_canceling_one_backends_task_leaves_the_other_backend_working(
 
         await call.say("Forget the flight", cancels=flight)
         await flight.reached("canceled")
-        await delegation.told(FRONTEND, CANCELLED)
+        assert await call.hear() == CANCELLED
         await hotel.finish(HOTEL_BOOKED)
         assert await call.hear() == HOTEL_BOOKED
         assert await hotel.received() == [TRIP]

@@ -373,7 +373,7 @@ async def test_q6_canceling_a_task_with_an_open_question_stops_it(delegation: De
 
         await call.say("Forget the flight", cancels=flight)
         await flight.reached("canceled")
-        await delegation.told(FRONTEND, CANCELLED)
+        assert await call.hear() == CANCELLED
         await call.hears_nothing(3.0)
 
 
@@ -823,5 +823,5 @@ async def test_s2_a_result_after_a_confirmed_cancel_is_not_presented(
         await call.say("Forget the flight", cancels=flight)
         await flight.reached("canceled")
         await flight.finish("Your flight to Lisbon is booked.")
-        await delegation.told(FRONTEND, CANCELLED)
+        assert await call.hear() == CANCELLED
         await call.hears_nothing(3.0)

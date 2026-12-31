@@ -72,7 +72,7 @@ Name the test `test_<case>_<behavior>` for a doc case (`test_q7_…`, `test_a12_
 - `async with delegation.call() as call:` puts the person on a call with the frontend; `async with delegation.chat() as chat:` has them write to its text door.
 - `thread = await delegation.thread()` makes a conversation that `delegation.call(thread=thread)` and `delegation.chat(thread=thread)` share, and that a second call can join after the first hung up.
 - `delegation.requests(agent)` lists every model request of an agent (`FRONTEND` or a backend; not its router) so far, oldest first: each request's `shown` is every message as `"role: text"` and every tool output as `"output: text"`, and its `tool_choice` is `"none"` when it forbids a tool call.
-- `await delegation.told(agent, text)` returns once a request of that agent's model showed `text`. Assert text the framework writes itself this way (a cancel's outcome, a crashed task's failure, a rejection), since no model rule says it.
+- `await delegation.told(agent, text)` returns once a request of that agent's model showed `text`. Assert text the framework writes itself this way when the person need not hear it.
 
 The person's words carry their meaning as keyword arguments of `Call.say` and `Chat.send`. The scripted models act on that meaning; the framework still has to show them everything else. Words with no meaning fail the test at once.
 
@@ -127,7 +127,8 @@ The frontend's model:
 
 1. Acts on the person's latest words if nothing answered them yet: words that answer or change a task go to that task (or the task above it that the frontend called), words that cancel a task cancel it, words that start work call that backend, else it says the `reply`, then each question the request gives to ask and it has not said. When the request says the session forwards the words to a tool by itself (`forwarded`), it does not call that tool; with no other call, reply or question to give, it says "One moment.". It names a task by its ID only once its request showed that ID.
 2. Says what a backend's tool produced (a question, update, receipt, result or failure) that it was shown and has not said, in the order shown. A question the status of the open tasks only mentions (`mentioned`) is not asked again, here or in rule 1.
-3. Says "One moment." to the output of a call that names no task, the call that starts new work, also when that call failed.
+3. Says the output of a call that failed or that cancels a task, as it was shown, once, unless it holds text a tool produced, which rule 2 says.
+4. Says "One moment." to the output of a call that names no task, the call that starts new work.
 
 A backend's model:
 
@@ -144,7 +145,7 @@ A router:
 1. Input routing: words marked `unclear=True` are unclear; else they answer the presented questions the tasks they answer asked.
 2. Call routing: a call that names a task, or carries words meant for one, responds with the answer that task holds when it is these words, else continues it; any other call is new work.
 
-No rule says text the framework writes itself: assert it with `await delegation.told(FRONTEND, text)`.
+No rule reads text the framework writes itself. Rule 3 repeats a failed call's or a cancel's output whatever it says, so a scenario that then asserts silence hears that outcome first; assert any other such text with `await delegation.told(FRONTEND, text)`.
 
 ## Make a model misbehave
 
