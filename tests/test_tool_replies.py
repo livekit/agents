@@ -705,6 +705,58 @@ async def test_session_scoped_reply_follows_handoff(caplog: pytest.LogCaptureFix
     assert "link sent" in _tool_outputs(current)
 
 
+class _RecordingSecond(_Second):
+    """Records its LLM requests; given ``previous``, takes over that agent's context on enter."""
+
+    def __init__(self, previous: Agent | None) -> None:
+        super().__init__()
+        self.previous = previous
+        self.requests: list[ChatContext] = []
+
+    async def on_enter(self) -> None:
+        if self.previous is not None:
+            await self.update_chat_ctx(self.previous.chat_ctx)
+
+    def llm_node(self, chat_ctx: ChatContext, tools: list[llm.Tool], model_settings: Any) -> Any:
+        self.requests.append(chat_ctx.copy())
+        return super().llm_node(chat_ctx, tools, model_settings)
+
+
+@pytest.mark.parametrize("takes_context", [True, False])
+async def test_pending_session_scoped_result_is_sent_once_after_handoff(
+    takes_context: bool,
+) -> None:
+    """A result waiting for its reply at a handoff is in the next agent's request exactly once,
+    whether or not that agent already took it over with the previous agent's context."""
+    calls = [FunctionToolCall(name="send_link", arguments="{}", call_id="call_send_link")]
+    fake_llm = FakeLLM(
+        fake_responses=[
+            FakeLLMResponse(
+                input="go", content="one moment", ttft=0.1, duration=0.1, tool_calls=calls
+            ),
+            # keeps the first agent busy past the tool's work, so the reply waits for idle
+            FakeLLMResponse(input="busy", content="still going", ttft=0.1, duration=TOOL_WORK * 4),
+        ]
+    )
+    toolset = AsyncToolset(id="links", tools=[send_link])
+    first = _First(with_send_link=False)
+    second = _RecordingSecond(previous=first if takes_context else None)
+    async with AgentSession(llm=fake_llm, tools=[toolset]) as sess:
+        await sess.start(first)
+        await sess.run(user_input="go")
+        sess.generate_reply(user_input="busy")
+        await asyncio.sleep(TOOL_WORK * 2)
+        assert "link sent" in _tool_outputs(first)
+
+        sess.update_agent(second)
+        await asyncio.sleep(TOOL_WORK * 4)
+
+    (request,) = second.requests
+    (result,) = [i for i in first.chat_ctx.items if getattr(i, "output", None) == "link sent"]
+    pair = [i.type for i in request.items if getattr(i, "call_id", None) == result.call_id]
+    assert pair == ["function_call", "function_call_output"]
+
+
 async def test_session_scoped_reply_is_dropped_on_close() -> None:
     """A session-scoped reply still pending at close is dropped, and the close completes."""
     calls = [FunctionToolCall(name="send_link", arguments="{}", call_id="call_send_link")]
