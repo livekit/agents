@@ -805,7 +805,8 @@ a repeat of submitted, working or ended work is never new work, because it could
 that names a task already known to have ended is not judged: it is new work, even when it repeats.
 Nor is a call judged to answer the task new work. A repeat of a task whose question the person has
 heard goes to that task like a change. A call judged to continue an ended task is new work, so a
-repeat sent as a change can still act twice when its task has ended. Routing never cancels or
+repeat sent as a change can still act twice when its task has ended. A call that names an open task
+is a message to that task, also when it is judged to be new work. Routing never cancels or
 replaces a task. The call reads:
 
 | The call | What the model reads |

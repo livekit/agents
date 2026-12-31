@@ -4,7 +4,7 @@ The delegation suite checks that a frontend agent can hand work to backend agent
 
 ## Run
 
-The calls need `livekit-server` v1.13.8 or later on `PATH`. Five scenarios also need livekit/livekit #5160, which is in no release up to v1.13.11: four put a call on an existing conversation, and one delegates on a call to a backend in the frontend's worker, which refuses a call without a thread.
+The calls need `livekit-server` v1.14.0 or later on `PATH`. An older server gives a call no thread (livekit/livekit #5160), which five scenarios need: four put a call on an existing conversation, and one delegates on a call to a backend in the frontend's worker, which refuses a call without a thread.
 
 ```sh
 # one file
