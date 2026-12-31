@@ -329,7 +329,7 @@ impl Delegation {
                 }
                 let merged = matches!(&event, Ok(RemoteEvent::Follow { task_id, .. })
                     if asked.pending_task_id.as_ref() != Some(task_id));
-                if !taken && !merged && !(refused && ended) && !self.commands.is_empty() {
+                if !taken && !merged && !ended && !self.commands.is_empty() {
                     return Ok(None);
                 }
                 event.map(Some)
@@ -531,7 +531,7 @@ impl Delegation {
         }
     }
 
-    async fn reconcile_task(&mut self) -> Result<RemoteEvent, AgentClientError> {
+    pub(super) async fn reconcile_task(&mut self) -> Result<RemoteEvent, AgentClientError> {
         let state = self.interaction.0.lock().policy.snapshot();
         let task = lk_agents_core::a2a::rpc::TaskRef {
             id: state.pending_task_id.ok_or_else(|| protocol("the live task lost its id"))?,

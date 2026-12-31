@@ -17,7 +17,7 @@ use lk_agents_abi::llm::tool_executor::ToolOutcome;
 use lk_agents_abi::{ApiConnectOptions, ChatItem, FunctionCall, HOST_TEARDOWN_TIMEOUT};
 use lk_agents_core::a2a::caller_history::{CallerHistory, HistorySharing};
 use lk_agents_core::delegation::remote::{
-    DelegationUpdate, InteractionId, RemoteInteraction as Policy, facts, retained,
+    DelegationUpdate, InteractionId, InteractionPhase, RemoteInteraction as Policy, facts, retained,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -786,8 +786,17 @@ impl Delegation {
                 .map_err(host_error)?;
         }
         loop {
+            let unwatched = reply.is_none() && self.commands.is_empty() && {
+                let state = self.interaction.0.lock().policy.snapshot();
+                // a session keeps the reference of a question for as long as it is open
+                state.phase != InteractionPhase::InputRequired
+                    || (self.journal.is_some() && state.input_request.is_none())
+            };
             let mut event = if let Some(event) = initial.take() {
                 event
+            } else if unwatched {
+                // no stream, queued message or answer can bring the outcome of this task
+                self.reconcile_task().await?
             } else {
                 // Only reads race here. A consumed update's host delivery and journal write
                 // finish outside the race; a queued terminal result wins over a correction.
