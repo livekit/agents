@@ -72,6 +72,35 @@ async def test_default_model_uses_current_realtime_model() -> None:
         await model.aclose()
 
 
+@pytest.mark.parametrize(
+    "base_url", [None, "https://gateway.example.com/v1", "https://eu.api.openai.com/v1"]
+)
+async def test_default_input_transcription(
+    monkeypatch: pytest.MonkeyPatch, base_url: str | None
+) -> None:
+    if base_url is None:
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("OPENAI_BASE_URL", base_url)
+    model = RealtimeModel(api_key="fake")
+    try:
+        audio_input = _session_update_payload(model)["audio"]["input"]
+        assert audio_input["transcription"]["model"] == "gpt-transcribe"
+        assert audio_input["turn_detection"]["type"] == "semantic_vad"
+    finally:
+        await model.aclose()
+
+
+@pytest.mark.parametrize("transcription", [None, AudioTranscription(model="whisper-1")])
+async def test_explicit_input_transcription(transcription: AudioTranscription | None) -> None:
+    model = RealtimeModel(api_key="fake", input_audio_transcription=transcription)
+    try:
+        audio_input = _session_update_payload(model)["audio"]["input"]
+        assert audio_input["transcription"] == ({"model": "whisper-1"} if transcription else None)
+    finally:
+        await model.aclose()
+
+
 async def test_azure_default_model_preserves_existing_session_label() -> None:
     model = RealtimeModel.with_azure(
         azure_deployment="my-deployment",
@@ -80,7 +109,9 @@ async def test_azure_default_model_preserves_existing_session_label() -> None:
     )
     try:
         assert model.model == "gpt-realtime"
-        assert _session_update_payload(model)["model"] == "gpt-realtime"
+        payload = _session_update_payload(model)
+        assert payload["model"] == "gpt-realtime"
+        assert payload["audio"]["input"]["transcription"]["model"] == "whisper-1"
     finally:
         await model.aclose()
 
@@ -91,7 +122,9 @@ async def test_azure_default_model_preserves_existing_session_label() -> None:
     )
     try:
         assert direct_model.model == "gpt-realtime"
-        assert _session_update_payload(direct_model)["model"] == "gpt-realtime"
+        payload = _session_update_payload(direct_model)
+        assert payload["model"] == "gpt-realtime"
+        assert payload["audio"]["input"]["transcription"]["model"] == "gpt-4o-mini-transcribe"
     finally:
         await direct_model.aclose()
 
