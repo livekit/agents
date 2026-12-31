@@ -47,7 +47,7 @@ _SSE = (
 
 def test_responses_default_model_is_current() -> None:
     llm = responses.LLM(api_key="k", use_websocket=False)
-    assert llm.model == "gpt-6-luna"
+    assert llm.model == "gpt-5.4"
 
 
 def _chat_ctx() -> ChatContext:
@@ -133,11 +133,18 @@ async def _chat_wire_body(
     return captured
 
 
+async def test_chat_wire_default_model() -> None:
+    body = await _chat_wire_body()
+
+    assert body["model"] == "gpt-5.4"
+    assert body["reasoning_effort"] == "none"
+
+
 async def test_chat_wire_default_model_accepts_function_tools() -> None:
     body = await _chat_wire_body(tools=[ping])
 
-    assert body["model"] == "gpt-6-luna"
-    assert body["reasoning_effort"] == "none"
+    assert body["model"] == "gpt-5.4"
+    assert "reasoning_effort" not in body
     assert [tool["function"]["name"] for tool in body["tools"]] == ["ping"]
 
 
@@ -249,8 +256,15 @@ def _tagged_parts(body: dict[str, Any]) -> list[dict[str, Any]]:
 async def test_responses_wire_default_model() -> None:
     body = await _responses_body()
 
-    assert body["model"] == "gpt-6-luna"
+    assert body["model"] == "gpt-5.4"
     assert body["reasoning"] == {"effort": "none"}
+
+
+async def test_explicit_llm_model_overrides_both_defaults() -> None:
+    chat = await _chat_wire_body("gpt-6-luna", tools=[ping])
+    response = await _responses_body("gpt-6-luna")
+
+    assert chat["model"] == response["model"] == "gpt-6-luna"
 
 
 async def test_responses_wire_tags_the_instructions_for_gpt_5_6() -> None:
