@@ -153,12 +153,14 @@ class _SessionClock:
         """Cumulative audio duration dequeued from the input stream, in seconds."""
         return self._dequeued_duration
 
-    def start_connection(self) -> _ConnectionClock:
+    def start_connection(self, *, unsent_duration: float = 0.0) -> _ConnectionClock:
         """Create a connection clock starting at the next frame to be dequeued.
 
+        It starts ``unsent_duration`` seconds of audio earlier when the connection is first
+        sent that much audio already dequeued.
         If the session start is unknown, use the first frame's estimated timestamp.
         """
-        start_position = self.dequeued_duration
+        start_position = self.dequeued_duration - unsent_duration
         if self._session_start is None:
             # The session start bounds this run's start without settling it.
             monotonic_start = self._stream_to_monotonic_timestamp(

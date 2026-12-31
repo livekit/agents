@@ -6,7 +6,7 @@ from openai.types import AudioModel
 
 # AudioModel covers the transcriptions endpoint; these two are served only over realtime
 STTModels = AudioModel | Literal["gpt-live-transcribe", "gpt-realtime-whisper"]
-TTSModels = Literal["tts-1", "tts-1-hd", "gpt-4o-mini-tts"]
+TTSModels = Literal["gpt-realtime-2.1-mini", "tts-1", "tts-1-hd", "gpt-4o-mini-tts"]
 TTSVoices = Literal[
     "alloy",
     "ash",
@@ -18,6 +18,9 @@ TTSVoices = Literal[
     "nova",
     "sage",
     "shimmer",
+    "verse",
+    "marin",
+    "cedar",
 ]
 DalleModels = Literal["dall-e-2", "dall-e-3"]
 ChatModels = Literal[

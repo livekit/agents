@@ -555,13 +555,19 @@ class RecognizeStream(ABC):
         self._connection_clock = _ConnectionClock(self._session_clock, start_position)
         self._emits_stream_positions = True
 
-    def _restart_connection_clock(self) -> None:
+    def _restart_connection_clock(self, *, unsent_duration: float = 0.0) -> None:
         """Start the next connection's clock when its first frame is read.
 
         Keep the previous connection's mapping until then. A connection is never sent
-        audio read before the restart: audio a connection read is lost with it.
+        audio read before the restart, as audio a connection read is lost with it, unless
+        ``unsent_duration`` is given: the next connection then starts with that many seconds
+        of audio, the last read and never sent, and its clock starts there right away.
         """
-        self._connection_clock_restart_pending = True
+        self._connection_clock_restart_pending = unsent_duration <= 0
+        if unsent_duration > 0:
+            self._connection_clock = self._session_clock.start_connection(
+                unsent_duration=unsent_duration
+            )
 
     @property
     def context(self) -> BaseModel | None:

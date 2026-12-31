@@ -28,6 +28,7 @@ def _make_stream_under_test(
     instance._opts = SimpleNamespace(language="en-IN", sample_rate=16000)  # type: ignore[attr-defined]
     instance._speaking = False  # type: ignore[attr-defined]
     instance._should_flush = False  # type: ignore[attr-defined]
+    instance._utterance_speech_end = None  # type: ignore[attr-defined]
     instance._pending_final_data = None  # type: ignore[attr-defined]
     instance._pending_eos = False  # type: ignore[attr-defined]
     instance._eos_fallback_task = None  # type: ignore[attr-defined]
@@ -40,9 +41,6 @@ def _make_stream_under_test(
     instance._pending_keyterms = NOT_GIVEN  # type: ignore[attr-defined]
     instance._settling_for_reconnect = False  # type: ignore[attr-defined]
     instance._sent_samples = 0  # type: ignore[attr-defined]
-    instance._end_speech_sample = None  # type: ignore[attr-defined]
-    instance._release_at_end_speech = False  # type: ignore[attr-defined]
-    instance._recent_audio = bytearray()  # type: ignore[attr-defined]
     return instance, captured
 
 
@@ -95,6 +93,38 @@ async def test_end_speech_emits_bare_end_of_speech() -> None:
     assert len(end_events) == 1
     assert end_events[0].alternatives == []
     assert end_events[0].request_id == "req-session"
+
+
+async def test_end_of_speech_carries_the_audio_position_of_end_speech() -> None:
+    # speech_end_time is the audio sent when END_SPEECH arrived, not what had been sent
+    # by the later moment the EOS fallback task emits the event.
+    instance, captured = _make_stream_under_test()
+
+    await instance._handle_events(_event("START_SPEECH"))
+    instance._sent_samples = 24000  # type: ignore[attr-defined]
+    await instance._handle_events(_event("END_SPEECH"))
+    instance._sent_samples = 40000  # type: ignore[attr-defined]
+    await asyncio.sleep(0.05)
+
+    end_events = _events_of_type(captured, stt.SpeechEventType.END_OF_SPEECH)
+    assert len(end_events) == 1
+    # the base class turns this connection time into wall-clock time
+    assert end_events[0].speech_end_time == pytest.approx(1.5)
+
+
+async def test_speech_end_resets_on_new_utterance() -> None:
+    # A stale anchor from the previous utterance must not leak into the next
+    # turn: _reset_utterance_state clears it on START_SPEECH.
+    instance, captured = _make_stream_under_test()
+
+    await instance._handle_events(_event("START_SPEECH"))
+    await instance._handle_events(_event("END_SPEECH"))
+    await asyncio.sleep(0.05)  # let the EOS fallback task fire
+    first_end = _events_of_type(captured, stt.SpeechEventType.END_OF_SPEECH)[0]
+    assert first_end.speech_end_time is not None
+
+    await instance._handle_events(_event("START_SPEECH"))
+    assert instance._utterance_speech_end is None  # type: ignore[attr-defined]
 
 
 async def test_final_end_time_is_zero_when_provider_omits_timing() -> None:
@@ -268,3 +298,5 @@ async def test_occured_at_is_ignored() -> None:
     end = _events_of_type(captured, stt.SpeechEventType.END_OF_SPEECH)[0]
     assert final.alternatives[0].end_time == 0.0
     assert end.alternatives == []
+    # The speech-end anchor still rides on the EOS event itself.
+    assert end.speech_end_time is not None
