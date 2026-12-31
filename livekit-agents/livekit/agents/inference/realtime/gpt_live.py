@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, TypedDict, overload
@@ -9,6 +10,7 @@ import aiohttp
 from openai.types.responses import ResponseTextConfigParam
 from openai.types.shared_params import Reasoning
 
+from livekit import rtc
 from livekit.agents import llm
 from livekit.agents._exceptions import APIStatusError
 from livekit.agents.inference._utils import (
@@ -32,6 +34,7 @@ from livekit.agents.utils.misc import is_given
 
 from ...llm._realtime import gpt_live_types as types
 from ...llm._realtime.gpt_live import (
+    _FALLBACK_SILENCE_MS,
     DEFAULT_VOICE,
     DecisionEventEnvelope as DecisionEventEnvelope,
     DecisionsOptions as DecisionsOptions,
@@ -42,6 +45,7 @@ from ...llm._realtime.gpt_live import (
 from ...llm.delegation import DEFAULT_DETECTOR_MODEL
 from .._realtime_models import DuplexModels, OpenAIDuplexModels, is_google_duplex_model
 from ..llm import LLM as InferenceLLM
+from ._room import RoomLink, can_join_room, report_track_error
 
 # outside the EU, where the default detector model is not reliably served
 _REGIONAL_DETECTOR_MODEL = "openai/gpt-6-luna"
@@ -122,6 +126,7 @@ class DuplexModel(_GPTLiveModel):
         extra_kwargs: NotGivenOr[OpenAIDuplexOptions] = NOT_GIVEN,
         http_session: aiohttp.ClientSession | None = None,
         max_session_duration: NotGivenOr[float | None] = NOT_GIVEN,
+        room_media: bool = False,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> None:
         pass
@@ -140,6 +145,7 @@ class DuplexModel(_GPTLiveModel):
         extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
         http_session: aiohttp.ClientSession | None = None,
         max_session_duration: NotGivenOr[float | None] = NOT_GIVEN,
+        room_media: bool = False,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> None:
         pass
@@ -157,6 +163,7 @@ class DuplexModel(_GPTLiveModel):
         extra_kwargs: NotGivenOr[OpenAIDuplexOptions | dict[str, Any]] = NOT_GIVEN,
         http_session: aiohttp.ClientSession | None = None,
         max_session_duration: NotGivenOr[float | None] = NOT_GIVEN,
+        room_media: bool = False,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> None:
         """
@@ -176,6 +183,11 @@ class DuplexModel(_GPTLiveModel):
             http_session: Optional shared HTTP session.
             max_session_duration: Seconds before the connection is recycled.
             conn_options: Retry/backoff and connection settings.
+            room_media: Let LiveKit Inference take the caller's audio, and video when the room
+                options enable ``video_input``, straight from a LiveKit Cloud room. The model's
+                voice is then published by its own participant on the agent's behalf. Off by
+                default. Turned off, or where it can't work, audio goes through the agent and
+                there is no video.
         """
         if "/" not in model:
             raise ValueError("model must be provider-prefixed, for example 'openai/gpt-live-1'")
@@ -242,6 +254,7 @@ class DuplexModel(_GPTLiveModel):
             api_secret=resolved_api_secret,
         )
         self._provider_label = "LiveKit Inference Duplex"
+        self._room_media_enabled = room_media
 
     @classmethod
     def from_model_string(cls, model: str) -> DuplexModel:
@@ -255,11 +268,62 @@ class DuplexModel(_GPTLiveModel):
     def session(self) -> DuplexSession:
         return DuplexSession(self)
 
+    def _supports_room_media(self) -> bool:
+        opts = self._inference_opts
+        return self._room_media_enabled and can_join_room(opts.api_key, opts.api_secret)
+
 
 class DuplexSession(_GPTLiveSession):
     def __init__(self, duplex_model: DuplexModel) -> None:
         self._inference_model = duplex_model
+        media = duplex_model._room_media
+        self._link = (
+            RoomLink(media, send=self.send_event, type_field="type") if media is not None else None
+        )
+        self._quiet_timer: asyncio.TimerHandle | None = None
         super().__init__(duplex_model)
+
+    @property
+    def _media_in_room(self) -> bool:
+        return self._link is not None
+
+    def push_audio(self, frame: rtc.AudioFrame) -> None:
+        if self._link is None:
+            super().push_audio(frame)
+
+    async def _create_ws_conn(self) -> aiohttp.ClientWebSocketResponse:
+        if self._link is not None:
+            await self._link.wait_for_caller()
+        return await super()._create_ws_conn()
+
+    async def _ws_send(
+        self, ws_conn: aiohttp.ClientWebSocketResponse, event: types.ClientEvent | dict[str, Any]
+    ) -> None:
+        if self._link is not None and isinstance(event, types.SessionStartEvent):
+            event = event.model_dump(exclude_none=True) | self._link.opening()
+        await super()._ws_send(ws_conn, event)
+
+    def _handle_transcript_delta(self, role: Any, event: types.TranscriptDeltaEvent) -> None:
+        super()._handle_transcript_delta(role, event)
+        if self._link is None or role != "user":
+            return
+        # push_audio ends a caller's turn by the silence it is fed, and here it is fed nothing
+        if self._quiet_timer is not None:
+            self._quiet_timer.cancel()
+        self._quiet_timer = asyncio.get_running_loop().call_later(
+            _FALLBACK_SILENCE_MS / 1000, self._end_speech, "user"
+        )
+
+    def _handle_error(self, error: types.ErrorBody) -> None:
+        if not report_track_error(error.code, error.message):
+            super()._handle_error(error)
+
+    async def _release_and_close(self) -> asyncio.Future[None]:
+        if self._link is not None:
+            self._link.close()
+        if self._quiet_timer is not None:
+            self._quiet_timer.cancel()
+        return await super()._release_and_close()
 
     def _create_ws_response_error(self, error: aiohttp.ClientResponseError) -> APIStatusError:
         """Preserve gateway status, quota details, request ID, and retry policy on refusal."""
@@ -268,10 +332,15 @@ class DuplexSession(_GPTLiveSession):
     def _create_ws_url_and_headers(self) -> tuple[str, dict[str, str]]:
         opts = self._inference_model._inference_opts
         url, _ = super()._create_ws_url_and_headers()
+        if self._link is None:
+            token = create_access_token(opts.api_key, opts.api_secret)
+        else:
+            url = url.removesuffix("/live/sessions") + "/rtc"
+            token = self._link.access_token(opts.api_key, opts.api_secret)
         url = f"{url}?{urlencode({'model': self._opts.model})}"
         headers = get_inference_headers(region_restriction=opts.region_restriction)
         # signed per connection, so a reconnect never presents an expired token
-        headers["Authorization"] = f"Bearer {create_access_token(opts.api_key, opts.api_secret)}"
+        headers["Authorization"] = f"Bearer {token}"
         if opts.provider:
             headers[HEADER_INFERENCE_PROVIDER] = opts.provider
         return url, headers

@@ -336,6 +336,8 @@ class _DuplexRealtimeSession(RealtimeSession):
         self._pending_reply: asyncio.Future[GenerationCreatedEvent] | None = None
         # the tool_choice the framework last set; one that forces a call makes a lone call a reply
         self._tool_choice: ToolChoice | None = None
+        # closes a burst whose sound the room plays, once its transcript stops
+        self._speech_timeout: asyncio.TimerHandle | None = None
         # the conversation as the framework sees it: the adapter names every message, so this is
         # what a context update diffs against, and only what is new reaches the model
         self._chat_ctx = ChatContext.empty()
@@ -392,6 +394,8 @@ class _DuplexRealtimeSession(RealtimeSession):
         finally:
             if idle_timeout is not None:
                 idle_timeout.cancel()
+            if self._speech_timeout is not None:
+                self._speech_timeout.cancel()
             # the stream is over, so no sound will reach the words still waiting: they belong to
             # the burst in flight, or go out as text on their own rather than be lost
             if (burst := self._burst) is not None:
@@ -494,7 +498,21 @@ class _DuplexRealtimeSession(RealtimeSession):
                     break
             burst.attach(self._fragments.popleft())
 
+    def _on_room_speech(self, ev: DuplexOutputTranscriptDelta) -> None:
+        """Segment speech the room plays, which reaches this process only as words."""
+        burst = self._burst = self._burst or self._open_burst()
+        burst.attach(ev)
+        span = 0 if ev.start_ms is None or ev.end_ms is None else max(ev.end_ms - ev.start_ms, 0)
+        if self._speech_timeout is not None:
+            self._speech_timeout.cancel()
+        self._speech_timeout = asyncio.get_running_loop().call_later(
+            span / 1000 + self._audio_timeout, self._close_burst
+        )
+
     def _on_transcript_delta(self, ev: DuplexOutputTranscriptDelta) -> None:
+        if self._duplex._media_in_room:
+            self._on_room_speech(ev)
+            return
         if not self._fragments:
             self._waiting_since_ms = self._audio_ms
         self._fragments.append(ev)

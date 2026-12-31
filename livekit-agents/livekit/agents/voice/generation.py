@@ -1070,6 +1070,12 @@ async def _execute_tools_task(
                     try:
                         val = await function_callable()
                         output = make_tool_output(fnc_call=fnc_call, output=val, exception=None)
+                        if output.agent_task is not None and (
+                            refusal := session._handoff_refusal(output.agent_task)
+                        ):
+                            # told as a tool error, so the model stays on the call and can say so
+                            logger.error(refusal, extra={"function": fnc_call.name})
+                            raise ToolError("this handoff is not available; carry on without it")
                         if run_ctx._suppress_reply:
                             # a silent update() keeps the output item but asks for no speech
                             output.fnc_call_out.reply_required = False

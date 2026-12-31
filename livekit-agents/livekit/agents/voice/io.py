@@ -5,7 +5,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from livekit import rtc
 
@@ -13,6 +13,9 @@ from .. import llm, stt
 from ..log import logger
 from ..types import FlushSentinel, TimedString as TimedString
 from .agent import ModelSettings
+
+if TYPE_CHECKING:
+    from .room_io._media import RoomMedia
 
 # TODO(theomonnom): can those types be simplified?
 STTNode = Callable[
@@ -589,13 +592,15 @@ class AgentInput:
         self._video_changed = video_changed
         self._audio_changed = audio_changed
         self._audio_enabled_cb = audio_enabled_cb
+        # set when the model takes its input from the room, with no stream here to switch
+        self._room_media: RoomMedia | None = None
 
         # enabled by default
         self._audio_enabled = True
         self._video_enabled = True
 
     def set_audio_enabled(self, enable: bool) -> None:
-        if enable and not self._audio_stream:
+        if enable and not self._audio_stream and self._room_media is None:
             logger.warning("cannot enable audio input when it's not set")
 
         if enable == self._audio_enabled:
@@ -605,6 +610,8 @@ class AgentInput:
 
         if self._audio_enabled_cb is not None:
             self._audio_enabled_cb(enable)
+        if self._room_media is not None:
+            self._room_media.set_audio_enabled(enable)
 
         if not self._audio_stream:
             return
@@ -615,13 +622,17 @@ class AgentInput:
             self._audio_stream.on_detached()
 
     def set_video_enabled(self, enable: bool) -> None:
-        if enable and not self._video_stream:
+        in_room = self._room_media is not None and self._room_media.takes_video
+        if enable and not self._video_stream and not in_room:
             logger.warning("cannot enable video input when it's not set")
 
         if enable == self._video_enabled:
             return
 
         self._video_enabled = enable
+
+        if self._room_media is not None:
+            self._room_media.set_video_enabled(enable)
 
         if not self._video_stream:
             return
@@ -695,6 +706,8 @@ class AgentOutput:
         self._video_changed = video_changed
         self._audio_changed = audio_changed
         self._transcription_changed = transcription_changed
+        # set when the model speaks in the room itself, with no sink here to switch
+        self._room_media: RoomMedia | None = None
 
         self._audio_enabled = True
         self._video_enabled = True
@@ -718,13 +731,16 @@ class AgentOutput:
             self._video_sink.on_detached()
 
     def set_audio_enabled(self, enabled: bool) -> None:
-        if enabled and not self._audio_sink:
+        if enabled and not self._audio_sink and self._room_media is None:
             logger.warning("cannot enable audio output when it's not set")
 
         if enabled == self._audio_enabled:
             return
 
         self._audio_enabled = enabled
+
+        if self._room_media is not None:
+            self._room_media.set_output_enabled(enabled)
 
         if not self._audio_sink:
             return

@@ -37,7 +37,7 @@ RealtimeModels = (
     | MetaRealtimeModels
 )
 
-OpenAIDuplexModels = Literal["openai/gpt-live-1"]
+OpenAIDuplexModels = Literal["openai/gpt-live-1", "openai/gpt-live-1.1", "openai/gpt-live-1.2"]
 
 GoogleDuplexModels = Literal["google/gemini-live-duplex-1"]
 

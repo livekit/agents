@@ -255,6 +255,7 @@ class GeminiLiveDuplexSession(
         # interaction.create carries the whole configuration; only function tools change after it
         self._create_sent = False
         self._created_fut: asyncio.Future[None] = asyncio.Future()
+        self._create_timeout = _CREATE_TIMEOUT
         self._interaction_id: str | None = None
         # where the input audio sent so far reaches, on the perf_counter clock
         self._audio_sent_until = 0.0
@@ -508,7 +509,7 @@ class GeminiLiveDuplexSession(
             self._create_sent = True
             await self._ws_send(ws_conn, self._create_event())
             created = self._created_fut
-            await asyncio.wait([created], timeout=_CREATE_TIMEOUT)
+            await asyncio.wait([created], timeout=self._create_timeout)
             if created.cancelled():
                 closing = True
                 return

@@ -18,6 +18,7 @@ from .realtime import RealtimeError
 from .tool_context import Tool, ToolChoice, ToolContext
 
 if TYPE_CHECKING:
+    from ..voice.room_io._media import RoomMedia
     from .duplex_adapter import AudioGate
 
 
@@ -84,6 +85,11 @@ class DuplexModel(ABC):
     def __init__(self, *, capabilities: DuplexCapabilities) -> None:
         self._capabilities = capabilities
         self._label = f"{type(self).__module__}.{type(self).__name__}"
+        self._room_media: RoomMedia | None = None
+
+    def _supports_room_media(self) -> bool:
+        """Whether the provider side can join the room and take the caller's media there."""
+        return False
 
     @property
     def model(self) -> str:
@@ -140,6 +146,14 @@ class DuplexSession(ABC, rtc.EventEmitter[DuplexEventTypes | TEvent], Generic[TE
     @property
     def capabilities(self) -> DuplexCapabilities:
         return self._duplex_model.capabilities
+
+    @property
+    def _media_in_room(self) -> bool:
+        """Whether the room carries the media, so ``audio_stream`` never yields.
+
+        The transcript is then the only sign of the model speaking.
+        """
+        return False
 
     @property
     @abstractmethod

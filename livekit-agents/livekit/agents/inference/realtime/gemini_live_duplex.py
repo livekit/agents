@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urlencode, urlparse, urlunparse
 
 import aiohttp
 
+from livekit import rtc
 from livekit.agents import llm
 from livekit.agents._exceptions import APIError
 from livekit.agents.inference._utils import (
@@ -33,6 +35,10 @@ from ...llm._realtime.gemini_live_duplex import (
     ThinkingLevel,
 )
 from .._realtime_models import GoogleDuplexModels
+from ._room import RoomLink, can_join_room, report_track_error
+
+# Google takes about 6 s to connect over WebRTC, and the gateway may have to ask again
+_ROOM_CREATE_TIMEOUT = 30.0
 
 
 @dataclass
@@ -66,6 +72,7 @@ class GeminiLiveDuplexModel(_GeminiLiveDuplexModel):
         image_encode_options: NotGivenOr[images.EncodeOptions] = NOT_GIVEN,
         http_session: aiohttp.ClientSession | None = None,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        room_media: bool = False,
     ) -> None:
         """
         Instructions and voice are fixed once the session starts; function tools can change. The
@@ -91,6 +98,11 @@ class GeminiLiveDuplexModel(_GeminiLiveDuplexModel):
             image_encode_options: How video frames are encoded to JPEG before sending.
             http_session: Optional shared HTTP session.
             conn_options: Retry/backoff and connection settings.
+            room_media: Let LiveKit Inference take the caller's audio, and video when the room
+                options enable ``video_input``, straight from a LiveKit Cloud room. The model's
+                voice is then published by its own participant on the agent's behalf. The model
+                takes about 6 seconds to start this way, against under one. Off by default.
+                Turned off, or where it can't work, audio and video go through the agent.
         """
         if "/" not in model:
             raise ValueError(
@@ -116,6 +128,7 @@ class GeminiLiveDuplexModel(_GeminiLiveDuplexModel):
             api_key=resolved_api_key,
             api_secret=resolved_api_secret,
         )
+        self._room_media_enabled = room_media
 
     @classmethod
     def from_model_string(cls, model: str) -> GeminiLiveDuplexModel:
@@ -133,18 +146,75 @@ class GeminiLiveDuplexModel(_GeminiLiveDuplexModel):
     def session(self) -> GeminiLiveDuplexSession:
         return GeminiLiveDuplexSession(self)
 
+    def _supports_room_media(self) -> bool:
+        opts = self._inference_opts
+        return self._room_media_enabled and can_join_room(opts.api_key, opts.api_secret)
+
 
 class GeminiLiveDuplexSession(_GeminiLiveDuplexSession):
     def __init__(self, duplex_model: GeminiLiveDuplexModel) -> None:
         self._inference_model = duplex_model
+        media = duplex_model._room_media
+        self._link = (
+            RoomLink(media, send=self.send_event, type_field="event_type")
+            if media is not None
+            else None
+        )
         super().__init__(duplex_model)
+        if self._link is not None:
+            self._create_timeout = _ROOM_CREATE_TIMEOUT
+
+    @property
+    def _media_in_room(self) -> bool:
+        return self._link is not None
+
+    def push_audio(self, frame: rtc.AudioFrame) -> None:
+        if self._link is None:
+            super().push_audio(frame)
+
+    def push_video(self, frame: rtc.VideoFrame) -> None:
+        if self._link is None:
+            super().push_video(frame)
+
+    def _send_audio(self, data: str, samples: int) -> None:
+        # the gateway fills the gaps in the caller's audio, so no silence goes out either
+        if self._link is None:
+            super()._send_audio(data, samples)
+
+    def _create_event(self) -> dict[str, Any]:
+        event = super()._create_event()
+        return event if self._link is None else event | self._link.opening()
+
+    async def _create_ws_conn(self) -> aiohttp.ClientWebSocketResponse:
+        if self._link is not None:
+            await self._link.wait_for_caller()
+        return await super()._create_ws_conn()
+
+    def _handle_error(self, event: dict[str, Any]) -> None:
+        error = event.get("error")
+        if isinstance(error, dict) and report_track_error(
+            error.get("code"), str(error.get("message", ""))
+        ):
+            return
+        super()._handle_error(event)
+
+    async def aclose(self) -> None:
+        if self._link is not None:
+            self._link.close()
+        await super().aclose()
 
     def _create_ws_url_and_headers(self) -> tuple[str, dict[str, str]]:
         opts = self._inference_model._inference_opts
-        url = f"{self._opts.base_url}?{urlencode({'model': opts.model})}"
+        url = self._opts.base_url
+        if self._link is None:
+            token = create_access_token(opts.api_key, opts.api_secret)
+        else:
+            url = url.removesuffix("/interactions/live") + "/rtc"
+            token = self._link.access_token(opts.api_key, opts.api_secret)
+        url = f"{url}?{urlencode({'model': opts.model})}"
         headers = get_inference_headers(region_restriction=opts.region_restriction)
         # signed per connection, so a reconnect never presents an expired token
-        headers["Authorization"] = f"Bearer {create_access_token(opts.api_key, opts.api_secret)}"
+        headers["Authorization"] = f"Bearer {token}"
         if opts.provider:
             headers[HEADER_INFERENCE_PROVIDER] = opts.provider
         return url, headers
