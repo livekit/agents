@@ -21,6 +21,14 @@ _GPT6_SAMPLING = {
 }
 
 
+@pytest.mark.parametrize("tools", [None, []])
+def test_gpt_54_cache_options_on_inference(tools: list[Any] | None) -> None:
+    params = {"prompt_cache_options": {"ttl": "30m"}, "prompt_cache_key": "test"}
+    assert drop_unsupported_params("openai/gpt-5.4", params, tools) == {"prompt_cache_key": "test"}
+    assert "prompt_cache_options" in params
+    assert drop_unsupported_params("openai/gpt-5.4-mini", params, tools) == params
+
+
 @pytest.mark.parametrize(
     ("model", "params", "expected"),
     [

@@ -46,7 +46,6 @@ from ..models import (
     _supports_reasoning_effort,
 )
 from ..tools import OpenAITool
-from ..utils import drop_unsupported_cache_options
 
 ServiceTier = Literal["auto", "default", "flex", "scale", "priority", "ultrafast"]
 Verbosity = Literal["low", "medium", "high"]
@@ -260,7 +259,6 @@ class LLM(llm.LLM):
 
         if is_given(self._opts.prompt_cache_options):
             extra["prompt_cache_options"] = self._opts.prompt_cache_options
-        drop_unsupported_cache_options(self._opts.model, extra)
 
         parallel_tool_calls = (
             parallel_tool_calls if is_given(parallel_tool_calls) else self._opts.parallel_tool_calls

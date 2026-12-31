@@ -66,7 +66,7 @@ from .models import (
     XAIChatModels,
     _supports_reasoning_effort,
 )
-from .utils import AsyncAzureADTokenProvider, drop_unsupported_cache_options
+from .utils import AsyncAzureADTokenProvider
 from .version import __version__
 
 lk_oai_debug = resolve_env_int("LK_OPENAI_DEBUG")
@@ -1145,7 +1145,6 @@ class LLM(llm.LLM):
 
         if is_given(self._opts.prompt_cache_options):
             extra["prompt_cache_options"] = self._opts.prompt_cache_options
-        drop_unsupported_cache_options(self._opts.model, extra)
 
         parallel_tool_calls = (
             parallel_tool_calls if is_given(parallel_tool_calls) else self._opts.parallel_tool_calls

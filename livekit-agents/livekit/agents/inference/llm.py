@@ -138,6 +138,9 @@ def drop_unsupported_params(
     (possibly empty). Responses omits it and uses the nested reasoning object.
     """
     model_name = model.split("/")[-1] if "/" in model else model
+    if model in ("gpt-5.4", "openai/gpt-5.4") and "prompt_cache_options" in params:
+        logger.warning("Ignoring prompt_cache_options because gpt-5.4 does not support them.")
+        params = {k: v for k, v in params.items() if k != "prompt_cache_options"}
     if tools and any(
         model_name.startswith(p) for p in _REASONING_EFFORT_TOOL_INCOMPATIBLE_PREFIXES
     ):
