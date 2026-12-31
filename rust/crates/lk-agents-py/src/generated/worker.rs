@@ -3008,6 +3008,45 @@ impl JobProcessProxy {
 }
 
 impl ::lk_agents_abi::worker::ipc_host::JobProcess for JobProcessProxy {
+    fn update_hosted_logs(
+        &self,
+        enabled: bool,
+    ) -> ::std::result::Result<(), ::lk_agents_abi::errors::HostError> {
+        let host = ::std::clone::Clone::clone(&self.host);
+        let enabled_arg = enabled;
+        let out = ::lk_agents_runtime::host::call_now(
+            &crate::py_calls::Entry,
+            ::std::boxed::Box::new(move |py| {
+                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 1] =
+                    [::pyo3::IntoPyObjectExt::into_bound_py_any(enabled_arg, py)?];
+                Ok((
+                    host.bind(py)?.getattr("_core_update_hosted_logs")?,
+                    ::pyo3::types::PyTuple::new(py, args)?,
+                    None,
+                ))
+            }),
+        );
+        ::pyo3::Python::attach(|py| {
+            let out = match out {
+                Ok(out) => out,
+                Err(e) => {
+                    return Err(<::lk_agents_abi::errors::HostError as crate::py_errors::FromHostErr>::from_host(py, &e));
+                }
+            };
+            let o = out.value.bind(py);
+            let () = ({
+                let _ = o;
+                ::pyo3::PyResult::Ok(())
+            })
+            .map_err(|e| {
+                <::lk_agents_abi::errors::HostError as crate::py_errors::FromHostErr>::from_host(
+                    py, &e,
+                )
+            })?;
+            Ok(())
+        })
+    }
+
     fn ping(
         &self,
         cx: &::lk_agents_abi::telemetry::Cx,

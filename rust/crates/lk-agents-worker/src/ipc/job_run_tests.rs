@@ -82,6 +82,9 @@ impl JobTask for Entrypoint {
 }
 
 impl JobProcess for Host {
+    fn update_hosted_logs(&self, _: bool) -> Result<(), HostError> {
+        Ok(())
+    }
     fn ping(&self, _cx: &lk_agents_abi::telemetry::Cx) -> BoxFuture<'_, Result<(), HostError>> {
         Box::pin(async { Ok(()) })
     }
@@ -378,6 +381,9 @@ impl lk_agents_abi::worker::ipc_host::ChildInitialize for JobThread {
 }
 
 impl JobProcess for JobThread {
+    fn update_hosted_logs(&self, _: bool) -> Result<(), HostError> {
+        Ok(())
+    }
     fn ping(&self, _cx: &lk_agents_abi::telemetry::Cx) -> BoxFuture<'_, Result<(), HostError>> {
         Box::pin(async { Ok(()) })
     }

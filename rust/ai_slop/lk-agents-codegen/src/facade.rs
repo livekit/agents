@@ -584,7 +584,7 @@ impl Module<'_> {
                     let value = match &resolve {
                         Some(f) => {
                             self.runtime.add("..utils", "is_given");
-                            format!("{f}({n}) if is_given({n}) else {n}")
+                            format!("{f}({n}) if is_given({n}) else NOT_GIVEN")
                         }
                         None => n.clone(),
                     };

@@ -120,9 +120,33 @@ another's data.
 
 ## LiveKit Cloud
 
-A session in a job connected to LiveKit Cloud records its audio, traces,
-metrics, logs and transcript by default. The session's recording options turn
-parts off. At session end the framework uploads the session report; an
+A voice session in a job connected to LiveKit Cloud records its audio, traces,
+metrics, logs and transcript by default. Turn parts off when the session starts,
+or change them during the call. A boolean sets every signal; a dictionary changes
+only the keys it has. The job must allow recording, and only its primary session
+records. Text sessions have no Cloud recording.
+
+```python
+await session.start(agent, record={"audio": False})
+session.update_options(record={"audio": True})  # Upload the whole call at session end.
+```
+
+Before `start()`, `update_options(record=...)` sets what `start(record=...)` leaves
+out. While the session joins its job or applies another change, a change raises.
+
+- **Audio is captured locally even with `record=False`**, from the start of the call,
+  when the job allows recording. `audio` only controls the upload: if it is on at
+  session end, the upload has the entire call.
+- `transcript` controls the full transcript and the chat items of the session report,
+  by its value at session end. The report's summary is sent while any signal is on.
+- `logs` controls job logs, sent through OTLP or hosted collection. Turning it off
+  stops new records; what was already sent or written to the collector's file remains.
+- `traces` applies as each span ends. Turning it off drops queued spans.
+  Metrics follow whether any signal is on.
+- `redaction` is fixed at `start()`. Redacted audio requires the transcript.
+- Worker and prewarm logs and your own OTLP endpoint are unaffected.
+
+At session end the framework uploads the session report; an
 `rtc_session(on_session_end=)` callback receives the `JobContext` first, and
 `ctx.make_session_report()` builds the same `SessionReport`.
 

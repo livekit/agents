@@ -143,6 +143,37 @@ struct ThreadReport {
 }
 
 impl JobExecution for JobRun {
+    fn check_recording(&self, options: &telemetry::RecordingOptions) -> Result<(), String> {
+        if self.inner.state.lock().redaction && options.audio && !options.transcript {
+            return Err("audio upload requires transcript upload when redaction is enabled".into());
+        }
+        Ok(())
+    }
+
+    fn update_recording(&self, mut options: telemetry::RecordingOptions) -> Result<(), String> {
+        self.check_recording(&options)?;
+        let mut state = self.inner.state.lock();
+        options.redaction = state.redaction;
+        let changed = state.recording.is_some_and(|previous| previous.logs != options.logs);
+        let hosted = hosted_logs();
+        if changed
+            && hosted
+            && let Some((host, _)) = self.inner.host.get()
+        {
+            drop(state);
+            host.update_hosted_logs(options.logs).map_err(|error| error.to_string())?;
+            state = self.inner.state.lock();
+        }
+        state.recording = Some(options);
+        if self.inner.cloud.is_some()
+            && self.inner.observability_url.is_some()
+            && let (Some(exporter), Some(job)) = (telemetry::exporter(), self.inner.job.get())
+        {
+            exporter.update_job(&job.key, &options, hosted);
+        }
+        Ok(())
+    }
+
     fn session_closed(&self, reason: String) {
         self.inner.end(reason, ShutdownCause::SessionClosed);
     }
@@ -344,6 +375,9 @@ impl Inner {
         let (Some(options), Some(job)) = (self.state.lock().recording, self.job.get()) else {
             return Ok(());
         };
+        if !options.recording_enabled() {
+            return Ok(());
+        }
         let exporter = telemetry::exporter();
         let outputs = telemetry::ReportOutputs {
             exporter: exporter.as_deref(),

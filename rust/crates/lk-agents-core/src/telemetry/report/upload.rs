@@ -23,8 +23,8 @@ pub struct RecordingUpload {
 }
 
 /// The upload the report and its options make; `None` when there is nothing to upload (neither a
-/// transcript nor audio). A redacted session always uploads its transcript, so Cloud can rebuild
-/// it after redaction. The summary carries the agent's Cloud identity.
+/// transcript nor audio). Redacting audio requires a transcript to locate
+/// the words to mute. The summary carries the agent's Cloud identity.
 pub fn upload(
     report: &SessionReport,
     options: &RecordingOptions,
@@ -35,7 +35,7 @@ pub fn upload(
         .audio_recording_path
         .clone()
         .filter(|_| options.audio && report.audio_recording_started_at.is_some());
-    let transcript = options.transcript || options.redaction;
+    let transcript = options.transcript || (options.redaction && audio_path.is_some());
     if !transcript && audio_path.is_none() {
         return None;
     }
@@ -48,7 +48,8 @@ pub fn upload(
     let header = RecordingHeader {
         room_id: report.room_id.clone(),
         job_id: report.job_id.clone(),
-        start_time_millis: (report.audio_recording_started_at.unwrap_or(0.0) * 1000.0) as i64,
+        start_time_millis: (report.audio_recording_started_at.or(report.started_at).unwrap_or(0.0)
+            * 1000.0) as i64,
         duration_millis: (report.duration.unwrap_or(0.0).max(0.0) * 1000.0) as u64,
         simulated,
         redaction_enabled: options.redaction,

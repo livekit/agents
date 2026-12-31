@@ -140,6 +140,10 @@ class _JobProc:
         job_task.add_done_callback(lambda _: self._client.stop())
         return run
 
+    def _core_update_hosted_logs(self, enabled: bool) -> None:
+        if (output := self._job_ctx._hosted_output) is not None:
+            output.update_logs(enabled)
+
     async def _core_ping(self) -> None:
         # Empty on purpose: the pong measures the loop's responsiveness.
         ...

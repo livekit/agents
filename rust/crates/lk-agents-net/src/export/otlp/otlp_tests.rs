@@ -332,6 +332,29 @@ async fn spans_are_held_until_the_recording_decision() {
     assert_eq!(released, held, "the hold is bounded, and only the recorded job is sent");
 }
 
+#[tokio::test]
+async fn disabling_traces_discards_the_queue_and_reenabling_only_accepts_new_spans() {
+    use lk_agents_abi::telemetry::report::RecordingOptions;
+    let (url, mut rx) = endpoint(ok).await;
+    let exporter = exporter(Limits::default());
+    exporter.configure_cloud(cloud(&url));
+    let job = key("AJ_1");
+    exporter.open_job(job.clone(), identity("AJ_1"));
+    exporter.register_job(&job, recording());
+    exporter.record(span("queued", Some("AJ_1"), vec![]));
+    exporter.update_job(&job, &RecordingOptions { traces: false, ..Default::default() }, false);
+    exporter.record(span("disabled", Some("AJ_1"), vec![]));
+    exporter.update_job(&job, &RecordingOptions::default(), false);
+    exporter.record(span("enabled", Some("AJ_1"), vec![]));
+    assert!(exporter.flush(None, LIMIT).await);
+    let requests = received(&mut rx);
+    assert_eq!(requests.len(), 1);
+    let traces: ExportTraceServiceRequest = requests[0].decode();
+    let spans = &traces.resource_spans[0].scope_spans[0].spans;
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].name, "enabled");
+}
+
 fn sensitive() -> Record {
     let Record::Span(mut record) = span(
         "llm_request",
@@ -599,6 +622,8 @@ async fn recording_disabled_stops_that_jobs_export() {
     exporter.record(span("agent_turn", Some("AJ_1"), vec![]));
     assert!(exporter.flush(None, LIMIT).await);
     assert_eq!(received(&mut rx).len(), 1);
+    exporter.update_job(&key("AJ_1"), &Default::default(), false);
+    assert!(exporter.job_disabled(&key("AJ_1")));
     exporter.record(span("agent_turn", Some("AJ_1"), vec![]));
     exporter.record(counter(Some("AJ_1"), 1));
     exporter.record(span("agent_turn", Some("AJ_2"), vec![]));
@@ -735,6 +760,16 @@ async fn process_logs_follow_each_destination_and_reports_stay_on_cloud() {
         assert_eq!(sent.len(), usize::from(enabled));
         if enabled {
             check(&sent[0], redact);
+        }
+        // A hosted handoff must keep suppressing duplicate Cloud logs after an update.
+        for (logs, hosted, expected) in [(false, false, 0), (true, false, 1), (true, true, 0)] {
+            let options =
+                lk_agents_abi::telemetry::report::RecordingOptions { logs, ..Default::default() };
+            exporter.update_job(&key("AJ_1"), &options, hosted);
+            exporter.record(Record::ProcessLog(log.clone()));
+            assert!(exporter.flush(None, LIMIT).await);
+            assert_eq!(received(&mut rx).len(), expected);
+            assert_eq!(received(&mut app_rx).len(), 1);
         }
         exporter.record(Record::Log(LogRecord { scope: "chat_history".into(), ..log }));
         assert!(exporter.flush(None, LIMIT).await);

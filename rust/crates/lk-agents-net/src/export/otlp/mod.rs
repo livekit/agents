@@ -115,6 +115,17 @@ impl Exporter {
         self.shared.state.lock().register_job(key, recording, now);
     }
 
+    /// Change Cloud admission without affecting the application's endpoint.
+    pub fn update_job(
+        &self,
+        key: &JobKey,
+        options: &lk_agents_abi::telemetry::report::RecordingOptions,
+        hosted: bool,
+    ) {
+        let now = self.shared.wall_nanos();
+        self.shared.state.lock().update_job(key, options, hosted, now);
+    }
+
     /// Sends what the job has queued, its last metrics included, then forgets it. Bounded by
     /// `limit`: what is not sent by then is dropped.
     pub async fn close_job(&self, key: &JobKey, limit: Duration) {

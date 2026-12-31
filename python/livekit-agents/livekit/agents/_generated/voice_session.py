@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from .keyterms import STTContextOptions
     from .llm_fallback import RealtimeLeg
     from .room_options import RoomIoConfig
+    from .telemetry import RecordingRequest
     from .tool_options import ToolSpec
     from .turn import TurnHandlingOptions
     from .video_sampler import VoiceActivityVideoSampler
@@ -149,6 +150,7 @@ class VoiceSessionArgs:
     `VoiceSession(...)` and `start()` hand them over.
     """
 
+    record: RecordingRequest | None = None
     instructions: str | None = None
     dynamic_instructions: _DynamicInstructions | None = None
     agent: str = ""
