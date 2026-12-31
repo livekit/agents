@@ -1,0 +1,41 @@
+rust/crates/lk-agents-worker/src/ipc/process_pool.rs
+  s_317cb676bd8a72::t_f0aa6171a94e2a 274,279
+rust/crates/lk-agents-worker/src/ipc/pool.rs
+  s_317cb676bd8a72::t_4fa64307f15c12 11,740-744
+  s_317cb676bd8a72::t_f0aa6171a94e2a 158-163,173,558,704,706,710,793-795,856,869-871
+rust/crates/lk-agents-worker/src/server/host.rs
+  s_317cb676bd8a72::t_f0aa6171a94e2a 174,176,414,417
+rust/crates/lk-agents-worker/src/worker/jobs_tests.rs
+  s_317cb676bd8a72::t_733c04a186dddd 585-594
+rust/crates/lk-agents-worker/src/ipc/owner_tests.rs
+  s_317cb676bd8a72::t_f0aa6171a94e2a 272-275,278,281
+rust/crates/lk-agents-worker/src/lib.rs
+  s_317cb676bd8a72::t_4fa64307f15c12 34-35
+rust/crates/lk-agents-worker/src/ipc/pool_tests.rs
+  s_317cb676bd8a72::t_f0aa6171a94e2a 342
+rust/crates/lk-agents-worker/src/worker/jobs.rs
+  s_317cb676bd8a72::t_f0aa6171a94e2a 269
+rust/crates/lk-agents-worker/src/worker/jobs_termination_tests.rs
+  s_317cb676bd8a72::t_733c04a186dddd 2,100
+  s_317cb676bd8a72::t_f0aa6171a94e2a 22,71,90-92,95,97-99,101-117,120-121
+rust/crates/lk-agents-worker/src/worker/mod.rs
+  s_317cb676bd8a72::t_f0aa6171a94e2a 309,733,836,1110-1113,1130-1136,1146,1148
+rust/crates/lk-agents-worker/src/worker/worker_tests.rs
+  s_317cb676bd8a72::t_f0aa6171a94e2a 307,356
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "444c97d19093ea50ce7ee3dd955c02398bdc3f52",
+  "prompts": {},
+  "sessions": {
+    "s_317cb676bd8a72": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a7a1-dcdf-7dd2-a365-f97958b756c9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
