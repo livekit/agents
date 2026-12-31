@@ -1,4 +1,5 @@
 import logging
+import os
 import time
 
 import psutil
@@ -29,6 +30,7 @@ TORN_READS = [
 def monitor(monkeypatch: pytest.MonkeyPatch) -> CGroupV2CPUMonitor:
     monkeypatch.delenv("NUM_CPUS", raising=False)
     monkeypatch.setattr(psutil, "cpu_count", lambda: HOST_CPUS)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(HOST_CPUS)), raising=False)
     monkeypatch.setattr(time, "sleep", lambda _: None)
     monitor = CGroupV2CPUMonitor()
     monkeypatch.setattr(monitor, "_read_cpu_max", lambda: ("max", 100000))
@@ -119,3 +121,72 @@ def test_burst_above_quota_clamps_instead_of_discarding(
         pct = sample(monitor, monkeypatch, 5_000_000_000, 5_002_000_000)
     assert pct == 1.0
     assert "impossible" not in caplog.text
+
+
+def test_unlimited_quota_respects_cpu_affinity(
+    monitor: CGroupV2CPUMonitor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: {0, 1})
+    assert monitor.cpu_count() == 2.0
+
+
+def test_quota_respects_cpu_affinity(
+    monitor: CGroupV2CPUMonitor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(monitor, "_read_cpu_max", lambda: ("400000", 100000))
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: {0, 1})
+    assert monitor.cpu_count() == 2.0
+
+
+def test_cpu_affinity_is_capped_by_host_cpu_count(
+    monitor: CGroupV2CPUMonitor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(16)))
+    assert monitor.cpu_count() == float(HOST_CPUS)
+
+
+def test_cpu_affinity_failure_falls_back_to_host_count(
+    monitor: CGroupV2CPUMonitor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(_: int) -> set[int]:
+        raise OSError("CPU affinity unavailable")
+
+    monkeypatch.setattr(os, "sched_getaffinity", fail)
+    assert monitor.cpu_count() == float(HOST_CPUS)
+
+
+def test_missing_cpu_affinity_api_falls_back_to_host_count(
+    monitor: CGroupV2CPUMonitor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    assert monitor.cpu_count() == float(HOST_CPUS)
+
+
+def test_num_cpus_env_overrides_cpu_affinity(
+    monitor: CGroupV2CPUMonitor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NUM_CPUS", "4")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: {0, 1})
+    assert monitor.cpu_count() == 4.0
+
+
+def test_cpu_affinity_is_used_when_host_count_is_unknown(
+    monitor: CGroupV2CPUMonitor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(psutil, "cpu_count", lambda: None)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(8)))
+    assert monitor.cpu_count() == 8.0
+
+
+def test_quota_is_used_when_host_count_and_affinity_are_unavailable(
+    monitor: CGroupV2CPUMonitor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(psutil, "cpu_count", lambda: None)
+
+    def fail(_: int) -> set[int]:
+        raise OSError("CPU affinity unavailable")
+
+    monkeypatch.setattr(os, "sched_getaffinity", fail)
+    monkeypatch.setattr(monitor, "_read_cpu_max", lambda: ("250000", 100000))
+
+    assert monitor.cpu_count() == 2.5

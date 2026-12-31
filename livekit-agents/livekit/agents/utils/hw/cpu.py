@@ -45,15 +45,29 @@ class CGroupV2CPUMonitor(CPUMonitor):
     def cpu_count(self) -> float:
         # quota: The maximum CPU time in microseconds that the cgroup can use within a given period.
         # period: The period of time in microseconds over which the quota applies.
-        # If the quota is set to "max", it means the cgroup is allowed to use all available CPUs without restriction.  # noqa: E501
-        # Otherwise, the quota is a number that represents the maximum CPU time in microseconds that the cgroup can use within a given period.  # noqa: E501
         env_cpus = _cpu_count_from_env()
         if env_cpus is not None:
             return env_cpus
+
         quota, period = self._read_cpu_max()
-        if quota == "max":
-            return psutil.cpu_count() or 1.0
-        return 1.0 * int(quota) / period
+        capacity_limits: list[float] = []
+
+        if quota != "max":
+            capacity_limits.append(1.0 * int(quota) / period)
+
+        host_cpus = psutil.cpu_count()
+        if host_cpus is not None and host_cpus > 0:
+            capacity_limits.append(float(host_cpus))
+
+        try:
+            affinity_cpus = len(os.sched_getaffinity(0))
+        except (AttributeError, OSError):
+            pass
+        else:
+            if affinity_cpus > 0:
+                capacity_limits.append(float(affinity_cpus))
+
+        return min(capacity_limits) if capacity_limits else 1.0
 
     def cpu_percent(self, interval: float = 0.5) -> float:
         start = time.monotonic()
