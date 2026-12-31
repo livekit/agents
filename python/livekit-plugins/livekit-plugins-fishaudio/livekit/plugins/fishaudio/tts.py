@@ -364,6 +364,8 @@ class TTS(tts.TTS):
                 raise ValueError("min_chunk_length must be between 0 and 100")
             if is_given(early_stop_threshold) and not 0 <= early_stop_threshold <= 1:
                 raise ValueError("early_stop_threshold must be between 0 and 1")
+            if is_given(language):
+                language = LanguageCode(language)
         if is_given(model) and model != self._opts.model:
             self._opts.model = model
             # the model is a handshake header, not in the per-request body: a pooled
@@ -375,7 +377,7 @@ class TTS(tts.TTS):
         if is_given(voice_id):
             self._opts.voice_id = voice_id
         if is_given(language):
-            self._opts.language = LanguageCode(language)
+            self._opts.language = language
         if is_given(latency_mode):
             self._opts.latency_mode = latency_mode
         if is_given(chunk_length):

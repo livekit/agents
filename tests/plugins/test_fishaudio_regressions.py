@@ -1,4 +1,4 @@
-"""Fish Audio TTS regressions: socket reuse, User-Agent and error events."""
+"""Fish Audio TTS regressions: socket reuse, User-Agent, error events and option updates."""
 
 from __future__ import annotations
 
@@ -155,6 +155,11 @@ async def _say(provider: TTS) -> bytes:
         return b"".join([bytes(ev.frame.data) async for ev in stream])
 
 
+def _sent(connection: Connection) -> list[Wire]:
+    """What the plugin sent on a socket, decoded."""
+    return [msgpack.unpackb(message) for message in connection.received]
+
+
 Fish = tuple[TTS, list[tuple[str, str | None, bool]]]
 
 
@@ -277,3 +282,28 @@ async def test_an_error_event_after_audio_fails_the_stream(ws_peer: WsPeer, fish
 
     assert errors == [("server", text, False)]
     assert len(ws_peer.connections) == 1
+
+
+async def test_a_refused_language_leaves_every_option_as_it_was(
+    ws_peer: WsPeer, fish: Fish
+) -> None:
+    """https://github.com/livekit/agents/pull/9276"""
+    provider, _ = fish
+    ws_peer.reply = _speaks
+    assert await _say(provider) == PCM
+    before = provider.options
+
+    with pytest.raises(UnicodeEncodeError):
+        provider.update_options(
+            model="drama-3",
+            voice_id="another-voice",
+            language="\ud800",  # half a character: no text can hold it
+            pacing=tts.SentenceStreamPacer(min_remaining_audio=1.25),
+        )
+
+    assert provider.options.pacing == before.pacing
+    assert await _say(provider) == PCM
+    # the next turn repeats the first, on its socket: that one names the old model
+    [connection] = ws_peer.connections
+    sent = _sent(connection)
+    assert sent[: len(sent) // 2] == sent[len(sent) // 2 :]
