@@ -1015,6 +1015,56 @@ async def test_reply_written_before_the_session_starts_is_sent_once_it_does(make
     assert _reply_text(harness.frames()) == "Hello."
 
 
+_ENGLISH_RULES = {
+    "numbers": "written",
+    "ack_in_t": False,
+    "avoid": ["colon", "semicolon", "spaced_dash"],
+}
+
+
+@pytest.mark.parametrize(
+    ("model_kwargs", "rules"),
+    [
+        ({}, _ENGLISH_RULES),
+        ({"language": "en"}, _ENGLISH_RULES),
+        # a Chinese reply may open with an acknowledgement
+        ({"language": "zh"}, {**_ENGLISH_RULES, "ack_in_t": True}),
+        # not known before Fish Audio says so
+        ({"language": "de"}, {}),
+    ],
+)
+async def test_reply_asked_for_before_the_session_starts_follows_the_text_rules(
+    make_harness, monkeypatch, model_kwargs, rules
+):
+    harness = make_harness(**model_kwargs)
+    harness.session._connected = False
+    prompts: list[str | None] = []
+    chat = harness.session._llm.chat
+
+    def _chat(*, chat_ctx: llm.ChatContext, **kwargs: Any) -> Any:
+        prompts.append(chat_ctx.items[0].text_content)
+        return chat(chat_ctx=chat_ctx, **kwargs)
+
+    monkeypatch.setattr(harness.session._llm, "chat", _chat)
+    await harness.session.generate_reply(instructions="Greet the user.")
+    await _settle()
+    assert prompts == [_text_rules_prompt(rules)]
+
+    # what the session says replaces what was assumed
+    harness.event("session.started", session_id="s1", limits={}, text_rules={"numbers": "spoken"})
+    await harness.session.generate_reply(instructions="Greet the user.")
+    await _settle()
+    assert prompts[1] == _text_rules_prompt({"numbers": "spoken"})
+
+
+async def test_reply_asked_for_before_the_session_starts_can_go_without_text_rules(make_harness):
+    harness = make_harness(text_rules=False)
+
+    chat_ctx = harness.session._build_llm_chat_ctx(user_texts=None, instructions=None)
+
+    assert chat_ctx.items == []
+
+
 def test_split_utf8_respects_the_byte_limit():
     pieces = _split_utf8("héllo wörld", 4)
 
