@@ -1,6 +1,6 @@
 use super::*;
 use lk_agents_abi::a2a_protocol as a2a;
-use lk_agents_abi::delegation::remote::{A2AResponse, RemoteCommand, RemoteInput};
+use lk_agents_abi::delegation::remote::{A2ARequest, A2AResponse, RemoteCommand, RemoteInput};
 use lk_agents_abi::session::SessionInputCommand;
 use lk_agents_abi::{ChatMessage, FunctionCall, Role};
 use serde_json::json;
@@ -407,6 +407,19 @@ fn a_skip_of_a_task_that_waits_for_input_continues_it() {
     let request = routing(&state, "Saturday");
     let task = request.candidates[0].task.clone();
     assert_eq!(skip(&request).unwrap(), CallRoute::Continue(task));
+}
+
+#[test]
+fn a_tasks_messages_are_offered_in_the_order_they_were_sent_and_received() {
+    let (mut state, reference) = reserved();
+    apply(&mut state, send("answer", "Friday. Also find a hotel.", Some(reference)));
+    observe(&mut state, question("another", "Window or aisle?"));
+    let request = routing(&state, "Window");
+    let texts: Vec<_> = request.candidates[0].messages.iter().map(|m| m.text().unwrap()).collect();
+    assert_eq!(
+        texts,
+        ["Find a flight to Rome", "Which day?", "Friday. Also find a hotel.", "Window or aisle?"]
+    );
 }
 
 #[test]

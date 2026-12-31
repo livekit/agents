@@ -281,6 +281,30 @@ pub fn recovery(state: &RemoteAgentState, request_id: &str) -> Result<RemoteReco
     Ok(RemoteRecovery::Uncertain)
 }
 
+/// The messages of one journal entry, in the peer's order.
+pub(super) fn messages(payload: &A2AJournalPayload) -> Vec<&a2a::Message> {
+    match payload {
+        A2AJournalPayload::Request(A2ARequest::Send(send)) => vec![&send.message],
+        A2AJournalPayload::Response(response) => match response.as_ref() {
+            A2AResponse::Send(a2a::SendMessageResponse::Message(message))
+            | A2AResponse::Stream(a2a::StreamResponse::Message(message)) => vec![message],
+            A2AResponse::Send(a2a::SendMessageResponse::Task(task))
+            | A2AResponse::Stream(a2a::StreamResponse::Task(task))
+            | A2AResponse::Task(task) => task_messages(task).collect(),
+            A2AResponse::Stream(a2a::StreamResponse::StatusUpdate(update)) => {
+                update.status.message.iter().collect()
+            }
+            A2AResponse::List(list) => list.tasks.iter().flat_map(task_messages).collect(),
+            A2AResponse::Stream(a2a::StreamResponse::ArtifactUpdate(_)) => Vec::new(),
+        },
+        A2AJournalPayload::Request(_) | A2AJournalPayload::Error(_) => Vec::new(),
+    }
+}
+
+fn task_messages(task: &a2a::Task) -> impl Iterator<Item = &a2a::Message> {
+    task.history.iter().flatten().chain(task.status.message.iter())
+}
+
 fn response_reserved(state: &RemoteAgentState, request: &RemoteRequestState) -> bool {
     let Some(reference) = &request.input_request else { return false };
     let Some((_, selected_task, occurrence)) = reference.remote() else { return false };
