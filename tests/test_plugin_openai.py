@@ -1076,3 +1076,42 @@ async def test_with_vlmrun_sends_tools_without_strict_schemas(
     assert tool["function"]["name"] == "look_up"
     assert not tool["function"].get("strict"), "the gateway's models take plain JSON schemas"
     assert tool["function"]["parameters"]["required"] == ["city"], "days keeps its default"
+
+
+@pytest.mark.parametrize(
+    ("model", "effort"),
+    [
+        ("gpt-5", "minimal"),
+        ("gpt-5.4-nano", "none"),
+        ("gpt-6.1-sol", "low"),
+        ("gpt-6.3-astra", "low"),
+        ("gpt-5.6", "none"),
+        ("gpt-6-astra", "low"),
+        ("gpt-6.2-astra", "low"),
+        ("gpt-6.2-sol", "low"),
+        ("gpt-4.1", None),
+        ("openai/gpt-5", None),
+        ("openai/gpt-5.6", None),
+    ],
+)
+def test_reasoning_defaults_match_for_both_openai_clients(model: str, effort: str | None) -> None:
+    chat = LLM(model=model, api_key="k")
+    response = responses.LLM(model=model, api_key="k", use_websocket=False)
+
+    if effort is None:
+        assert not chat._opts.reasoning_effort
+        assert not response._opts.reasoning
+    else:
+        assert chat._opts.reasoning_effort == effort
+        assert response._opts.reasoning.effort == effort
+
+
+def test_explicit_reasoning_settings_take_priority_over_model_defaults() -> None:
+    chat = LLM(model="gpt-6.1-sol", api_key="k", reasoning_effort="high")
+    reasoning = openai.types.Reasoning(effort="high", summary="auto")
+    response = responses.LLM(
+        model="gpt-6.1-sol", api_key="k", use_websocket=False, reasoning=reasoning
+    )
+
+    assert chat._opts.reasoning_effort == "high"
+    assert response._opts.reasoning == reasoning

@@ -1,8 +1,9 @@
 from dataclasses import dataclass
 from typing import Literal, TypedDict
 
+from livekit.agents.inference.llm import min_reasoning_effort
 from livekit.agents.llm._realtime.openai_types import RealtimeModels as RealtimeModels
-from openai.types import AudioModel
+from openai.types import AudioModel, ReasoningEffort
 
 # AudioModel covers the transcriptions endpoint; these two are served only over realtime
 STTModels = AudioModel | Literal["gpt-live-transcribe", "gpt-realtime-whisper"]
@@ -301,56 +302,21 @@ SambaNovaChatModels = Literal[
 ]
 
 
-def _supports_reasoning_effort(model: ChatModels | str) -> bool:
-    return model in [
-        "gpt-6.3-astra",
-        "gpt-6.2-astra",
-        "gpt-6.2-sol",
-        "gpt-6.1-sol",
-        "gpt-6.1-terra",
-        "gpt-6-astra",
-        "gpt-6-luna",
-        "gpt-6-sol",
-        "gpt-5.6",
-        "gpt-5.6-luna",
-        "gpt-5.6-sol",
-        "gpt-5.6-terra",
-        "gpt-5.5",
-        "gpt-5.4",
-        "gpt-5.4-mini",
-        "gpt-5.4-nano",
-        "gpt-5.2",
-        "gpt-5.1",
-        "gpt-5",
-        "gpt-5-mini",
-        "gpt-5-nano",
-    ]
+# Defaults for direct OpenAI calls that are absent from the Agents 1.9.7 table.
+_OPENAI_ONLY_REASONING_EFFORT: dict[str, ReasoningEffort] = {
+    "gpt-5.6": "none",
+    "gpt-6-astra": "low",
+    "gpt-6.2-astra": "low",
+    "gpt-6.2-sol": "low",
+}
 
 
-# Lowest tier these accept is "none"; everything else in _supports_reasoning_effort falls back
-# to "minimal", which the gpt-5.6 family rejects outright.
-_REASONING_EFFORT_NONE_MODELS: frozenset[str] = frozenset(
-    {
-        "gpt-6.1-terra",
-        "gpt-6-luna",
-        "gpt-6-sol",
-        "gpt-5.6",
-        "gpt-5.6-luna",
-        "gpt-5.6-sol",
-        "gpt-5.6-terra",
-        "gpt-5.5",
-        "gpt-5.4",
-        "gpt-5.4-mini",
-        "gpt-5.4-nano",
-        "gpt-5.2",
-        "gpt-5.1",
-    }
-)
+def _default_reasoning_effort(model: str) -> ReasoningEffort | None:
+    # Provider-prefixed names can target endpoints that use different effort values.
+    if "/" in model:
+        return None
+    return _OPENAI_ONLY_REASONING_EFFORT.get(model) or min_reasoning_effort(model)
 
-# Lowest tier these accept is "low": they reject both "none" and "minimal".
-_REASONING_EFFORT_LOW_MODELS: frozenset[str] = frozenset(
-    {"gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"}
-)
 
 # models that reject any reasoning_effort value but "none" once function tools are attached on
 # /v1/chat/completions; docs list only gpt-6-luna/sol, but gpt-5.5/5.6 still 400 (probed 2026-11-26)
