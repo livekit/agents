@@ -1,5 +1,6 @@
 use crate::agent::{Source, Visibility};
 use crate::agent_session::effects::{GateCause, GateOp, SpeechHistory, Timer};
+use crate::agent_session::machine::activity::input::ReplyInputScope;
 use crate::agent_session::machine::activity::realtime::RealtimeReplyRole;
 use crate::agent_session::machine::activity::scheduling::{
     PreemptiveDiscard, SpeechId, SpeechKind, VoiceRunParticipation,
@@ -381,8 +382,14 @@ impl VoiceDriver {
         }
         let adopted = self.adopt_preemptive_generation(now, &info.new_transcript);
         let TurnEdits { instructions, chat_ctx, user_text, guardrail } = edits;
-        let user = self.user_turn_item(info, user_text.as_deref());
+        let mut user = self.user_turn_item(info, user_text.as_deref());
         if let Some(preemptive) = adopted {
+            // Keep the identity the model saw, with the final transcript and turn metrics.
+            if let Some(reply) = self.activity.tools.replies.get(&preemptive)
+                && let ReplyInputScope::Human(planned) = &reply.input_scope
+            {
+                user.id.clone_from(&planned.id);
+            }
             if let Some(state) = self.activity.speech_scheduler.speech_mut(preemptive) {
                 state.set_user_metrics(user.metrics.clone());
             }
