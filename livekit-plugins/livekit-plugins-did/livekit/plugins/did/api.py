@@ -78,7 +78,14 @@ class DIDAPI:
                             status_code=response.status,
                             body=text,
                         )
-                    return await response.json()  # type: ignore
+                    try:
+                        data: dict[str, Any] = await response.json()
+                    except (ValueError, aiohttp.ContentTypeError) as e:
+                        # D-ID accepted the POST, so asking again can join a second worker.
+                        raise APIConnectionError(
+                            "D-ID returned an invalid response", retryable=False
+                        ) from e
+                    return data
             except APIStatusError:
                 raise
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:

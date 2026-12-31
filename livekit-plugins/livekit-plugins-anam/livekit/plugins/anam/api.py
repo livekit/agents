@@ -169,7 +169,14 @@ class AnamAPI:
                                 status_code=response.status,
                                 body=text,
                             )
-                        return await response.json()  # type: ignore
+                        try:
+                            data: dict[str, Any] = await response.json()
+                        except (ValueError, aiohttp.ContentTypeError) as e:
+                            # Anam accepted the POST, so asking again can open a second session.
+                            raise APIConnectionError(
+                                "Anam returned an invalid response", retryable=False
+                            ) from e
+                        return data
                 except APIStatusError as e:
                     if not e.retryable:
                         raise
