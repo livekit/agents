@@ -53,7 +53,12 @@ _SESSION_AFFINITY_HEADER = "x-session-affinity"
 _SUPPORTED_MODELS: set[str] = {
     "gemma4",
     "sarvam-105b",
-    "glm5.2",
+    "glm5.3",
+    "glm5.3-flash",
+    "deepseekv4.1-flash-1017",
+    "deepseekv4.1-flash-1017-interactive",
+    "deepseekv4.1-flash-1214",
+    "qwen38-27b",
     "sarvam-105b-conversations",
 }
 
@@ -62,30 +67,46 @@ _V1_MODELS: set[str] = {
     "sarvam-105b-conversations",
 }
 
-# Models that support vision (image input)
+# Models that support vision (image input, inline base64 data URIs)
 _VISION_MODELS: set[str] = {
     "gemma4",
+    "glm5.3-flash",
+    "deepseekv4.1-flash-1017",
+    "deepseekv4.1-flash-1017-interactive",
+    "deepseekv4.1-flash-1214",
+    "qwen38-27b",
 }
 
 # Models that support reasoning_effort
 _REASONING_EFFORT_MODELS: set[str] = {
     "gemma4",
     "sarvam-105b",
-    "glm5.2",
+    "glm5.3",
+    "glm5.3-flash",
+    "deepseekv4.1-flash-1017",
+    "deepseekv4.1-flash-1017-interactive",
+    "deepseekv4.1-flash-1214",
+    "qwen38-27b",
 }
 
 # Models that reason before every answer on /v2 unless ``reasoning_effort="none"``, which
 # costs seconds of first-token latency; the plugin sends "none" for them unless the caller
-# sets reasoning_effort
+# sets reasoning_effort. glm5.3 and glm5.3-flash always think and do not accept "none".
 _REASONING_BY_DEFAULT_MODELS: set[str] = {
     "sarvam-105b",
+    "deepseekv4.1-flash-1017",
+    "deepseekv4.1-flash-1017-interactive",
+    "deepseekv4.1-flash-1214",
+    "qwen38-27b",
 }
 
-# Models that support wiki_grounding
-_WIKI_GROUNDING_MODELS: set[str] = {
-    "gemma4",
-    "sarvam-105b",
-    "glm5.2",
+# Allowed reasoning_effort values for models that reject other efforts on /v2.
+# glm5.3 and glm5.3-flash always think and accept only "low", "high", and "max"
+# ("none" and "medium" return 400).
+_GLM_REASONING_EFFORTS: frozenset[str] = frozenset({"low", "high", "max"})
+_ALLOWED_REASONING_EFFORTS: dict[str, frozenset[str]] = {
+    "glm5.3": _GLM_REASONING_EFFORTS,
+    "glm5.3-flash": _GLM_REASONING_EFFORTS,
 }
 
 # OpenAI SDK fields the Sarvam API does not accept
@@ -105,7 +126,6 @@ _ALLOWED_EXTRA_BODY_PARAMS: set[str] = {
     "seed",
     "stop",
     "top_k",
-    "wiki_grounding",
 }
 
 
@@ -150,6 +170,38 @@ def _filter_extra_body(extra_body: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in extra_body.items() if k in _ALLOWED_EXTRA_BODY_PARAMS}
 
 
+def _reasoning_effort_for_model(
+    effort: NotGivenOr[ReasoningEffort], model: str, *, pinned_to_v1: bool = False
+) -> NotGivenOr[ReasoningEffort]:
+    """Drop ``reasoning_effort`` when *model* or a pinned ``/v1`` endpoint rejects it."""
+    if not is_given(effort) or model not in _REASONING_EFFORT_MODELS:
+        return NOT_GIVEN
+    if effort is None:
+        return None
+    if effort == "none" and pinned_to_v1:
+        return NOT_GIVEN
+    allowed = _ALLOWED_REASONING_EFFORTS.get(model)
+    if allowed is not None and effort not in allowed:
+        return NOT_GIVEN
+    return effort
+
+
+def _body_for_model(
+    body: dict[str, Any], model: str, *, pinned_to_v1: bool = False
+) -> dict[str, Any]:
+    """Drop request-body fields unsupported by *model* or a pinned ``/v1`` endpoint."""
+    drop: set[str] = set()
+    if "wiki_grounding" in body:
+        drop.add("wiki_grounding")
+    if "reasoning_effort" in body and not is_given(
+        _reasoning_effort_for_model(body["reasoning_effort"], model, pinned_to_v1=pinned_to_v1)
+    ):
+        drop.add("reasoning_effort")
+    if not drop:
+        return body
+    return {k: v for k, v in body.items() if k not in drop}
+
+
 def _has_image_content(chat_ctx: ChatContext) -> bool:
     """Return True if any user message in *chat_ctx* carries an image."""
     for msg in chat_ctx.messages():
@@ -164,16 +216,27 @@ def _has_image_content(chat_ctx: ChatContext) -> bool:
 class LLM(OpenAILLM):
     """Sarvam LLM service — OpenAI-compatible chat completions.
 
-    Supports four models:
+    Supports Sarvam's serverless chat models:
 
-    * ``gemma4`` — vision-capable, ``/v2`` endpoint
-    * ``sarvam-105b`` — text-only, ``/v2`` endpoint. It reasons before every answer
-      unless ``reasoning_effort="none"``, which adds seconds to the first token, so the
-      plugin sends ``"none"`` unless you set ``reasoning_effort`` yourself or pin a
-      ``/v1`` ``base_url`` (``/v1`` rejects ``"none"``); pass a level such as ``"low"``
-      to turn reasoning back on
-    * ``glm5.2`` — text-only, ``/v2`` endpoint
+    * ``sarvam-105b`` — text-only, ``/v2`` endpoint
     * ``sarvam-105b-conversations`` — multi-turn optimized, ``/v1`` endpoint
+    * ``gemma4`` — vision-capable, ``/v2`` endpoint (reasoning off by default)
+    * ``glm5.3`` — text-only, ``/v2`` endpoint (always thinks; default ``max``;
+      accepts ``low``/``high``/``max``)
+    * ``glm5.3-flash`` — vision-capable, ``/v2`` endpoint (always thinks; default ``high``;
+      accepts ``low``/``high``/``max``)
+    * ``deepseekv4.1-flash-1017``, ``deepseekv4.1-flash-1017-interactive``,
+      ``deepseekv4.1-flash-1214`` — vision-capable, ``/v2`` endpoint
+    * ``qwen38-27b`` — vision-capable, ``/v2`` endpoint (rejects ``developer`` role)
+
+    ``sarvam-105b``, the DeepSeek V4.1 Flash models, and ``qwen38-27b`` reason before
+    every answer unless ``reasoning_effort="none"``, which adds seconds to the first
+    token, so the plugin sends ``"none"`` unless you set ``reasoning_effort`` yourself or
+    pin a ``/v1`` ``base_url`` (``/v1`` rejects ``"none"``); pass a level such as
+    ``"low"`` to turn reasoning back on. Unsupported ``reasoning_effort`` values (such as
+    ``"none"`` or ``"medium"`` on ``glm5.3``/``glm5.3-flash``) are omitted so the server
+    uses the model's default. ``wiki_grounding`` is accepted for backwards compatibility
+    but ignored because Sarvam's ``/v2`` API rejects it (400 even for ``False``).
 
     The endpoint (``/v1`` vs ``/v2``) is resolved automatically from the model.
     An explicit ``base_url`` always overrides automatic resolution.
@@ -287,20 +350,13 @@ class LLM(OpenAILLM):
         if is_given(repetition_penalty):
             merged_body["repetition_penalty"] = repetition_penalty
 
-        # wiki_grounding — only for supported models
-        if is_given(wiki_grounding):
-            if validated_model in _WIKI_GROUNDING_MODELS:
-                merged_body["wiki_grounding"] = wiki_grounding
-            # silently drop for unsupported models
-
+        # wiki_grounding is dropped by _filter_extra_body: Sarvam /v2 rejects it (400 even for False)
         filtered_body = _filter_extra_body(merged_body)
 
-        # reasoning_effort — only for supported models
-        effective_reasoning_effort: NotGivenOr[ReasoningEffort] = NOT_GIVEN
-        if is_given(reasoning_effort):
-            if validated_model in _REASONING_EFFORT_MODELS:
-                effective_reasoning_effort = reasoning_effort
-            # silently drop for unsupported models
+        # reasoning_effort — only for supported models and values
+        effective_reasoning_effort = _reasoning_effort_for_model(
+            reasoning_effort, validated_model, pinned_to_v1=self._sarvam_pinned_to_v1
+        )
 
         super().__init__(
             model=validated_model,
@@ -317,9 +373,10 @@ class LLM(OpenAILLM):
             timeout=timeout,
         )
 
-        # Track the API key and version for runtime model switching
+        # Track the API key, version, and configured reasoning_effort for model switches
         self._sarvam_api_key = sarvam_api_key
         self._sarvam_api_version = _api_version(validated_model)
+        self._sarvam_reasoning_effort = reasoning_effort
 
         # Applied in chat(): the base class would also send it on turns without tools
         self._sarvam_parallel_tool_calls = parallel_tool_calls
@@ -364,6 +421,9 @@ class LLM(OpenAILLM):
             self._sarvam_api_version = new_version
 
         self._opts.model = new_model
+        self._opts.reasoning_effort = _reasoning_effort_for_model(
+            self._sarvam_reasoning_effort, new_model, pinned_to_v1=self._sarvam_pinned_to_v1
+        )
 
     def chat(
         self,
@@ -381,7 +441,8 @@ class LLM(OpenAILLM):
         * Strips ``stream_options``, ``max_completion_tokens``, ``service_tier``
           (the Sarvam API does not accept these OpenAI SDK fields).
         * Strips ``reasoning_effort`` for models that don't support it, and sends ``"none"``
-          for ``sarvam-105b`` when the caller didn't set it.
+          for models that reason by default when the caller didn't set it.
+        * Strips ``wiki_grounding`` for models that don't support it.
         * Rejects images sent to non-vision models (client-side ``ValueError``).
         * Rejects ``tool_choice`` without a non-empty ``tools`` array.
         * Strips function calls from the history, and ``parallel_tool_calls``, when the turn
@@ -391,9 +452,10 @@ class LLM(OpenAILLM):
 
         # --- Image rejection on non-vision models ---
         if model not in _VISION_MODELS and _has_image_content(chat_ctx):
+            vision_models = ", ".join(f"'{m}'" for m in sorted(_VISION_MODELS))
             raise ValueError(
                 f"Image input is not supported for model '{model}'. "
-                f"Use 'gemma4' for vision capabilities."
+                f"Use one of {vision_models} for vision capabilities."
             )
 
         # --- tool_choice without tools ---
@@ -431,9 +493,22 @@ class LLM(OpenAILLM):
         for field in _UNSUPPORTED_OAI_FIELDS:
             merged_extra.pop(field, None)
 
-        # Strip reasoning_effort for unsupported models at chat-time too
-        if model not in _REASONING_EFFORT_MODELS:
-            merged_extra.pop("reasoning_effort", None)
+        # Strip unsupported fields from caller-provided extra_body and reasoning_effort
+        if isinstance(merged_extra.get("extra_body"), dict):
+            chat_body = _body_for_model(
+                merged_extra["extra_body"], model, pinned_to_v1=self._sarvam_pinned_to_v1
+            )
+            if chat_body:
+                merged_extra["extra_body"] = chat_body
+            else:
+                merged_extra.pop("extra_body")
+
+        if "reasoning_effort" in merged_extra and not is_given(
+            _reasoning_effort_for_model(
+                merged_extra["reasoning_effort"], model, pinned_to_v1=self._sarvam_pinned_to_v1
+            )
+        ):
+            merged_extra.pop("reasoning_effort")
         elif (
             model in _REASONING_BY_DEFAULT_MODELS
             and not self._sarvam_pinned_to_v1
@@ -441,7 +516,7 @@ class LLM(OpenAILLM):
             and "reasoning_effort" not in merged_extra
         ):
             # per request rather than in the options, so switching to a model that
-            # reasons by choice (glm5.2, gemma4) doesn't inherit it
+            # defaults off (gemma4) or always thinks (glm5.3, glm5.3-flash) doesn't inherit it
             merged_extra["reasoning_effort"] = "none"
 
         return super().chat(

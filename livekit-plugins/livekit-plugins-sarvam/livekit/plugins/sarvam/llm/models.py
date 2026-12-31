@@ -17,6 +17,11 @@ from typing import Literal
 SarvamLLMModels = Literal[
     "gemma4",
     "sarvam-105b",
-    "glm5.2",
+    "glm5.3",
+    "glm5.3-flash",
+    "deepseekv4.1-flash-1017",
+    "deepseekv4.1-flash-1017-interactive",
+    "deepseekv4.1-flash-1214",
+    "qwen38-27b",
     "sarvam-105b-conversations",
 ]
