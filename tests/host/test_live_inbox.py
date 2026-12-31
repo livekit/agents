@@ -259,6 +259,33 @@ async def test_a_held_tool_keeps_its_task_while_a_side_question_and_another_task
         assert MERGED_INTO not in json.dumps(task)
 
 
+@pytest.mark.parametrize("named", [True, False], ids=["named", "unnamed"])
+async def test_an_answered_question_leaves_its_task_to_the_tool_that_still_runs(
+    a2a_door: Door, named: bool
+) -> None:
+    """The task asks beside its running tool: the answer closes the question, not the task."""
+    service = BookingService()
+    answers = tool_call("route_input_response", candidates=[0], unclear=False)
+    routed = DelegationOptions(routing_model=FakeLLM(lambda _: answers))
+    async with (
+        a2a_door(handler_for(front_desk(service), routed), inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(service.acknowledged.is_set, "the booking's first turn did not reply")
+        task, thread = str(booking.task["id"]), str(booking.task["contextId"])
+        ask = send("Which room?", "m-ask", context_id=thread, task_id=task)
+        async with streaming(door, ask) as asked:
+            await asyncio.wait_for(asked.reader, timeout=5)
+        body = send("The double.", "m-answer", context_id=thread, task_id=task if named else None)
+        async with streaming(door, body) as answer:
+            await until(lambda: "The double it is." in json.dumps(answer.events), "no reply")
+            assert (await get_task(door, task, thread))["status"]["state"] == "TASK_STATE_WORKING"  # type: ignore[index]
+            service.gate.set()
+            await asyncio.wait_for(asyncio.gather(booking.reader, answer.reader), timeout=5)
+    assert booking.final()["status"]["state"] == "TASK_STATE_COMPLETED"  # type: ignore[index]
+    assert booking.answer()[-1] == "Booked reservation R1."
+
+
 async def test_a_follow_up_to_a_live_agent_is_a_turn_beside_its_running_tool(
     a2a_door: Door,
 ) -> None:
@@ -2208,7 +2235,7 @@ async def test_a_direct_message_completes_the_tasks_whose_questions_it_answers(
             ended = (saved["status"]["state"], saved.get("metadata", {}).get(MERGED_INTO))
             waiting = ("TASK_STATE_INPUT_REQUIRED", None)
             assert ended == (("TASK_STATE_COMPLETED", own["id"]) if day in answered else waiting)
-    assert booked == answered
+    assert sorted(booked) == answered
 
 
 @pytest.mark.parametrize("inbox", ["queue", "batch", "live"])

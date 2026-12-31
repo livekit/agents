@@ -380,6 +380,9 @@ impl Turn {
         machine: &TaskMachine,
         operation: Operation,
     ) -> Result<Completion, StorageError> {
+        if let Some(run) = &mut call.run {
+            run.set_running(machine.live_tasks());
+        }
         Ok(match operation {
             Operation::CancelLive(sources) => self.cancel_live_tasks(call, sources).await?,
             Operation::EndTask(ending) => self.end_live_task(call, ending).await?,

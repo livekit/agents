@@ -222,7 +222,8 @@ names it or cancels it. Batching requests is distinct from merging business-task
 Under every policy, a waiting task's question is a copy of the one that its
 remote task, child agent or own tool asked: when no original is open any more, the waiting task
 completes,
-also when the turn that closed the last one then fails or is canceled. `livekit/mergedInto` names
+also when the turn that closed the last one then fails or is canceled. On `live`, a task whose tool
+still runs goes back to `working` instead, and ends with that tool's turn. `livekit/mergedInto` names
 the task that answered it or ended the child agent; an answer given outside the endpoint, as in a
 call, or a question that closed without an answer, names none. A question that no message showed closes when the same call
 asks again. When a waiting task is canceled, the question of its own tool or child agent takes no
