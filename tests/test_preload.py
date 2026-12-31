@@ -38,6 +38,31 @@ def test_forkserver_preload_preserves_child_gc() -> None:
     assert outcome["child_cycle_collected"] is True
 
 
+@pytest.mark.skipif(
+    "forkserver" not in mp.get_all_start_methods(),
+    reason="forkserver is not available on this platform",
+)
+def test_agent_server_preloads_forkserver_before_the_loop() -> None:
+    # a fresh interpreter, before any worker loop: set_forkserver_preload() must not be
+    # the first thing to import multiprocessing.forkserver
+    code = (
+        "import sys\n"
+        "from livekit.agents.worker import AgentServer\n"
+        "assert 'multiprocessing.forkserver' not in sys.modules\n"
+        "AgentServer(multiprocessing_context='forkserver')\n"
+        "print('multiprocessing.forkserver' in sys.modules)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.stdout.strip() == "True"
+
+
 def test_preload_resolves_every_inference_export() -> None:
     # a fresh interpreter, as a job process is: the first job imports nothing for these
     code = (
