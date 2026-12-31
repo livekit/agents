@@ -7,6 +7,7 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -454,3 +455,55 @@ async def test_failed_stream_releases_events() -> None:
         assert not tee._buffers
     finally:
         await adapter.aclose()
+
+
+def test_otel_collect_usage_records_stt_tokens_with_model_attributes() -> None:
+    from livekit.agents.telemetry import otel_metrics
+
+    events = [
+        _stt_metrics(
+            request_id="req-1",
+            input_tokens=12,
+            input_audio_tokens=8,
+            output_tokens=3,
+            audio_duration=0.5,
+        ),
+        _stt_metrics(
+            request_id="req-2",
+            input_tokens=5,
+            input_audio_tokens=2,
+            output_tokens=4,
+            audio_duration=0.5,
+        ),
+        _stt_metrics(
+            request_id="req-3",
+            input_tokens=0,
+            input_audio_tokens=0,
+            output_tokens=0,
+            audio_duration=0.5,
+        ),
+    ]
+    collector = ModelUsageCollector()
+    with (
+        patch.object(otel_metrics, "_stt_input_tokens") as input_tokens,
+        patch.object(otel_metrics, "_stt_input_audio_tokens") as input_audio_tokens,
+        patch.object(otel_metrics, "_stt_output_tokens") as output_tokens,
+        patch.object(otel_metrics, "_stt_audio_duration") as audio_duration,
+    ):
+        for event in events:
+            collector.collect(event)
+            otel_metrics.collect_usage(event)
+
+    [usage] = collector.flatten()
+    assert isinstance(usage, STTModelUsage)
+    assert usage.input_tokens == 17
+    assert usage.input_audio_tokens == 10
+    assert usage.output_tokens == 7
+    assert usage.audio_duration == 1.5
+    assert [call.args[0] for call in input_tokens.add.call_args_list] == [12, 5]
+    assert [call.args[0] for call in input_audio_tokens.add.call_args_list] == [8, 2]
+    assert [call.args[0] for call in output_tokens.add.call_args_list] == [3, 4]
+    assert [call.args[0] for call in audio_duration.add.call_args_list] == [0.5, 0.5, 0.5]
+    attrs = {"model_provider": "mistralai", "model_name": "voxtral-mini"}
+    for counter in (input_tokens, input_audio_tokens, output_tokens, audio_duration):
+        assert all(call.kwargs["attributes"] == attrs for call in counter.add.call_args_list)
