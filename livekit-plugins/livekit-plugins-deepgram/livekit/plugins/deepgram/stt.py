@@ -1056,9 +1056,8 @@ def _validate_tags(tags: list[str]) -> list[str]:
     return tags
 
 
-# Mirrors the gateway's gate (livekit/agent-gateway#1741): a hint applies only to Nova-3's
-# multilingual mode, and only to these provider model ids, so a model added to the catalog
-# for billing does not silently start taking hints.
+# The Nova-3 models Deepgram accepts `language_hint` on. Keep this list narrow so a model added
+# to the catalog for another reason does not silently start taking hints.
 _NOVA3_LANGUAGE_HINT_MODELS = frozenset({"nova-3", "nova-3-general"})
 
 

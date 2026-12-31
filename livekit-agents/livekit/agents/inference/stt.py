@@ -122,7 +122,7 @@ class DeepgramOptions(TypedDict, total=False):
     keywords: list[tuple[str, float]]
     keyterm: str | list[str]
     # nova-3 only, in "multi" language mode: biases detection toward these languages without
-    # restricting it. The gateway forwards it only with `deepgram_stt_language_hint` open.
+    # restricting it. LiveKit Inference may ignore the hint while support for it is rolling out.
     language_hint: str | list[str]
     profanity_filter: bool
     numerals: bool

@@ -82,7 +82,7 @@ class _CloudTransportOptions:
 
 
 class _CloudTransport:
-    """WebSocket transport for `turn-detector-v1`."""
+    """WebSocket transport for `turn-detector-v1` using the LiveKit Inference Gateway."""
 
     def __init__(
         self,
