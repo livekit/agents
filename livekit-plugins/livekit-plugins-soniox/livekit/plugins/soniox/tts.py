@@ -43,7 +43,7 @@ from .log import logger
 
 WEBSOCKET_URL = "wss://tts-rt.soniox.com/tts-websocket"
 NUM_CHANNELS = 1
-DEFAULT_MODEL = "tts-rt-v1-preview"
+DEFAULT_MODEL = "tts-rt-v2"
 DEFAULT_LANGUAGE = "en"
 DEFAULT_VOICE = "Maya"
 DEFAULT_AUDIO_FORMAT = "pcm_s16le"
@@ -114,7 +114,7 @@ class TTS(tts.TTS):
         """Initialize instance of Soniox Text-to-Speech API service.
 
         Args:
-            model (str): Soniox TTS model to use. Defaults to "tts-rt-v1-preview".
+            model (str): Soniox TTS model to use. Defaults to "tts-rt-v2".
             language (str): Language code (e.g., "en", "es", "fr"). Defaults to "en".
             voice (str): Voice name (e.g., "Maya", "Adrian"). Defaults to "Maya".
             audio_format (str): Audio format (e.g., "pcm_s16le", "mp3"). Defaults to "pcm_s16le".

@@ -279,7 +279,21 @@ async def test_websocket_authenticates_with_header():
     assert session.ws_connect.call_args.kwargs["headers"] == {"Authorization": "Bearer test-key"}
     config = json.loads(ws.send_str.call_args.args[0])
     assert "api_key" not in config
-    assert config["model"] == stream._stt._params.model
+    assert config["model"] == "stt-rt-v6"
+
+
+async def test_end_of_audio_is_sent_as_an_empty_text_frame():
+    stream = _make_stream()
+    ws = MagicMock(spec=aiohttp.ClientWebSocketResponse)
+    ws.send_str = AsyncMock()
+    ws.send_bytes = AsyncMock()
+    stream._ws = ws
+    stream.audio_queue.put_nowait("")
+
+    await stream._send_audio_task()
+
+    ws.send_str.assert_awaited_once_with("")
+    ws.send_bytes.assert_not_awaited()
 
 
 @pytest.mark.parametrize("level", [None, 0, 2])
