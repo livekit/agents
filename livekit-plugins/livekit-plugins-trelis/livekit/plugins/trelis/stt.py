@@ -42,6 +42,7 @@ from livekit.agents.utils import AudioBuffer, is_given
 
 DEFAULT_MODEL = "streaming-transcription"
 RECOGNIZE_TIMEOUT_S = 60.0
+MULTISPEAKER_OPEN_TIMEOUT_S = 120.0  # Its server starts on demand.
 MULTISPEAKER_STREAMING_MODELS = frozenset(
     {
         "streaming-multispeaker-transcription",
@@ -114,7 +115,8 @@ class STT(lk_stt.STT):
             sample_rate: Input PCM16 mono sample rate in Hz (default ``16000``).
             script: Optional output script preference when supported by the selected language.
             keywords: Optional list of domain terms to bias recognition when provided.
-            mode: Optional multi-speaker decoding mode (``"verbatim"`` or ``"clean"``).
+            mode: Optional multi-speaker decoding mode (``"verbatim"`` or ``"clean"``). It replaces
+                ``include_fillers``.
             http_session: Optional ``aiohttp.ClientSession``. Defaults to the worker's shared session.
         """
         is_multispeaker = model.strip().lower() in MULTISPEAKER_STREAMING_MODELS
@@ -164,14 +166,15 @@ class STT(lk_stt.STT):
         ws_base = self.base_url.replace("https://", "wss://").replace("http://", "ws://")
         params: dict[str, Any] = {
             "model": self._model,
-            "include_fillers": "true" if self.include_fillers else "false",
             "encoding": "pcm_s16le",
             "sample_rate": self.sample_rate,
         }
-        if self._is_multispeaker():
-            if self.mode:
-                params["mode"] = self.mode
+        if self._is_multispeaker() and self.mode:
+            # The API refuses a mode that disagrees with include_fillers.
+            params["mode"] = self.mode
         else:
+            params["include_fillers"] = "true" if self.include_fillers else "false"
+        if not self._is_multispeaker():
             params["turn_detection"] = self.turn_detection
 
         resolved_lang = language if language is not None else self.language
@@ -299,10 +302,13 @@ class RecognizeStream(lk_stt.RecognizeStream):
     async def _run_ws(self, session: aiohttp.ClientSession) -> None:
         url = self._trelis_stt._build_ws_url(language=self._language)
         headers = {"Authorization": f"Bearer {self._trelis_stt.api_key}"}
+        timeout = self._conn_options.timeout
+        if self._trelis_stt._is_multispeaker():
+            timeout = max(timeout, MULTISPEAKER_OPEN_TIMEOUT_S)
         try:
             ws = await asyncio.wait_for(
                 session.ws_connect(url, headers=headers, autoping=False),
-                timeout=self._conn_options.timeout,
+                timeout=timeout,
             )
         except aiohttp.WSServerHandshakeError as exc:
             status_code = exc.status

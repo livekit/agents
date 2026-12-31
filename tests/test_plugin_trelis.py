@@ -188,6 +188,15 @@ async def test_stt_recognize(http_session: aiohttp.ClientSession) -> None:
 
 
 @pytest.mark.virtual_time
+async def test_stt_multispeaker_mode_replaces_include_fillers() -> None:
+    # The API refuses mode=clean together with include_fillers=true, which is the default.
+    model = "streaming-multispeaker-transcription"
+    clean = STT(api_key="test", model=model, mode="clean")._build_ws_url()
+    assert "mode=clean" in clean
+    assert "include_fillers" not in clean
+    assert "include_fillers=true" in STT(api_key="test", model=model)._build_ws_url()
+
+
 async def test_stt_transcripts_keep_connection_alive_without_pongs(
     monkeypatch: pytest.MonkeyPatch, http_session: aiohttp.ClientSession
 ) -> None:
