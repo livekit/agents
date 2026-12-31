@@ -8,6 +8,7 @@ import aiohttp
 import msgpack
 import pytest
 
+import livekit.agents as agents
 from livekit import rtc
 from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, llm, utils
 from livekit.agents.utils.aio.channel import ChanEmpty
@@ -20,6 +21,7 @@ from livekit.plugins.fishaudio.realtime.converse_model import (
     _text_rules_prompt,
 )
 
+from .fake_io import FakeAudioOutput
 from .fake_llm import FakeLLM, FakeLLMResponse
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
@@ -105,6 +107,61 @@ async def make_harness(monkeypatch: pytest.MonkeyPatch):
         return _Harness(session)
 
     yield _make
+
+    for session in sessions:
+        await session.aclose()
+
+
+class _Call:
+    """An ``AgentSession`` on a session with no connection."""
+
+    def __init__(self, session: agents.AgentSession, prompts: list[list[str | None]]) -> None:
+        self.session = session
+        self.prompts = prompts
+        """The conversation each request to the LLM had, without the instructions."""
+        activity = session._activity
+        assert activity is not None and isinstance(activity._rt_session, ConverseSession)
+        self.harness = _Harness(activity._rt_session)
+
+    async def speak(self) -> str:
+        """Have Fish Audio start on the reply just asked for, and return its ID."""
+        await _settle()
+        reply_id = self.harness.frames()[0]["reply_id"]
+        self.harness.event("reply.started", reply_id=reply_id, at_ms=1000)
+        return reply_id
+
+
+@pytest.fixture
+async def start_call(monkeypatch: pytest.MonkeyPatch):
+    async def _no_connection(self: ConverseSession) -> None:
+        return None
+
+    monkeypatch.setattr(ConverseSession, "_main_task", _no_connection)
+    sessions: list[agents.AgentSession] = []
+
+    async def _start(
+        *responses: FakeLLMResponse,
+        agent: agents.Agent | None = None,
+        audio_output: FakeAudioOutput | None = None,
+    ) -> _Call:
+        fake_llm = FakeLLM(fake_responses=list(responses))
+        prompts: list[list[str | None]] = []
+        chat = fake_llm.chat
+
+        def _chat(*, chat_ctx: llm.ChatContext, **kwargs: Any) -> Any:
+            messages = [item for item in chat_ctx.items if item.type == "message"]
+            prompts.append([item.text_content for item in messages if item.role != "system"])
+            return chat(chat_ctx=chat_ctx, **kwargs)
+
+        monkeypatch.setattr(fake_llm, "chat", _chat)
+        model = ConverseModel(llm=fake_llm, api_key="test-key", http_session=MagicMock())
+        session = agents.AgentSession(llm=model)
+        sessions.append(session)
+        session.output.audio = audio_output or FakeAudioOutput()
+        await session.start(agent or agents.Agent(instructions="Front desk."))
+        return _Call(session, prompts)
+
+    yield _start
 
     for session in sessions:
         await session.aclose()
@@ -917,6 +974,107 @@ async def test_agent_starting_on_the_session_does_not_inherit_the_first_turn(mak
     await harness.session._update_session(chat_ctx=llm.ChatContext.empty())
 
     assert harness.session.chat_ctx.items == []
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        ("nothing", []),
+        # it leaves out the question the reply answers, so the answer is left out too
+        ("an older part", ["Good morning."]),
+        # copied before the framework recorded the reply
+        ("all up to the reply", ["Good morning.", _QUESTION, _HEARD]),
+        # it has the reply as far as it was known then: "We open"
+        ("all with the reply", ["Good morning.", _QUESTION, _HEARD]),
+    ],
+)
+async def test_next_agent_gets_the_last_words_only_with_their_conversation(
+    start_call, given, expected
+):
+    older = llm.ChatContext.empty()
+    older.add_message(role="user", content="Good morning.")
+    call = await start_call(
+        _response(_QUESTION, _ANSWER),
+        _response("Hello?", "Billing here."),
+        agent=agents.Agent(instructions="Front desk.", chat_ctx=older),
+    )
+    contexts = {"nothing": llm.ChatContext.empty(), "an older part": older.copy()}
+
+    call.harness.committed(approved_eager_id=None)
+    reply_id = await call.speak()
+    contexts["all up to the reply"] = call.session.current_agent.chat_ctx.copy()
+    call.harness.session._on_audio(_sound(600))
+    call.harness.event("reply.progress", reply_id=reply_id, spoken_chars=len("We open"))
+    await _settle()
+    call.session.interrupt()
+    await _settle()
+    contexts["all with the reply"] = call.session.current_agent.chat_ctx.copy()
+
+    # the call is handed over before Fish Audio reports all that was heard
+    call.session.update_agent(agents.Agent(instructions="Billing.", chat_ctx=contexts[given]))
+    await _settle()
+    call.harness.done(reply_id, _HEARD, _UNHEARD, status="interrupted", by="client")
+    call.harness.committed("Hello?", approved_eager_id=None, turn_id="t1")
+    await _settle()
+
+    assert call.prompts[-1] == [*expected, "Hello?"]
+
+
+@pytest.mark.parametrize("copied", [False, True])
+async def test_next_agent_gets_the_last_words_of_a_greeting_only_with_the_greeting(
+    start_call, copied
+):
+    call = await start_call(_response("Hello?", "Billing here."))
+    # nothing came before the greeting that could tell where it belongs
+    call.session.say(_ANSWER)
+    reply_id = await call.speak()
+    call.harness.session._on_audio(_sound(600))
+    call.harness.event("reply.progress", reply_id=reply_id, spoken_chars=len("We open"))
+    await _settle()
+    call.session.interrupt()
+    await _settle()
+
+    chat_ctx = llm.ChatContext.empty()
+    if copied:
+        chat_ctx = call.session.current_agent.chat_ctx.copy()
+    call.session.update_agent(agents.Agent(instructions="Billing.", chat_ctx=chat_ctx))
+    await _settle()
+    call.harness.done(reply_id, _HEARD, _UNHEARD, status="interrupted", by="client")
+    call.harness.committed("Hello?", approved_eager_id=None, turn_id="t1")
+    await _settle()
+
+    assert call.prompts[-1] == ([_HEARD, "Hello?"] if copied else ["Hello?"])
+
+
+async def test_heard_text_completes_the_message_the_framework_recorded(make_harness):
+    harness = make_harness(_response(_QUESTION, _ANSWER))
+
+    harness.committed(approved_eager_id=None)
+    await _settle()
+    reply_id = harness.frames()[0]["reply_id"]
+    harness.session.interrupt()
+    recorded = llm.ChatMessage(
+        id=harness.session._replies[reply_id].message_id,
+        role="assistant",
+        content=["We open"],
+        interrupted=True,
+        metrics={"playback_latency": 0.1},
+    )
+    chat_ctx = harness.session.chat_ctx
+    chat_ctx.items.append(recorded)
+    call = llm.FunctionCall(call_id="c1", name="look_up", arguments="{}")
+    chat_ctx.items.append(call)
+    await harness.session.update_chat_ctx(chat_ctx)
+    harness.done(reply_id, _HEARD, _UNHEARD, status="interrupted", by="client")
+
+    # in the same place, with what the framework knows about it
+    items = harness.session.chat_ctx.items
+    assert [item.id for item in items] == [items[0].id, recorded.id, call.id]
+    assert items[1].text_content == _HEARD
+    assert items[1].interrupted is True
+    assert items[1].metrics == recorded.metrics
+    # the framework's own message is not touched
+    assert recorded.text_content == "We open"
 
 
 async def test_update_chat_ctx_can_drop_old_turns(make_harness):

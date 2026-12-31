@@ -148,6 +148,10 @@ class _Reply:
     """Sound the voice made by itself between replies; it has no text."""
     resumed: bool = False
     """The rest of a reply that was cut; it is not picked up a second time."""
+    follows_id: str | None = None
+    """The newest item of the conversation when the reply began."""
+    in_context: bool = True
+    """The agent on the session was given the conversation this reply belongs to."""
 
 
 @dataclass
@@ -405,6 +409,12 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         tools: NotGivenOr[list[llm.Tool]] = NOT_GIVEN,
     ) -> None:
         if is_given(chat_ctx):
+            # Fish Audio may still have to report what was heard of the last agent's reply. Those
+            # words belong to a context that has the reply, or reaches up to where it began
+            given_ids = {item.id for item in chat_ctx.items}
+            for reply in self._replies.values():
+                reply.in_context = reply.message_id in given_ids or reply.follows_id in given_ids
+
             # an agent is starting on this session, and its context replaces the conversation:
             # turns the last agent's context never caught up with are not carried over
             self._unacked_items.clear()
@@ -1036,11 +1046,13 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         approved = event.get("approved_eager_id")
         if speculative is not None and approved and speculative.eager_id == approved:
             self._speculative = None
+            speculative.follows_id = self._item_id(turn_id)
             self._expose(speculative)
             return
 
         self._cancel_speculative()
         reply = self._new_reply(user_initiated=False)
+        reply.follows_id = self._item_id(turn_id)
         self._expose(reply)
         self._start_llm(reply)
 
@@ -1109,6 +1121,7 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
 
         if heard_text.strip():
             self._push_heard_text(reply, heard_text)
+        if heard_text.strip() and reply.in_context:
             message = llm.ChatMessage(
                 id=reply.message_id,
                 role="assistant",
@@ -1153,6 +1166,8 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
             text_ch=utils.aio.Chan(),
             audio_ch=utils.aio.Chan(),
         )
+        if self._chat_ctx.items:
+            reply.follows_id = self._chat_ctx.items[-1].id
         self._replies[reply.id] = reply
         return reply
 
@@ -1477,6 +1492,17 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         self._chat_ctx.insert(item)
 
     def _insert_message(self, reply: _Reply, message: llm.ChatMessage) -> None:
+        index = self._chat_ctx.index_by_id(message.id)
+        if index is not None:
+            # the framework recorded the reply before Fish Audio reported all that was heard
+            recorded = self._chat_ctx.items[index]
+            if isinstance(recorded, llm.ChatMessage):
+                interrupted = recorded.interrupted or message.interrupted
+                self._chat_ctx.items[index] = recorded.model_copy(
+                    update={"content": message.content, "interrupted": interrupted}
+                )
+            return
+
         first_call: llm.FunctionCall | None = None
         if reply.first_call_id is not None:
             found = self._chat_ctx.get_by_id(reply.first_call_id)
@@ -1515,6 +1541,7 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
 
         reply = self._new_reply(user_initiated=False)
         reply.resumed = True
+        reply.follows_id = cut_reply.follows_id
         self._expose(reply)
         self._send_reply_text(reply, text)
         for call in calls:
