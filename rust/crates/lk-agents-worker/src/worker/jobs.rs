@@ -64,6 +64,8 @@ pub(super) enum PendingState {
         accepted_at: Ts,
     },
     Launching(PendingLaunch),
+    /// Failure was sent. Keep the slot until the host confirms cleanup.
+    Cancelling,
 }
 
 #[derive(Debug)]
@@ -153,9 +155,9 @@ pub(super) async fn next(pending: &mut [Pending]) -> Completion {
                         result,
                     })
                 }
-                PendingState::AwaitingLoad | PendingState::AwaitingAssignment { .. } => {
-                    std::task::Poll::Pending
-                }
+                PendingState::Cancelling
+                | PendingState::AwaitingLoad
+                | PendingState::AwaitingAssignment { .. } => std::task::Poll::Pending,
             };
             if ready.is_ready() {
                 return ready;
@@ -337,15 +339,16 @@ impl Worker {
             Some(M::Termination(t)) => {
                 // "safe to ignore" when we do not hold the job.
                 if self.active.iter().any(|j| j.job.id == t.job_id) {
-                    self.terminate_job(t.job_id);
-                } else if let Some(pending) = self.pending.iter().find(|p| {
+                    self.terminate_job(t.job_id, Completion::Done);
+                } else if let Some(pending) = self.pending.iter_mut().find(|p| {
                     p.job.id == t.job_id
                         && matches!(&p.state, PendingState::Launching(launch) if !launch.finished())
                 }) {
-                    // Dropping the launch cancels its pool reservation. A process may already
-                    // have taken the job before the worker received its launch result.
-                    self.drop_pending(pending.slot);
-                    self.terminate_job(t.job_id);
+                    // Drop the reservation before looking up the child. Drain still owns the slot.
+                    pending.state = PendingState::Cancelling;
+                    let slot = pending.slot;
+                    self.queue(update_job(&t.job_id, JobStatus::JsFailed), outbox);
+                    self.terminate_job(t.job_id, Completion::LaunchCancelled(slot));
                 } else if let Some(terminated) = self.migrating.get_mut(&t.job_id) {
                     // A kept job of a reload that has not launched yet.
                     *terminated = true;
@@ -368,11 +371,11 @@ impl Worker {
         self.job_token_requests.clear();
         self.timers.clear_deadline(WorkerTimer::StatusUpdate);
         // Decisions and assignments belong to the lost connection. Launches already handed to
-        // the host must still complete and become active jobs.
+        // the host must finish launching or cancelling.
         let stale: Vec<_> = self
             .pending
             .iter()
-            .filter(|p| !matches!(p.state, PendingState::Launching(_)))
+            .filter(|p| !matches!(p.state, PendingState::Launching(_) | PendingState::Cancelling))
             .map(|p| p.slot)
             .collect();
         for slot in stale {
@@ -512,13 +515,12 @@ impl Worker {
             {
                 return;
             }
-            if let Some(slot) = self
-                .pending
-                .iter()
-                .find(|pending| pending.job.id == job_id)
-                .map(|pending| pending.slot)
-            {
-                self.drop_pending(slot);
+            if let Some(pending) = self.pending.iter().find(|p| p.job.id == job_id) {
+                if matches!(pending.state, PendingState::Cancelling) {
+                    self.queue(update_job(&job_id, JobStatus::JsFailed), outbox);
+                    return;
+                }
+                self.drop_pending(pending.slot);
             }
             if self.assignment_usage() < self.assignment_capacity {
                 self.dispositions.insert(job_id.clone(), JobStatus::JsFailed);
@@ -654,7 +656,7 @@ impl Worker {
         }
     }
 
-    fn terminate_job(&mut self, id: JobId) {
+    fn terminate_job(&mut self, id: JobId, completion: Completion) {
         let host = self.host.clone();
         self.operations.push(Box::pin(async move {
             let result = super::host_outcome("job termination", async {
@@ -663,7 +665,7 @@ impl Worker {
             if let Err(error) = result {
                 log::error!(target: lk_agents_abi::LOG_TARGET, job_id = id.as_str(); "failed to terminate job: {error}");
             }
-            Completion::Done
+            completion
         }));
     }
 
@@ -691,7 +693,7 @@ impl Worker {
         self.queue(update_worker(status, self.worker_load, job_cnt), outbox);
     }
 
-    fn drop_pending(&mut self, slot: Slot) {
+    pub(super) fn drop_pending(&mut self, slot: Slot) {
         if let Some(pending) = self.pending.iter().find(|pending| pending.slot == slot) {
             self.dispositions.entry(pending.job.id.clone()).or_insert(JobStatus::JsFailed);
         }
@@ -909,7 +911,7 @@ impl Worker {
         let id = info.job.id.clone();
         self.active.push(info);
         if terminated {
-            self.terminate_job(id);
+            self.terminate_job(id, Completion::Done);
         }
     }
 

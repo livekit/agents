@@ -263,6 +263,9 @@ impl crate::server::host::JobPool for ProcessPool {
     }
 
     async fn terminate(&self, job_id: &str) {
+        if self.pool.wait_for_retiring_job(job_id).await {
+            return;
+        }
         if let Some(process) = self.job_process(job_id) {
             process.aclose().await;
         }

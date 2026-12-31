@@ -729,6 +729,7 @@ enum Completion {
     Load(Option<Result<f32, crate::load::LoadError>>),
     CpuSample(load_driver::CpuSampleResult),
     Done,
+    LaunchCancelled(Slot),
     EndpointDone(u64),
 }
 
@@ -1103,6 +1104,7 @@ impl Worker {
             Completion::Load(load) => self.complete_user_load(load, outbox),
             Completion::CpuSample(result) => self.complete_cpu_sample(result, outbox),
             Completion::Done => {}
+            Completion::LaunchCancelled(slot) => self.drop_pending(slot),
             Completion::EndpointDone(id) => {
                 self.endpoints.remove(&id);
             }

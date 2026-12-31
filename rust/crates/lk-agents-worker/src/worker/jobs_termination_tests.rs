@@ -15,6 +15,7 @@ async fn termination_cancels_only_the_matching_launch() {
         assert_eq!(rig.started.recv().await, Some("launch"));
     }
     rig.peer.send(Ok(termination_message("stop"))).unwrap();
+    until_sent(&mut rig.sent, |m| job_status(m, "stop") == Some(JobStatus::JsFailed)).await;
     // A replay on the same connection must not revive the cancelled launch.
     rig.peer.send(Ok(assignment_message("stop"))).unwrap();
     until_sent(&mut rig.sent, |m| job_status(m, "stop") == Some(JobStatus::JsFailed)).await;
@@ -43,5 +44,28 @@ async fn termination_preserves_completion_before_the_launch_receipt() {
     rig.launches.add_permits(1);
     until_sent(&mut rig.sent, |m| job_status(m, "done") == Some(JobStatus::JsSuccess)).await;
     assert!(rig.started.try_recv().is_err());
+    close(rig, task).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_waits_for_cancelled_launch_cleanup() {
+    let fresh = runtime_rig();
+    let cleanup = fresh.terminations.clone().acquire_owned().await.unwrap();
+    let (mut rig, task) = running(fresh, 0);
+    rig.accept("last").await;
+    rig.peer.send(Ok(assignment_message("last"))).unwrap();
+    assert_eq!(rig.started.recv().await, Some("decision"));
+    assert_eq!(rig.started.recv().await, Some("launch"));
+    rig.handle.send(WorkerCommand::Drain { timeout: None }).unwrap();
+    until_sent(&mut rig.sent, |m| status(m).is_some_and(|s| s.draining)).await;
+    rig.peer.send(Ok(termination_message("last"))).unwrap();
+    assert_eq!(rig.started.recv().await, Some("terminate"));
+    assert_eq!(rig.handle.snapshot().drain_outcome, None);
+    until_sent(&mut rig.sent, |m| job_status(m, "last") == Some(JobStatus::JsFailed)).await;
+    rig.peer.send(Ok(assignment_message("last"))).unwrap();
+    until_sent(&mut rig.sent, |m| job_status(m, "last") == Some(JobStatus::JsFailed)).await;
+    assert_eq!(rig.handle.snapshot().drain_outcome, None);
+    drop(cleanup);
+    rig.handle.drain(None).await.unwrap();
     close(rig, task).await;
 }

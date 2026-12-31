@@ -160,7 +160,7 @@ struct Process<P> {
     spawned: Ts,
     /// The reservation this process is created, initialized or reserved for.
     request: Option<ReservationId>,
-    /// The job it was reserved for, released when it retires.
+    /// For a cancelled launch, keep the job through reaping so termination can await cleanup.
     job: Option<(String, ReservationId)>,
     /// The host's close returned.
     closed: bool,
@@ -677,8 +677,9 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
                     }
                 }
             }
-        } else if let Some((job_id, request_id)) =
-            st.processes.get_mut(&id).and_then(|process| process.job.take())
+        } else if !reserved
+            && let Some((job_id, request_id)) =
+                st.processes.get_mut(&id).and_then(|process| process.job.take())
         {
             st.release_job(&job_id, request_id);
         }
@@ -832,6 +833,20 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
         if st.reservation(request) == Some(ReservationState::Reserved(id)) {
             self.retire(st, id);
         }
+    }
+
+    /// A cancelled launch can retire its process before the child reports a running job.
+    pub(super) async fn wait_for_retiring_job(&self, job_id: &str) -> bool {
+        let retiring = self.0.state.with(|st| {
+            st.processes.iter().find_map(|(&id, process)| {
+                (process.phase == Phase::Retiring
+                    && process.job.as_ref().is_some_and(|(job, _)| job == job_id))
+                .then_some(id)
+            })
+        });
+        let Some(id) = retiring else { return false };
+        self.0.state.wait_until(|st| (!st.processes.contains_key(&id)).then_some(())).await;
+        true
     }
 
     pub async fn join_jobs(&self) {
