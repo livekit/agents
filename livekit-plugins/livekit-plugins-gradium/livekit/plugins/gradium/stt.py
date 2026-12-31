@@ -46,12 +46,6 @@ from .tts import _close_error
 
 STTEncoding = Literal["pcm_s16le"]
 
-# Define bytes per frame for different encoding types
-bytes_per_frame = {
-    "pcm_s16le": 2,
-}
-
-
 SUPPORTED_SAMPLE_RATE = 24000
 
 
@@ -326,7 +320,6 @@ class SpeechStream(stt.SpeechStream):
         self._model_endpoint = model_endpoint
         self._model_name = model_name
         self._session = http_session
-        self._speech_duration: float = 0
 
         self._reconnect_event = asyncio.Event()
         # counts the flush requests of the stream, so an id is never reused after a reconnect.
