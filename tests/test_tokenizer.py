@@ -914,3 +914,86 @@ def test_basic_sent_retain_format_preserves_line_start_initials(text: str) -> No
         "Preferred provider",
         "J. Smith will handle your request.",
     ]
+
+
+@pytest.mark.parametrize(
+    ("word", "syllables"),
+    [
+        # a Devanagari letter with its vowel signs is one spoken syllable
+        ("जानकारी", 4),
+        ("परेशानी", 4),
+        ("कृपया", 3),
+        ("है", 1),
+        ("हैं", 1),
+        ("क्या", 1),
+        ("क्यों", 1),
+        # a virama joins the next letter into the same syllable
+        ("क्ष", 1),
+        ("श्री", 1),
+        ("सुरक्षित", 3),
+        ("कार्य", 2),
+        # Hindi leaves out the inherent "a" of a word-final consonant
+        ("कल", 1),
+        ("कर", 1),
+        ("घर", 1),
+        ("राम", 1),
+        ("कमल", 2),
+        ("किताब", 2),
+        ("दस्तावेज़", 3),
+        # a word-final conjunct ending in an obstruent loses the vowel ("arth"), one
+        # ending in a sonorant keeps it ("kaa-rya", "mit-ra")
+        ("अर्थ", 1),
+        ("मार्च", 1),
+        ("कार्ड", 1),
+        ("राष्ट्र", 2),
+        ("मित्र", 2),
+        ("सत्य", 2),
+        # a final virama already left the consonant without a vowel
+        ("वाक्", 1),
+    ],
+)
+def test_hyphenate_devanagari_word_by_syllable(word: str, syllables: int):
+    # the English hyphenator patterns have no Devanagari rules and left a Hindi word
+    # whole, so every word paced as a single syllable
+    pieces = basic.hyphenate_word(word)
+    assert len(pieces) == syllables
+    assert "".join(pieces) == word
+
+
+@pytest.mark.parametrize(
+    ("word", "syllables"),
+    [
+        # punctuation is not a syllable and stays on the syllable next to it
+        ("है,", 1),
+        ("क्या?", 1),
+        ("दस्तावेज़।", 3),
+        # a Latin run inside a Devanagari word is hyphenated as usual
+        ("हिंदीEnglish", 4),
+        ("Englishहिंदी", 4),
+        ("कार्ड123", 2),
+        # the avagraha marks elision and is not a syllable
+        ("सोऽहम", 2),
+        # a hyphen separates words, so each part ends its own word
+        ("गीत-संगीत", 3),
+        ("कल-कल", 2),
+        # a single-consonant word keeps its vowel ("ka"), so its letter name is
+        # one syllable in a spelling exercise
+        ("क", 1),
+        ("क-ख-ग-घ", 4),
+    ],
+)
+def test_hyphenate_devanagari_word_keeps_punctuation_and_latin(word: str, syllables: int):
+    pieces = basic.hyphenate_word(word)
+    assert len(pieces) == syllables
+    assert "".join(pieces) == word
+
+
+def test_devanagari_sentence_counts_spoken_syllables():
+    # a Hindi reply is paced by the syllables its words are spoken with, not one
+    # syllable per word: this sentence has 12 words and 28 syllables
+    text = "आपकी जानकारी सुरक्षित है, कृपया अपने दस्तावेज़ कल तक जमा कर दीजिए।"
+    words = tokenize.basic.WordTokenizer(
+        retain_format=True, ignore_punctuation=False, split_character=True
+    ).tokenize(text)
+    assert len(words) == 12
+    assert sum(len(basic.hyphenate_word(w)) for w in words) == 28
