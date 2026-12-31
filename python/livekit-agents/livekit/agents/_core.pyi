@@ -73,6 +73,7 @@ from ._generated._core_inference import (
     decision_gateway_url as decision_gateway_url,
     decision_region as decision_region,
     eot_select as eot_select,
+    gpt_live_error_kind as gpt_live_error_kind,
     identify_host as identify_host,
     inference_api_key as inference_api_key,
     inference_api_secret as inference_api_secret,

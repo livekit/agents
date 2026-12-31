@@ -16,6 +16,7 @@ from .inference_models import EotSelection
 from .inference_tts import FallbackModels
 from .stt import STTCapabilities
 from .tts import OptionsTokenizer, TTSCapabilities
+from .types import ErrorKind
 
 def inference_api_key(explicit: str | None = None) -> str:
     """`explicit`, else `LIVEKIT_INFERENCE_API_KEY`, else the server's `LIVEKIT_API_KEY`; `""`
@@ -77,6 +78,9 @@ def tts_markup_provider_key(model: str) -> str:
 
 def min_reasoning_effort(model: str) -> str | None:
     """The lowest reasoning effort the model supports, or `None` if it has no such control."""
+
+def gpt_live_error_kind(code: str | None, error_type: str | None, gateway: bool) -> ErrorKind:
+    """Classify a GPT Live error for a direct connection or the LiveKit gateway."""
 
 def amd_auto_select_models(livekit_url: str, api_key: str, api_secret: str) -> bool:
     """Whether AMD may fill in its own LLM and STT from the gateway (`detector.py:184-194`)."""

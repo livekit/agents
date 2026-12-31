@@ -26,7 +26,7 @@ from ..llm.openai_protocol import (
     Voice,
 )
 from ..llm.tool_context import ToolChoice
-from ..types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, APIConnectOptions, ErrorKind, NotGivenOr
+from ..types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, APIConnectOptions, NotGivenOr
 from ..utils import is_given
 from . import InferenceClass, get_default_inference_url, resolve_credentials
 from .decision_model import RegionRestriction, _resolve_region_restrictions
@@ -205,26 +205,8 @@ class DuplexModel(gpt_live.GPTLiveModel):
         return DuplexSession(self)
 
 
-# the gateway refuses a session.start it cannot run; reconnecting resends the same one
-_FATAL_ERROR_CODES = frozenset(
-    {
-        "invalid_model",
-        "unsupported_server_tool",
-        "unsupported_service_tier",
-        "invalid_delegated_model",
-        "unsupported_delegated_model",
-        "invalid_triggers",
-        "decisions_not_enabled",
-        "decisions_not_available",
-    }
-)
-
-
 class DuplexSession(gpt_live.GPTVoiceSession):
-    _error_kinds: dict[str, ErrorKind] = {
-        **gpt_live.GPTVoiceSession._error_kinds,
-        **dict.fromkeys(_FATAL_ERROR_CODES, "invalid_request"),
-    }
+    _uses_gateway = True
 
     def __init__(self, duplex_model: DuplexModel) -> None:
         self._gateway = duplex_model

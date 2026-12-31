@@ -246,6 +246,7 @@
     "flush_logs",
     "format_dtmf",
     "format_log_record",
+    "gpt_live_error_kind",
     "host_log_level",
     "http_error_display",
     "identify_host",

@@ -121,6 +121,14 @@ pub trait InferenceModels {
     #[host(function)]
     fn min_reasoning_effort(model: String) -> Option<String>;
 
+    /// Classify a GPT Live error for a direct connection or the LiveKit gateway.
+    #[host(function)]
+    fn gpt_live_error_kind(
+        code: Option<String>,
+        error_type: Option<String>,
+        gateway: bool,
+    ) -> crate::errors::ErrorKind;
+
     /// Whether AMD may fill in its own LLM and STT from the gateway (`detector.py:184-194`).
     #[host(function)]
     fn amd_auto_select_models(livekit_url: String, api_key: String, api_secret: String) -> bool;

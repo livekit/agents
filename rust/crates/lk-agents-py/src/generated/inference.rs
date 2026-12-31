@@ -277,6 +277,23 @@ pub fn min_reasoning_effort(
     ::pyo3::PyResult::Ok(out)
 }
 
+/// Classify a GPT Live error for a direct connection or the LiveKit gateway.
+#[pyfunction]
+#[pyo3(signature = (code, error_type, gateway))]
+pub fn gpt_live_error_kind<'py>(
+    py: Python<'py>,
+    code: ::std::option::Option<::std::string::String>,
+    error_type: ::std::option::Option<::std::string::String>,
+    gateway: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let out = crate::py_calls::detached(py, || {
+        <InferenceModelsImpl as ::lk_agents_abi::inference::InferenceModels>::gpt_live_error_kind(
+            code, error_type, gateway,
+        )
+    });
+    crate::generated::records::types::error_kind_to_py(py, out)
+}
+
 /// Whether AMD may fill in its own LLM and STT from the gateway (`detector.py:184-194`).
 #[pyfunction]
 #[pyo3(signature = (livekit_url, api_key, api_secret))]
