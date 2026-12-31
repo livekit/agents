@@ -56,7 +56,14 @@ async def _tool_choice(model: str, tool_choice: ToolChoice, **kwargs: Any) -> di
 
 
 async def test_forced_tool_choice_sent_as_auto_only_for_rejecting_models() -> None:
-    for model in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-mythos-5-1"):
+    for model in (
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-fable-5-1",
+        "claude-mythos-5-1",
+        "claude-fable-5-2",
+        "claude-mythos-5-2",
+    ):
         assert await _tool_choice(model, "required") == {"type": "auto"}
         assert await _tool_choice(model, _NAMED) == {"type": "auto"}
 
