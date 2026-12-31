@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from pathlib import Path
 
@@ -225,8 +224,12 @@ async def test_a_refused_recording_update_changes_no_other_setting(run_job: RunJ
             for record in refused:
                 with pytest.raises(ValueError, match="redaction is"):
                     session.update_options(min_consecutive_speech_delay=7.5, record=record)
-            # The running session takes an update a moment after the call.
-            await asyncio.sleep(0.1)
+            # Updates apply in order: once this one has, a refused one would have too.
+            session.update_options(turn_handling={"interruption": {"min_duration": 0.9}})
+            await until(
+                lambda: session.options["interruption"]["min_duration"] == 0.9,
+                "the last update never applied",
+            )
             delays.append(delay())
         ctx.shutdown("done")
 
