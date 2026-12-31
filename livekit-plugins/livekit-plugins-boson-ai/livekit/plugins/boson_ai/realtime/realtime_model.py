@@ -617,6 +617,7 @@ class RealtimeSession(openai_rt.RealtimeSession):
                 self._boson_model._ensure_http_session().ws_connect(
                     url=self._boson_opts.url,
                     headers=headers,
+                    autoping=False,
                 ),
                 self._opts.conn_options.timeout,
             )
