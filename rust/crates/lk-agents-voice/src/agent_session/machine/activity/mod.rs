@@ -633,9 +633,7 @@ impl VoiceDriver {
             .unwrap_or_else(|| self.activity.agent.clone());
         self.reply_recorded(&item, &source);
         let expert = match &item {
-            ChatItem::FunctionCallOutput(o) if self.session.experts.recorded(&o.id) => {
-                Some(o.id.clone())
-            }
+            ChatItem::FunctionCallOutput(o) => self.session.experts.recorded(&o.id),
             _ => None,
         };
         let user_turn = match (&item, &source) {

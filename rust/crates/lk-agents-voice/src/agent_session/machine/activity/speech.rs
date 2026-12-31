@@ -1166,6 +1166,7 @@ impl VoiceDriver {
             self.answer(Some(request), answer);
         }
         self.activity.tools.dropped.retain(|(s, _), _| *s != speech);
+        self.release_held_outcomes(speech);
     }
 
     /// A reply the person cut whose words are out and whose tools still run is done now, and the

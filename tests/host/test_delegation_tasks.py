@@ -29,11 +29,13 @@ from livekit.agents import (
     VoiceSession,
     _core,
     a2a as agents_a2a,
+    function_tool,
     persisted,
 )
 from livekit.agents.a2a import RemoteAgent
 from livekit.agents.llm import ChatContext, FunctionCallOutput, FunctionToolCall
 from livekit.agents.storage import ContextStore
+from livekit.agents.voice.events import ToolCallEnded, ToolExecutionUpdatedEvent
 from tests.fakes import (
     FakeAudioInput,
     FakeAudioOutput,
@@ -511,14 +513,11 @@ async def test_voice_clarification_reuses_the_live_task_without_claiming_a_respo
         )
         microphone.speak(0.4)
         await until(
-            lambda: any(
-                item.type == "function_call_output"
-                and item.id == f"{original.id}_out"
-                and "Booked for Friday" in item.output
-                for item in session.history.items
-            ),
-            "the task's accepted result did not resolve the original call",
+            lambda: any("Booked for Friday" in o.output for o in call_outputs(session)),
+            "the task's accepted result was not recorded",
         )
+        clarified = call_outputs(session)[1]
+        assert "Booked for Friday" in clarified.output, "no call carried the forwarded answer"
         assert len(peer.messages) == 3
         assert peer.messages[2]["taskId"] == "booking-42"
         assert peer.messages[2]["parts"][0] == {"text": "Friday"}, (
@@ -838,7 +837,8 @@ async def test_a_follow_up_to_a_working_task_loses_no_result(
     inbox: Literal["queue", "live", "batch"],
     asks: bool,
 ) -> None:
-    """An accepted correction and its result belong to the original task."""
+    """An accepted correction continues the original task, whose result is told as the
+    correction's own output, before what the agent said since."""
     release = asyncio.Event()
     received: list[tuple[str, str]] = []
 
@@ -851,8 +851,12 @@ async def test_a_follow_up_to_a_working_task_loses_no_result(
 
     store = ContextStore()
     task_ids: list[str] = []
+    told: list[ChatContext] = []
 
     def frontend(history: ChatContext) -> str | FunctionToolCall:
+        if has_results(history):
+            told.append(history)
+            return "It's Saturday."
         calls = [item for item in history.items if item.type == "function_call"]
         if not calls:
             return tool_call("travel", request="Book Friday")
@@ -896,12 +900,24 @@ async def test_a_follow_up_to_a_working_task_loses_no_result(
             await session.wait_for_idle()
             assert not [o.output for o in outputs() if o.is_error]
             assert received == [(task_ids[0], "Book Friday"), (task_ids[0], "Actually Saturday")]
-            original, change = (o.output for o in outputs())
-            assert "Changed to Saturday" in original
-            assert change == "Follow-up forwarded to the existing task."
+            [request] = told
+            assert [
+                item.output if item.type == "function_call_output" else item.text_content
+                for item in request.items[:-1]
+                if item.type in ("message", "function_call_output")
+            ] == [
+                "Help with travel.",
+                "Book Friday",
+                ENDED.format("Book Friday"),
+                "Okay.",
+                "Actually Saturday",
+                "Changed to Saturday",
+                "Okay.",
+            ]
+            assert f"(call_ids: ['{outputs()[1].call_id}'])" in (last_input(request) or "")
 
 
-async def test_a_working_task_correction_keeps_the_original_call_as_the_only_result_owner(
+async def test_a_working_task_corrections_call_is_the_only_result_owner(
     peer: Peer,
 ) -> None:
     peer.hold = True
@@ -942,17 +958,11 @@ async def test_a_working_task_correction_keeps_the_original_call_as_the_only_res
         )
         await session.generate_reply(user_input="Book a flight for Friday")
         await until(lambda: len(peer.messages) == 1, "the original flight request never started")
-        original = next(item for item in session.history.items if item.type == "function_call")
         peer.hold = False
         await session.generate_reply(user_input="Actually Saturday")
         await until(
-            lambda: any(
-                item.type == "function_call_output"
-                and item.id == f"{original.id}_out"
-                and "Confirmed" in item.output
-                for item in session.history.items
-            ),
-            "the correction's result did not resolve the original tool call",
+            lambda: any("Confirmed" in output.output for output in call_outputs(session)),
+            "the correction's result was not recorded",
         )
         await session.wait_for_idle()
         assert said(session, "Saturday confirmed.")
@@ -964,12 +974,10 @@ async def test_a_working_task_correction_keeps_the_original_call_as_the_only_res
         assert peer.messages[1]["taskId"] == "remote-task"
         calls = [item for item in session.history.items if item.type == "function_call"]
         assert len(calls) == 2
-        outputs = [item for item in session.history.items if item.type == "function_call_output"]
-        accepted = [item for item in outputs if "Confirmed" in item.output]
-        assert len(accepted) == 1 and accepted[0].id == f"{original.id}_out"
-        correction = next(item for item in outputs if item.id == f"{calls[1].id}_out")
-        assert not correction.is_error
-        assert correction.output == "Follow-up forwarded to the existing task."
+        first, correction = call_outputs(session)
+        assert first.output == ENDED.format("Book a flight for Friday")
+        assert correction.id == f"{calls[1].id}_out"
+        assert not correction.is_error and "Confirmed" in correction.output
         saved = await store.load_session()
         remote = saved.remote_agents[peer.url]
         assert sum(event.kind == "request_recorded" for event in remote.events) == 2
@@ -1033,6 +1041,196 @@ async def test_a_call_that_running_work_covers_sends_nothing(peer: Peer) -> None
         covered = call_outputs(session)[1]
         assert not covered.is_error and "already tracked" in covered.output
         assert peer.methods == ["SendStreamingMessage"]
+
+
+async def test_a_change_whose_reply_was_cut_carries_the_result(peer: Peer) -> None:
+    """The person cuts the reply that sent the change before the backend took the change."""
+    taken = asyncio.Event()
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        [ended] = travel_task(message, "trip", "Booked for Saturday", completed=True)
+        working = {"task": {**ended["task"], "status": {"state": "TASK_STATE_WORKING"}}}
+        return [taken, ended] if "taskId" in message else [working, asyncio.Event()]
+
+    peer.events = events
+    async with travel_desk(peer, "continue", "trip") as session:
+        reply = session.generate_reply(user_input="Actually Saturday")
+        await until(lambda: len(peer.messages) == 2, "the change was not sent")
+        await session.interrupt()
+        assert reply.interrupted
+        taken.set()
+        # the change's call can end as forwarded before the result arrives
+        await until(
+            lambda: any("Booked for Saturday" in o.output for o in call_outputs(session)),
+            "the result never arrived",
+        )
+        first, change = call_outputs(session)
+        assert first.output == ENDED.format("Book Friday")
+        assert change.output == "Booked for Saturday"
+
+
+@pytest.mark.parametrize("proved", [True, False])
+async def test_a_change_with_a_lost_acknowledgement_is_credited_only_when_proved(
+    peer: Peer, proved: bool
+) -> None:
+    """The peer drops its reply to the second change, then a read returns the ended task."""
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        [ended] = travel_task(message, "trip", "Booked for Sunday", completed=True)
+        if message["parts"][0]["text"] == "Actually Sunday":
+            taken = peer.messages if proved else peer.messages[:-1]
+            peer.task_snapshot = {**ended["task"], "history": taken}
+            return []
+        return [
+            {"task": {**ended["task"], "status": {"state": "TASK_STATE_WORKING"}}},
+            asyncio.Event(),
+        ]
+
+    peer.events = events
+    async with travel_desk(peer, "continue", "trip") as session:
+        await session.generate_reply(user_input="Actually Saturday")
+        await until(lambda: len(call_outputs(session)) == 2, "the first change never ended")
+        await session.generate_reply(user_input="Actually Sunday")
+        await until(
+            lambda: any("Booked for Sunday" in o.output for o in call_outputs(session)),
+            "the result never arrived",
+        )
+        await until(lambda: len(call_outputs(session)) == 3, "the second change never ended")
+        _, saturday, sunday = call_outputs(session)
+        assert ("Booked for Sunday" in sunday.output, sunday.is_error) == (proved, not proved)
+        assert ("Booked for Sunday" in saturday.output) == (not proved)
+        assert peer.methods == ["SendStreamingMessage"] * 3 + ["GetTask"]
+
+
+@pytest.mark.parametrize("taken", [True, False])
+async def test_a_change_not_known_to_be_taken_gets_the_result_once_the_ended_task_shows_it(
+    peer: Peer, taken: bool
+) -> None:
+    """The peer drops its reply, and the first read shows the task working without the change."""
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        [ended] = travel_task(message, "trip", "Booked", completed=True)
+        working = {**ended["task"], "status": {"state": "TASK_STATE_WORKING"}}
+        if "taskId" not in message:
+            return [{"task": working}, asyncio.Event()]
+        peer.task_snapshot = {**working, "history": peer.messages[:1]}
+        peer.subscription = [release, ended]
+        return []
+
+    release = asyncio.Event()
+    peer.events = events
+    async with travel_desk(peer, "continue", "trip") as session:
+        await session.generate_reply(user_input="Actually Saturday")
+        await until(lambda: "SubscribeToTask" in peer.methods, "the task was not followed")
+        await until(lambda: len(call_outputs(session)) == 2, "the change never ended")
+        change = call_outputs(session)[1]
+        assert (change.output, change.is_error) == (UNCONFIRMED_CHANGE, False)
+        assert peer.task_snapshot is not None
+        peer.task_snapshot["status"] = {"state": "TASK_STATE_COMPLETED"}
+        peer.task_snapshot["history"] = peer.messages if taken else peer.messages[:1]
+        release.set()
+        await until(
+            lambda: any(o.output == "Booked" for o in call_outputs(session)),
+            "the result never arrived",
+        )
+        outputs = [o.output for o in call_outputs(session)]
+        ended = ENDED.format("Book Friday")
+        assert outputs == ([ended, "Booked"] if taken else ["Booked", UNCONFIRMED_CHANGE])
+        assert peer.methods == ["SendStreamingMessage"] * 2 + [
+            "GetTask",
+            "SubscribeToTask",
+            "GetTask",
+        ]
+
+
+@dataclass
+class HeldChange:
+    """A task that ended after a change, whose step a slow local tool still holds open."""
+
+    session: VoiceSession
+    release: asyncio.Event
+    told: list[tuple[str, str | None]]
+
+
+@contextlib.asynccontextmanager
+async def held_change(peer: Peer) -> AsyncIterator[HeldChange]:
+    ended, release = asyncio.Event(), asyncio.Event()
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        [done] = travel_task(message, "trip", "Booked for Saturday", completed=True)
+        working = {"task": {**done["task"], "status": {"state": "TASK_STATE_WORKING"}}}
+        return [working, ended, done] if "taskId" in message else [working, asyncio.Event()]
+
+    peer.events = events
+    change = [tool_call("travel", request="Saturday", call_id="change"), tool_call("slow")]
+    first = tool_call("travel", request="Friday", call_id="first")
+    agent = Agent(
+        name="desk",
+        instructions="Help with travel.",
+        tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+        llm=FakeLLM([first, "Okay.", change]),
+    )
+
+    @agent.tool
+    async def slow() -> None:
+        """Holds the change's step open."""
+        await release.wait()
+
+    told: list[tuple[str, str | None]] = []
+
+    def on_update(event: ToolExecutionUpdatedEvent) -> None:
+        if isinstance(event.update, ToolCallEnded):
+            told.append((event.update.call_id, event.update.message))
+
+    routing = FakeLLM(lambda history: call_route(routing_input(history), "continue", "trip"))
+    async with VoiceSession(
+        vad=None, delegation=DelegationOptions(routing_model=routing)
+    ) as session:
+        session.on("tool_execution_updated", on_update)
+        await session.start(agent)
+        await session.generate_reply(user_input="Friday")
+        session.generate_reply(user_input="Saturday")
+        await until(lambda: "change" in dict(told), "the change was not forwarded")
+        ended.set()
+        try:
+            await until(lambda: "first" in dict(told), "the first call's end was not told")
+            yield HeldChange(session, release, told)
+        finally:
+            release.set()
+
+
+async def test_a_continued_tasks_first_call_ends_while_the_changes_step_still_runs(
+    peer: Peer,
+) -> None:
+    """Its end is told when the task ends, and not again when the history has the outcome."""
+    async with held_change(peer) as held:
+        held.release.set()
+        await until(
+            lambda: any(o.output == "Booked for Saturday" for o in call_outputs(held.session)),
+            "the result was not recorded",
+        )
+    assert dict(held.told)["first"] == "Booked for Saturday"
+    ends = [call_id for call_id, _ in held.told if call_id in ("first", "change")]
+    assert ends == ["change", "first"]
+
+
+@pytest.mark.parametrize("cut", [False, True])
+async def test_a_result_held_by_the_changes_step_is_recorded_when_the_session_closes(
+    peer: Peer, cut: bool
+) -> None:
+    """The slow tool never ends, and the person may have cut its reply before the close."""
+    async with held_change(peer) as held:
+        if cut:
+            await held.session.interrupt()
+        closing = asyncio.ensure_future(held.session.aclose())
+
+        def closed() -> bool:
+            _core.skip_host_time(1)
+            return closing.done()
+
+        await until(closed, "the session did not close")
+        await closing
+        assert call_outputs(held.session)[0].output == "Booked for Saturday"
 
 
 @pytest.mark.parametrize(
@@ -1195,6 +1393,7 @@ async def test_a_matched_confirmation_reaches_the_original_task_without_a_fronte
             )
             task = received[0][0]
             assert received == [(task, "Book Friday"), (task, answer)]
+            assert call_outputs(session)[0].output == "Booked for Friday"
             assert assistant_replies(session).count(heard) == 1
             if cut_off:
                 assert question not in assistant_replies(session), "confirmation was replayed"
@@ -1945,7 +2144,7 @@ async def test_a_forwarded_voice_answer_is_not_reasked_when_the_agent_returns(pe
     assert not task.cancel_requested
 
 
-async def test_a_new_request_merged_into_an_idle_task_resolves_only_its_original_call(
+async def test_a_new_request_merged_into_an_idle_task_carries_its_only_result(
     peer: Peer,
 ) -> None:
     """A peer can attach new work to a task whose original live call is waiting for input."""
@@ -2005,25 +2204,15 @@ async def test_a_new_request_merged_into_an_idle_task_resolves_only_its_original
             lambda: said(session, "Which flight date?"),
             "the original task did not enter its waiting-for-input state",
         )
-        original = next(item for item in session.history.items if item.type == "function_call")
         await session.generate_reply(user_input="Also find a hotel")
         await until(
-            lambda: any(
-                item.type == "function_call_output"
-                and item.id == f"{original.id}_out"
-                and "Flight and hotel confirmed" in item.output
-                for item in session.history.items
-            ),
+            lambda: any("Flight and hotel confirmed" in o.output for o in call_outputs(session)),
             "merging a new request stranded the original task's result owner",
         )
         await session.wait_for_idle()
-        calls = [item for item in session.history.items if item.type == "function_call"]
-        assert len(calls) == 2
-        outputs = [item for item in session.history.items if item.type == "function_call_output"]
-        final = [item for item in outputs if "Flight and hotel confirmed" in item.output]
-        assert len(final) == 1 and final[0].id == f"{original.id}_out"
-        merged = next(item for item in outputs if item.id == f"{calls[1].id}_out")
-        assert not merged.is_error and "Follow-up forwarded" in merged.output
+        original, merged = call_outputs(session)
+        assert original.output == ENDED.format("Book a flight")
+        assert not merged.is_error and "Flight and hotel confirmed" in merged.output
         assert peer.methods.count("SendStreamingMessage") == 2, "business input was resent"
         assert peer.methods.count("GetTask") == 1, "the sole owner reconciles the merged task"
         assert "SubscribeToTask" not in peer.methods
@@ -2374,6 +2563,13 @@ async def test_one_utterance_answering_both_tasks_reaches_each_once(peer: Peer) 
 
 
 RESULTS = "New results arrived from background tool calls"
+FORWARDED = "Follow-up forwarded to the existing task."
+UNCONFIRMED_CHANGE = (
+    "It is not confirmed that the existing task received this follow-up. Do not send it again "
+    "while the task runs, and do not say that it was passed on or applied. If the task's result "
+    "does not show it, say so and offer to send it."
+)
+ENDED = 'The request ("{}") has ended; its outcome, if any, is a later item.'
 
 
 def asked_question(history: ChatContext) -> str | None:
@@ -2578,7 +2774,13 @@ async def test_a_question_stays_on_its_call_until_the_task_says_something_newer(
     first, second, last = read["Go on 1"], read["Go on 2"], read["Go on 3"]
     assert [(task["task_id"], task["question"]) for task in first] == [("hotel", questions[0])]
     assert [(task["task_id"], task["question"]) for task in second] == [("hotel", questions[1])]
-    assert [(task["status"], task["result"]) for task in last] == [("ended", "Booked")]
+    ended = {"request": "Book a room", "last_update": "Two nights", "status": "ended"}
+    assert last == [{"tool": "travel", **ended, "result": "Booked"}]
+    assert [output.output for output in call_outputs(session)] == [
+        ENDED.format("Book a room"),
+        FORWARDED,
+        "Booked",
+    ]
 
 
 def unrouted_questions(history: ChatContext) -> list[dict[str, str]]:
@@ -3739,3 +3941,105 @@ async def test_a_streamed_answer_is_saved_whole_without_a_write_for_each_chunk(p
         assert "".join(part.text or "" for part in artifacts[0].parts) == "".join(words)
         # the request, the task, the chunks as one update, the last chunk and the outcome
         assert len(remote.events) == 5
+
+
+# Catches: a second reply that repeats "I'm checking" right after the model said it, or silence
+# after a delegation without a word.
+@pytest.mark.parametrize(
+    "preamble", ["Let me check.", "", " \n"], ids=["words", "call-only", "blank"]
+)
+async def test_a_delegation_is_acknowledged_once(peer: Peer, preamble: str) -> None:
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        [working] = travel_task(message, "flight", "")
+        working["task"]["status"] = {"state": "TASK_STATE_WORKING"}
+        return [working, asyncio.Event()]  # no progress to tell, and no end
+
+    peer.events = events
+
+    def desk(history: ChatContext) -> str | list[Any] | FunctionToolCall:
+        if any(item.type == "function_call" for item in history.items):
+            return "I'm still checking."
+        call = tool_call("travel", request="Book a flight")
+        return [preamble, call] if preamble else call
+
+    async with VoiceSession(
+        context=ContextStore().bind(), vad=None, delegation=DelegationOptions(routing_model=None)
+    ) as session:
+        await session.start(
+            Agent(
+                name="desk",
+                instructions="Help with travel.",
+                tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+                llm=FakeLLM(desk),
+            )
+        )
+        await session.generate_reply(user_input="Book a flight")
+        await until(lambda: len(peer.messages) == 1, "the work was not delegated")
+        await session.wait_for_idle()
+        assert said(session, "Let me check.") is bool(preamble.strip())
+        assert said(session, "I'm still checking.") is not bool(preamble.strip())
+
+
+# Catches: a report made while the person's turn still runs a tool. Its model sees the new request
+# without an answer, and says that the work is done.
+@pytest.mark.parametrize("spoke", [True, False], ids=["words", "call-only"])
+async def test_a_result_waits_for_the_tools_of_the_turn(peer: Peer, spoke: bool) -> None:
+    booked = asyncio.Event()
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        [working] = travel_task(message, "flight", "")
+        working["task"]["status"] = {"state": "TASK_STATE_WORKING"}
+        return [working, booked, *travel_task(message, "flight", "Booked.", completed=True)]
+
+    peer.events = events
+    recorded = asyncio.Event()
+    bag_known: list[bool] = []
+
+    @function_tool
+    async def add_bag() -> str:
+        """Add a bag."""
+        booked.set()
+        await recorded.wait()
+        await asyncio.sleep(0.05)
+        return "There is no space for a bag."
+
+    def desk(history: ChatContext) -> str | FunctionToolCall | list[Any]:
+        bag = "There is no space for a bag." in [
+            i.output for i in history.items if i.type == "function_call_output"
+        ]
+        if "New results arrived" in (last_input(history) or ""):
+            bag_known.append(bag)
+            return "Your flight is booked."
+        if latest_human(history) == "Book a flight":
+            delegated = any(item.type == "function_call" for item in history.items)
+            return "Let me check." if delegated else tool_call("travel", request="Book a flight")
+        if bag:
+            return "There is no space."
+        return ["Let me see.", tool_call("add_bag")] if spoke else tool_call("add_bag")
+
+    async with VoiceSession(
+        context=ContextStore().bind(), vad=None, delegation=DelegationOptions(routing_model=None)
+    ) as session:
+
+        @session.on("tool_execution_updated")
+        def on_update(event: Any) -> None:
+            if event.update.type == "tool_call_ended" and event.update.message == "Booked.":
+                recorded.set()
+
+        await session.start(
+            Agent(
+                name="desk",
+                instructions="Help with travel.",
+                tools=[RemoteAgent(peer.url, name="travel").as_tool(), add_bag],
+                llm=FakeLLM(desk),
+            )
+        )
+        await session.generate_reply(user_input="Book a flight")
+        await session.wait_for_idle()
+        await session.generate_reply(user_input="Add a bag")
+        await until(lambda: said(session, "Your flight is booked."), "the result was not reported")
+        await session.wait_for_idle()
+
+    assert bag_known == [True], "the result was reported while the turn's tool ran"
+    replies = assistant_replies(session)
+    assert replies[-2:] == ["There is no space.", "Your flight is booked."], replies

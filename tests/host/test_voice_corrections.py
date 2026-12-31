@@ -264,7 +264,6 @@ async def test_a_correction_after_dispatch_is_sent_to_the_same_task(
         await session.start(ticket_desk(peer, FakeLLM(frontend)))
         microphone.speak(0.4)
         await until(lambda: said(session, QUESTION), "the priority question was not asked")
-        original = calls(session.history)[0]
 
         microphone.speak(0.4)
         await until(lambda: len(peer.messages) == 2, "the answer was not sent")
@@ -290,8 +289,8 @@ async def test_a_correction_after_dispatch_is_sent_to_the_same_task(
         assert [message.get("taskId") for message in peer.messages[1:]] == ["ticket", "ticket"]
         outputs = [item for item in session.history.items if item.type == "function_call_output"]
         final = [item for item in outputs if "changed from high to normal" in item.output]
-        assert [item.id for item in final] == [f"{original.id}_out"], (
-            "the original call owns the one result"
+        assert [item.id for item in final] == [f"{calls(session.history)[-1].id}_out"], (
+            "the correction's call owns the one result"
         )
         (request,) = ticket.input_requests.values()
         assert request.state == "responded", "the sent answer is not rewritten"

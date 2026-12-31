@@ -16,10 +16,15 @@ pub const LOCAL_RUNNING: &str =
 
 /// The output of a call that sent nothing: an existing task already covers it.
 pub const TRACKED: &str = "This request is already tracked by the existing remote task; \
-     progress, questions and result arrive through its original call.";
+     its progress, questions and result arrive separately.";
 
 /// The output of a call whose message an existing task received.
 pub const FORWARDED: &str = "Follow-up forwarded to the existing task.";
+
+/// The output of a call whose message an existing task may have received: the peer never said.
+pub const UNCONFIRMED: &str = "It is not confirmed that the existing task received this \
+     follow-up. Do not send it again while the task runs, and do not say that it was passed on \
+     or applied. If the task's result does not show it, say so and offer to send it.";
 
 /// A one-line description of the work: its request text, else its business arguments.
 pub fn request_summary(arguments: &Value) -> String {
@@ -55,6 +60,12 @@ pub fn running(task_id: Option<&str>, request: &str) -> String {
              and result arrive separately."
         ),
     }
+}
+
+/// The fact on a task's first call once the task ended with its outcome on a later call: nothing
+/// is left to continue or cancel.
+pub fn ended(request: &str) -> String {
+    format!("The request ({request:?}) has ended; its outcome, if any, is a later item.")
 }
 
 /// Appended to a remote question's recorded output: the task that asked it.

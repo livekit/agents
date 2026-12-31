@@ -51,10 +51,16 @@ pub trait RemoteTaskDriver: std::any::Any + Send + Sync {
     /// A sender retained by another caller cannot keep a dead command consumer eligible.
     fn is_live(&self) -> bool;
 
+    /// The item ID of the tool call that started this owner.
+    fn call_id(&self) -> &str;
+
     /// Resolves after the peer acknowledges the message. Dropping this waiter does not
-    /// retract a message already admitted by the driver.
+    /// retract a message already admitted by the driver. `call_id` is the item ID of the call
+    /// that sends it, none when the session forwards an answer; live only: `origin` is what the
+    /// journal saves.
     fn input<'a>(
         &'a self,
+        call_id: Option<&'a str>,
         input: DelegationInput,
         response_claim: Option<std::sync::Arc<RemoteResponseClaim>>,
         origin: Option<crate::session::ToolCallRef>,
@@ -62,8 +68,10 @@ pub trait RemoteTaskDriver: std::any::Any + Send + Sync {
 
     /// Dispatch the immutable operation an owner proved was prepared but never attempted.
     /// It uses the same observation owner and retains the saved message/request identities.
+    /// `call_id` is the item ID of the call that resumes it.
     fn resume<'a>(
         &'a self,
+        call_id: &'a str,
         request_id: String,
         request: Box<crate::a2a::protocol::SendMessageRequest>,
         streaming: bool,

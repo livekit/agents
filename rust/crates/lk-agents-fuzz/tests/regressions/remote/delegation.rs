@@ -7,7 +7,7 @@ use lk_agents_abi::storage::StorageError;
 use lk_agents_abi::telemetry::Cx;
 use lk_agents_abi::text_session::{SessionSnapshot, SessionStateSink};
 use lk_agents_abi::voice::store::VoiceHistory;
-use lk_agents_fuzz::drive::simulate;
+use lk_agents_fuzz::drive::{Policy, simulate};
 use lk_agents_fuzz::fakes::a2a_peer::{PeerScript, question, result};
 use lk_agents_fuzz::input::TurnMode;
 use lk_agents_runtime::persistence::session_binding::SessionBinding;
@@ -30,6 +30,17 @@ async fn answer(run: &mut Run, call: &mut Call, words: &str, ms: u64) {
 
 fn count(steps: &[RemoteStep], want: impl Fn(&RemoteStep) -> bool) -> usize {
     steps.iter().filter(|step| want(step)).count()
+}
+
+/// What each call reads in the conversation, in order.
+fn outputs(run: &Run) -> Vec<String> {
+    use lk_agents_abi::voice::session::VoiceSession as _;
+    let history = run.registry.session().unwrap().agent_chat_ctx();
+    let outputs = history.into_iter().filter_map(|item| match item {
+        lk_agents_abi::ChatItem::FunctionCallOutput(output) => Some(output.output),
+        _ => None,
+    });
+    outputs.collect()
 }
 
 fn print(steps: &[RemoteStep]) {
@@ -68,7 +79,8 @@ fn each_remote_question_is_presented_once_through_progress_bursts() {
 }
 
 // Catches: an answer whose acknowledgement was lost after the peer applied it being sent again,
-// so the remote booking receives the person's reply twice.
+// so the remote booking receives the person's reply twice; or the result leaving the first call,
+// though the session forwarded the answer itself.
 #[test]
 fn a_reply_whose_acknowledgement_was_lost_reaches_the_peer_once() {
     simulate(async {
@@ -77,6 +89,12 @@ fn a_reply_whose_acknowledgement_was_lost_reaches_the_peer_once() {
         let mut call = Call::new();
         delegate(&mut run, &mut call, "Book a table for two", 3_000).await;
         answer(&mut run, &mut call, "Friday", 3_000).await;
+        let outputs = outputs(&run);
+        assert!(
+            matches!(outputs.as_slice(), [first, answer]
+                    if *first == result("task-1") && answer.contains("already forwarding")),
+            "{outputs:?}"
+        );
         // The frontend tries again with the same words; the peer already has them.
         call.next_call = Some("Friday".into());
         call.prompt(&mut run).await;
@@ -241,6 +259,34 @@ fn the_result_resolves_its_original_call_once() {
             .collect();
         assert_eq!(returned, [original], "the result did not return once, to its own call");
     });
+}
+
+// Catches: the task's outcome reaching the session before the notice that a later call's message
+// continued the task, so the result is written above the change it answers.
+#[test]
+fn a_result_right_after_a_change_is_on_the_changes_call() {
+    for schedule in 0..64 {
+        simulate(async move {
+            // every other peer replies to the change right before the outcome, on the same stream
+            let progress = (schedule % 2) as u8;
+            let lost_ack = schedule % 4 > 1;
+            let script = PeerScript { progress, lost_ack, work_ms: 0, ..PeerScript::default() };
+            let mut run = Run::start(&frontend(script, true), schedule, Policy::TaskOrder).await;
+            let mut call = Call::new();
+            // the words match no question, so the session leaves them to the frontend's call
+            call.recognised = r#"{"candidates":[],"unclear":false}"#;
+            call.verdict = r#"{"action":"continue","candidate":0,"response":null}"#;
+            delegate(&mut run, &mut call, "Book a table for two", 1_000).await;
+            answer(&mut run, &mut call, "Friday", 1_000).await;
+            let outputs = outputs(&run);
+            call.hang_up(&mut run).await;
+            assert!(
+                matches!(outputs.as_slice(), [first, change]
+                        if first.contains("has ended") && *change == result("task-1")),
+                "schedule {schedule}: {outputs:?}"
+            );
+        });
+    }
 }
 
 // Catches: hanging up while the desk works cancelling the remote task: ending the call stops the

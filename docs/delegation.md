@@ -150,6 +150,10 @@ session's [voice policy](voice-session.md); interrupting speech alone does not c
 
 The frontend should acknowledge admitted work when useful, without claiming that an action
 already succeeded. Acknowledgement is model behavior; there is no automatic `announce` option.
+If the model spoke before it called the tool, a voice session skips the second acknowledgment.
+If it supplied only whitespace or no text, the session asks for a reply. A
+`function_tools_executed` handler can change this through `reply_required`. Some realtime
+providers always answer tool results. The session keeps that reply on the original speech handle.
 Results remain grounded in the remote's actual observations and the application service.
 
 ### Moving the conversation forward
@@ -403,13 +407,41 @@ request) so "the export" maps to an ID:
 | A text run's question output | `waiting for the person's answer to: <question>`, then `Asked by remote task <id>: ... pass task_id "<id>"` |
 | Questions asked in a call | Each question's JSON carries its `task_id`; the prompt says IDs are never spoken |
 | The end of each pipeline voice request while a task is open | The task's request and status, its open question, and its `task_id` once it has asked one; see below |
-| The end of a pipeline voice request after the last task ended | That task's request, status (`ended` or `failed`) and result; see below |
+| The end of a pipeline voice request after the last task ended | That task's request, the last update it took if its result is on a later call, status (`ended` or `failed`) and result; see below |
 | The remote tool's `task_id` and `cancel_<tool name>`'s `task_id` | Described as the ID exactly as the remote tool's results gave it |
 
 IDs are for tool calls only. Presentation prompts that carry them tell the model never to say
 them; verbatim questions, exact output and spoken results never include them. A finished
 task's result replaces its running fact when it arrives, not when it is spoken: ended work
-cannot be targeted.
+cannot be targeted. On a call, the result or failure of a task that took later messages is the
+output of the newest call that sent one, so it does not read as the answer to an older request:
+
+| The call | What the model reads once the task ended |
+| --- | --- |
+| The newest one whose message the task took | The result or the failure; empty after a cancel or an end with no result |
+| The task's first call, when a later one carries the outcome | `The request ("<request>") has ended; its outcome, if any, is a later item.` |
+| One between them | Still `Follow-up forwarded to the existing task.` |
+
+Until the task ends, its first call keeps the running fact or the open question. The outcome is
+written when the steps that made the first and the newest call are recorded, so a slow local tool
+in either step holds it back. If one of them never is, as when the session closes first, the other
+call takes the outcome. An answer that a voice session forwards by itself has no call, so the
+outcome stays on the newest call before it.
+
+If a message may have left but its reply is lost, and the task does not show the message yet, its
+call reads that the message is not confirmed. A message that never left, as when the connection is
+refused, is an error and can be sent again. When the task ends, a voice session reads it once, for
+at most 1.5 seconds. If the task's history has the message, its call gets the outcome. If the
+history does not have it, or the read fails or takes longer, the outcome stays on the earlier call
+and the message stays not confirmed: a peer may leave messages out of its history, so this does not
+prove that the task ignored it. The model is told to offer to send the message if the result does
+not show it.
+
+When a desk attaches a message that names no task to a running task, an outcome that arrives at the
+same moment can stay on the earlier call. When a message names a task that was merged into another,
+the outcome is the output of the other task's newest call, which can be older than that message. The
+application's `ToolCallEnded` still names the first call, whose body is what ended, and comes when
+the task ends, also while the history waits to write the outcome on the newest one.
 
 A pipeline voice call never rewrites the call's output while the task runs. The current status
 of each open task goes in the last message of the request instead, and is not saved in the
@@ -434,7 +466,9 @@ while the person speaks is asked in the reply to them. That request ends the sam
 that give something new are sent first.
 
 When no delegation is open, the status repeats the result of the task that ended last if the
-model can call its tool in the reply to the person. The original output can be far back in the
+model can call its tool in the reply to the person. When the result is the output of a later
+call, that call's request is shown as `last_update` beside the task's first request, so the
+result does not read as the answer to the first one. The original output can be far back in the
 history. The status says only that this task ended and did not receive the person's later words.
 An unrelated function tool can still be running. While any delegation is open, even one omitted
 from the status because the reply asks its question, no ended task is shown. A verbatim result
@@ -460,10 +494,9 @@ a plain fact for the frontend to relay:
 | The peer definitely refused the control | That task could not be cancelled. |
 | A lost reply, or reconciliation showing work still running | Cancelling the task was requested, but it is not confirmed yet whether it stopped. |
 
-One live task has one native observer and original result owner. Further calls to it wait for
-message admission; the original call receives the final result. A peer merging requests cannot
-create another result owner. Native state, rather than copied model-history metadata, owns
-continuation authority.
+One live task has one native observer, which brings its one result. Further calls to it wait
+for message admission. A peer merging requests cannot create another observer or result.
+Native state, rather than copied model-history metadata, owns continuation authority.
 
 ## Progress and exact output
 
@@ -807,11 +840,12 @@ dinner bookings. "Seven" requires clarification if either booking is plausible.
 
 #### R1. A result arrives during a human turn
 
-In voice, results do not take the floor while the person is speaking. A result is in the
-conversation once it arrives: the frontend includes it in a relevant reply or presents it
-afterward, and does not describe that work as still pending. A realtime server that only takes
-new items is the exception: it learns the result with the reply that presents it, and if the
-person asks first, it answers from the output that the call first had.
+In voice, results do not take the floor while the person is speaking, or while the reply to
+their turn still runs a tool. A result is in the conversation once it arrives: the frontend
+includes it in a relevant reply or presents it afterward, and does not describe that work as
+still pending. A realtime server that only takes new items is the exception: it learns the
+result with the reply that presents it, and if the person asks first, it answers from the output
+that the call first had.
 
 In text, the reply accounts for available results. A result that misses the reply's inclusion
 boundary remains pending for later presentation.
@@ -826,7 +860,7 @@ confirmation in that reply or afterward. It does not say the booking is still be
 #### R2. Two results arrive close together
 
 Results ready at the same presentation opportunity are presented together without a fixed
-batching delay. Each result resolves its original call. A later result remains eligible for
+batching delay. Each result resolves its own task's call. A later result remains eligible for
 its own presentation. Exact output and verbatim results preserve their separate ordering.
 
 **Unspecified:** whether a result arriving during generation must join a reply whose playback
@@ -1025,7 +1059,7 @@ only "Your booking...", those words do not become a complete confirmation.
 #### A9. A result overtakes progress, or many updates arrive
 
 Obsolete queued progress is withdrawn. Useful ready updates can be batched. Silent updates
-do not request speech; exact output keeps its order. Results retain their original call owner.
+do not request speech; exact output keeps its order. A result still resolves its own task's call.
 
 **Example:** "Checking availability" waits to be announced when the confirmed reservation
 arrives. The obsolete progress is withdrawn and the confirmation can be presented. An admitted

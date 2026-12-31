@@ -203,7 +203,7 @@ pub(crate) async fn realtime_generation_task(
         tools_running,
         request_ids,
     );
-    let forwarded_text_empty = finished.outcome.forwarded_text.is_empty();
+    let forwarded_text_empty = finished.outcome.forwarded_text.trim().is_empty();
     let next = run_tools(shared, handle, ctx, tools, forwarded_text_empty).await;
     Ok(deliver_realtime(handle, ctx.plan.step, wake, next, has_calls, finished))
 }

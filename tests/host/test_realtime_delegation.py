@@ -225,6 +225,42 @@ async def test_a_realtime_model_is_told_which_answer_was_not_delivered(peer: Pee
         assert json.loads(failed["arguments"]) == {"request": "Friday", "task_id": "remote-task"}
 
 
+@pytest.mark.parametrize(
+    "preamble, can_silence, expect_reply",
+    [("Checking.", False, True), ("Checking.", True, False), (" \n", True, True)],
+)
+async def test_automatic_tool_reply_stays_on_the_delegating_speech(
+    peer: Peer, preamble: str, can_silence: bool, expect_reply: bool
+) -> None:
+    """The speech owns a mandatory provider reply even when it already spoke."""
+    peer.events = lambda _: [
+        {"task": {"id": "flight", "contextId": "trip", "status": {"state": "TASK_STATE_WORKING"}}},
+        asyncio.Event(),
+    ]
+    desk = Desk(peer)
+    desk.model.capabilities.auto_tool_reply_generation = True
+    desk.model.capabilities.supports_silent_tool_replies = can_silence
+    desk.model.reply = lambda *_: (preamble, tool_call("coverage_expert", request="Check"))
+    async with VoiceSession(llm=desk.model, vad=None) as session:
+        await session.start(desk.agent)
+        speech = session.generate_reply(user_input="Check coverage")
+        backend = desk.model.sessions[-1]
+        await until(
+            lambda: any(i.type == "function_call_output" for i in backend.chat_ctx.items),
+            "the provider did not receive the tool result",
+        )
+        [output] = [i for i in backend.chat_ctx.items if i.type == "function_call_output"]
+        assert output.reply_required is expect_reply
+        if expect_reply:
+            desk.model.reply = "I'm checking."
+            reply = await backend.generate_reply()
+            reply.user_initiated = False
+            backend.emit("generation_created", reply)
+        await speech
+        words = [i.text_content for i in speech.chat_items if i.type == "message"]
+        assert ("I'm checking." in words) is expect_reply
+
+
 # Catches: an expert's flagged progress dropped on a realtime call because only a pipeline
 # reply can word it.
 async def test_a_realtime_call_words_the_remote_progress_while_the_task_works(peer: Peer) -> None:

@@ -36,6 +36,8 @@ class Peer:
         self.question: str | None = None
         self.direct_reply: Json | None = None
         self.task_snapshot: Json | None = None
+        self.subscription: Sequence[Json | asyncio.Event] = ()
+        """Scripted events a subscription to a working ``task_snapshot`` sends after it."""
         self.new_task_id = "remote-task"
         """Task returned for unaddressed work; a continuation keeps its addressed ID."""
         self.events: Callable[[Json], Sequence[Json | asyncio.Event]] | None = None
@@ -140,7 +142,8 @@ class Peer:
             and params["id"] == self.task_snapshot["id"]
             and self.task_snapshot["status"]["state"] == "TASK_STATE_WORKING"
         ):
-            await self._hold(writer, rpc, [{"task": self.task_snapshot}])
+            script = self.subscription or [self._release]
+            await self._stream(writer, rpc, [{"task": self.task_snapshot}, *script])
             return
         if rpc["method"] not in ("SendStreamingMessage", "SendMessage"):
             await self._respond(
@@ -177,20 +180,7 @@ class Peer:
                 payload = b"".join(b"data: " + _envelope(rpc, e) + b"\n\n" for e in scripted)
                 await self._respond(writer, "text/event-stream", payload)
                 return
-            writer.write(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-            )
-            await writer.drain()
-            for event in scripted:
-                if isinstance(event, asyncio.Event):
-                    await self._until(event)
-                    continue
-                data = b"data: " + _envelope(rpc, event) + b"\n\n"
-                writer.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
-                await writer.drain()
-            writer.write(b"0\r\n\r\n")
-            await writer.drain()
+            await self._stream(writer, rpc, scripted)
             return
         if self.direct_reply is not None:
             await self._respond(
@@ -226,6 +216,24 @@ class Peer:
             events.append(_status(task, "COMPLETED", ""))
         stream = b"".join(b"data: " + _envelope(rpc, event) + b"\n\n" for event in events)
         await self._respond(writer, "text/event-stream", stream)
+
+    async def _stream(
+        self, writer: asyncio.StreamWriter, rpc: Json, scripted: Sequence[Json | asyncio.Event]
+    ) -> None:
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+            b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        )
+        await writer.drain()
+        for event in scripted:
+            if isinstance(event, asyncio.Event):
+                await self._until(event)
+                continue
+            data = b"data: " + _envelope(rpc, event) + b"\n\n"
+            writer.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+            await writer.drain()
+        writer.write(b"0\r\n\r\n")
+        await writer.drain()
 
     async def _hold(self, writer: asyncio.StreamWriter, rpc: Json, events: list[Json]) -> None:
         writer.write(

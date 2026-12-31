@@ -317,7 +317,7 @@ impl RemoteInteraction {
                 })
             }),
         );
-        let (output_id, configuration) = {
+        let (call_id, output_id, configuration) = {
             let state = self.inner.0.lock();
             let mut configuration = configuration::Configuration::new(
                 &state.policy.snapshot().id.endpoint,
@@ -326,9 +326,10 @@ impl RemoteInteraction {
                 request.shared.as_ref().map(|(thread, _)| thread.as_str()),
             )?;
             configuration.share_transcript = request.history.is_some();
-            (state.call.output_id(), configuration)
+            (state.call.id.clone(), state.call.output_id(), configuration)
         };
-        let (driver, commands) = driver::Driver::channel(&background, output_id, configuration);
+        let (driver, commands) =
+            driver::Driver::channel(&background, call_id, output_id, configuration);
         let delegation = Delegation {
             interaction: self.inner.clone(),
             client,
@@ -338,6 +339,7 @@ impl RemoteInteraction {
             driver,
             commands,
             response_claim: None,
+            unconfirmed: Vec::new(),
         };
         // The process's task: a dropped `run` leaves it to the host, which stops it in the same
         // turn (`cancelled()`), and `settled()` waits for its cleanup.
@@ -363,6 +365,8 @@ struct Delegation {
     driver: Arc<driver::Driver>,
     commands: tokio::sync::mpsc::Receiver<driver::Command>,
     response_claim: Option<Arc<RemoteResponseClaim>>,
+    /// The message and call IDs of the changes sent since the last one the peer confirmed.
+    unconfirmed: Vec<(String, String)>,
 }
 
 enum Prepared {
@@ -471,6 +475,7 @@ impl Delegation {
         {
             let sent = driver
                 .input(
+                    Some(self.driver.call_id()),
                     DelegationInput { arguments, structured, input_request: selected },
                     admitted.response_claim,
                     self.request.origin.clone(),
@@ -479,6 +484,9 @@ impl Delegation {
             return match sent {
                 Err(AgentClientError::TerminalFollowUp) => {
                     Ok(Some(Prepared::Message { arguments: routing.proposed, structured }))
+                }
+                Err(AgentClientError::Unconfirmed) => {
+                    Ok(Some(Prepared::Settled(facts::UNCONFIRMED)))
                 }
                 result => result.map(|()| Some(Prepared::Settled(facts::FORWARDED))),
             };
@@ -551,13 +559,13 @@ impl Delegation {
         if let Some(recovery) = &recovery {
             let restoring = self.recover_live(recovery);
             tokio::pin!(restoring);
-            let forwarded = tokio::select! {
+            let settling = tokio::select! {
                 biased;
                 restored = &mut restoring => restored?,
                 () = stop.cancelled() => return Ok(cancelled()),
             };
-            if forwarded {
-                return Ok(settled(facts::TRACKED));
+            if let Some(fact) = settling {
+                return Ok(settled(fact));
             }
         }
         let prepared = if recovery.is_none() {
@@ -611,7 +619,8 @@ impl Delegation {
                     .client
                     .resume_send(*request, streaming, &self.request.cx, observer)
                     .await?;
-                *reply = self.claim_reply(resumed).await?;
+                let driver = self.driver.clone();
+                *reply = self.claim_reply(resumed, Some(driver.call_id())).await?;
                 if reply.is_none() {
                     return Ok(settled(facts::FORWARDED));
                 }
@@ -723,6 +732,13 @@ impl Delegation {
                     Next::Stop => return Ok(cancelled()),
                 }
             };
+            // only a voice session writes an outcome on a later call
+            if self.request.live
+                && matches!(event, RemoteEvent::Outcome { .. })
+                && !self.unconfirmed.is_empty()
+            {
+                self.credit_taken_change().await;
+            }
             self.progress(&mut event).await?;
             match event {
                 RemoteEvent::Pending | RemoteEvent::Progress { .. } | RemoteEvent::Exact { .. } => {
@@ -749,7 +765,7 @@ impl Delegation {
                         .subscribe_observed(task, None, &self.request.cx, observer)
                         .await
                         .map_err(AgentClientError::from)?;
-                    *reply = self.claim_reply(followed).await?;
+                    *reply = self.claim_reply(followed, None).await?;
                     if reply.is_none() {
                         return Ok(settled(facts::TRACKED));
                     }

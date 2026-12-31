@@ -549,6 +549,7 @@ impl lk_agents_abi::a2a::remote::DelegationHost for Presenter {
                 assert!(
                     driver
                         .input(
+                            Some("change"),
                             lk_agents_abi::a2a::remote::DelegationInput {
                                 arguments: json!({"request": answer}),
                                 structured: false,
@@ -1144,3 +1145,6 @@ mod completed_child;
 
 #[path = "remote_stream_tests.rs"]
 mod lost_stream;
+
+#[path = "remote_change_tests.rs"]
+mod unconfirmed_change;

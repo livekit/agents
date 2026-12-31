@@ -35,6 +35,7 @@ pub fn realtime_capabilities(caps: DuplexCapabilities) -> RealtimeCapabilities {
         per_response_tool_choice: false,
         supports_say: false,
         supports_overlapping_speech: true,
+        supports_silent_tool_replies: false,
     }
 }
 

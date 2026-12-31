@@ -896,17 +896,18 @@ speech. Saving backend history does not make that queue durable.
    alone does not establish that the person heard them.
 
 Each source retains its original tool call and remote context/task references. Further
-messages to a working task reuse its observer; a response-handoff acknowledgement cannot
-replace the original final result. A local tool's progress follows the same ordered path.
+messages to a working task reuse its observer, and the newest call that sent one receives the
+task's one final result. A local tool's progress follows the same ordered path.
 
 ### When the fast brain runs
 
 Enqueueing alone does not invoke the model or start competing speech. The session serializes
 presentation with speech, interruption and VoiceTask scheduling. Progress, questions and
-results use presentation-only replies with business tools withheld. A result is written on its
-call when it arrives and told in the deferred reply that local tool results get, which may be
-empty when an earlier reply already told it. For a realtime model that reply's instructions
-also carry the text of each result, local or a backend's, since its server may not hold it.
+results use presentation-only replies with business tools withheld. A result is written on the
+task's newest call when it arrives and told in the deferred reply that local tool results get,
+which may be empty when an earlier reply already told it. For a realtime model that reply's
+instructions also carry the text of each result, local or a backend's, since its server may not
+hold it.
 Presentations do not resume an unresolved parent tool loop or mark its work complete. Normal
 human turns and held-response wake-ups retain their ordinary planning tools.
 

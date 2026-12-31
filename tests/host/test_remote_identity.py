@@ -109,7 +109,7 @@ async def test_the_same_id_keeps_task_access_after_agent_and_model_tool_names_ch
     assert len(saved.remote_agents["flights-primary"].tasks) == 1
 
 
-async def test_a_renamed_remote_tool_on_a_new_voice_agent_presents_the_original_result(
+async def test_a_renamed_remote_tool_on_a_new_voice_agent_presents_the_tasks_result(
     peer: Peer,
 ) -> None:
     peer.hold = True
@@ -162,7 +162,6 @@ async def test_a_renamed_remote_tool_on_a_new_voice_agent_presents_the_original_
         await session.start(original)
         await session.generate_reply(user_input="Find a flight")
         await until(lambda: len(peer.messages) == 1, "the original flight search did not start")
-        original_call = next(item for item in session.history.items if item.type == "function_call")
         session.update_agent(replacement)
         await until(entered.is_set, "the replacement agent did not take the floor")
         # A second task-addressed message supplies the result through the same native driver.
@@ -171,11 +170,11 @@ async def test_a_renamed_remote_tool_on_a_new_voice_agent_presents_the_original_
         await until(
             lambda: any(
                 item.type == "function_call_output"
-                and item.id == f"{original_call.id}_out"
+                and item.name == "search_flights"
                 and "Confirmed" in item.output
                 for item in session.history.items
             ),
-            "the original result did not reach the replacement agent",
+            "the task's result did not reach the replacement agent",
         )
         await session.wait_for_idle()
         assert any(
@@ -184,6 +183,8 @@ async def test_a_renamed_remote_tool_on_a_new_voice_agent_presents_the_original_
             and item.text_content == "The flight is confirmed."
             for item in session.history.items
         )
+        first = next(i for i in session.history.items if i.type == "function_call_output")
+        assert "has ended; its outcome, if any, is a later item" in first.output
         assert len(peer.messages) == 2
         assert peer.messages[1]["taskId"] == "remote-task"
         assert not peer.cancelled
