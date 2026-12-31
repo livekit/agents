@@ -264,7 +264,7 @@ impl VoiceRuntime {
                 self.perform_voice(vec![effect]);
                 self.apply_conversation_command(command, scope, local);
             }
-            (Work::Writing { write, local, .. }, Advance::Written(saved)) => {
+            (Work::Writing { mut write, mut local, .. }, Advance::Written(saved)) => {
                 if let Err(error) = &saved
                     && self.driver.retry_conversation_checkpoint(error)
                 {
@@ -275,7 +275,24 @@ impl VoiceRuntime {
                     }
                     return;
                 }
-                let failed = saved.as_ref().err().cloned();
+                let mut failed = saved.as_ref().err().cloned();
+                if let Ok(saved) = &saved
+                    && let ConversationWrite::Admission { outcome: Ok(admission), .. } = &mut write
+                    && let Some(saved) = crate::persistence::session_state::conversation(saved)
+                {
+                    let withdrawn = input::take_withdrawn(admission, &saved);
+                    if !withdrawn.is_empty() {
+                        local.retain(|delivery| !withdrawn.contains(delivery.request()));
+                        // the live view keeps the answer when it changed during the write
+                        let staged = self.conversation_snapshot().and_then(|mut state| {
+                            input::withdraw(&mut state, &withdrawn);
+                            let sink = self.session_sink.as_ref();
+                            sink.expect("a snapshot has a binding").stage_voice(state)
+                        });
+                        failed = staged.err();
+                        self.publish_local_input_candidates();
+                    }
+                }
                 if saved.is_ok() {
                     for delivery in local {
                         self.handle(
@@ -356,7 +373,7 @@ impl VoiceRuntime {
             }
             SessionCommand::AdmitCall { request, verdict, usage, candidate, drivers, done } => {
                 self.driver.routing_usage(&usage);
-                done.resolve(
+                let admitted =
                     lk_agents_core::delegation::remote::routing::admit(&state, &request, verdict)
                         .and_then(|admission| {
                             drivers.admit(
@@ -364,14 +381,33 @@ impl VoiceRuntime {
                                 &request.remote_id,
                                 &request.endpoint,
                                 admission,
-                                candidate,
+                                candidate.clone(),
                             )
-                        }),
-                );
+                        });
+                if let Ok(receipt) = &admitted
+                    && let Some(caller) = candidate.upgrade()
+                    && let Some(output) = caller.output_id()
+                {
+                    // New work owns its output. A continuation belongs to the original call.
+                    let target = receipt.driver.as_ref().and_then(|driver| driver.output_id());
+                    self.driver.remote_call_admitted(output, target.unwrap_or(output));
+                }
+                done.resolve(admitted);
                 return;
             }
-            SessionCommand::RemoteDriver { remote_id, endpoint, task, drivers, done } => {
-                done.resolve(drivers.get(&state, &remote_id, &endpoint, &task));
+            SessionCommand::RemoteDriver { remote_id, endpoint, task, claimant, drivers, done } => {
+                let owner = drivers.get(&state, &remote_id, &endpoint, &task);
+                // The peer can merge new work into a live task. Record the actual destination
+                // before the tool returns and the reply plans its next model request.
+                if let Ok(Some(driver)) = &owner
+                    && let Some(caller) = claimant.and_then(|weak| weak.upgrade())
+                    && !Arc::ptr_eq(driver, &caller)
+                    && driver.same_configuration(caller.as_ref())
+                    && let (Some(output), Some(target)) = (caller.output_id(), driver.output_id())
+                {
+                    self.driver.remote_call_admitted(output, target);
+                }
+                done.resolve(owner);
                 return;
             }
             SessionCommand::CancelRemote {
@@ -416,9 +452,16 @@ impl VoiceRuntime {
                 done.resolve(crate::session::cancel_outcome(&state, &target));
                 return;
             }
-            SessionCommand::DefaultContext { remote_id, endpoint, done } => {
-                let result = remote::state(&state, &remote_id, &endpoint)
-                    .map(|remote| remote.and_then(|remote| remote.default_context_id.clone()));
+            SessionCommand::SendContext { remote_id, endpoint, task_id, answer, done } => {
+                let result = remote::state(&state, &remote_id, &endpoint).map(|remote| {
+                    lk_agents_core::delegation::remote::transcript::context(
+                        &state,
+                        &remote_id,
+                        remote,
+                        task_id.as_deref(),
+                        answer.as_ref(),
+                    )
+                });
                 done.resolve(result);
                 return;
             }

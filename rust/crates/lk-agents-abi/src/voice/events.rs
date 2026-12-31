@@ -398,8 +398,7 @@ pub struct UserTurnResult {
 }
 
 // `//`, not `///`: the reference has no docstring.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[crate::host(record(module = "events", emit, extract, enum))]
 #[crate::host(wire_strs(msg = format!("unknown close reason {s:?}")))]
 pub enum CloseReason {

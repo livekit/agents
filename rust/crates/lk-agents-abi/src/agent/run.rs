@@ -218,7 +218,7 @@ pub enum RunError {
     /// `ErrorKind`, from which the raised `APIError` derives `retryable`; `detail` is its words.
     #[host(kind = "livekit.agents._bindings.APIError", kwargs)]
     Model { detail: String, kind: crate::errors::ErrorKind },
-    /// A host callback the invocation depends on (instructions, output validation) failed.
+    /// A host callback the invocation depends on (instructions, output validation, a handler) failed.
     Host(String),
     /// The model kept calling `tool` wrongly past its retry budget.
     #[host(kind = "livekit.agents._bindings.UnexpectedModelBehavior")]

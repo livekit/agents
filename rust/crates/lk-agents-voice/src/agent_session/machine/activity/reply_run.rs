@@ -12,14 +12,14 @@ use crate::trace::{GenerationStep, ToolStep as TraceToolStep};
 use lk_agents_abi::agent::run::{Output, RunError, RunOutcome, RunResult, ValidationId};
 use lk_agents_abi::agent::{AgentDefinition, FunctionToolInfo, OutputSpec, Retries};
 use lk_agents_abi::{
-    ChatItem, ChoiceDelta, FunctionCall, HostRef, LlmChunk, MetricsReport, Modality, Role,
-    ToolChoice, ToolSpec,
+    ChatItem, ChoiceDelta, FunctionCall, HostRef, LlmChunk, MetricsReport, Role, ToolChoice,
+    ToolSpec,
 };
 use lk_agents_core::agent_run::{
     AgentRun, AgentRunContinuation, AgentRunEffect, AgentRunEvent, Opening, OutputVerdict,
     RunInput, StepId,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 // The run decides each step (admission, approval, retries, output acceptance); the floor decides
@@ -30,9 +30,12 @@ pub struct ReplyRun {
     pub(super) run: AgentRun,
     pub(super) input_gate: super::input::ReplyInputGate,
     pub(super) input_scope: super::input::ReplyInputScope,
+    /// Output IDs of tasks this reply has addressed. None when there is no human message
+    /// for the model to route, including when session routing has handled it.
+    pub(super) sent_to: Option<BTreeSet<String>>,
     deferred_spoken: Option<Option<String>>,
     /// The agent hosting the reply's callbacks.
-    agent: Option<Arc<dyn AgentFrame>>,
+    pub(super) agent: Option<Arc<dyn AgentFrame>>,
     /// What the reply's next steps are planned with.
     plan: PlanSpec,
     /// A realtime reply: its server plans each step.
@@ -71,16 +74,19 @@ impl ReplyRun {
     pub(super) fn new(
         run: AgentRun,
         agent: Option<Arc<dyn AgentFrame>>,
-        plan: PlanSpec,
+        mut plan: PlanSpec,
         realtime: bool,
         request: Option<lk_agents_core::agent_run::RequestId>,
     ) -> Self {
         let input_scope =
-            super::input::ReplyInputScope::capture(plan.new_message.as_ref(), run.input_answers());
+            super::input::ReplyInputScope::capture(plan.new_message.take(), run.input_answers());
+        let sent_to =
+            matches!(input_scope, super::input::ReplyInputScope::Human(_)).then(BTreeSet::new);
         ReplyRun {
             run,
             input_gate: super::input::ReplyInputGate::Ready,
             input_scope,
+            sent_to,
             deferred_spoken: None,
             agent,
             plan,
@@ -282,17 +288,14 @@ impl VoiceDriver {
         let added: Vec<ToolSpec> =
             tools.into_iter().filter(|t| offered.iter().all(|o| o.name != t.name)).collect();
         offered.extend(added);
-        let input_scope =
-            super::input::ReplyInputScope::capture(plan.new_message.as_ref(), run.input_answers());
         let mut plan = plan.clone();
         plan.tools = offered.clone();
+        plan.input_check = None;
         plan.record = None;
-        plan.new_message = None;
         plan.turn_instructions = None;
         plan.on_enter = false;
         plan.running_tool_calls = Vec::new();
         let mut reply = ReplyRun::new(run, toolset.agent.clone(), plan, realtime, request);
-        reply.input_scope = input_scope;
         if let Some(request) = request {
             reply.input_gate = super::input::ReplyInputGate::Capturing {
                 request,
@@ -771,7 +774,6 @@ impl VoiceDriver {
         let cut = (self.activity.speech_scheduler.speech(speech))
             .is_none_or(|s| s.interrupted() || s.done());
         let record = self.session.chat_ctx.agent_chat_ctx();
-        let instructions = self.activity.instructions.render(Some(Modality::Audio));
         let Some(reply) = self.activity.tools.replies.get_mut(&speech) else { return };
         reply.request = Some(request);
         reply.acting = false;
@@ -789,14 +791,14 @@ impl VoiceDriver {
             .cloned()
             .collect();
         let mut plan = reply.plan.clone();
+        self.session.experts.retain_unanswered(speech);
         let added: Vec<ToolSpec> =
             tools.into_iter().filter(|t| plan.tools.iter().all(|o| o.name != t.name)).collect();
         plan.tools.extend(added);
-        let wall = self.step.wall();
-        let unheard = &mut self.activity.tools.unheard;
-        let request = unheard.plan(speech, &plan, &record, &instructions, &pending, wall);
+        let request = self.plan_request(speech, &plan, Some(&tool_choice), &pending);
+        let Some(reply) = self.activity.tools.replies.get_mut(&speech) else { return };
         let next = NextReply {
-            planned: PlannedReply { request, tool_choice: Some(tool_choice) },
+            planned: PlannedReply { input_check: None, request, tool_choice: Some(tool_choice) },
             message_id,
             previous_user_metrics: reply.previous_user_metrics.take(),
         };

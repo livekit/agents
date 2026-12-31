@@ -707,8 +707,7 @@ impl HostContextActivation for ContextStore {
         let saved = if let Some(sink) = sink {
             sink.save_session(state, history).await?
         } else if self.database.is_some() {
-            self.checkpoint_owned_session(state.clone(), history).await?;
-            state
+            self.checkpoint_owned_session(state, history).await?
         } else {
             state
         };

@@ -156,6 +156,11 @@ class _RealtimeOptions:
     thinking_config: NotGivenOr[types.ThinkingConfig] = NOT_GIVEN
     session_resumption: NotGivenOr[types.SessionResumptionConfig] = NOT_GIVEN
 
+    @property
+    def supports_silent_tool_replies(self) -> bool:
+        # Vertex drops scheduling, and Gemini reads it only on NON_BLOCKING tools.
+        return not self.backend.vertexai and self.tool_behavior == types.Behavior.NON_BLOCKING
+
 
 @dataclass
 class _ResponseGeneration:
@@ -369,6 +374,7 @@ class RealtimeModel(llm.RealtimeModel):
             session_resumption=session_resumption,
         )
 
+        self.capabilities.supports_silent_tool_replies = self._opts.supports_silent_tool_replies
         self._sessions = weakref.WeakSet[RealtimeSession]()
 
     @property
@@ -410,6 +416,7 @@ class RealtimeModel(llm.RealtimeModel):
 
         if is_given(tool_behavior):
             self._opts.tool_behavior = tool_behavior
+            self.capabilities.supports_silent_tool_replies = self._opts.supports_silent_tool_replies
 
         if is_given(tool_response_scheduling):
             self._opts.tool_response_scheduling = tool_response_scheduling
@@ -691,12 +698,7 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
         if not append_ctx.items:
             return []
 
-        # vertex drops `scheduling`, and Gemini reads it only on NON_BLOCKING tools
-        supports_silent_scheduling = (
-            not self._opts.backend.vertexai
-            and self._opts.tool_behavior == types.Behavior.NON_BLOCKING
-        )
-        if not supports_silent_scheduling and (
+        if not self._opts.supports_silent_tool_replies and (
             silenced := [
                 item.name
                 for item in append_ctx.items
@@ -729,11 +731,7 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
             chat_ctx,
             vertexai=self._opts.backend.vertexai,
             tool_response_scheduling=self._opts.tool_response_scheduling,
-            # vertex drops `scheduling`, and Gemini reads it only on NON_BLOCKING tools
-            supports_silent_scheduling=(
-                not self._opts.backend.vertexai
-                and self._opts.tool_behavior == types.Behavior.NON_BLOCKING
-            ),
+            supports_silent_scheduling=self._opts.supports_silent_tool_replies,
             synthetic_call_ids=self._synthetic_call_ids,
         )
 
@@ -757,6 +755,7 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
 
         if is_given(tool_behavior) and self._opts.tool_behavior != tool_behavior:
             self._opts.tool_behavior = tool_behavior
+            self.capabilities.supports_silent_tool_replies = self._opts.supports_silent_tool_replies
             should_restart = True
 
         if (

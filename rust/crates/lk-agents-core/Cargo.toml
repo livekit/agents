@@ -15,7 +15,7 @@ license.workspace = true
 doctest = false
 
 [dependencies]
-lk-agents-abi = { path = "../lk-agents-abi", features = ["serde"] }
+lk-agents-abi = { path = "../lk-agents-abi" }
 # `preserve_order`: a tool schema's property order decides which parameter takes an answer
 # (`InputRequired(tool=)`), and history JSON round-trips the host's key order.
 serde_json = { workspace = true, features = ["preserve_order"] }
@@ -32,11 +32,11 @@ base64.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 thiserror.workspace = true
 # `replace_words`' ordered replacement table, as the host passes it.
-indexmap.workspace = true
+indexmap = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 fastrand = "2"
-lk-agents-abi = { path = "../lk-agents-abi", features = ["serde", "testkit"] }
+lk-agents-abi = { path = "../lk-agents-abi", features = ["testkit"] }
 
 [lints]
 workspace = true

@@ -91,6 +91,8 @@ async def test_tool_result_answers_its_call_with_the_scheduling_the_backend_take
     [result] = response["functionResponses"]
     assert (result["id"], result["response"]) == ("fc_1", {"output": "42"})
     assert result.get("scheduling") == scheduling
+    if not reply_required:
+        assert session.capabilities.supports_silent_tool_replies == (scheduling == "SILENT")
 
 
 async def test_a_call_sent_without_an_id_is_answered_without_one(

@@ -85,6 +85,12 @@ impl VoiceRuntime {
         let mut operations = Vec::with_capacity(effects.len());
         for effect in effects {
             match effect {
+                // Enabling early interruption drains pending requests. Run it after
+                // releasing the request list and before delivering the input hook.
+                VoiceEffect::Speech(
+                    _,
+                    lk_agents_voice::speech_handle::SpeechUpdate::CheckingInput,
+                ) => operations.push(effect),
                 VoiceEffect::SessionView(_)
                 | VoiceEffect::ChatContext(_)
                 | VoiceEffect::ConversationHistory { .. }
@@ -124,6 +130,9 @@ impl VoiceRuntime {
             }
             E::CloseLocalInputs { requests } => self.close_local_inputs(requests),
             E::CheckpointLocalInputs => self.local_inputs_checkpoint_pending = true,
+            E::ForwardRemoteResponse { request, message } => {
+                self.forward_remote_response(request, message)
+            }
             E::RouteInput { speech, request_id, message } => {
                 self.route_input(speech, request_id, message)
             }
@@ -291,6 +300,26 @@ impl VoiceRuntime {
                 }
             }
             // Not traced here: VoiceDriver journalled it where it was decided.
+            E::GuardrailTranscript { text, server_turns } => {
+                if let Some(guard) = self.shared.resources.guardrail() {
+                    guard.on_transcript(
+                        &self.shared.trace,
+                        text,
+                        &self.shared.chat_ctx.get().items,
+                        server_turns,
+                    );
+                }
+            }
+            E::EndGuardrailTurn(turn) => {
+                if let Some(guard) = self.shared.resources.guardrail() {
+                    guard.on_turn_end(turn.map(|id| id.0));
+                }
+            }
+            E::DiscardGuardrailTurn(turn) => {
+                if let Some(guard) = self.shared.resources.guardrail() {
+                    guard.on_turn_dropped(turn.0);
+                }
+            }
             E::Emit(ev) => self.deliver_session_event(ev),
             E::FlushStream(sink) => {
                 if let Some(sink) = self.shared.resources.audio_sink(sink) {

@@ -52,6 +52,12 @@ impl<T> Outbox<T> {
         self.0.try_send(value).is_ok()
     }
 
+    /// Until the queue has room for `n` values: `false` once the receiver left. Cancel-safe.
+    pub async fn room(&self, n: usize) -> bool {
+        // The permits return the room as they drop.
+        self.0.reserve_many(n).await.is_ok()
+    }
+
     /// The receiver left.
     pub fn is_closed(&self) -> bool {
         self.0.is_closed()
@@ -65,5 +71,10 @@ impl<T> Outbox<T> {
     /// Room the queue has now.
     pub fn capacity(&self) -> usize {
         self.0.capacity()
+    }
+
+    /// Room the queue has when empty.
+    pub fn max_capacity(&self) -> usize {
+        self.0.max_capacity()
     }
 }

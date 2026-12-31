@@ -39,7 +39,7 @@ enum DriverEvent {
     Core(Option<Box<SessionEvent>>),
     Routed(Box<SessionEvent>),
     Command(Box<SessionCommand>),
-    Committed(Box<SessionEvent>),
+    Committed(Result<(), lk_agents_abi::storage::StorageError>),
 }
 
 /// What opens an invocation: the core's `InvocationStarted`.
@@ -127,8 +127,11 @@ impl Driver {
                 continue;
             }
             // Retain work after a core cleanup deadline: its callbacks and provider requests
-            // remain owned until their real settlement, including late prepared resources.
-            self.work.retain(|id, work| self.pending.contains_key(id) || !work.idle());
+            // remain owned until their real settlement, including late prepared resources. A
+            // callback can report and end after the last look at `events`: read its report first.
+            if events.is_empty() {
+                self.work.retain(|id, work| self.pending.contains_key(id) || !work.idle());
+            }
             // A canceled owner (its endpoint failed or lost its lease) settles once its bodies
             // are joined; requests it can no longer answer fail below.
             if (self.live_requests.is_empty() || cancel_seen)
@@ -180,13 +183,13 @@ impl Driver {
                     DriverEvent::Core(self.report_event(invocation_id, report).map(Box::new))
                 }
                 event = input::routed(&self.routing), if !paused => DriverEvent::Routed(Box::new(event)),
-                event = live::committed(&self.live_commit), if !paused => DriverEvent::Committed(Box::new(event)),
+                receipt = live::committed(&self.live_commit), if !paused => DriverEvent::Committed(receipt),
                 settled = settle_work(&mut self.work), if !paused => DriverEvent::Core(settled.map(|(invocation_id, event)| Box::new(SessionEvent::Run { invocation_id, event }))),
                 _ = self.routing_background.tasks.wait_empty(&*clock, None), if self.finished && !paused => DriverEvent::Core(None),
             };
             let event = match ready {
                 DriverEvent::Owner(command) => {
-                    self.owner_command(command, &mut effects);
+                    self.owner_command(command, &mut effects).await;
                     continue;
                 }
                 DriverEvent::Command(command) => {
@@ -198,14 +201,7 @@ impl Driver {
                     self.routing.take();
                     Some(*event)
                 }
-                DriverEvent::Committed(event) => {
-                    if let Some(work) = self.live_commit.take()
-                        && !work.working
-                    {
-                        self.live_requests.remove(&work.request_id);
-                    }
-                    Some(*event)
-                }
+                DriverEvent::Committed(receipt) => self.live_committed(receipt),
             };
             let Some(event) = event else { continue };
             effects.extend(self.session.handle(event, self.clock.now()));
@@ -261,7 +257,7 @@ impl Driver {
                 );
                 return;
             }
-            SessionCommand::RemoteDriver { remote_id, endpoint, task, drivers, done } => {
+            SessionCommand::RemoteDriver { remote_id, endpoint, task, drivers, done, .. } => {
                 done.resolve(drivers.get(&self.session.snapshot(), &remote_id, &endpoint, &task));
                 return;
             }
@@ -352,8 +348,13 @@ impl Driver {
                 );
                 return;
             }
-            SessionCommand::DefaultContext { remote_id, endpoint, done } => {
-                done.resolve(self.session.remote_context(&remote_id, &endpoint));
+            SessionCommand::SendContext { remote_id, endpoint, task_id, answer, done } => {
+                done.resolve(self.session.remote_context(
+                    &remote_id,
+                    &endpoint,
+                    task_id.as_deref(),
+                    answer.as_ref(),
+                ));
                 return;
             }
             SessionCommand::Apply { command, done } => (command, done),
@@ -451,6 +452,18 @@ impl Driver {
                     self.clock.now(),
                 );
             }
+            SessionEffect::SaveInput(state) => {
+                let saved = self.publish_snapshot(*state).await.and_then(|saved| {
+                    crate::persistence::session_state::conversation(&saved).ok_or_else(|| {
+                        lk_agents_abi::storage::StorageError::Invalid(
+                            "the save of an answer returned no conversation".into(),
+                        )
+                    })
+                });
+                let event =
+                    saved.map_or_else(SessionEvent::PersistenceFailed, SessionEvent::InputSaved);
+                return self.session.handle(event, self.clock.now());
+            }
             SessionEffect::RouteInput(input) => self.route(input),
             SessionEffect::InvocationStarted {
                 origin,
@@ -469,7 +482,8 @@ impl Driver {
             }),
             SessionEffect::Run { invocation_id, effect } => {
                 if let Some(work) = self.work.get_mut(&invocation_id)
-                    && let Some(RunUpdate::IncompleteCleanup(pending)) = work.execute(effect).await
+                    && let Some(RunUpdate::IncompleteCleanup(pending)) =
+                        work.execute_scoped(effect).await
                 {
                     self.updates.send(TextSessionUpdate::IncompleteCleanup(pending)).await;
                 }
@@ -529,13 +543,12 @@ impl Driver {
         if let Some(origin) = &origin {
             self.invocation_requests.insert(invocation_id.clone(), origin.request_id.clone());
         }
-        let agent = origin
-            .as_ref()
-            .and_then(|origin| self.live_requests.get(&origin.request_id))
+        let live = origin.as_ref().and_then(|origin| self.live_requests.get(&origin.request_id));
+        let agent = live
             .and_then(|request| request.agents.get(&agent_name))
             .unwrap_or(&self.agents[&agent_name]);
         let span = telemetry::start(
-            &self.cx,
+            live.map_or(&self.cx, |request| &request.cx),
             telemetry::AgentRun {
                 operation: telemetry::GenAiOperation::InvokeAgent,
                 agent_name: agent_name.clone(),

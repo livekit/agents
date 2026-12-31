@@ -316,12 +316,45 @@ carries its `room_id`, `job_id` and agent identity. A record written for a
 conversation thread also carries `lk.thread_id`: the job's thread, an A2A
 turn's, or the one a run's or session's own storage opened. The key is omitted
 until the thread is resolved and when there is none; once one is resolved it
-replaces an `lk.thread_id` passed in `extra`. Spans carry the same key. On LiveKit Cloud hosting,
+replaces an `lk.thread_id` passed in `extra`. Spans carry the same key.
+
+A record written for a request also carries `lk.channel`, with or without a
+thread:
+
+| Source | `lk.channel` |
+| --- | --- |
+| Call | the channel its dispatch names (`voice`, `chat`, `phone`, `sms`, `email`, `a2a`), else `voice` |
+| Text run that no request started | `chat` |
+| A2A delegation | `delegation` |
+| A2A message | the non-empty string it names (`sms`, `whatsapp`, `email`, or your own) |
+| A2A message that names none | `a2a` |
+
+A batch of messages is on its last message's channel, and a run started inside
+a request is on that request's. Spans and LiveKit Cloud metrics carry the same
+key; the metrics sent to your own endpoint and Prometheus keep their labels. On LiveKit Cloud hosting,
 the hosted agent's log collector ingests them into the session view. The
 framework does not export process logs over OTLP, so a self-hosted agent's
 logs do not appear in the Cloud session view; route standard output to your own
 log pipeline. The session report's records (transcript, events) reach Cloud as
 OTLP log records.
+
+A job also tells the LiveKit server the thread it resolved and its channel, so the
+server records the thread the job used and not only the one its dispatch named. The
+job reports again when its session resolves a different thread. A job that resolves
+no thread reports none.
+
+When the dispatch names a channel, the job reports that channel to the server, so
+the job's record and `lk.channel` agree.
+
+Known difference: when the dispatch names no channel and the job's primary session
+links a SIP participant, the job reports the channel `phone` to the server.
+`lk.channel` in logs, spans and Cloud metrics stays `voice` for that call. A SIP
+participant that the session does not link leaves the reported channel at `voice`.
+The channel stays `phone` after the caller hangs up, until the session links a
+participant that is not SIP. When the dispatch names the job's thread but no
+channel, and the session links no SIP participant, the job sends no update and
+the server records no channel. The report is best effort: a job that exits early,
+a full queue or a dropped worker connection can lose it.
 
 ## Prometheus
 

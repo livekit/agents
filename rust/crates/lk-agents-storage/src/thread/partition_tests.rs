@@ -1,8 +1,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use lk_agents_abi::a2a::metadata::VERBATIM_KEY;
+
 use crate::testing::{Faulty, TempDatabase, WriteFault, background};
 use crate::thread::db::ReceiveInput;
+use crate::thread::run::TaskPatch;
 use crate::thread::schema::TaskData;
 use crate::thread::tests::PARTITION_KEY;
 use crate::thread::{LeaseTiming, SchemaCell};
@@ -224,6 +227,202 @@ async fn another_holders_dropped_acquire_leaves_the_owners_lease() {
     held.commit(CommitOptions::default()).await.expect("the owner kept its lease");
 }
 
+/// The initial target lookup can race the previous turn's commit. Neither admission
+/// path may leave a receipt for a handler that can no longer continue the task.
+#[tokio::test(start_paused = true)]
+async fn a_target_that_ended_before_admission_leaves_no_receipt() {
+    let db = database();
+    let thread = handle(&db).await;
+    let partition = thread.partition(PARTITION_KEY);
+    let owner = Holder::new("request");
+    let mut run = partition.open(RunOptions::new("first", "book"), &owner).await.unwrap();
+    run.tasks().write("book", TaskState::Completed, Default::default()).await.unwrap();
+    run.commit(CommitOptions::default()).await.unwrap();
+
+    let message: a2a::Message = serde_json::from_value(serde_json::json!({
+        "messageId": "m_change", "role": "ROLE_USER", "taskId": "book",
+        "parts": [{"text": "Actually Saturday"}]
+    }))
+    .unwrap();
+    let mut receipt = crate::thread::tests::submitted("change");
+    receipt.data.history.push(message.clone());
+    assert!(!partition.submit(&receipt).await.unwrap());
+    let input =
+        ReceiveInput { task_id: "change", message: &message, data: &receipt.data, internal: None };
+    assert!(matches!(partition.receive(&owner, input).await, Err(StorageError::Invalid(_))));
+    assert!(partition.task("change").await.unwrap().is_none());
+    assert!(partition.inbox(false).await.unwrap().is_empty());
+}
+
+/// A question, a failure or a `Working` committed while a follow-up waits is that follow-up's to
+/// replace.
+#[tokio::test(start_paused = true)]
+async fn a_question_failure_or_working_written_while_a_follow_up_waits_stays_unanswered() {
+    for status in [TaskState::InputRequired, TaskState::Failed, TaskState::Working] {
+        let db = database();
+        let thread = handle(&db).await;
+        let partition = thread.partition(PARTITION_KEY);
+        let owner = Holder::new("request");
+        let mut run = partition.open(RunOptions::new("first", "book"), &owner).await.unwrap();
+        let mut receipt = crate::thread::tests::submitted("change");
+        receipt.data.history.push(
+            serde_json::from_value(serde_json::json!({
+                "messageId": "m_change", "role": "ROLE_USER", "taskId": "book",
+                "parts": [{"text": "Actually Saturday"}]
+            }))
+            .unwrap(),
+        );
+        assert!(partition.submit(&receipt).await.unwrap());
+
+        let status_message = serde_json::from_value(serde_json::json!({
+            "messageId": "m_outcome", "role": "ROLE_AGENT", "parts": [{"text": "Window or aisle?"}]
+        }))
+        .unwrap();
+        let ask = lk_agents_abi::storage::Ask {
+            question: "Window or aisle?".into(),
+            ..Default::default()
+        };
+        let patch = TaskPatch {
+            status_message: Some(status_message),
+            ask: Some(ask),
+            answered: status == TaskState::Working,
+            ..Default::default()
+        };
+        run.tasks().write("book", status, patch).await.unwrap();
+        run.commit(CommitOptions::default()).await.unwrap();
+
+        let row = partition.task("book").await.unwrap().unwrap();
+        assert_eq!(row.status, TaskState::Working, "{status:?}");
+        assert!(row.data.status_message.is_none(), "{status:?}");
+        let internal = row.internal.unwrap_or_default();
+        assert!(internal.ask.is_none() && !internal.answered, "{status:?}");
+    }
+}
+
+/// The stored status decides when the caller's lines go, not the status that a turn wrote.
+#[tokio::test(start_paused = true)]
+async fn a_superseded_completion_keeps_the_caller_transcript_until_the_task_ends() {
+    let db = database();
+    let thread = handle(&db).await;
+    let partition = thread.partition(PARTITION_KEY);
+    let owner = Holder::new("request");
+    let lines = vec![lk_agents_abi::storage::CallerLine {
+        id: "u1".into(),
+        text: "From Newark".into(),
+        from_frontend: false,
+        interrupted: false,
+    }];
+    let done = || TaskPatch {
+        artifacts: Some(Vec::new()),
+        caller_transcript: Some(lines.clone()),
+        ..Default::default()
+    };
+    let mut run = partition.open(RunOptions::new("first", "book"), &owner).await.unwrap();
+    let mut receipt = crate::thread::tests::submitted("change");
+    receipt.data.history.push(
+        serde_json::from_value(serde_json::json!({
+            "messageId": "m_change", "role": "ROLE_USER", "taskId": "book",
+            "parts": [{"text": "Actually Saturday"}]
+        }))
+        .unwrap(),
+    );
+    assert!(partition.submit(&receipt).await.unwrap());
+    run.tasks().write("book", TaskState::Completed, done()).await.unwrap();
+    run.commit(CommitOptions::default()).await.unwrap();
+    let row = partition.task("book").await.unwrap().unwrap();
+    assert_eq!(row.status, TaskState::Working);
+    assert_eq!(row.internal.unwrap().caller_transcript, lines);
+
+    let mut run = partition.open(RunOptions::new("next", "change"), &owner).await.unwrap();
+    run.tasks().write("change", TaskState::Completed, TaskPatch::default()).await.unwrap();
+    run.commit(CommitOptions::default()).await.unwrap();
+    let mut run = partition.open(RunOptions::new("last", "book"), &owner).await.unwrap();
+    run.tasks().write("book", TaskState::Completed, done()).await.unwrap();
+    run.commit(CommitOptions::default()).await.unwrap();
+    let row = partition.task("book").await.unwrap().unwrap();
+    assert_eq!(row.status, TaskState::Completed);
+    assert!(row.internal.is_none_or(|internal| internal.caller_transcript.is_empty()));
+}
+
+/// The sweep ends a task as a turn does: its replies stay and the caller's lines go.
+#[tokio::test(start_paused = true)]
+async fn a_task_failed_by_the_sweep_keeps_only_its_replies() {
+    let db = database();
+    let thread = handle(&db).await;
+    let partition = thread.partition(PARTITION_KEY);
+    let owner = Holder::new("request");
+    let replies = vec![lk_agents_abi::storage::TaskReply {
+        message_id: "m_change".into(),
+        text: "Saturday it is".into(),
+    }];
+    let line = lk_agents_abi::storage::CallerLine {
+        id: "u1".into(),
+        text: "From Newark".into(),
+        from_frontend: false,
+        interrupted: false,
+    };
+    let patch = TaskPatch {
+        replies: replies.clone(),
+        caller_transcript: Some(vec![line]),
+        ..Default::default()
+    };
+    let mut run = partition.open(RunOptions::new("first", "book"), &owner).await.unwrap();
+    run.tasks().write("book", TaskState::Working, patch).await.unwrap();
+    run.commit(CommitOptions::default()).await.unwrap();
+
+    let failed = crate::thread::run::agent_message(Vec::new(), "book", "msg_failed".into());
+    let lost = lk_agents_abi::storage::thread::TaskReason::WorkerLost;
+    assert!(partition.fail_orphan("book", lost, &failed).await.unwrap());
+    let kept = partition.task("book").await.unwrap().unwrap().internal.unwrap();
+    assert_eq!(kept, lk_agents_abi::storage::TaskInternal { replies, ..Default::default() });
+}
+
+/// The exact wording of a question or a held-back answer never describes the outcome after it.
+#[tokio::test(start_paused = true)]
+async fn exact_wording_goes_with_the_outcome_it_belongs_to() {
+    let db = database();
+    let thread = handle(&db).await;
+    let partition = thread.partition(PARTITION_KEY);
+    let owner = Holder::new("request");
+    let outcome = |text: &str, exact: bool| TaskPatch {
+        status_message: Some(
+            serde_json::from_value(serde_json::json!({
+                "messageId": "m", "role": "ROLE_AGENT", "parts": [{"text": text}]
+            }))
+            .unwrap(),
+        ),
+        metadata: exact.then(|| [(VERBATIM_KEY.to_owned(), text.into())].into_iter().collect()),
+        artifacts: Some(Vec::new()),
+        ..Default::default()
+    };
+
+    let mut run = partition.open(RunOptions::new("ask", "book"), &owner).await.unwrap();
+    let question = outcome("Which day?", true);
+    run.tasks().write("book", TaskState::InputRequired, question).await.unwrap();
+    run.commit(CommitOptions::default()).await.unwrap();
+    let mut run = partition.open(RunOptions::new("answer", "book"), &owner).await.unwrap();
+    run.tasks().write("book", TaskState::Completed, outcome("Booked.", false)).await.unwrap();
+    run.commit(CommitOptions::default()).await.unwrap();
+    assert!(partition.task("book").await.unwrap().unwrap().data.metadata.is_empty());
+
+    let mut run = partition.open(RunOptions::new("first", "trip"), &owner).await.unwrap();
+    let mut receipt = crate::thread::tests::submitted("change");
+    receipt.data.history.push(
+        serde_json::from_value(serde_json::json!({
+            "messageId": "m_change", "role": "ROLE_USER", "taskId": "trip",
+            "parts": [{"text": "Actually Saturday"}]
+        }))
+        .unwrap(),
+    );
+    assert!(partition.submit(&receipt).await.unwrap());
+    let overtaken = outcome("Booked for Friday.", true);
+    run.tasks().write("trip", TaskState::Completed, overtaken).await.unwrap();
+    run.commit(CommitOptions::default()).await.unwrap();
+    let held = partition.task("trip").await.unwrap().unwrap();
+    assert_eq!(held.status, TaskState::Working);
+    assert!(held.data.metadata.is_empty());
+}
+
 /// Catches: an inbox receive whose acknowledgment was lost sent again. Applied or not, it is
 /// `Uncertain`; its dropped take releases by its token, so the next holder takes the partition.
 #[tokio::test(start_paused = true)]
@@ -268,7 +467,9 @@ async fn partition_writes_whose_answer_was_lost_answer_as_applied() {
 
     let failed = crate::thread::run::agent_message(Vec::new(), "AST_1", "msg_failed".into());
     faulty.fail_next_write("SET status = 'failed'", WriteFault::LoseAckAfter);
-    assert!(partition_key.fail_orphan("AST_1", &failed).await.unwrap(), "failed by this write");
+    let lost = lk_agents_abi::storage::thread::TaskReason::WorkerLost;
+    let by_this_write = partition_key.fail_orphan("AST_1", lost, &failed).await;
+    assert!(by_this_write.unwrap(), "failed by this write");
 
     let held = partition_key.open(RunOptions::new("r1", ""), &owner).await.unwrap();
 

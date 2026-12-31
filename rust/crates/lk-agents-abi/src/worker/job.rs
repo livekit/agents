@@ -12,7 +12,7 @@ pub type Job = livekit_protocol::Job;
 /// The process's one job as the worker hands it over: what it runs, and the span it continues.
 #[derive(Debug, Clone, PartialEq)]
 #[crate::host(record(module = "worker_ipc", emit, extract))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct StartJob {
     pub info: RunningJobInfo,
     #[host(default = None)]
@@ -76,7 +76,7 @@ pub trait SessionJob: Send + Sync {
     extract,
     emit
 ))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct AcceptArguments {
     pub name: String,
     pub identity: String,
@@ -94,10 +94,10 @@ pub struct AcceptArguments {
     extract,
     emit
 ))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct RunningJobInfo {
     pub accept_arguments: AcceptArguments,
-    #[cfg_attr(feature = "serde", serde(with = "proto_bytes"))]
+    #[serde(with = "proto_bytes")]
     pub job: Job,
     pub url: String,
     pub token: String,
@@ -131,8 +131,40 @@ pub fn job_thread(job: &Job) -> Option<&str> {
     Some(job.thread_id.as_str()).filter(|id| !id.is_empty())
 }
 
+/// The channel a job's dispatch names, by its name in telemetry (`phone` for `TSC_PHONE`); none
+/// when the dispatch names none or one this build does not know.
+pub fn dispatch_channel(job: &Job) -> Option<String> {
+    use livekit_protocol::ThreadSessionChannel as Channel;
+    let channel = Channel::try_from(job.thread_session_channel).ok()?;
+    let name = channel.as_str_name().strip_prefix("TSC_")?;
+    (channel != Channel::TscUnspecified).then(|| name.to_ascii_lowercase())
+}
+
+/// The channel of a job's telemetry, decided once as the job starts: the dispatch's, else `voice`.
+pub fn job_channel(job: &Job) -> String {
+    dispatch_channel(job)
+        .unwrap_or_else(|| crate::telemetry::spans::common::VOICE_CHANNEL.to_owned())
+}
+
+/// The protocol's channel of a telemetry channel name, for the job update the server reads;
+/// unspecified for a name it has none for (`delegation`, a custom one).
+pub fn session_channel(name: Option<&str>) -> livekit_protocol::ThreadSessionChannel {
+    name.and_then(|name| {
+        let name = format!("TSC_{}", name.to_ascii_uppercase());
+        livekit_protocol::ThreadSessionChannel::from_str_name(&name)
+    })
+    .unwrap_or_default()
+}
+
+/// The thread a job resolved and the channel its conversation runs on, as its telemetry names
+/// them. The dispatch may name another thread, or none.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResolvedThread {
+    pub thread_id: String,
+    pub channel: Option<String>,
+}
+
 /// The job as its protobuf bytes on the job process channel.
-#[cfg(feature = "serde")]
 mod proto_bytes {
     use serde::{Deserialize as _, Deserializer, Serializer};
 
@@ -202,4 +234,52 @@ pub enum ShutdownCause {
 pub struct Simulation {
     pub run_id: Option<String>,
     pub job_id: Option<String>,
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+    use livekit_protocol::ThreadSessionChannel as Channel;
+
+    // Catches: a dispatch's channel reported under another name, an unspecified or unknown one
+    // reported as anything but a call's `voice`.
+    #[test]
+    fn a_jobs_channel_is_its_dispatchs_by_name_else_voice() {
+        let channel_of = |number: i32| {
+            let job = Job { thread_session_channel: number, ..Default::default() };
+            (dispatch_channel(&job), job_channel(&job))
+        };
+        for (channel, name) in [
+            (Channel::TscVoice, "voice"),
+            (Channel::TscChat, "chat"),
+            (Channel::TscPhone, "phone"),
+            (Channel::TscSms, "sms"),
+            (Channel::TscEmail, "email"),
+            (Channel::TscA2a, "a2a"),
+        ] {
+            assert_eq!(channel_of(channel as i32), (Some(name.to_owned()), name.to_owned()));
+        }
+        assert_eq!(channel_of(Channel::TscUnspecified as i32), (None, "voice".to_owned()));
+        assert_eq!(channel_of(9_999), (None, "voice".to_owned()), "a number this build lacks");
+    }
+
+    // Catches: a telemetry channel sent to the server under another enum value, or a name the
+    // protocol has no value for sent as anything but unspecified.
+    #[test]
+    fn a_channel_name_maps_to_the_protocols_value_else_unspecified() {
+        for (name, channel) in [
+            ("voice", Channel::TscVoice),
+            ("chat", Channel::TscChat),
+            ("phone", Channel::TscPhone),
+            ("sms", Channel::TscSms),
+            ("email", Channel::TscEmail),
+            ("a2a", Channel::TscA2a),
+            ("delegation", Channel::TscUnspecified),
+            ("whatsapp", Channel::TscUnspecified),
+            ("unspecified", Channel::TscUnspecified),
+        ] {
+            assert_eq!(session_channel(Some(name)), channel, "{name}");
+        }
+        assert_eq!(session_channel(None), Channel::TscUnspecified);
+    }
 }

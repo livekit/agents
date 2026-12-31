@@ -36,7 +36,7 @@ impl ChainPolicy {
     }
 
     /// `stt/fallback_adapter.py:57-59`: `attempt_timeout=10.0`, `max_retry_per_stt=1`,
-    /// `retry_interval=5`. Visible transcripts forbid replay.
+    /// `retry_interval=5`.
     pub fn stt_defaults() -> Self {
         ChainPolicy {
             max_retry_per_backend: 1,
@@ -196,7 +196,7 @@ pub struct ChainRequest {
     phase: Phase,
     policy: ChainPolicy,
     deadline: Option<Ts>,
-    /// Every failure is retained, including same-host diagnostic ownership.
+    /// Every failure since the last progress, including same-host diagnostic ownership.
     failures: Vec<ProviderError>,
 }
 
@@ -221,6 +221,19 @@ impl ChainRequest {
             deadline,
             failures: Vec::new(),
         }
+    }
+
+    /// A live stream made progress: only consecutive failures exhaust an entry.
+    pub(super) fn reset_retries(&mut self) {
+        if let Phase::Active { attempts, .. } = &mut self.phase {
+            attempts.reset_retries();
+            self.failures.clear();
+        }
+    }
+
+    /// Whether the entry that just failed is tried again.
+    pub(super) fn retrying(&self) -> bool {
+        matches!(self.phase, Phase::Waiting(_))
     }
 
     pub fn handle(&mut self, event: ChainEvent, now: Ts) -> Vec<FallbackChainEffect> {

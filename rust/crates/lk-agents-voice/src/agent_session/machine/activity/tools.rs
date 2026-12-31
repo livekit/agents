@@ -377,7 +377,7 @@ impl VoiceDriver {
 
     /// The shared final lifecycle projection, after the exact live owner has been removed.
     /// Force-stopping a reply uses it without pretending that its host body reported back.
-    fn publish_tool_end(
+    pub(super) fn publish_tool_end(
         &mut self,
         now: Ts,
         id: String,
@@ -601,7 +601,7 @@ impl VoiceDriver {
 
     /// Commit the pair to the record at once, so an earlier reply still sees it, deliver what it
     /// owes the person, and batch it for the deferred reply when it asks for one.
-    fn commit_pair(&mut self, running: &Running, id: String, pair: ToolExecution) {
+    pub(super) fn commit_pair(&mut self, running: &Running, id: String, pair: ToolExecution) {
         let ToolExecution { call, output, delivery, .. } = pair;
         let reply_required = output.reply_required;
         // a verbatim result is said as written, so no reply tells it
@@ -741,6 +741,15 @@ impl VoiceDriver {
         self.session.experts.offers(&pending.output_id, floor)
     }
 
+    /// A deferred reply may start. A turn still in its tools goes first: until its request has a
+    /// result, a model told to report another one says that the request is done too.
+    fn may_reply_to_tools(&self) -> bool {
+        !self.session.closing_past_edge()
+            && !self.session.idle.held()
+            && self.is_idle()
+            && self.speeches_in_tools().next().is_none()
+    }
+
     /// One reply for every pending update, at the first idle instant with no current speech. Runs
     /// before idle waiters are answered, so a `foreground()` waits behind it.
     pub(crate) fn try_deliver_tool_reply(&mut self) {
@@ -748,7 +757,7 @@ impl VoiceDriver {
         if tools.pending.is_empty() || tools.reply.is_some() {
             return;
         }
-        if self.session.closing_past_edge() || self.session.idle.held() || !self.is_idle() {
+        if !self.may_reply_to_tools() {
             return;
         }
         let (ready, waiting) = std::mem::take(&mut self.activity.tools.pending)
@@ -793,11 +802,7 @@ impl VoiceDriver {
         else {
             return;
         };
-        if self.session.closing_past_edge()
-            || self.session.idle.held()
-            || !self.is_idle()
-            || !batch.0.iter().all(|pending| self.offers(pending))
-        {
+        if !self.may_reply_to_tools() || !batch.0.iter().all(|pending| self.offers(pending)) {
             self.activity.tools.pending.splice(0..0, batch.0);
             return;
         }
@@ -812,10 +817,14 @@ impl VoiceDriver {
             let results: Vec<_> = batch
                 .0
                 .iter()
-                .filter_map(|pending| match pending.items.last() {
-                    Some(ChatItem::FunctionCallOutput(o)) => Some(json!({
-                        "tool": o.name, "call_id": o.call_id, "is_error": o.is_error, "output": o.output,
-                    })),
+                .filter_map(|pending| match pending.items.as_slice() {
+                    // The server never saw the call of an answer the session sent itself.
+                    [ChatItem::FunctionCall(call), ChatItem::FunctionCallOutput(o)] => {
+                        Some(json!({
+                            "tool": o.name, "arguments": call.arguments, "call_id": o.call_id,
+                            "is_error": o.is_error, "output": o.output,
+                        }))
+                    }
                     _ => None,
                 })
                 .collect();
@@ -1105,6 +1114,11 @@ impl VoiceDriver {
 }
 
 impl super::AgentActivity {
+    /// An interrupted step can clear its in-flight flag while a blocking tool is still running.
+    pub(super) fn has_running_tools(&self, speech: SpeechId) -> bool {
+        self.tools_in_flight.contains(&speech) || self.tools.live(speech).next().is_some()
+    }
+
     /// The tool step is on the record; it no longer holds the activity in `thinking`.
     pub(super) fn tool_step_committed(&mut self, speech: SpeechId) {
         self.speech_history.commit_tools(speech);
@@ -1113,16 +1127,17 @@ impl super::AgentActivity {
 }
 
 impl VoiceDriver {
-    /// Another live speech is in its tools. One awaiting a VoiceTask waits on the person, through
+    /// The live speeches in their tools. One awaiting a VoiceTask waits on the person, through
     /// the task: the agent listens, not thinks.
-    pub(crate) fn tools_running_elsewhere(&self, speech: SpeechId) -> bool {
+    fn speeches_in_tools(&self) -> impl Iterator<Item = SpeechId> + '_ {
         let scheduling = &self.activity.speech_scheduler;
         let tasks = &self.activity.voice_tasks;
-        self.activity
-            .tools_in_flight
-            .iter()
-            .copied()
-            .any(|id| id != speech && scheduling.contains(id) && !tasks.awaits(id))
+        let in_flight = self.activity.tools_in_flight.iter().copied();
+        in_flight.filter(|id| scheduling.contains(*id) && !tasks.awaits(*id))
+    }
+
+    pub(crate) fn tools_running_elsewhere(&self, speech: SpeechId) -> bool {
+        self.speeches_in_tools().any(|id| id != speech)
     }
 
     /// The speech whose tool sent the command (`VoiceCommandOrigin::Tool`).

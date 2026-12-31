@@ -2,7 +2,7 @@
 
 use crate::agent_session::machine::activity::scheduling::SpeechId;
 use crate::generation::{PlanSpec, Request};
-use lk_agents_abi::{ChatContext, ChatItem, ChatMessage, FunctionCallOutput, Role};
+use lk_agents_abi::{ChatMessage, FunctionCallOutput, Role};
 use std::collections::BTreeMap;
 use std::time::SystemTime;
 
@@ -69,24 +69,21 @@ impl UnheardResults {
         }
     }
 
-    /// The request of the step `speech` plans next. The step is about the results the request
+    /// `speech` plans its next step with `request`. The step is about the results the request
     /// holds, or all of them when it ends with the note.
     pub(crate) fn plan(
         &mut self,
         speech: SpeechId,
         spec: &PlanSpec,
-        record: &ChatContext,
-        instructions: &str,
-        pending: &[ChatItem],
+        request: &mut Request,
         now: SystemTime,
-    ) -> Request {
-        let mut request = spec.plan_pending(record, instructions, pending, now);
+    ) {
         // the person's message counts first, as it can drop the results
         if let Some(message) = spec.new_message.as_ref().filter(|m| m.role == Role::User) {
             self.user_message(message);
         }
         if spec.presents {
-            return request;
+            return;
         }
         let note = self.note();
         let items = &request.chat_ctx.items;
@@ -97,7 +94,6 @@ impl UnheardResults {
         if let Some(note) = note {
             request.chat_ctx.push(ChatMessage::text(NOTE_ID, Role::System, note, now));
         }
-        request
     }
 
     /// The step `speech` was planned for will not be told to the person.
@@ -148,6 +144,7 @@ impl UnheardResults {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lk_agents_abi::ChatContext;
     use std::time::{Duration, UNIX_EPOCH};
 
     const SPEECH: SpeechId = SpeechId(1);
@@ -166,11 +163,16 @@ mod tests {
         results.add(&FunctionCallOutput::new("c1_out", "c1", "FAILED", false, at(1)));
     }
 
+    fn plan_on(results: &mut UnheardResults, record: &ChatContext, secs: u64) {
+        let spec = PlanSpec::default();
+        let mut request = spec.plan(record, "", at(secs));
+        results.plan(SPEECH, &spec, &mut request, at(secs));
+    }
+
     /// A reply planned on a request that holds the output.
     fn plan(results: &mut UnheardResults) {
         let output = FunctionCallOutput::new("c1_out", "c1", "FAILED", false, at(1));
-        let record = ChatContext::new(vec![output.into()]);
-        results.plan(SPEECH, &PlanSpec::default(), &record, "", &[], at(2));
+        plan_on(results, &ChatContext::new(vec![output.into()]), 2);
     }
 
     fn cut(results: &mut UnheardResults, text: &str) -> Option<String> {
@@ -204,8 +206,7 @@ mod tests {
     #[test]
     fn a_reply_planned_before_the_results_is_not_about_them() {
         let mut results = UnheardResults::default();
-        let record = ChatContext::new(Vec::new());
-        results.plan(SPEECH, &PlanSpec::default(), &record, "", &[], at(0));
+        plan_on(&mut results, &ChatContext::new(Vec::new()), 0);
         failed(&mut results);
         results.reply_ended(SPEECH, "Checking.", true);
         assert_eq!(results.note(), None);

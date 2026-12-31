@@ -657,7 +657,13 @@ async fn exchange(
     let mut reader = ReplyReader::new(request)?;
     let mut exchange = inner.exchange(request);
     loop {
-        match exchange.next().await.map_err(ClientError::Transport)? {
+        let event = exchange.next().await;
+        if exchange.may_have_taken_effect()
+            && let Some(observer) = &updates.observer
+        {
+            observer.sent();
+        }
+        match event.map_err(ClientError::Transport)? {
             HttpEvent::Started => reader.restart(),
             HttpEvent::Headers(headers) => reader.framing = ReplyFraming::of(&headers),
             HttpEvent::Bytes(bytes) if reader.framing == ReplyFraming::EventStream => {

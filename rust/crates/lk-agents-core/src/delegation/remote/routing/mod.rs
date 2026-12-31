@@ -143,12 +143,25 @@ pub fn request(
     offered: &[InputCandidate],
 ) -> Result<CallRoutingRequest, StorageError> {
     let remote = crate::session::remote::state(state, remote_id, endpoint)?;
-    let selected_task = selected_task
+    let mut selected_task = selected_task
         .map(|task_id| {
             let remote = remote.ok_or_else(|| invalid("this remote has no known tasks"))?;
-            crate::session::remote::task(remote, task_id)
+            crate::session::remote::known_task(remote, task_id)
         })
         .transpose()?;
+    // words held as the answer to an ended task's own question are not a request of their own
+    if let Some(selected) = &selected_task
+        && ended(remote, &selected.task_id)
+        && offered.iter().any(|candidate| {
+            candidate.response.is_some()
+                && candidate
+                    .reference
+                    .remote()
+                    .is_some_and(|(owner, target, _)| owner == remote_id && target == selected)
+        })
+    {
+        return Err(invalid(crate::session::remote::TASK_ENDED));
+    }
     let mut candidates = Vec::new();
     if let Some(remote) = remote {
         for (task_id, saved) in &remote.tasks {
@@ -173,6 +186,27 @@ pub fn request(
             // A terminal task cannot accept new continuation, but a duplicate answer can
             // still refer to its original admission rather than silently starting work again.
             if saved.task.status.state.is_terminal() && responses.is_empty() {
+                if selected_task.is_some() {
+                    // Even without a captured offer, the same human turn may have
+                    // already answered this task. Do not start that work twice.
+                    if let Some(human) = state
+                        .chat_history
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == lk_agents_abi::Role::User)
+                        && saved
+                            .input_requests
+                            .values()
+                            .any(|i| i.human_response_id.as_ref() == Some(&human.id))
+                    {
+                        return Err(invalid(
+                            "this response was already forwarded to the finished task",
+                        ));
+                    }
+                    // This follow-up needs fresh work. Never redirect it to another open task.
+                    selected_task = None;
+                    break;
+                }
                 continue;
             }
             if task.task_id.is_empty() || task.context_id.is_empty() || saved.task.id != *task_id {
@@ -182,6 +216,9 @@ pub fn request(
                 messages: task_messages(remote, &task),
                 task,
                 state: saved.task.status.state.clone(),
+                question_unheard: saved.input_requests.values().any(|input| {
+                    input.state == InputRequestState::Open && input.presented_message_id.is_none()
+                }),
                 responses,
             });
         }
@@ -206,7 +243,23 @@ pub fn admit(
     let remote = crate::session::remote::state(state, &request.remote_id, &request.endpoint)?;
     match verdict {
         Some(Ok(CallRoute::New)) if request.selected_task.is_none() => Ok(CallAdmission::New),
-        Some(Ok(CallRoute::Continue(task))) => {
+        // nothing is sent, so the task may have ended while the model judged
+        Some(Ok(CallRoute::Skip(task)))
+            if request.candidates.iter().any(|candidate| candidate.task == task) =>
+        {
+            Ok(CallAdmission::Skip(task))
+        }
+        // an ended task cannot continue, offered so or ended since: its message is new work
+        Some(Ok(CallRoute::Continue(task)))
+            if ended(remote, &task.task_id)
+                && request.candidates.iter().any(|candidate| candidate.task == task) =>
+        {
+            Ok(CallAdmission::New)
+        }
+        Some(Ok(CallRoute::Answer(task))) if ended(remote, &task.task_id) => {
+            Err(invalid(crate::session::remote::TASK_ENDED))
+        }
+        Some(Ok(CallRoute::Continue(task) | CallRoute::Answer(task))) => {
             validate_task(remote, request, &task)?;
             Ok(CallAdmission::Continue(task))
         }
@@ -238,7 +291,14 @@ pub fn admit(
                         InputRequestState::Responding | InputRequestState::Responded
                     ) && input.human_response_id.as_deref() == Some(offered.id.as_str())
                 })
-                .ok_or_else(|| invalid("the offered input occurrence changed or was consumed"))?;
+                .ok_or_else(|| {
+                    // the end of a task closes the questions that no answer reached
+                    invalid(if ended(remote, &task.task_id) {
+                        crate::session::remote::TASK_ENDED
+                    } else {
+                        "the offered input occurrence changed or was consumed"
+                    })
+                })?;
             let current = state.chat_history.iter().find(|message| {
                 message.id == offered.id && message.role == lk_agents_abi::Role::User
             });
@@ -268,6 +328,12 @@ pub fn admit(
             "the remote call's destination is unclear or routing was unavailable; clarify or retry without guessing a task",
         )),
     }
+}
+
+fn ended(remote: Option<&RemoteAgentState>, task_id: &str) -> bool {
+    remote
+        .and_then(|remote| remote.tasks.get(task_id))
+        .is_some_and(|saved| saved.task.status.state.is_terminal())
 }
 
 fn validate_task(

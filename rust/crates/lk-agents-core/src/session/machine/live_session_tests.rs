@@ -2,7 +2,7 @@ use super::*;
 use lk_agents_abi::llm::tool_executor::ToolOutcome;
 use lk_agents_abi::text_session::LiveTurnOrigin;
 
-fn origin(id: &str) -> LiveTurnOrigin {
+pub(super) fn origin(id: &str) -> LiveTurnOrigin {
     LiveTurnOrigin {
         request_id: format!("request_{id}"),
         execution_id: format!("AST_{id}"),
@@ -10,7 +10,7 @@ fn origin(id: &str) -> LiveTurnOrigin {
     }
 }
 
-fn last_turn(driver: &Driver) -> (u64, LiveTurnOrigin, bool) {
+pub(super) fn last_turn(driver: &Driver) -> (u64, LiveTurnOrigin, bool) {
     driver
         .effects
         .iter()
@@ -22,6 +22,20 @@ fn last_turn(driver: &Driver) -> (u64, LiveTurnOrigin, bool) {
             _ => None,
         })
         .expect("a native turn awaits its fenced commit")
+}
+
+fn last_outcome(driver: &Driver) -> RunOutcome {
+    driver
+        .effects
+        .iter()
+        .rev()
+        .find_map(|effect| match effect {
+            SessionEffect::LiveTurnFinished { result, .. } => {
+                Some(result.as_ref().as_ref().unwrap().result.outcome.clone())
+            }
+            _ => None,
+        })
+        .expect("a native turn ended without an error")
 }
 
 #[test]
@@ -54,6 +68,10 @@ fn a_live_tool_keeps_its_original_result_while_an_independent_turn_completes() {
         message: "Checking availability.".into(),
         silent: false,
     });
+    assert!(driver.request().1.items.iter().any(|item| matches!(item,
+        ChatItem::FunctionCallOutput(output)
+            if output.output.contains("The tool `book` has updated, message: Checking availability.")
+                && output.output.contains("The task is still running"))));
     driver.reply("I'm checking availability.", &[]);
     let (first, original, working) = last_turn(&driver);
     assert_eq!(original.task_ids, ["AST_booking"]);
@@ -65,6 +83,7 @@ fn a_live_tool_keeps_its_original_result_while_an_independent_turn_completes() {
         .admit_live(
             origin("question"),
             message("human_B", Role::User, "When is check-in?"),
+            true,
             Ts::ZERO,
         )
         .unwrap();
@@ -315,7 +334,12 @@ fn a_completed_child_keeps_its_accepted_output_until_all_owned_bodies_report() {
     );
     let queued = driver
         .session
-        .admit_live(origin("side"), message("side", Role::User, "When is check-in?"), Ts::ZERO)
+        .admit_live(
+            origin("side"),
+            message("side", Role::User, "When is check-in?"),
+            true,
+            Ts::ZERO,
+        )
         .unwrap();
     driver.effects.extend(queued);
     let (turn, _, working) = last_turn(&driver);
@@ -406,13 +430,51 @@ fn losing_a_detached_local_body_retains_unknown_progress_and_refuses_resume() {
     driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
     let effects = driver
         .session
-        .admit_live(origin("retry"), message("retry", Role::User, "Any news?"), Ts::ZERO)
+        .admit_live(origin("retry"), message("retry", Role::User, "Any news?"), true, Ts::ZERO)
         .unwrap();
     assert!(effects.iter().any(|effect| matches!(effect,
         SessionEffect::LiveTurnFinished {result,..} if result.is_err())));
     assert!(
         !effects.iter().any(|effect| matches!(effect, SessionEffect::InvocationStarted { .. }))
     );
+}
+
+#[test]
+fn two_receipts_from_a_detached_tool_survive_provider_grouping_in_order() {
+    use crate::llm::provider_format::group_tool_calls;
+    use lk_agents_abi::agent::run::SayOutcome;
+
+    let (mut driver, owner, call, _) = root_body();
+    for (id, text) in [(1, "Room reserved."), (2, "Reference ABC.")] {
+        let output = agent_run::ToolOutputId(id);
+        driver.send(SessionEvent::Run {
+            invocation_id: owner.clone(),
+            event: agent_run::AgentRunEvent::ToolOutputRequested {
+                output,
+                call: Some(call),
+                text: text.into(),
+                stream: false,
+            },
+        });
+        driver.send(SessionEvent::Run {
+            invocation_id: owner.clone(),
+            event: agent_run::AgentRunEvent::ToolOutputDelivered {
+                output,
+                outcome: SayOutcome::Delivered,
+            },
+        });
+    }
+
+    let state = &driver.session.state;
+    let grouped = group_tool_calls(&state.frames[&state.active_frame_id].history).unwrap();
+    let replies: Vec<_> = grouped
+        .groups
+        .iter()
+        .filter_map(|group| group.message)
+        .filter(|message| message.role == Role::Assistant)
+        .filter_map(|message| message.raw_text_content())
+        .collect();
+    assert_eq!(replies, ["I'm checking.", "Room reserved.", "Reference ABC."]);
 }
 
 #[test]
@@ -452,6 +514,7 @@ fn detached_exact_output_is_minted_recorded_and_committed_under_its_original_sou
         .admit_live(
             origin("question"),
             message("human_B", Role::User, "When is check-in?"),
+            true,
             Ts::ZERO,
         )
         .unwrap();
@@ -544,7 +607,12 @@ fn canceling_a_held_task_keeps_an_independent_foreground_reply_alive() {
     let side = origin("independent");
     let effects = driver
         .session
-        .admit_live(side.clone(), message("independent", Role::User, "When is check-in?"), Ts::ZERO)
+        .admit_live(
+            side.clone(),
+            message("independent", Role::User, "When is check-in?"),
+            true,
+            Ts::ZERO,
+        )
         .unwrap();
     driver.effects.extend(effects);
     let foreground = driver.invocation();
@@ -588,4 +656,66 @@ fn canceling_a_held_task_keeps_an_independent_foreground_reply_alive() {
         .filter(|item|matches!(item,ChatItem::FunctionCallOutput(output) if output.id==call.output_id())).count(),1);
     driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
     assert!(driver.session.live_idle());
+}
+
+#[test]
+fn a_turn_whose_task_has_a_waiting_message_reports_no_outcome() {
+    let answered = |text: &str| RunOutcome::Completed { output: Output::Text(text.into()) };
+    let change = LiveTurnOrigin { request_id: "request_change".into(), ..origin("booking") };
+
+    for (waiting, overtaken) in [(origin("question"), false), (change, true)] {
+        let mut driver = driver(config(false, ChatHistory::Fresh, false));
+        driver.send(SessionEvent::Start(message("first", Role::User, "Friday.")));
+        let queued = message("second", Role::User, "Saturday.");
+        driver.session.admit_live(waiting, queued, true, Ts::ZERO).unwrap();
+
+        driver.reply("Booked for Friday.", &[]);
+        let (turn, _, working) = last_turn(&driver);
+        assert_eq!(working, overtaken);
+        let expected =
+            if overtaken { RunOutcome::NoOutput } else { answered("Booked for Friday.") };
+        assert_eq!(last_outcome(&driver), expected);
+
+        driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
+        driver.reply("Booked for Saturday.", &[]);
+        assert!(!last_turn(&driver).2);
+        assert_eq!(last_outcome(&driver), answered("Booked for Saturday."));
+    }
+}
+
+#[test]
+fn a_question_or_failure_of_an_overtaken_turn_is_no_outcome() {
+    for asks in [true, false] {
+        let mut config = config(false, ChatHistory::Fresh, false);
+        config.agents.get_mut("desk").unwrap().agent_tools.clear();
+        let mut driver = driver(config);
+        driver.send(SessionEvent::Start(message("first", Role::User, "Friday.")));
+        let change = LiveTurnOrigin { request_id: "request_change".into(), ..origin("booking") };
+        let queued = message("second", Role::User, "Saturday.");
+        driver.session.admit_live(change.clone(), queued, true, Ts::ZERO).unwrap();
+
+        if asks {
+            driver.reply("", &[("book", json!({"nights":2}))]);
+            driver.prepare(json!({"nights":2}));
+            let (invocation_id, call, _) = body(&driver);
+            let question =
+                ToolOutcome::InputRequired { question: "Which room?".into(), verbatim: false };
+            let event = agent_run::AgentRunEvent::ToolSettled { call, report: question.into() };
+            driver.send(SessionEvent::Run { invocation_id, event });
+        } else {
+            let (request, _) = driver.request();
+            let error = lk_agents_abi::errors::ApiError::new(
+                lk_agents_abi::errors::ErrorKind::Server,
+                "the provider failed",
+            );
+            driver.run(agent_run::AgentRunEvent::LlmFailed { request, error: error.into() });
+        }
+
+        let (turn, _, working) = last_turn(&driver);
+        assert!(working);
+        assert_eq!(last_outcome(&driver), RunOutcome::NoOutput);
+        driver.send(SessionEvent::LiveTurnCommitted { turn, result: Ok(()) });
+        driver.reply("Booked for Saturday.", &[]);
+        assert_eq!(last_turn(&driver).1, change);
+    }
 }

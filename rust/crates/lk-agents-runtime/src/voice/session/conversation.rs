@@ -84,11 +84,24 @@ impl SessionCommands for VoiceSession {
         }
     }
 
+    fn call_forwarded(&self, call_id: &str, first_call_id: &str) {
+        let forwarded = lk_agents_voice::agent_session::VoiceEvent::CallForwarded {
+            call_id: call_id.into(),
+            first_call_id: first_call_id.into(),
+        };
+        // An ended session has no outcome left to place.
+        let _ = self.running(|running| {
+            let _ = running.api.send(forwarded);
+            Ok(())
+        });
+    }
+
     fn remote_driver<'a>(
         &'a self,
         remote_id: &'a str,
         endpoint: &'a str,
         task: &'a lk_agents_abi::delegation::remote::RemoteTaskRef,
+        claimant: Option<std::sync::Weak<dyn lk_agents_abi::a2a::remote::RemoteTaskDriver>>,
     ) -> lk_agents_abi::BoxFuture<
         'a,
         Result<
@@ -96,7 +109,9 @@ impl SessionCommands for VoiceSession {
             lk_agents_abi::storage::StorageError,
         >,
     > {
-        Box::pin(async move { self.conversation()?.remote_driver(remote_id, endpoint, task).await })
+        Box::pin(async move {
+            self.conversation()?.remote_driver(remote_id, endpoint, task, claimant).await
+        })
     }
 
     fn cancel_remote<'a>(
@@ -191,12 +206,19 @@ impl SessionCommands for VoiceSession {
         Box::pin(async move { self.conversation()?.recover(remote_id, endpoint, target).await })
     }
 
-    fn default_context<'a>(
+    fn send_context<'a>(
         &'a self,
         remote_id: &'a str,
         endpoint: &'a str,
-    ) -> BoxFuture<'a, Result<Option<String>, StorageError>> {
-        Box::pin(async move { self.conversation()?.default_context(remote_id, endpoint).await })
+        task_id: Option<&'a str>,
+        answer: Option<&'a lk_agents_abi::session::InputRequestRef>,
+    ) -> lk_agents_abi::BoxFuture<
+        'a,
+        Result<lk_agents_abi::session::RemoteSendContext, lk_agents_abi::storage::StorageError>,
+    > {
+        Box::pin(async move {
+            self.conversation()?.send_context(remote_id, endpoint, task_id, answer).await
+        })
     }
 
     fn remote<'a>(

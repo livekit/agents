@@ -240,6 +240,12 @@ impl Run {
             tokio::select! {
                 biased;
                 value = &mut done => return Some(value),
+                // The host awaits aclose concurrently with the driver. Its watchdog and
+                // drain timers must wake the run even when no more inputs arrive.
+                Some(()) = futures_util::future::OptionFuture::from(self.closing.as_mut()) => {
+                    self.closing = None;
+                    self.closed_probe();
+                }
                 () = woken => {}
                 () = loop_woken => {}
                 () = self.time.wait_until_opt(until) => {}

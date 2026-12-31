@@ -30,6 +30,11 @@ pub struct SessionIdentity {
     pub deployment_id: Option<String>,
 }
 
+/// `lk.channel` of a call whose dispatch names none.
+pub const VOICE_CHANNEL: &str = "voice";
+/// `lk.channel` of a text run no request started.
+pub const CHAT_CHANNEL: &str = "chat";
+
 /// The session's recording flags, stamped by the Cloud destination next to the job's identity on
 /// every span and log record: Cloud's ingest decides redaction per record from them.
 #[derive(Attrs)]
@@ -66,6 +71,11 @@ pub struct EverySpan {
     /// The resolved conversation thread; omitted before it resolves and when none exists.
     #[attr(log_keys::THREAD_ID)]
     pub thread_id: Option<String>,
+    /// The channel the request arrived on: a call's is its dispatch's (`voice`, `chat`, `phone`,
+    /// `sms`, `email`, `a2a`), else `voice`; `chat` for a run no request started; `delegation`,
+    /// `a2a` or the one an A2A message names.
+    #[attr(log_keys::CHANNEL)]
+    pub channel: Option<String>,
     /// On a recorded failure.
     #[attr(otel::ERROR_TYPE)]
     pub error_type: Option<ErrorType>,
@@ -175,6 +185,8 @@ pub const GENAI_CONTENT: &[&str] = &[
 pub mod log_keys {
     /// The resolved conversation thread, on spans, log lines and Cloud measurements.
     pub const THREAD_ID: &str = "lk.thread_id";
+    /// The channel a request arrived on, on spans, log lines and Cloud measurements.
+    pub const CHANNEL: &str = "lk.channel";
     /// The job a log line belongs to.
     pub const JOB_ID: &str = "job_id";
     pub const USER_INPUT: &str = "lk.pii.user_input";
