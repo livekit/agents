@@ -16,6 +16,24 @@ pip install livekit-plugins-openai
 
 You'll need an API key from OpenAI. It can be set as an environment variable: `OPENAI_API_KEY`
 
+## Jarbird
+
+Jarbird is an OpenAI-compatible router. Point `base_url` at it and use your Jarbird key:
+
+```python
+import os
+
+from livekit.plugins import openai
+
+llm = openai.LLM(
+    base_url="https://jarbird.com/api/v1",
+    api_key=os.environ["JARBIRD_API_KEY"],
+    model="anthropic/claude-sonnet-5.6",
+)
+```
+
+Ordinary relays can see non-ZDR prompts. Setting `provider.zdr: true` pins sensitive calls to OpenRouter. See https://jarbird.com/safety/.
+
 ## Text to speech
 
 [OpenAI retires its Speech API models on January 6, 2027](https://developers.openai.com/api/docs/deprecations).
