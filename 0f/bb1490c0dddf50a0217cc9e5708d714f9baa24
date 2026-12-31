@@ -1,0 +1,19 @@
+tests/host/test_errors.py
+  s_506d67733454db::t_d8440f1183ce83 407-429,431-432
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0fbb1490c0dddf50a0217cc9e5708d714f9baa24",
+  "prompts": {},
+  "sessions": {
+    "s_506d67733454db": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27611-1959-7e80-874e-218e663ec3d4",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}

@@ -1,0 +1,49 @@
+python/livekit-agents/livekit/agents/log.py
+  s_506d67733454db::t_24da5eeee582a6 98,99,102,107-109
+rust/crates/lk-agents-abi/src/telemetry/mod.rs
+  s_506d67733454db::t_898fb96a4369cd 164-166,168,171
+rust/crates/lk-agents-net/src/task.rs
+  s_506d67733454db::t_f29ae84ebcc9fe 140,144-145,154-155,160-161,170-172,662,671,698-699
+rust/crates/lk-agents-py/src/py_logging.rs
+  s_506d67733454db::t_a6883dff00e4ad 245,247,249,251
+rust/crates/lk-agents-runtime/src/a2a/mod.rs
+  s_506d67733454db::t_20573ad250f480 87,786
+rust/crates/lk-agents-runtime/src/agent_run/execution.rs
+  s_506d67733454db::t_fd84d13e08be86 213-214,277,280,608,712
+rust/crates/lk-agents-runtime/src/agent_run/resources.rs
+  s_506d67733454db::t_181c567562a227 141,146,387
+rust/crates/lk-agents-runtime/src/run_stream/mod.rs
+  s_506d67733454db::t_ce742d126ebf58 138,352
+rust/crates/lk-agents-runtime/src/text_session/runner.rs
+  s_506d67733454db::t_6e337981f17231 437,586
+rust/crates/lk-agents-runtime/src/voice/session/class.rs
+  s_506d67733454db::t_cf808ac2008127 990,999
+rust/crates/lk-agents-runtime/src/voice/session/delivered.rs
+  s_506d67733454db::t_f6764ee03d6d6a 122-123,136,142,168,177
+rust/crates/lk-agents-runtime/src/voice/session/host_drain.rs
+  s_506d67733454db::t_0b722598da3495 31,106,117,175,250
+rust/crates/lk-agents-runtime/src/voice/session/mod.rs
+  s_506d67733454db::t_5e439966e012fb 683,700,715,885,888-889,909,929,940,1060,1158
+rust/crates/lk-agents-runtime/src/voice/session/owner.rs
+  s_506d67733454db::t_f4db9b311fd54a 163-164,279-281,288-289,377,502,507,511
+rust/crates/lk-agents-runtime/src/voice/session/storage.rs
+  s_506d67733454db::t_7850438b8ab8a6 209
+tests/host/test_callback_contexts.py
+  s_506d67733454db::t_5a5e0115ef2cd1 1712,1725,1773,1789,1806,1810-1811
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8b50f504376adaec239d18d778cc178f750d56ca",
+  "prompts": {},
+  "sessions": {
+    "s_506d67733454db": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27611-1959-7e80-874e-218e663ec3d4",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}

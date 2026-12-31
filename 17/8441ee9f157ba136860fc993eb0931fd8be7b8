@@ -1,0 +1,31 @@
+python/livekit-agents/livekit/agents/telemetry.py
+  s_541a982c71f3f5::t_d4dc21623c9c75 86-87,95-96
+rust/crates/lk-agents-abi/src/invoke.rs
+  s_541a982c71f3f5::t_653fcfb7d5a4fd 2,92,100
+rust/crates/lk-agents-py/src/py_calls.rs
+  s_541a982c71f3f5::t_fce6efe417bd89 550-551,680,695
+rust/crates/lk-agents-py/src/py_calls_tests.rs
+  s_541a982c71f3f5::t_9f6120b40e5a3d 468
+rust/crates/lk-agents-py/src/py_streams.rs
+  s_541a982c71f3f5::t_149a4ddd212d39 414,429,433
+rust/crates/lk-agents-py/src/py_streams_tests.rs
+  s_541a982c71f3f5::t_b77ed8cf51a3fb 120
+rust/crates/lk-agents-runtime/src/host/mod.rs
+  s_541a982c71f3f5::t_8d44048c5f1fcd 26,45
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "178441ee9f157ba136860fc993eb0931fd8be7b8",
+  "prompts": {},
+  "sessions": {
+    "s_541a982c71f3f5": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27744-9de0-7172-a5c1-2af0abf4ae1e",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}

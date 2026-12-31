@@ -1,0 +1,37 @@
+rust/crates/lk-agents-runtime/src/room_io/input.rs
+  s_a5c1a18a41e3d7::t_323fe1be51986b 149-155,451-452,454,459,476,479,678,680,688,713,716
+rust/crates/lk-agents-voice/src/room_io/machine/input.rs
+  s_a5c1a18a41e3d7::t_1d763209831360 58-59,74,166,182-187,190-191,334-338,340
+rust/crates/lk-agents-abi/src/telemetry/spans/common.rs
+  s_a5c1a18a41e3d7::t_f7ff32f9a45893 205
+rust/crates/lk-agents-abi/src/telemetry/spans/user_turn.rs
+  s_a5c1a18a41e3d7::t_67b2169eeb58d7 44
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/realtime/mod.rs
+  s_a5c1a18a41e3d7::t_7ed4e6f893c145 1067-1071
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/recognition.rs
+  s_a5c1a18a41e3d7::t_3bd6f288b1f022 131-143,235,641-645
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/scheduling.rs
+  s_a5c1a18a41e3d7::t_9bf29a73b5d985 1089
+rust/crates/lk-agents-voice/src/agent_session/machine/coordination.rs
+  s_a5c1a18a41e3d7::t_2ac474880ec5e4 9,437-453
+rust/crates/lk-agents-voice/src/audio_recognition/machine/speech.rs
+  s_a5c1a18a41e3d7::t_18c4e748d16019 344
+tests/host/test_voice_logs.py
+  s_a5c1a18a41e3d7::t_08d6e4f106c98a 1-120
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2b825a5825b13a7f7b14ead8657cf46e17c97127",
+  "prompts": {},
+  "sessions": {
+    "s_a5c1a18a41e3d7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c7d1-3335-78c1-8431-df9b76acde20",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}

@@ -1,0 +1,21 @@
+rust/crates/lk-agents-runtime/src/a2a/handler.rs
+  s_541a982c71f3f5::t_89a0f7c85f77c5 129-130
+rust/crates/lk-agents-abi/src/a2a/turn.rs
+  s_541a982c71f3f5::t_89a0f7c85f77c5 105-107
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "028d2d026d1405e8eca64eae13c1e38ed8fa811d",
+  "prompts": {},
+  "sessions": {
+    "s_541a982c71f3f5": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27744-9de0-7172-a5c1-2af0abf4ae1e",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
