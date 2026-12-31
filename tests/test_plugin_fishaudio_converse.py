@@ -1133,6 +1133,30 @@ async def test_session_survives_any_number_of_dropped_connections(monkeypatch):
     await session.aclose()
 
 
+async def test_caller_does_not_keep_speaking_across_connections(monkeypatch):
+    connections = 0
+
+    async def _run_connection(self: ConverseSession) -> None:
+        nonlocal connections
+        connections += 1
+        self._handle_event({"type": "session.started", "session_id": f"s{connections}"})
+        await asyncio.sleep(6)
+        if connections == 1:
+            self._handle_event({"type": "turn.speech_started", "turn_id": "t0"})
+        raise APIConnectionError("Fish Audio closed the session")
+
+    session = _connecting_session(monkeypatch, _run_connection)
+    heard: list[str] = []
+    session.on("input_speech_started", lambda _: heard.append("started"))
+    session.on("input_speech_stopped", lambda _: heard.append("stopped"))
+
+    # the first connection is lost while the caller speaks, the second while they are silent
+    await asyncio.sleep(15)
+    await session.aclose()
+    assert connections == 3
+    assert heard == ["started", "stopped"]
+
+
 async def test_session_ended_as_soon_as_it_starts_is_not_retried_forever(monkeypatch):
     connections = 0
 
@@ -1157,6 +1181,67 @@ async def test_session_ended_as_soon_as_it_starts_is_not_retried_forever(monkeyp
     with pytest.raises(llm.RealtimeError):
         await session.say("Still there?")
     await session.aclose()
+
+
+class _ScriptedConnection:
+    """A connection that sends the given events and is then lost."""
+
+    close_code = None
+
+    def __init__(self, *events: dict[str, Any]) -> None:
+        self._events = list(events)
+
+    async def send_bytes(self, data: bytes) -> None:
+        return None
+
+    async def receive(self) -> Any:
+        message = MagicMock()
+        if not self._events:
+            message.type = aiohttp.WSMsgType.CLOSED
+            return message
+        message.type = aiohttp.WSMsgType.BINARY
+        message.data = msgpack.packb(self._events.pop(0))
+        return message
+
+    async def close(self) -> None:
+        return None
+
+
+async def test_warning_is_not_the_reason_of_a_later_disconnect(monkeypatch):
+    async def _connect_ws(self: ConverseSession) -> Any:
+        return _ScriptedConnection(
+            {"type": "session.started", "session_id": "s1"},
+            {"type": "error", "code": "old", "message": "a warning", "recoverable": True},
+        )
+
+    monkeypatch.setattr(ConverseSession, "_connect_ws", _connect_ws)
+    model = ConverseModel(llm=FakeLLM(), api_key="test-key", http_session=MagicMock())
+    session = model.session()
+    errors: list[str] = []
+    session.on("error", lambda e: errors.append(str(e.error)))
+    await asyncio.sleep(0.5)
+    await session.aclose()
+
+    assert "old: a warning" in errors[0]
+    assert "no error reported" in errors[1]
+
+
+async def test_error_that_ends_the_session_is_the_reason_of_the_disconnect(monkeypatch):
+    async def _connect_ws(self: ConverseSession) -> Any:
+        return _ScriptedConnection(
+            {"type": "session.started", "session_id": "s1"},
+            {"type": "error", "code": "internal", "message": "boom", "recoverable": False},
+        )
+
+    monkeypatch.setattr(ConverseSession, "_connect_ws", _connect_ws)
+    model = ConverseModel(llm=FakeLLM(), api_key="test-key", http_session=MagicMock())
+    session = model.session()
+    errors: list[str] = []
+    session.on("error", lambda e: errors.append(str(e.error)))
+    await asyncio.sleep(0.5)
+    await session.aclose()
+
+    assert "internal: boom" in errors[0]
 
 
 async def test_refused_session_fails_for_good(monkeypatch):
