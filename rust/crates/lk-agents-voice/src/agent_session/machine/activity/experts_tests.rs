@@ -796,6 +796,34 @@ fn a_reply_that_only_presents_neither_hears_of_nor_tells_unheard_results() {
     }
 }
 
+/// A deferred reply about a local tool's progress alone leaves the results for the next request;
+/// one that also has a result tells them.
+#[test]
+fn a_deferred_reply_about_progress_alone_does_not_tell_unheard_results() {
+    for with_result in [false, true] {
+        let mut driver = cut_deferred_reply(Cut::Person);
+        let mut local = running("gate", 1);
+        (local.call.id, local.updates) = ("gate".into(), 1);
+        driver.activity.tools.running.push(local);
+        driver.claim_user_turn(Ts::ZERO);
+        let (message, raw) = ("Checking.".into(), "Checking.".into());
+        let update = ToolUpdate::Progress { message, raw, reply_required: true };
+        driver.on_tool_update(Ts::ZERO, "gate".into(), 1, "reused".into(), update);
+        if with_result {
+            delegate(&mut driver, "b");
+            record_running(&mut driver, "b");
+            finish(&mut driver, "b", value("Taxi at six.", false));
+        }
+        driver.release_user_turn(Ts::ZERO);
+        assert_eq!(replies(&mut driver).len(), 1);
+        let speech = driver.activity.speech_scheduler.current_speech().expect("it plays");
+        driver.on_generation(Ts::ZERO, spoken(speech, "One moment.", false, false));
+        end_reply(&mut driver, speech);
+        let note = note_in_next_request(&mut driver);
+        assert_eq!(note.contains("\"Table at seven.\""), !with_result, "{note}");
+    }
+}
+
 /// The task of `first` takes the message of a new call `id`, which then ends as forwarded.
 fn change(driver: &mut VoiceDriver, first: &str, id: &str) {
     start_change(driver, first, id);

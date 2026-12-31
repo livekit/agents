@@ -614,7 +614,8 @@ impl VoiceDriver {
             hosted.invocation.operation = self.activity.tools.mint_operation();
             let output_id = running.output_id.clone();
             let tail = items.last().map(|item| item.id().to_owned());
-            let pending = Pending { output_id, items, tail, update_id: id, hosted };
+            let progress = end.is_none();
+            let pending = Pending { output_id, items, tail, update_id: id, progress, hosted };
             self.activity.tools.pending.push(pending);
         }
     }
@@ -799,6 +800,7 @@ impl VoiceDriver {
 
     fn schedule_tool_reply(&mut self, now: Ts, batch: Batch, at_tail: bool, mut text: String) {
         let update_ids = batch.update_ids();
+        let presents = batch.0.iter().all(|pending| pending.progress);
         // A realtime server may not hold a result, or may keep the output its call first had.
         if self.activity.realtime().is_some() {
             let results: Vec<_> = batch
@@ -834,7 +836,8 @@ impl VoiceDriver {
         // The summary must not start another round of tool calls.
         let instructions = text.clone();
         let outside = VoiceRunParticipation::Outside;
-        let Some(speech) = self.reply_with_instructions(now, text, chat_ctx, outside, false) else {
+        let Some(speech) = self.reply_with_instructions(now, text, chat_ctx, outside, presents)
+        else {
             return;
         };
         self.tool_reply_scheduled(speech, update_ids, at_tail, instructions);

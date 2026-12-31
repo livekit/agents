@@ -292,6 +292,8 @@ pub(crate) struct Pending {
     /// The record's last item when the pair was written.
     pub(crate) tail: Option<String>,
     pub(crate) update_id: String,
+    /// The call still runs: this is no result.
+    pub(crate) progress: bool,
     /// The call's host: the deferred reply's instructions are its templates.
     pub(crate) hosted: HostedTool,
 }

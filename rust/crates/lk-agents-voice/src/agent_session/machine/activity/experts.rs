@@ -756,7 +756,7 @@ impl VoiceDriver {
         hosted.invocation.operation = self.activity.tools.mint_operation();
         let output_id = output_id.to_owned();
         let tail = self.session.chat_ctx.last_agent_item_id().map(str::to_owned);
-        let pending = Pending { output_id, items, tail, update_id, hosted };
+        let pending = Pending { output_id, items, tail, update_id, progress: false, hosted };
         self.activity.tools.pending.push(pending);
     }
 
