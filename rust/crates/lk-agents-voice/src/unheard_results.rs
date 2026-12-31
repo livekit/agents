@@ -13,7 +13,7 @@ const NOTE_ID: &str = "lk.unheard_results_note";
 // user turns a result is kept for at most, so the person can move on from it
 const TURNS: u32 = 3;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Unheard {
     output_id: String,
     text: String,
@@ -22,7 +22,7 @@ struct Unheard {
 }
 
 /// Outputs that ask for a reply, until a reply whose request held them plays to its end with words.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct UnheardResults {
     results: Vec<Unheard>,
     /// What the person heard of the reply that left the results, `None` until a reply does.
@@ -86,18 +86,19 @@ impl UnheardResults {
         request: &mut Request,
         now: SystemTime,
     ) {
-        // the person's message counts first, as it can drop the results
-        if let Some(message) = spec.new_message.as_ref().filter(|m| m.role == Role::User) {
-            self.user_message(message);
-        }
         if spec.presents {
             return;
         }
-        let note = self.note();
+        // the person's message can drop results here, and counts for good once it is recorded
+        let mut seen = self.clone();
+        if let Some(message) = spec.new_message.as_ref().filter(|m| m.role == Role::User) {
+            seen.user_message(message);
+        }
+        let note = seen.note();
         let items = &request.chat_ctx.items;
         let held =
             |r: &&Unheard| note.is_some() || items.iter().any(|item| item.id() == r.output_id);
-        let about = self.results.iter().filter(held).map(|r| r.output_id.clone()).collect();
+        let about = seen.results.iter().filter(held).map(|r| r.output_id.clone()).collect();
         self.replies.insert(speech, about);
         if let Some(note) = note {
             let items = &mut request.chat_ctx.items;
@@ -298,11 +299,31 @@ mod tests {
             let answer = SpeechId(1 + turn);
             let mut request = spec.plan(&ChatContext::new(Vec::new()), "", at(9));
             results.plan(answer, &spec, &mut request, at(9));
+            results.user_message(spec.new_message.as_ref().unwrap());
             results.reply_ended(SPEECH, "The", true);
             results.plan(answer, &spec, &mut request, at(9));
             assert_eq!(results.is_empty(), turn == 4, "turn {turn}");
             results.reply_ended(answer, "It", true);
         }
+    }
+
+    /// Words planned ahead of their turn and then dropped do not use up a result's last turn.
+    #[test]
+    fn a_dropped_turn_does_not_expire_a_result() {
+        let mut results = UnheardResults::default();
+        failed(&mut results);
+        for turn in 1..=3 {
+            cut(&mut results, "The");
+            user(&mut results, &format!("Turn {turn}."), 10 * turn);
+        }
+        let note = cut(&mut results, "The");
+        let said = ChatMessage::text("early", Role::User, "Hmm.", at(40));
+        let spec = PlanSpec { new_message: Some(said), ..Default::default() };
+        let mut request = spec.plan(&ChatContext::new(Vec::new()), "", at(40));
+        results.plan(SPEECH, &spec, &mut request, at(40));
+        assert_eq!(request.chat_ctx.items.len(), 1, "its own request is past the last turn");
+        results.forget(SPEECH);
+        assert_eq!(results.note(), note);
     }
 
     /// A result no request holds, as after a hand-off, goes on its own fourth turn while newer
