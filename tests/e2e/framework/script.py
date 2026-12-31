@@ -86,7 +86,12 @@ class Script(Generic[P]):
         """Sees every model request before it is answered, overridden or not."""
 
     def reply(
-        self, agent: str, role: str, chat_ctx: ChatContext, tools: list[str]
+        self,
+        agent: str,
+        role: str,
+        chat_ctx: ChatContext,
+        tools: list[str],
+        notes: Mapping[str, list[str]],
     ) -> list[str | P]:
         """The policy, for a request no override answers: the reply the test gave to the
         request's latest human message."""
@@ -116,7 +121,9 @@ class Script(Generic[P]):
         agent, role = body["agent"], body["role"]
         actor = self.actor(agent, role)
         chat_ctx = ChatContext.from_dict(body["chat_ctx"])
-        self.timeline.add(actor, "asked: " + _summary(chat_ctx))
+        notes = {name: noted for name, noted in body["notes"].items() if noted}
+        told = f" (notes: {json.dumps(notes)})" if notes else ""
+        self.timeline.add(actor, "asked: " + _summary(chat_ctx) + told)
         shown = [
             f"{item.role}: {item.text_content}"
             if isinstance(item, ChatMessage)
@@ -147,7 +154,7 @@ class Script(Generic[P]):
             parts = fits[1] if fits is not None else self.repeated.get(self.key(agent, role))
             scripted = parts is not None
             if parts is None:
-                parts = self.reply(agent, role, chat_ctx, body["tools"])
+                parts = self.reply(agent, role, chat_ctx, body["tools"], body["notes"])
         except ActorFailure as failure:
             self.timeline.fail("script", f"{actor}: {failure}")
             return web.json_response({"error": str(failure)})

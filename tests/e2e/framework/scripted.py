@@ -71,6 +71,10 @@ class ScriptedLLM(llm.LLM):
         model's tool call; an app adapts both to its own tools."""
         return chat_ctx, tools, lambda call: call
 
+    def noted(self, chat_ctx: llm.ChatContext) -> Mapping[str, list[str]]:
+        """Plain facts for the script's rules, which an app reads in the framework's own words."""
+        return {}
+
     def chat(
         self,
         *,
@@ -106,6 +110,7 @@ class _ScriptedStream(llm.LLMStream):
                 "tools": tools,
                 "tool_choice": self.tool_choice,
                 "chat_ctx": chat_ctx.to_dict(),
+                "notes": self._llm.noted(chat_ctx),
             },
         )
         if "error" in reply:

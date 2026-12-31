@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Literal, NotRequired, TypedDict, final
@@ -368,7 +368,9 @@ class Utterance:
         return f"{self.text!r}" + (f" ({'; '.join(meant)})" if meant else "")
 
 
-Policy = Callable[["Director", str, str, ChatContext, list[str]], list[Part]]
+Policy = Callable[
+    ["Director", str, str, ChatContext, list[str], Mapping[str, list[str]]], list[Part]
+]
 
 
 class Director(Script[ToolCall | Intent | Verdict]):
@@ -435,8 +437,15 @@ class Director(Script[ToolCall | Intent | Verdict]):
             if said and len(self.utterances.get(said[-1], [])) >= said.count(said[-1]):
                 self.utterances[said[-1]][said.count(said[-1]) - 1].taken.set()
 
-    def reply(self, agent: str, role: str, chat_ctx: ChatContext, tools: list[str]) -> list[Part]:
-        return self.policy(self, agent, role, chat_ctx, tools)
+    def reply(
+        self,
+        agent: str,
+        role: str,
+        chat_ctx: ChatContext,
+        tools: list[str],
+        notes: Mapping[str, list[str]],
+    ) -> list[Part]:
+        return self.policy(self, agent, role, chat_ctx, tools, notes)
 
     def routes(self) -> list[web.RouteDef]:
         return [

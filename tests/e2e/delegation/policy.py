@@ -1,11 +1,13 @@
 """What a sensible model does with each request of a delegation, from the text the scenario put in
 it: the person's words, which the test's intent (`Utterance`) gives a meaning, and the text the
-backends' tools produced. It reads that text and the chat roles, never the framework's wording,
-and judges nothing; `agent.py` turns its intents into the framework's tools and routing calls."""
+backends' tools produced. It reads that text, the chat roles and the facts `agent.py` found in the
+framework's notes (`notes`), never the framework's wording, and judges nothing; `agent.py` turns
+its intents into the framework's tools and routing calls."""
 
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
 from livekit.agents.llm import ChatContext, ChatItem, ChatMessage
@@ -22,7 +24,12 @@ REPORTED = ("update", "say", "result", "fail")
 
 
 def default(
-    director: Director, agent: str, role: str, chat_ctx: ChatContext, tools: list[str]
+    director: Director,
+    agent: str,
+    role: str,
+    chat_ctx: ChatContext,
+    tools: list[str],
+    notes: Mapping[str, list[str]],
 ) -> list[Part]:
     """A reply as a list of parts: text, a call `{"call": name, "arguments": {...}}`, an intent
     (`start`, `send`, `cancel`) or a router's verdict; the first rule of the model's role that fits
@@ -32,12 +39,15 @@ def default(
         return [_route(director, json.loads(prompt))]
     if role == "backend":
         return _backend(director, agent, chat_ctx, tools)
-    return _frontend(director, chat_ctx, tools)
+    return _frontend(director, chat_ctx, tools, notes)
 
 
-def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> list[Part]:
+def _frontend(
+    director: Director, chat_ctx: ChatContext, tools: list[str], notes: Mapping[str, list[str]]
+) -> list[Part]:
     """The frontend acts on the person's words, says what the backends' tools produced, and
     acknowledges new work."""
+    forwarded, mentioned = notes["forwarded"], notes["mentioned"]
     shown = "\n".join(_text(item) for item in chat_ctx.items)
     said = [
         (index, item.text_content or "")
@@ -57,11 +67,12 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
         for item in chat_ctx.items[at + 1 :]
     ):
         calls: list[Part] = []
+        reached = [_reached(meant, tools) for meant in utterance.answers + utterance.changes]
         # 1a. words that answer or change a task go to it, or to the task above it this model
-        # called, by its ID once the request showed that ID
-        for meant in utterance.answers + utterance.changes:
-            task = _reached(meant, tools)
-            if task is not None:
+        # called, by its ID once the request showed that ID; not through a tool the request says
+        # the session already forwards them to by itself
+        for task in reached:
+            if task is not None and task.backend.name not in forwarded:
                 known = task.id if task.id in shown else None
                 calls.append({"send": task.backend.name, "request": text, "task": known})
         # 1b. words that cancel a task cancel it by its ID, once the request showed that ID
@@ -71,18 +82,22 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
                 calls.append({"cancel": task.backend.name, "task": task.id})
         # 1c. words that start work on a backend call it with the words as the request
         for backend in utterance.starts:
-            if backend.name in tools:
+            if backend.name in tools and backend.name not in forwarded:
                 calls.append({"start": backend.name, "request": text})
         if calls:
             return calls
-        # 1d. else the reply the test gave, then each question it was shown and has not asked
+        # 1d. else the reply the test gave, then each question it was given to ask and has not
+        # asked; one the status of the open tasks only mentions is not asked again
         reply = [] if utterance.reply is None else [utterance.reply]
-        if reply := reply + _unsaid(director, chat_ctx, ("ask",)):
+        if reply := reply + _unsaid(director, chat_ctx, ("ask",), mentioned):
             return [" ".join(reply)]
-        # 1e. words for a task no tool of this request reaches are on their way: acknowledged
-        return [ACKNOWLEDGEMENT] if utterance.answers + utterance.changes else []
-    # 2. text the tools produced that it was shown and has not said is said, in shown order
-    if unsaid := _unsaid(director, chat_ctx, ("ask", *REPORTED)):
+        # 1e. else words the session forwards by itself are acknowledged
+        if any(task is not None and task.backend.name in forwarded for task in reached):
+            return [ACKNOWLEDGEMENT]
+        return []
+    # 2. text the tools produced that it was shown and has not said is said, in shown order,
+    # except a question the status only mentions
+    if unsaid := _unsaid(director, chat_ctx, ("ask", *REPORTED), mentioned):
         return [" ".join(unsaid)]
     # 3. the output of a call that started new work (it names no task) is acknowledged; an
     # instruction for this request alone can follow it
@@ -116,9 +131,14 @@ def _reached(meant: Task, tools: list[str]) -> Task | None:
     return next((task for task in meant.lineage if task.backend.name in tools), None)
 
 
-def _unsaid(director: Director, chat_ctx: ChatContext, kinds: tuple[str, ...]) -> list[str]:
-    """Text of `kinds` the tools produced that the request shows and this model said fewer times
-    than it was produced, in the order the request shows it."""
+def _unsaid(
+    director: Director,
+    chat_ctx: ChatContext,
+    kinds: tuple[str, ...],
+    mentioned: Sequence[str] = (),
+) -> list[str]:
+    """Text of `kinds` the tools produced that the request shows, beyond the questions it only
+    `mentioned`, and this model said fewer times than it was produced, in the order shown."""
     said = [
         item.text_content or ""
         for item in chat_ctx.items
@@ -132,7 +152,9 @@ def _unsaid(director: Director, chat_ctx: ChatContext, kinds: tuple[str, ...]) -
     due = {
         text
         for (text, kind), count in director.produced.items()
-        if kind in kinds and text in shown and sum(text in reply for reply in said) < count
+        if kind in kinds
+        and shown.count(text) > sum(question.count(text) for question in mentioned)
+        and sum(text in reply for reply in said) < count
     }
     return sorted(due, key=shown.index)
 

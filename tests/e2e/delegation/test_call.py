@@ -584,6 +584,8 @@ async def test_c3_a_correction_after_the_answer_was_sent_reaches_its_task(
         await call.say("Six", answers=table)
         assert await table.received() == ["Find a table on Friday", "Six"]
         if wait_for_update:
+            # words the session forwards by itself are only acknowledged
+            await call.acknowledgement()
             await table.update("Looking for a table for six.")
             assert await call.hear() == "Looking for a table for six."
 
