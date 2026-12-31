@@ -7,6 +7,7 @@ import json
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
@@ -228,25 +229,37 @@ def test_retry_after_parsing() -> None:
 
 
 @pytest.mark.virtual_time
-async def test_retry_waits_for_retry_after(server, http) -> None:
+async def test_retry_waits_for_retry_after() -> None:
     """A retry is sent only after the wait Zoom asked for, not the framework's shorter one."""
-    fake, base = server
+    # Virtual time can advance past a real socket's deadline before its response arrives.
+    # Mock the HTTP transport for this timing test; the other tests exercise a real local server.
+    rate_limited = MagicMock(spec=aiohttp.ClientResponse)
+    rate_limited.status = 429
+    rate_limited.headers = {"Retry-After": "1"}
+    rate_limited.text = AsyncMock(
+        return_value=json.dumps(
+            {"code": 429, "reason": "RATE_LIMIT_EXCEEDED", "message": "Too many requests"}
+        )
+    )
+    success = MagicMock(spec=aiohttp.ClientResponse)
+    success.status = 200
+    success.content.iter_any.return_value.__aiter__.return_value = [PCM[:4095], PCM[4095:]]
 
-    async def rate_limited_once(request: web.Request) -> web.StreamResponse:
-        if len(fake.requests) == 1:
-            return web.json_response(
-                {"code": 429, "reason": "RATE_LIMIT_EXCEEDED", "message": "Too many requests"},
-                status=429,
-                headers={"Retry-After": "1"},
-            )
-        return await stream_pcm(request)
+    session = MagicMock(spec=aiohttp.ClientSession)
+    request_times: list[float] = []
 
-    fake.reply = rate_limited_once
-    audio = await synthesize(make_tts(http, base), "Hi.", ONE_RETRY)
+    def post(*args: Any, **kwargs: Any) -> MagicMock:
+        request_times.append(time.perf_counter())
+        request = MagicMock()
+        request.__aenter__.return_value = rate_limited if len(request_times) == 1 else success
+        return request
+
+    session.post.side_effect = post
+    audio = await synthesize(make_tts(session, "https://example.invalid/tts"), "Hi.", ONE_RETRY)
 
     assert audio[: len(PCM)] == PCM
-    assert len(fake.requests) == 2
-    assert fake.requests[1]["at"] - fake.requests[0]["at"] >= 0.9
+    assert len(request_times) == 2
+    assert request_times[1] - request_times[0] >= 0.9
 
 
 async def test_retry_after_longer_than_the_timeout_stops_the_retries(server, http) -> None:
