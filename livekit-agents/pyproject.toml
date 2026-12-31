@@ -73,6 +73,7 @@ images = [
 ]
 aircaps = ["livekit-plugins-aircaps>=1.9.7"]
 anam = ["livekit-plugins-anam>=1.9.7"]
+aniwaffle = ["livekit-plugins-aniwaffle>=1.9.7"]
 anthropic = ["livekit-plugins-anthropic>=1.9.7"]
 assemblyai = ["livekit-plugins-assemblyai>=1.9.7"]
 asyncai = ["livekit-plugins-asyncai>=1.9.7"]
