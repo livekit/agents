@@ -263,6 +263,7 @@ class STT(stt.STT):
             "detect_language": config.detect_language,
             "smart_format": config.smart_format,
             "keywords": self._opts.keywords,
+            "filler_words": config.filler_words,
             "profanity_filter": config.profanity_filter,
             "numerals": config.numerals,
             "mip_opt_out": config.mip_opt_out,
@@ -271,6 +272,8 @@ class STT(stt.STT):
             recognize_config["keyterm"] = self._opts.keyterm
         if config.redact:
             recognize_config["redact"] = config.redact
+        if config.tags:
+            recognize_config["tag"] = config.tags
         if config.enable_diarization:
             logger.warning("speaker diarization is not supported in non-streaming mode, ignoring")
 
