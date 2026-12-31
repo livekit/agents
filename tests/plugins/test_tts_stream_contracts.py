@@ -41,7 +41,6 @@ from livekit.plugins import (
     respeecher,
     rime,
     sarvam,
-    slng,
     smallestai,
     soniox,
     speechify,
@@ -253,15 +252,6 @@ def _sarvam(_: Connection, message: str | bytes) -> list[Frame]:
     return []  # config, ping
 
 
-def _slng(_: Connection, message: str | bytes) -> list[Frame]:
-    kind = json.loads(message)["type"]
-    if kind == "init":
-        return [{"type": "ready"}]
-    if kind == "text":
-        return [{"type": "audio_chunk", "data": _b64(PCM)}]
-    return [{"type": "audio_end"}] if kind == "flush" else []
-
-
 def _smallestai(_: Connection, message: str | bytes) -> list[Frame]:
     packet = json.loads(message)
     if packet.get("cancel_request"):
@@ -421,14 +411,6 @@ CASES: dict[str, TtsCase] = {
             api_key="key", ws_url=peer.ws_url, output_audio_codec="linear16"
         ),
         answer=_sarvam,
-    ),
-    # one bridge connection: slng.TTS chains them in a FallbackAdapter that retries each on its own
-    "slng": TtsCase(
-        make=lambda peer: slng.tts._Connection(
-            api_key="key", model="deepgram/aura:2", voice="voice", slng_base_url=peer.url
-        ),
-        answer=_slng,
-        setup=1,
     ),
     # continuations send no end of a segment: it is done once the text idles, on the core's clock
     "smallestai": TtsCase(

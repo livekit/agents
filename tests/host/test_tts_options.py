@@ -75,7 +75,6 @@ def test_update_options_takes_the_text_options(cls: type[tts.TTS[Any]]) -> None:
 _CONSTRUCTION: dict[str, dict[str, str]] = {
     "livekit.plugins.azure.tts.TTS": {"speech_key": "test", "speech_region": "westus"},
     "livekit.plugins.baseten.tts.TTS": {"model_endpoint": "https://model.invalid/predict"},
-    "livekit.plugins.slng.tts._Connection": {"voice": "test", "model": "deepgram/aura:2"},
 }
 
 

@@ -28,6 +28,8 @@ pub(crate) struct Tools {
     pub(crate) awaited: BTreeMap<String, SpeechId>,
     /// Update pairs batched for the next deferred reply.
     pub(crate) pending: Vec<Pending>,
+    /// Results the person has not heard yet, kept across a hand-off.
+    pub(crate) unheard: crate::unheard_results::UnheardResults,
     pub(crate) reply: Option<ToolReply>,
     pub(crate) fillers: BTreeMap<FillerId, FillerRun>,
     /// The steps whose `function_tools_executed` handlers the host runs, until they answer.
@@ -290,6 +292,8 @@ pub(crate) struct Pending {
     /// The record's last item when the pair was written.
     pub(crate) tail: Option<String>,
     pub(crate) update_id: String,
+    /// The call still runs: this is no result.
+    pub(crate) progress: bool,
     /// The call's host: the deferred reply's instructions are its templates.
     pub(crate) hosted: HostedTool,
 }
