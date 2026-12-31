@@ -405,7 +405,8 @@ class RoomIO:
 
     async def wait_for_ready(self) -> None:
         """Wait until participant detection and audio setup are complete."""
-        await self._ready_fut
+        # shielded: a cancelled waiter must not cancel readiness itself
+        await asyncio.shield(self._ready_fut)
 
     @utils.log_exceptions(logger=logger)
     async def _forward_user_transcript(
