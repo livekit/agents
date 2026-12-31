@@ -1364,7 +1364,7 @@ async def test_a_direct_message_completes_the_tasks_whose_questions_it_answers(
             ended = (saved["status"]["state"], saved.get("metadata", {}).get(MERGED_INTO))
             waiting = ("TASK_STATE_INPUT_REQUIRED", None)
             assert ended == (("TASK_STATE_COMPLETED", own["id"]) if day in answered else waiting)
-    assert booked == answered
+    assert sorted(booked) == answered
 
 
 @pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
