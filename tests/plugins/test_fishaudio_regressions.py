@@ -352,6 +352,6 @@ async def test_a_retry_takes_the_language_set_since_the_first_attempt(
 
     assert await _say(provider) == PCM
 
-    assert len(errors) == 1
+    assert errors == [(REPORTED, "server", "Failed to decode message", True)]
     starts = [_sent(connection)[0] for connection in ws_peer.connections]
     assert [start["request"]["language"] for start in starts] == ["en", "es"]
