@@ -410,17 +410,18 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         chat_ctx: NotGivenOr[llm.ChatContext] = NOT_GIVEN,
         tools: NotGivenOr[list[llm.Tool]] = NOT_GIVEN,
     ) -> None:
-        last_agents_replies: list[_Reply] = []
+        last_agents_replies: list[tuple[_Reply, bool]] = []
         if is_given(chat_ctx):
-            last_agents_replies = list(self._replies.values())
+            last_agents_replies = [(reply, reply.removed) for reply in self._replies.values()]
             # an agent is starting on this session, and its context replaces the conversation:
             # turns the last agent's context never caught up with are not carried over
             self._unacked_items.clear()
         await super()._update_session(instructions=instructions, chat_ctx=chat_ctx, tools=tools)
-        for reply in last_agents_replies:
-            # what this agent was given decides, not what the last one's app took out
+        for reply, removed in last_agents_replies:
             reply.handed_over = True
-            reply.removed = False
+            # not in the context this agent was given is not yet taken out by the app: it can be
+            # a copy from before the framework recorded the reply
+            reply.removed = removed
 
     async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
         incoming = chat_ctx.copy(
@@ -1519,9 +1520,10 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
             recorded = self._chat_ctx.items[index]
             if (
                 isinstance(recorded, llm.ChatMessage)
+                and recorded.role == message.role
                 and len(recorded.content) == 1
                 and isinstance(recorded.content[0], str)
-                and (message.text_content or "").strip().startswith(recorded.content[0].strip())
+                and (message.text_content or "").startswith(recorded.content[0])
             ):
                 interrupted = recorded.interrupted or message.interrupted
                 self._chat_ctx.items[index] = recorded.model_copy(

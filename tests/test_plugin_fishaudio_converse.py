@@ -1046,14 +1046,30 @@ async def test_next_agent_gets_the_last_words_of_a_greeting_only_with_the_greeti
     assert call.prompts[-1] == ([_HEARD, "Hello?"] if copied else ["Hello?"])
 
 
-def _replaced(chat_ctx: llm.ChatContext, content: list[Any] | None) -> llm.ChatContext:
+async def _reply_cut_short(call: Any) -> str:
+    """Interrupt a reply once "We open" was heard. Fish Audio has not reported all of it yet."""
+    call.harness.committed(approved_eager_id=None)
+    reply_id = await call.speak()
+    call.harness.session._on_audio(_sound(600))
+    call.harness.event("reply.progress", reply_id=reply_id, spoken_chars=len("We open"))
+    await _settle()
+    call.session.interrupt()
+    await _settle()
+    return reply_id
+
+
+def _replaced(
+    chat_ctx: llm.ChatContext, content: list[Any] | None, *, role: str = "assistant"
+) -> llm.ChatContext:
     """The conversation with another content in its last reply, or without that reply."""
     edited = chat_ctx.copy()
     for index in reversed(range(len(edited.items))):
         item = edited.items[index]
         if isinstance(item, llm.ChatMessage) and item.role == "assistant":
             edited.items[index : index + 1] = (
-                [] if content is None else [item.model_copy(update={"content": content})]
+                []
+                if content is None
+                else [item.model_copy(update={"content": content, "role": role})]
             )
             return edited
     raise AssertionError("the conversation has no reply")
@@ -1067,20 +1083,16 @@ def _replaced(chat_ctx: llm.ChatContext, content: list[Any] | None) -> llm.ChatC
         (lambda ctx: _replaced(ctx, None), [_QUESTION]),
         (lambda ctx: _replaced(ctx, ["[redacted]"]), [_QUESTION, "[redacted]"]),
         (lambda ctx: _replaced(ctx, ["We open", "at ten."]), [_QUESTION, "We open\nat ten."]),
+        (lambda ctx: _replaced(ctx, [" We open"]), [_QUESTION, " We open"]),
+        (lambda ctx: _replaced(ctx, ["We open"], role="user"), [_QUESTION, "We open"]),
         # sent back as it is, it is not an edit
         (lambda ctx: ctx, [_QUESTION, _HEARD]),
     ],
-    ids=["cleared", "removed", "redacted", "extended", "unchanged"],
+    ids=["cleared", "removed", "redacted", "extended", "spaced", "user's", "unchanged"],
 )
 async def test_heard_text_leaves_what_the_app_changed(start_call, agent_changes, edit, expected):
     call = await start_call(_response(_QUESTION, _ANSWER), _response("Hello?", "Yes?"))
-    call.harness.committed(approved_eager_id=None)
-    reply_id = await call.speak()
-    call.harness.session._on_audio(_sound(600))
-    call.harness.event("reply.progress", reply_id=reply_id, spoken_chars=len("We open"))
-    await _settle()
-    call.session.interrupt()
-    await _settle()
+    reply_id = await _reply_cut_short(call)
 
     # the app has the reply as far as it was known then, and changes it before the rest is known
     chat_ctx = call.session.current_agent.chat_ctx.copy()
@@ -1097,15 +1109,49 @@ async def test_heard_text_leaves_what_the_app_changed(start_call, agent_changes,
     assert call.prompts[-1] == [*expected, "Hello?"]
 
 
+@pytest.mark.parametrize("agent_changes", [False, True])
+async def test_first_conversation_sent_back_can_already_be_changed(start_call, agent_changes):
+    call = await start_call(_response(_QUESTION, _ANSWER), _response("Hello?", "Yes?"))
+    reply_id = await _reply_cut_short(call)
+
+    chat_ctx = _replaced(call.session.current_agent.chat_ctx, ["[redacted]"])
+    if agent_changes:
+        call.session.update_agent(agents.Agent(instructions="Billing.", chat_ctx=chat_ctx))
+        await _settle()
+    else:
+        await call.session.current_agent.update_chat_ctx(chat_ctx)
+    call.harness.done(reply_id, _HEARD, _UNHEARD, status="interrupted", by="client")
+    call.harness.committed("Hello?", approved_eager_id=None, turn_id="t1")
+    await _settle()
+
+    assert call.prompts[-1] == [_QUESTION, "[redacted]", "Hello?"]
+
+
+@pytest.mark.parametrize(
+    ("given_back", "expected"), [(False, [_QUESTION]), (True, [_QUESTION, _HEARD])]
+)
+async def test_reply_the_app_removed_stays_out_across_handoffs(start_call, given_back, expected):
+    call = await start_call(_response(_QUESTION, _ANSWER), _response("Hello?", "Yes?"))
+    reply_id = await _reply_cut_short(call)
+    chat_ctx = call.session.current_agent.chat_ctx.copy()
+    call.session.update_agent(agents.Agent(instructions="Billing.", chat_ctx=chat_ctx))
+    await _settle()
+    await call.session.current_agent.update_chat_ctx(_replaced(chat_ctx, None))
+
+    # the next agent starts from what is left, or from a copy that still has the reply
+    given = chat_ctx if given_back else call.session.current_agent.chat_ctx.copy()
+    call.session.update_agent(agents.Agent(instructions="Sales.", chat_ctx=given))
+    await _settle()
+    call.harness.done(reply_id, _HEARD, _UNHEARD, status="interrupted", by="client")
+    call.harness.committed("Hello?", approved_eager_id=None, turn_id="t1")
+    await _settle()
+
+    assert call.prompts[-1] == [*expected, "Hello?"]
+
+
 async def test_conversation_the_app_sends_later_is_taken_as_it_is(start_call):
     call = await start_call(_response(_QUESTION, _ANSWER), _response("Hello?", "Yes?"))
-    call.harness.committed(approved_eager_id=None)
-    reply_id = await call.speak()
-    call.harness.session._on_audio(_sound(600))
-    call.harness.event("reply.progress", reply_id=reply_id, spoken_chars=len("We open"))
-    await _settle()
-    call.session.interrupt()
-    await _settle()
+    reply_id = await _reply_cut_short(call)
     chat_ctx = call.session.current_agent.chat_ctx.copy()
     call.session.update_agent(agents.Agent(instructions="Billing.", chat_ctx=chat_ctx))
     await _settle()
