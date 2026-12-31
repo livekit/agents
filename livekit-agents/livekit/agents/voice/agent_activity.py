@@ -912,16 +912,35 @@ class AgentActivity(RecognitionHooks):
                     extra={"server_turn_detection_enabled": self._rt_turn_detection_enabled},
                 )
 
+            was_audio_activity_disabled = self._turn_detection in ("manual", "realtime_llm")
             turn_detection = self._validate_turn_detection(turn_detection)
 
             if self._turn_detection == "manual" or turn_detection == "manual":
                 self._cancel_false_interruption_timer()
 
             self._turn_detection = turn_detection
-            self._default_interruption_by_audio_activity_enabled = self._turn_detection not in (
-                "manual",
-                "realtime_llm",
-            )
+            audio_activity_disabled = self._turn_detection in ("manual", "realtime_llm")
+            self._default_interruption_by_audio_activity_enabled = not audio_activity_disabled
+            if was_audio_activity_disabled != audio_activity_disabled:
+                restoring_audio_activity = not audio_activity_disabled
+                audio_recognition = self._audio_recognition
+                if (
+                    restoring_audio_activity
+                    and self._session.agent_state == "speaking"
+                    and audio_recognition is not None
+                    and audio_recognition._adaptive_interruption_active
+                ):
+                    vad_owns_overlap = (
+                        audio_recognition._backchannel_boundary_active
+                        or audio_recognition._overlap_vad_fallback_active
+                    )
+                    if vad_owns_overlap:
+                        self._interruption_by_audio_activity_enabled = True
+                        self._disable_vad_interruption_soon()
+                    else:
+                        self._interruption_by_audio_activity_enabled = False
+                else:
+                    self.interruption_by_audio_activity_enabled = restoring_audio_activity
 
         if self._audio_recognition:
             self._audio_recognition._update_options(

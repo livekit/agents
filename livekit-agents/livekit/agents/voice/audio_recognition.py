@@ -395,6 +395,8 @@ class AudioRecognition:
         self._turn_backchannel_over_agent: bool = False
         # an overlap is open right now, awaiting a verdict; several can occur within one turn
         self._overlap_open: bool = False
+        # VAD took ownership of the current agent-speech interval for an overlap
+        self._overlap_vad_fallback_active: bool = False
 
         _backchannel_boundary: float | tuple[float, float] | None = (
             session.options.interruption.get("backchannel_boundary")
@@ -590,6 +592,7 @@ class AudioRecognition:
         starts a new active-speech interval.
         """
         self._transcript_gate_active = False
+        self._overlap_vad_fallback_active = False
         self._agent_speaking = True
         self._agent_speech_started_at = started_at
         self._endpointing.on_start_of_agent_speech(started_at=started_at)
@@ -620,6 +623,7 @@ class AudioRecognition:
         This can occur while the generation remains active, such as when playout is paused.
         """
         self._cancel_backchannel_boundary()
+        self._overlap_vad_fallback_active = False
         agent_was_speaking = self._agent_speaking
 
         if agent_was_speaking:
@@ -696,10 +700,13 @@ class AudioRecognition:
         ):
             # VAD/STT owns the rest of this agent-speech interval because this
             # overlap's transcript can arrive after VAD EOS.
+            self._overlap_vad_fallback_active = True
             self._hooks.interruption_by_audio_activity_enabled = True
             self._flush_held_transcripts()
             return
 
+        # adaptive inference owns this overlap; clear any VAD fallback from an earlier one
+        self._overlap_vad_fallback_active = False
         # overlap over agent speech started this turn; gates verdict acceptance below
         self._overlap_in_current_turn = True
         self._overlap_open = True
@@ -1053,6 +1060,7 @@ class AudioRecognition:
         self._flush_held_transcripts()
         self._interruption_detection = interruption_detection
         self._overlap_open = False  # the stream it belonged to is gone either way
+        self._overlap_vad_fallback_active = False
         if interruption_detection is not None:
             self._interruption_ch = aio.Chan[inference.InterruptionDataFrameType]()
             self._interruption_atask = asyncio.create_task(

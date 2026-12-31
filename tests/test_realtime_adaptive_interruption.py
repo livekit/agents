@@ -98,6 +98,100 @@ def test_adaptive_verdict_enables_audio_activity_after_releasing_gate() -> None:
     activity._interrupt_by_audio_activity.assert_called_once_with()  # type: ignore[attr-defined]
 
 
+def _update_options_activity(
+    *, boundary_active: bool, vad_fallback_active: bool = False
+) -> tuple[AgentActivity, MagicMock]:
+    activity = _make_activity(
+        AgentSession(
+            llm=FakeLLM(fake_responses=[]),
+            stt=FakeSTT(),
+            vad=FakeVAD(fake_user_speeches=[]),
+            turn_handling=TurnHandlingOptions(
+                turn_detection="vad", interruption={"mode": "adaptive"}
+            ),
+        )
+    )
+    recognition = MagicMock()
+    recognition._adaptive_interruption_active = True
+    recognition._backchannel_boundary_active = boundary_active
+    recognition._overlap_vad_fallback_active = vad_fallback_active
+    activity._audio_recognition = recognition
+    activity._turn_detection = "manual"
+    activity._default_interruption_by_audio_activity_enabled = False
+    activity._interruption_by_audio_activity_enabled = False
+    activity._false_interruption_timer = None
+    activity._false_interruption_pending = False
+    activity._session._agent_state = "speaking"
+    return activity, recognition
+
+
+def test_restoring_vad_during_playout_preserves_adaptive_ownership() -> None:
+    activity, recognition = _update_options_activity(boundary_active=False)
+
+    activity.update_options(turn_detection="vad")
+
+    assert activity.interruption_by_audio_activity_enabled is False
+    assert activity._default_interruption_by_audio_activity_enabled is True
+    recognition._cancel_backchannel_boundary.assert_not_called()
+
+
+def test_restoring_vad_during_start_boundary_keeps_scheduled_handoff() -> None:
+    activity, recognition = _update_options_activity(boundary_active=True)
+
+    activity.update_options(turn_detection="vad")
+
+    assert activity.interruption_by_audio_activity_enabled is True
+    assert activity._default_interruption_by_audio_activity_enabled is True
+    recognition._cancel_backchannel_boundary.assert_not_called()
+    recognition._backchannel_boundary_callback()
+    assert activity.interruption_by_audio_activity_enabled is False
+
+
+def test_restoring_vad_after_start_boundary_overlap_fallback_keeps_barge_in() -> None:
+    activity, _ = _update_options_activity(boundary_active=False)
+    recognition, ch = _recognition_with_interruption_ch()
+    recognition._agent_speaking = True
+    recognition._agent_speech_started_at = 9.0
+    recognition._backchannel_boundary = (3.0, 0.5)
+    recognition._user_silence_ev.clear()
+    recognition._on_start_of_overlap_speech(started_at=9.5)
+    assert recognition._overlap_vad_fallback_active is True
+    assert not ch.sent
+    recognition._update_options = MagicMock()  # type: ignore[method-assign]
+    activity._audio_recognition = recognition
+
+    activity.update_options(turn_detection="vad")
+
+    assert activity.interruption_by_audio_activity_enabled is True
+    assert activity._default_interruption_by_audio_activity_enabled is True
+
+
+def test_restoring_vad_after_adaptive_overlap_clears_stale_fallback() -> None:
+    activity, _ = _update_options_activity(boundary_active=False)
+    recognition, ch = _recognition_with_interruption_ch()
+    recognition._agent_speaking = True
+    recognition._agent_speech_started_at = 9.0
+    recognition._backchannel_boundary = (3.0, 0.5)
+    recognition._user_silence_ev.clear()
+    recognition._on_start_of_overlap_speech(started_at=9.5)
+    assert recognition._overlap_vad_fallback_active is True
+    # Switching to manual mode clears the live VAD switch but keeps adaptive ownership.
+    recognition._hooks.interruption_by_audio_activity_enabled = False
+
+    recognition._on_start_of_overlap_speech(started_at=12.5)
+
+    assert recognition._overlap_vad_fallback_active is False
+    assert len(ch.sent) == 1
+    assert isinstance(ch.sent[0], OverlapSpeechStartedEvent)
+    recognition._update_options = MagicMock()  # type: ignore[method-assign]
+    activity._audio_recognition = recognition
+
+    activity.update_options(turn_detection="vad")
+
+    assert activity.interruption_by_audio_activity_enabled is False
+    assert activity._default_interruption_by_audio_activity_enabled is True
+
+
 def test_audio_activity_waits_for_min_words() -> None:
     activity = AgentActivity.__new__(AgentActivity)
     activity._interruption_by_audio_activity_enabled = True
@@ -476,6 +570,7 @@ def _recognition_with_interruption_ch() -> tuple[AudioRecognition, _RecordingCha
     ar._backchannel_boundary_callback = None
     ar._overlap_in_current_turn = False
     ar._overlap_open = False
+    ar._overlap_vad_fallback_active = False
     ar._turn_backchannel_over_agent = False
     ar._transcript_buffer = deque()
     ar._tasks = set()
