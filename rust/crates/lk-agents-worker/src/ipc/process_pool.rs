@@ -271,12 +271,12 @@ impl crate::server::host::JobPool for ProcessPool {
         }
     }
 
-    async fn cancel_launch(&self, job_id: &str) -> crate::DrainOutcome {
+    async fn cancel_launch(&self, job_id: &str) -> crate::LaunchCleanup {
         if let Some(outcome) = self.pool.wait_for_retiring_job(job_id).await {
             return outcome;
         }
         self.terminate(job_id).await;
-        crate::DrainOutcome::Finished
+        crate::LaunchCleanup::Finished
     }
 
     fn set_target_idle(&self, target: usize) {

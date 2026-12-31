@@ -266,7 +266,7 @@ impl Worker {
         {
             self.drain_reported = true;
             self.timers.clear_deadline(WorkerTimer::DrainDeadline);
-            self.drained(if self.cleanup_timed_out {
+            self.drained(if self.outstanding_reaps.iter().any(|receipt| !receipt.get()) {
                 DrainOutcome::TimedOut
             } else {
                 DrainOutcome::Finished

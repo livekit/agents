@@ -304,7 +304,7 @@ impl Default for HostLoad {
     }
 }
 
-pub(super) type Cancellation = (JobId, tokio::sync::oneshot::Sender<HostResult<DrainOutcome>>);
+pub(super) type Cancellation = (JobId, tokio::sync::oneshot::Sender<HostResult<LaunchCleanup>>);
 
 /// Holds decisions and launches at explicit gates so tests control completion order.
 pub(super) struct GatedHost {
@@ -353,7 +353,7 @@ impl WorkerHost for GatedHost {
         self.started.send("terminate").unwrap();
         Ok(())
     }
-    async fn cancel_launch(&self, id: JobId) -> HostResult<DrainOutcome> {
+    async fn cancel_launch(&self, id: JobId) -> HostResult<LaunchCleanup> {
         let (reply, result) = tokio::sync::oneshot::channel();
         self.cancellations.send((id, reply)).unwrap();
         result.await.unwrap()

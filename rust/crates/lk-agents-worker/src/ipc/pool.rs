@@ -8,10 +8,10 @@ use lk_agents_abi::{OwnedTask, SpawnerExt, Ts};
 use lk_agents_net::owned::Background;
 use lk_agents_net::signal;
 
+use crate::LaunchCleanup;
 use crate::ipc::telemetry;
 use lk_agents_abi::errors::HostError;
 use lk_agents_abi::worker::job::RunningJobInfo;
-use lk_agents_abi::worker::types::DrainOutcome;
 
 use super::process_pool::Executor;
 
@@ -155,6 +155,12 @@ enum ReservationState {
     Failed(LaunchError),
 }
 
+enum CloseState {
+    Pending,
+    Closed,
+    Incomplete(signal::Producer<bool>),
+}
+
 struct Process<P> {
     executor: Option<Executor<P>>,
     phase: Phase,
@@ -164,7 +170,7 @@ struct Process<P> {
     /// The assigned job and reservation. A process retired while reserved keeps both until reaped.
     job: Option<(String, ReservationId)>,
     /// Close may report incomplete cleanup while the pool still owns the join.
-    close_result: Option<DrainOutcome>,
+    close: CloseState,
     /// A join returned the reaping receipt.
     receipt: bool,
     /// A join is running or scheduled.
@@ -549,7 +555,7 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
                 spawned: self.now(),
                 request,
                 job: None,
-                close_result: None,
+                close: CloseState::Pending,
                 receipt: false,
                 joining: false,
             },
@@ -695,13 +701,13 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
             let result = if let Err(error) = pool.0.host.close(&executor).await {
                 pool.0.host.emit(ProcessEvent::CleanupIncomplete, &executor);
                 pool.0.host.failed(&executor, "error closing process", error);
-                DrainOutcome::TimedOut
+                CloseState::Incomplete(signal::signal(false).0)
             } else {
-                DrainOutcome::Finished
+                CloseState::Closed
             };
             pool.update(|pool, st| {
                 let Some(process) = st.processes.get_mut(&id) else { return };
-                process.close_result = Some(result);
+                process.close = result;
                 if process.receipt {
                     pool.release(st, id);
                 } else if !process.joining {
@@ -731,7 +737,11 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
         process.joining = false;
         process.receipt = true;
         self.retire(st, id);
-        if st.processes.get(&id).is_some_and(|process| process.close_result.is_some()) {
+        if st
+            .processes
+            .get(&id)
+            .is_some_and(|process| !matches!(process.close, CloseState::Pending))
+        {
             self.release(st, id);
         }
     }
@@ -780,6 +790,9 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
         if let Some(process) = st.processes.remove(&id)
             && let Some(executor) = process.executor
         {
+            if let CloseState::Incomplete(reaped) = process.close {
+                reaped.finish(true);
+            }
             st.released.push(executor);
         }
     }
@@ -840,7 +853,7 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
     }
 
     /// A cancelled launch can retire its process before the child reports a running job.
-    pub(super) async fn wait_for_retiring_job(&self, job_id: &str) -> Option<DrainOutcome> {
+    pub(super) async fn wait_for_retiring_job(&self, job_id: &str) -> Option<LaunchCleanup> {
         let id = self.0.state.with(|st| {
             st.processes.iter().find_map(|(&id, process)| {
                 (process.phase == Phase::Retiring
@@ -853,9 +866,9 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
             .0
             .state
             .wait_until(|st| match st.processes.get(&id) {
-                None => Some(DrainOutcome::Finished),
-                Some(process) if process.close_result == Some(DrainOutcome::TimedOut) => {
-                    Some(DrainOutcome::TimedOut)
+                None => Some(LaunchCleanup::Finished),
+                Some(Process { close: CloseState::Incomplete(reaped), .. }) => {
+                    Some(LaunchCleanup::TimedOut { reaped: reaped.cell() })
                 }
                 Some(_) => None,
             })

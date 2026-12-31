@@ -582,18 +582,18 @@ async fn invalid_samples_cannot_keep_an_idle_measurement_fresh() {
     close(rig, task).await;
 }
 
+async fn wait_for_snapshot(handle: &WorkerClient, predicate: impl Fn(&Snapshot) -> bool) {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !predicate(&handle.snapshot()) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("worker snapshot did not reach the expected state");
+}
+
 mod generated_sequences {
     use super::*;
-
-    async fn wait_for_snapshot(handle: &WorkerClient, predicate: impl Fn(&Snapshot) -> bool) {
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !predicate(&handle.snapshot()) {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("worker did not settle the generated operation");
-    }
 
     async fn next_host_operation(
         started: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>,

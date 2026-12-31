@@ -269,12 +269,16 @@ async fn cancel_held_start(miss_deadline: bool) {
     let mut termination = pool.cancel_launch("held");
     assert!(futures_util::poll!(&mut termination).is_pending());
     if miss_deadline {
-        assert_eq!(within(termination).await, crate::DrainOutcome::TimedOut);
+        let crate::LaunchCleanup::TimedOut { reaped } = within(termination).await else {
+            panic!("cleanup finished before the child exited");
+        };
+        assert!(!reaped.get());
         assert_eq!(ipc_host::ProcessPool::processes(&pool).len(), 1);
         release.resolve(());
+        within(reaped.wait_for(|done| *done)).await.unwrap();
     } else {
         release.resolve(());
-        assert_eq!(within(termination).await, crate::DrainOutcome::Finished);
+        assert!(matches!(within(termination).await, crate::LaunchCleanup::Finished));
     }
     within(pool.close()).await;
     assert!(ipc_host::ProcessPool::processes(&pool).is_empty());

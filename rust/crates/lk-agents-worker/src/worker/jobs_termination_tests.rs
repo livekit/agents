@@ -1,4 +1,5 @@
 use super::*;
+use lk_agents_net::signal;
 
 // Catches a termination lost while an assigned job waits for its process.
 #[tokio::test(start_paused = true)]
@@ -18,7 +19,7 @@ async fn termination_cancels_only_the_matching_launch() {
     until_sent(&mut rig.sent, |m| job_status(m, "stop") == Some(JobStatus::JsFailed)).await;
     let (id, cleanup) = rig.cancellations.recv().await.unwrap();
     assert_eq!(id, "stop");
-    cleanup.send(Ok(DrainOutcome::Finished)).unwrap();
+    cleanup.send(Ok(LaunchCleanup::Finished)).unwrap();
     // A replay on the same connection must not revive the cancelled launch.
     rig.peer.send(Ok(assignment_message("stop"))).unwrap();
     until_sent(&mut rig.sent, |m| job_status(m, "stop") == Some(JobStatus::JsFailed)).await;
@@ -67,7 +68,7 @@ async fn drain_waits_for_cancelled_launch_cleanup() {
     rig.peer.send(Ok(assignment_message("last"))).unwrap();
     until_sent(&mut rig.sent, |m| job_status(m, "last") == Some(JobStatus::JsFailed)).await;
     assert_eq!(rig.handle.snapshot().drain_outcome, None);
-    cleanup.send(Ok(DrainOutcome::Finished)).unwrap();
+    cleanup.send(Ok(LaunchCleanup::Finished)).unwrap();
     rig.handle.drain(None).await.unwrap();
     close(rig, task).await;
 }
@@ -86,17 +87,37 @@ async fn failed_launch_cleanup_cannot_report_a_successful_drain() {
     close(rig, task).await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn incomplete_cleanup_fails_drain_without_a_worker_deadline() {
-    let (mut rig, task) = running(runtime_rig(), 0);
-    rig.accept("held").await;
-    rig.peer.send(Ok(assignment_message("held"))).unwrap();
+async fn overdue_child(rig: &mut Rig, id: &str) -> signal::Producer<bool> {
+    rig.accept(id).await;
+    rig.peer.send(Ok(assignment_message(id))).unwrap();
     assert_eq!(rig.started.recv().await, Some("decision"));
     assert_eq!(rig.started.recv().await, Some("launch"));
-    rig.peer.send(Ok(termination_message("held"))).unwrap();
+    rig.peer.send(Ok(termination_message(id))).unwrap();
     let (_, cleanup) = rig.cancellations.recv().await.unwrap();
-    cleanup.send(Ok(DrainOutcome::TimedOut)).unwrap();
+    let (receipt, reaped) = signal::signal(false);
+    cleanup.send(Ok(LaunchCleanup::TimedOut { reaped })).unwrap();
+    // Wait until the worker has handled the timeout before delivering the late receipt.
+    wait_for_snapshot(&rig.handle, |snapshot| snapshot.reserved_slots == 0).await;
+    receipt
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_reaping_before_drain_clears_the_cleanup_timeout() {
+    let (mut rig, task) = running(runtime_rig(), 0);
+    overdue_child(&mut rig, "late").await.finish(true);
+    assert_eq!(rig.handle.drain(None).await, Ok(()));
+    close(rig, task).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_late_receipt_does_not_clear_another_childs_timeout() {
+    let (mut rig, task) = running(runtime_rig(), 0);
+    let first = overdue_child(&mut rig, "first").await;
+    let second = overdue_child(&mut rig, "second").await;
+    first.finish(true);
     let result = tokio::time::timeout(Duration::from_secs(1), rig.handle.drain(None)).await;
     assert_eq!(result.unwrap(), Err(DrainError::TimedOut));
+    second.finish(true);
+    assert_eq!(rig.handle.drain(None).await, Err(DrainError::TimedOut));
     close(rig, task).await;
 }

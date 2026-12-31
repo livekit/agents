@@ -339,7 +339,7 @@ async fn cancelled_launch_waits_for_its_own_reaping_receipt() {
     assert!(tokio::time::timeout(Duration::from_secs(1), &mut cleanup).await.is_err());
     assert!(host.closed.lock().contains(&0));
     reaped.send_replace(true);
-    assert_eq!(cleanup.await, Some(DrainOutcome::Finished));
+    assert!(matches!(cleanup.await, Some(LaunchCleanup::Finished)));
     pool.aclose().await;
 }
 
