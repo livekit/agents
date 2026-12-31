@@ -78,6 +78,11 @@ pub(super) enum LiveStep {
 }
 
 impl TaskMachine {
+    /// The tasks with a `live` turn still to end, as while a tool of the task runs.
+    pub fn live_tasks(&self) -> Vec<String> {
+        self.live.turns.values().map(|turn| turn.answer_task.clone()).collect()
+    }
+
     pub(super) fn managed_turn(
         &mut self,
         report: LiveTurnReport,
