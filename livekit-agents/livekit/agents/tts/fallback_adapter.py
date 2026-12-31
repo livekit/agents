@@ -34,6 +34,7 @@ from .tts import (
 
 if TYPE_CHECKING:
     from ..llm.chat_context import MetricsMetadata
+    from ..voice.io import TimedString
 
 # don't retry when using the fallback adapter
 DEFAULT_FALLBACK_API_CONNECT_OPTIONS = APIConnectOptions(
@@ -431,6 +432,45 @@ class FallbackChunkedStream(ChunkedStream):
         self._fallback_adapter = tts
         # the span this request was made under (tts_node); see _record_fallback_served
         self._caller_span = trace.get_current_span()
+        # StreamAdapter can synthesize the next sentence while the caller is still reading the
+        # previous one. Until the caller first reads this stream, hold its output so a failed
+        # attempt can still be replaced without the caller hearing any of it.
+        self._unread: list[rtc.AudioFrame | TimedString] | None = []
+        self._output_emitter: AudioEmitter | None = None
+
+    def _forward_frame(self, frame: rtc.AudioFrame) -> None:
+        if self._unread is not None:
+            self._unread.append(frame)
+        else:
+            assert self._output_emitter is not None
+            self._output_emitter.push_frame(frame)
+
+    def _forward_timed_transcripts(self, texts: list[TimedString]) -> None:
+        if self._unread is not None:
+            self._unread.extend(texts)
+        else:
+            assert self._output_emitter is not None
+            self._output_emitter.push_timed_transcript(texts)
+
+    def _release_audio(self) -> None:
+        unread = self._unread
+        if unread is None:
+            return
+
+        self._unread = None
+        if self._output_emitter is None:
+            assert not unread
+            return
+
+        for item in unread:
+            if isinstance(item, rtc.AudioFrame):
+                self._output_emitter.push_frame(item)
+            else:
+                self._output_emitter.push_timed_transcript(item)
+
+    async def __anext__(self) -> SynthesizedAudio:
+        self._release_audio()
+        return await super().__anext__()
 
     async def _metrics_monitor_task(self, event_aiter: AsyncIterable[SynthesizedAudio]) -> None:
         async for _ in event_aiter:
@@ -463,6 +503,7 @@ class FallbackChunkedStream(ChunkedStream):
 
     async def _run(self, output_emitter: AudioEmitter) -> None:
         assert isinstance(self._tts, FallbackAdapter)
+        self._output_emitter = output_emitter
 
         start_time = time.time()
 
@@ -486,6 +527,7 @@ class FallbackChunkedStream(ChunkedStream):
                 if tts_status.available or all_failed:
                     attempt_id = self._tts._begin_attempt(tts_status)
                     try:
+                        saw_raw_audio = False
                         resampler = (
                             rtc.AudioResampler(
                                 input_rate=tts.sample_rate,
@@ -496,21 +538,23 @@ class FallbackChunkedStream(ChunkedStream):
                             else None
                         )
                         async for synthesized_audio in self._try_synthesize(tts=tts):
+                            saw_raw_audio = True
                             if texts := synthesized_audio.frame.userdata.get(
                                 USERDATA_TIMED_TRANSCRIPT
                             ):
-                                output_emitter.push_timed_transcript(texts)
+                                self._forward_timed_transcripts(texts)
 
                             if resampler is not None:
                                 for rf in resampler.push(synthesized_audio.frame):
-                                    output_emitter.push_frame(rf)
+                                    self._forward_frame(rf)
                             else:
-                                output_emitter.push_frame(synthesized_audio.frame)
+                                self._forward_frame(synthesized_audio.frame)
 
                         if resampler is not None:
                             for rf in resampler.flush():
-                                output_emitter.push_frame(rf)
+                                self._forward_frame(rf)
 
+                        self._release_audio()
                         self._tts._on_attempt_succeeded(tts, tts_status, attempt_id)
                         _record_fallback_served(tts, i, self._tts_request_span, self._caller_span)
                         return
@@ -522,7 +566,11 @@ class FallbackChunkedStream(ChunkedStream):
                     except Exception:  # exceptions already logged inside _try_synthesize
                         self._tts._on_attempt_failed(tts, tts_status, synthesize=True)
 
-                        if output_emitter.pushed_duration() > 0.0:
+                        # Audio the caller has not read can still be dropped and replaced.
+                        unread = self._unread is not None
+                        if self._unread is not None:
+                            self._unread.clear()
+                        if saw_raw_audio and not unread:
                             logger.warning(
                                 "TTS produced audio before failing; skipping fallback",
                                 extra={"tts": tts.label},
