@@ -14,9 +14,8 @@ NOTE = "Your last reply may not have told the user these results:"
 
 
 def note_of(request: ChatContext) -> str:
-    last = request.items[-1]
-    text = last.text_content if last.type == "message" else None
-    return text if text and text.startswith(NOTE) else ""
+    texts = [message.text_content or "" for message in request.messages()]
+    return next((text for text in texts if text.startswith(NOTE)), "")
 
 
 def booking_agent(booked: asyncio.Event | None = None) -> Agent:

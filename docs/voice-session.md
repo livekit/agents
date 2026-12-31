@@ -911,12 +911,12 @@ hold it.
 Presentations do not resume an unresolved parent tool loop or mark its work complete. Normal
 human turns and held-response wake-ups retain their ordinary planning tools.
 
-A tool output that asks for a reply, a local tool's or a backend's result, stays unheard until a reply whose request held it plays to its end with words. When the person, a failed TTS or a failed audio output cuts such a reply, each later model request ends with a system note until the results are told:
+A tool output that asks for a reply, a local tool's or a backend's result, stays unheard until a reply whose request held it plays to its end with words. When the person, a failed TTS or a failed audio output cuts such a reply, each later model request has a system note, right before the instructions that end it, until the results are told:
 
 - The note lists the unheard results, quotes the last 200 characters the person heard of the cut reply, and asks the model to tell the rest in its own words without making the calls again. History never holds it.
 - A hand-off keeps the unheard results. The person's fourth turn after the newest one arrived drops them.
 - A reply that only presents progress or a question gets no note and tells no result.
-- Three outputs are never unheard results: a verbatim result, which is said as written; the running output a backend's call first returns; and the output of a tool that its reply was still waiting for when it was cut.
+- Three outputs are never unheard results: a verbatim result, which is said as written; the running output a backend's call first returns, or the receipt of a message to a running task; and the output of a tool that its reply was still waiting for when it was cut.
 - When the model fails in the middle of a reply, the reply counts as played to its end: if the person heard any of its words, its results count as told.
 - A realtime model gets no note.
 

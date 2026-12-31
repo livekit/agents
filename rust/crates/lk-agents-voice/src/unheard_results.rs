@@ -1,7 +1,7 @@
 //! The results the person has not heard, kept until a reply about them plays to its end.
 
 use crate::agent_session::machine::activity::scheduling::SpeechId;
-use crate::generation::{PlanSpec, Request};
+use crate::generation::{INSTRUCTIONS_MESSAGE_ID, PlanSpec, Request};
 use lk_agents_abi::{ChatMessage, FunctionCallOutput, Role};
 use std::collections::BTreeMap;
 use std::time::SystemTime;
@@ -75,7 +75,7 @@ impl UnheardResults {
     }
 
     /// `speech` plans its next step with `request`. The step is about the results the request
-    /// holds, or all of them when it ends with the note.
+    /// holds, or all of them when it has the note.
     pub(crate) fn plan(
         &mut self,
         speech: SpeechId,
@@ -97,7 +97,11 @@ impl UnheardResults {
         let about = self.results.iter().filter(held).map(|r| r.output_id.clone()).collect();
         self.replies.insert(speech, about);
         if let Some(note) = note {
-            request.chat_ctx.push(ChatMessage::text(NOTE_ID, Role::System, note, now));
+            let items = &mut request.chat_ctx.items;
+            // this reply's own instructions still end the request
+            let closing = format!("{INSTRUCTIONS_MESSAGE_ID}.turn");
+            let at = items.len() - usize::from(items.last().is_some_and(|i| i.id() == closing));
+            items.insert(at, ChatMessage::text(NOTE_ID, Role::System, note, now).into());
         }
     }
 
@@ -228,6 +232,19 @@ mod tests {
         results.reply_ended(SPEECH, "I will check.", false);
         let note = cut(&mut results, "It").unwrap();
         assert!(note.contains("1. \"FAILED\"") && !note.contains("Not confirmed."), "{note}");
+    }
+
+    /// The instructions of a reply end its request, after the note.
+    #[test]
+    fn a_note_comes_before_the_replys_own_instructions() {
+        let mut results = UnheardResults::default();
+        failed(&mut results);
+        let note = cut(&mut results, "The");
+        let spec = PlanSpec { turn_instructions: Some("Be brief.".into()), ..Default::default() };
+        let mut request = spec.plan(&ChatContext::new(Vec::new()), "", at(3));
+        results.plan(SPEECH, &spec, &mut request, at(3));
+        let texts = request.chat_ctx.items.iter().map(|i| i.as_message()?.raw_text_content());
+        assert_eq!(texts.collect::<Vec<_>>(), [note, Some("Be brief.".into())]);
     }
 
     /// The note quotes the last 200 characters of what was heard.

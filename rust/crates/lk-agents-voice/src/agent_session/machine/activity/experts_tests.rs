@@ -580,8 +580,8 @@ fn cut_deferred_reply(cut: Cut) -> VoiceDriver {
     driver
 }
 
-/// The last message of the request that answers the person's next words.
-fn next_request_ends_with(driver: &mut VoiceDriver) -> String {
+/// The note in the request that answers the person's next words.
+fn note_in_next_request(driver: &mut VoiceDriver) -> String {
     let id = driver.session.ids.mint("item");
     let user = ChatMessage::text(id, lk_agents_abi::Role::User, "Sorry?", UNIX_EPOCH);
     let spec = SpeechSpec {
@@ -593,12 +593,13 @@ fn next_request_ends_with(driver: &mut VoiceDriver) -> String {
         VoiceEffect::StartSpeech { context, .. } => Some(context.request),
         _ => None,
     });
-    let last = request.and_then(|r| r.chat_ctx.items.last().cloned());
-    last.and_then(|item| item.as_message()?.raw_text_content()).unwrap_or_default()
+    let items = request.expect("the person is answered").chat_ctx.items;
+    let mut texts = items.iter().filter_map(|item| item.as_message()?.raw_text_content());
+    texts.find(|text| text.contains("may not have told")).unwrap_or_default()
 }
 
 /// A deferred reply cut by the person, a failed TTS or a failed audio output leaves its results
-/// for the next request, which ends with a note on them that the record never holds.
+/// for the next request, which has a note on them that the record never holds.
 #[test]
 fn the_next_request_hears_of_a_cut_off_deferred_reply_and_the_record_does_not() {
     for (cut, heard) in [
@@ -608,7 +609,7 @@ fn the_next_request_hears_of_a_cut_off_deferred_reply_and_the_record_does_not() 
         (Cut::AudioOutput, "They heard up to: \"Your table\""),
     ] {
         let mut driver = cut_deferred_reply(cut);
-        let note = next_request_ends_with(&mut driver);
+        let note = note_in_next_request(&mut driver);
         for part in ["\"Table at seven.\"", "\"Rain at noon.\"", heard] {
             assert!(note.contains(part), "{cut:?}: {part} in {note}");
         }
@@ -696,7 +697,7 @@ fn a_reply_does_not_tell_a_result_its_request_lacks() {
     driver.on_tool_update(Ts::ZERO, "local".into(), 1, "reused".into(), update);
     let step = tool_step(&mut driver, value("Balance is ten.", false));
     end_reply(&mut driver, step);
-    next_request_ends_with(&mut driver);
+    note_in_next_request(&mut driver);
     let reply = driver.activity.speech_scheduler.current_speech().expect("the balance is told");
     driver.on_generation(Ts::ZERO, spoken(reply, "Your balance is ten.", false, false));
     end_reply(&mut driver, reply);
@@ -707,7 +708,7 @@ fn a_reply_does_not_tell_a_result_its_request_lacks() {
     driver.force_interrupt_speech(Ts::ZERO, told, InterruptCause::Host);
     driver.on_generation(Ts::ZERO, spoken(told, "By the way", true, false));
     end_reply(&mut driver, told);
-    let note = next_request_ends_with(&mut driver);
+    let note = note_in_next_request(&mut driver);
     assert!(note.contains("1. \"Rain at noon.\"") && !note.contains("Balance"), "{note}");
 }
 
@@ -717,7 +718,7 @@ fn a_handoff_keeps_the_unheard_results() {
     let mut driver = cut_deferred_reply(Cut::Person);
     let update = crate::agent_session::tests::agent_update("billing", None);
     driver.update_agent(Ts::ZERO, update);
-    let note = next_request_ends_with(&mut driver);
+    let note = note_in_next_request(&mut driver);
     assert!(note.contains("\"Table at seven.\""), "{note}");
 }
 
@@ -797,7 +798,7 @@ fn a_question_neither_hears_of_nor_tells_unheard_results() {
     let speech = driver.activity.speech_scheduler.current_speech().expect("the question plays");
     driver.on_generation(Ts::ZERO, spoken(speech, "Which day?", false, false));
     end_reply(&mut driver, speech);
-    assert!(next_request_ends_with(&mut driver).contains("\"Table at seven.\""));
+    assert!(note_in_next_request(&mut driver).contains("\"Table at seven.\""));
 }
 
 /// The task of `first` takes the message of a new call `id`, which then ends as forwarded.
