@@ -272,7 +272,7 @@ impl RxInner {
         while let Some(report) = rx.recv().await {
             let mut attempts = report.attempts(self.rpc_max_retries);
             while attempts.pending() {
-                log::debug!(target: lk_agents_abi::LOG_TARGET, payload = report.payload.as_str(); "notifying {}", report.method);
+                log::debug!(target: lk_agents_abi::LOG_TARGET, ("lk.pii.payload") = report.payload.as_str(), method = report.method.as_str(); "sending avatar notification");
                 let reply = self
                     .room
                     .local()
@@ -494,7 +494,7 @@ impl DataStreamAudioReceiver {
         if retired.streams_registered
             && let Err(error) = self.inner.room.unregister_byte_stream_handler(AUDIO_STREAM_TOPIC)
         {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "avatar receive handler could not unregister: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "avatar receive handler could not unregister");
         }
         if let Some((caller, id)) = retired.route {
             self.inner.room.rpc_router().remove(RPC_CLEAR_BUFFER, &caller, id);

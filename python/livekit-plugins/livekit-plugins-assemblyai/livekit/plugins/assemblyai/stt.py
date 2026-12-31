@@ -513,9 +513,8 @@ class STT(stt.STT):
                 # Keep the tail: the end of the reply (the question posed to
                 # the user) has the most biasing value for their next utterance.
                 logger.debug(
-                    "truncating agent_context carryover from %d to %d chars",
-                    len(text),
-                    _MAX_AGENT_CONTEXT_CHARS,
+                    "truncated agent context before sending it to AssemblyAI",
+                    extra={"original_chars": len(text), "limit_chars": _MAX_AGENT_CONTEXT_CHARS},
                 )
                 text = text[-_MAX_AGENT_CONTEXT_CHARS:]
             self.update_options(agent_context=text)
@@ -772,9 +771,8 @@ class SpeechStream(
             self._session_id = message["id"]
             self._expires_at = message["expires_at"]
             logger.info(
-                "AssemblyAI session started id=%s expires_at=%s",
-                self._session_id,
-                self._expires_at,
+                "AssemblyAI session started",
+                extra={"session_id": self._session_id, "expires_at": self._expires_at},
             )
         elif message["type"] == "SpeechStarted":
             # SpeechStarted can arrive well after the speech onset: its stream-relative ms are

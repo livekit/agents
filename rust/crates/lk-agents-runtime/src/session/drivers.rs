@@ -204,7 +204,11 @@ impl Drivers {
         let mut registry = self.0.lock();
         let watching = registry.driver(&key, &operations);
         if matches!(admission, CallAdmission::Skip(_)) {
-            if watching.is_some() {
+            // the call that watched ended work has its result; sending a repeat could act twice
+            let saved = remote.tasks.get(&task.task_id);
+            if watching.is_some()
+                || saved.is_some_and(|saved| saved.task.status.state.is_terminal())
+            {
                 return Ok(RemoteCallAdmission { admission, driver: None, response_claim: None });
             }
             // no running call brings the task's result: the call continues the task instead

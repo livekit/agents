@@ -266,6 +266,8 @@ impl lk_agents_abi::session::SessionCommands for CommandPort {
         self.drivers.register(remote_id, endpoint, request_id, driver);
     }
 
+    fn call_forwarded(&self, _call_id: &str, _first_call_id: &str) {}
+
     fn remote_driver<'a>(
         &'a self,
         remote_id: &'a str,

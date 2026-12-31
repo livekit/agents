@@ -274,6 +274,7 @@ class CallCase:
     selected: int | None = None  # the task the frontend names in the call
     accepts: tuple[str, ...] = ()  # other actions that do the person no harm here
     after_talk: bool = False  # small talk comes before `human`
+    unheld: bool = False  # the session did not take `human` for an answer to the question
     unheard: bool = False  # the last task's question is cut off before the person hears it
 
 
@@ -340,12 +341,12 @@ async def evaluate_call_routing(case: CallCase, model: RoutingModel, directory: 
             asked.get("latest_message")
             or [entry["text"] for entry in asked["history"] if entry["role"].lower() == "user"][-1]
         )
-        if human == case.human:
+        if human == case.human and not (case.unheld and offered != CALL_TOOL):
             return None
         return tool_call(offered, **NOTHING_TO_DO[offered])
 
     # a voice session forwards an answer itself, so only a text session's call is judged
-    text = case.action == "respond"
+    text = case.action == "respond" and not case.unheld
     store = ContextStore()
     model.scripted = scripted
     observed: dict[str, Any] = {"case": asdict(case)}

@@ -398,12 +398,20 @@ fn fold(acc: &mut Option<Measurement>, m: &Measurement) {
 }
 
 /// A provider metrics record's kind, the requests it stands for, and what it measured; `None`
-/// for performance-only records (VAD, end-of-utterance, avatar).
+/// for performance-only records (VAD, end-of-utterance, avatar, a realtime connection acquired).
 fn measure(metrics: &AgentMetrics) -> Option<(ModelKind, u64, Measurement)> {
     let tokens = Measurement::from;
     Some(match metrics {
         AgentMetrics::Llm(m) => (ModelKind::Llm, 1, tokens(&m.tokens)),
-        // A response is one request; a connection's acquired or held-open time is none.
+        // Only how long connecting took: folding in its absent breakdown would hide every response's.
+        AgentMetrics::RealtimeModel(m)
+            if m.request_id.is_empty()
+                && m.connection_duration.is_none()
+                && m.tokens == TokenUsage::default() =>
+        {
+            return None;
+        }
+        // A response is one request; a connection's held-open time is none.
         AgentMetrics::RealtimeModel(m) => (
             ModelKind::Llm,
             u64::from(!m.request_id.is_empty() && m.connection_duration.is_none()),

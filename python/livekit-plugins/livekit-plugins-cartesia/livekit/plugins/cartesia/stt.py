@@ -279,8 +279,8 @@ class STT(stt.STT):
         support it in the future."""
         if self._turns and language and language.language != "en":
             logger.warning(
-                f'Cartesia STT model="{self._model}" currently only supports English. '
-                f"You provided {language}, which may produce unexpected results."
+                "Cartesia STT model only supports English; the configured language may transcribe incorrectly",
+                extra={"model": self._model, "language": language},
             )
 
 

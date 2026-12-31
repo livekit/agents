@@ -101,13 +101,16 @@ impl Blocking {
     }
 
     /// `agent_session`'s end.
-    pub(crate) fn session_end(&self) -> AgentSessionEnd {
+    pub(crate) fn session_end(
+        &self,
+        sip: lk_agents_abi::telemetry::spans::session::SipAttrs,
+    ) -> AgentSessionEnd {
         let stalled = self.count > 0;
         AgentSessionEnd {
             blocking_count: stalled.then_some(self.count),
             blocking_total: stalled.then_some(Seconds(self.total)),
             blocking_max: stalled.then_some(Seconds(self.max)),
-            sip_phone_number: None,
+            sip,
         }
     }
 }
@@ -149,4 +152,69 @@ impl ItemTurns {
     pub(crate) fn items(&self) -> &BTreeMap<String, SpanContext> {
         &self.items
     }
+}
+
+/// Preserve the flat 1.x rows on session_close. The session report keeps the native usage schema.
+pub(crate) fn close_usage(
+    models: &[lk_agents_abi::usage::ModelUsage],
+) -> lk_agents_abi::telemetry::spans::session::SessionCloseEnd {
+    use lk_agents_abi::telemetry::decl::Json;
+    use lk_agents_abi::usage::ModelUsage;
+    use serde_json::json;
+
+    let rows = models
+        .iter()
+        .map(|model| match model {
+            ModelUsage::Llm(m) => {
+                let t = &m.tokens;
+                json!({
+                    "type": "llm_usage",
+                    "model": m.model.as_deref().unwrap_or_default(),
+                    "provider": m.provider.as_deref().unwrap_or_default(),
+                    "input_tokens": t.input_tokens, "output_tokens": t.output_tokens,
+                    "input_cached_tokens": t.cache_read_tokens.unwrap_or_default(),
+                    "input_cache_creation_tokens": t.cache_write_tokens.unwrap_or_default(),
+                    "input_audio_tokens": t.input_audio_tokens.unwrap_or_default(),
+                    "input_cached_audio_tokens": t.cache_read_audio_tokens.unwrap_or_default(),
+                    "input_text_tokens": t.input_text_tokens.unwrap_or_default(),
+                    "input_cached_text_tokens": t.cache_read_text_tokens.unwrap_or_default(),
+                    "input_image_tokens": t.input_image_tokens.unwrap_or_default(),
+                    "input_cached_image_tokens": t.cache_read_image_tokens.unwrap_or_default(),
+                    "output_audio_tokens": t.output_audio_tokens.unwrap_or_default(),
+                    "output_text_tokens": t.output_text_tokens.unwrap_or_default(),
+                    "output_reasoning_tokens": t.output_reasoning_tokens.unwrap_or_default(),
+                    "session_duration": m.connection_duration.unwrap_or_default(),
+                })
+            }
+            ModelUsage::Stt(m) => json!({
+                "type": "stt_usage",
+                "model": m.model.as_deref().unwrap_or_default(),
+                "provider": m.provider.as_deref().unwrap_or_default(),
+                "input_tokens": m.tokens.input_tokens, "output_tokens": m.tokens.output_tokens,
+                "input_audio_tokens": m.tokens.input_audio_tokens.unwrap_or_default(),
+                "audio_duration": m.audio_duration.unwrap_or_default(),
+            }),
+            ModelUsage::Tts(m) => json!({
+                "type": "tts_usage",
+                "model": m.model.as_deref().unwrap_or_default(),
+                "provider": m.provider.as_deref().unwrap_or_default(),
+                "input_tokens": m.tokens.input_tokens, "output_tokens": m.tokens.output_tokens,
+                "characters_count": m.characters_count.unwrap_or_default(),
+                "audio_duration": m.audio_duration.unwrap_or_default(),
+            }),
+            ModelUsage::Eot(m) => json!({
+                "type": "eot_usage",
+                "model": m.model.as_deref().unwrap_or_default(),
+                "provider": m.provider.as_deref().unwrap_or_default(),
+                "total_requests": m.requests,
+            }),
+            ModelUsage::Interruption(m) => json!({
+                "type": "interruption_usage",
+                "model": m.model.as_deref().unwrap_or_default(),
+                "provider": m.provider.as_deref().unwrap_or_default(),
+                "total_requests": m.requests,
+            }),
+        })
+        .collect();
+    lk_agents_abi::telemetry::spans::session::SessionCloseEnd { usage: Json(rows) }
 }

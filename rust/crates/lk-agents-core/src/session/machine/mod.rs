@@ -451,8 +451,8 @@ impl Session {
             return;
         }
         if frame.pending_calls.iter().any(|call| call.status != ChildCallStatus::Approval) {
-            let offered =
-                offered.unwrap_or_else(|| self.offered(&self.state.execution_id, self.delegated));
+            let offered = offered
+                .unwrap_or_else(|| self.offered(None, &self.state.execution_id, self.delegated));
             self.deferred_input_offers.insert(active.clone(), offered);
             if let Some(mut message) = message {
                 let frame = self.state.frames.get_mut(&active).expect("the active frame exists");
@@ -560,10 +560,10 @@ impl Session {
         };
         let mut run = match AgentRun::new(agent.definition.clone(), input) {
             Ok(run) => {
-                let run = run.with_input_answers(answered).with_input_offers(
-                    offered
-                        .unwrap_or_else(|| self.offered(&self.state.execution_id, self.delegated)),
-                );
+                let run =
+                    run.with_input_answers(answered).with_input_offers(offered.unwrap_or_else(
+                        || self.offered(None, &self.state.execution_id, self.delegated),
+                    ));
                 let run = if self.live.is_some() { run.with_live_tools() } else { run };
                 if self.checkpoints { run.with_checkpoints() } else { run }
             }

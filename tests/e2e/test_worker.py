@@ -311,7 +311,8 @@ def test_a_jobs_log_lines_and_prints_reach_the_worker_stdout(
     [line] = w.logged("it job says hello")
     assert (line["level"], line["name"], line["pid"]) == ("INFO", "it.job", job["pid"])
     if executor == "process":
-        assert (line["job_id"], line["room"]) == (job["job_id"], "room-0")
+        assert (line["job_id"], line["lk.pii.room_name"]) == (job["job_id"], "room-0")
+        assert "room" not in line
     assert w.logged("it print from room-0")
 
 

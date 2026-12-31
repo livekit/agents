@@ -538,7 +538,7 @@ pub(crate) fn model_context(
                     let mut shown = serde_json::json!({"frontend": line.text});
                     if line.interrupted {
                         shown["interrupted"] = true.into();
-                        cut_off = "The caller did not get the rest of a line marked interrupted. ";
+                        cut_off = "The caller heard a line marked interrupted only as far as it is shown. ";
                     }
                     shown
                 })

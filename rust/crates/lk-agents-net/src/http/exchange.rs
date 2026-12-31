@@ -115,6 +115,11 @@ impl Exchange {
         self.status
     }
 
+    /// The server may have received the request without an answer that settles it.
+    pub fn may_have_taken_effect(&self) -> bool {
+        self.core.may_have_taken_effect()
+    }
+
     pub fn delivered(&mut self) {
         self.core.delivered();
     }

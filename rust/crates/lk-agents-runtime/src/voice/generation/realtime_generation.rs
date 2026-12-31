@@ -203,7 +203,7 @@ pub(crate) async fn realtime_generation_task(
         tools_running,
         request_ids,
     );
-    let forwarded_text_empty = finished.outcome.forwarded_text.is_empty();
+    let forwarded_text_empty = finished.outcome.forwarded_text.trim().is_empty();
     let next = run_tools(shared, handle, ctx, tools, forwarded_text_empty).await;
     Ok(deliver_realtime(handle, ctx.plan.step, wake, next, has_calls, finished))
 }
@@ -659,8 +659,16 @@ impl RealtimeSpans {
                 );
                 telemetry::end(late, ());
             }
-            None => remember(&mut state.early, m.clone()),
+            None => {
+                remember(&mut state.early, m.clone());
+                drop(state);
+            }
         }
+        lk_agents_inference::telemetry::realtime_tokens(
+            session,
+            &m.tokens,
+            &model.unwrap_or_default(),
+        );
     }
 }
 

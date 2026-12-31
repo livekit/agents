@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use lk_agents_abi::a2a::client::AgentClientError;
-use lk_agents_abi::a2a::remote::{DelegationInput, RemoteResponseClaim, RemoteTaskDriver};
+use lk_agents_abi::a2a::remote::{
+    DelegationInput, RemoteInputFailure, RemoteResponseClaim, RemoteTaskDriver,
+};
 use lk_agents_abi::agent::VoiceAgent as _;
 use lk_agents_abi::delegation::DelegationOptions;
 use lk_agents_abi::delegation::remote::{InputRequest, RemoteAgentState, RemoteTaskState};
@@ -44,21 +46,28 @@ impl RemoteTaskDriver for AdmissionCandidate {
         panic!("this admission fixture never dispatches a task control")
     }
 
+    fn call_id(&self) -> &str {
+        "call"
+    }
+
     fn is_live(&self) -> bool {
         true
     }
 
     fn input<'a>(
         &'a self,
+        _call_id: Option<&'a str>,
+        _task: lk_agents_abi::delegation::remote::RemoteTaskRef,
         _input: DelegationInput,
         _response_claim: Option<Arc<RemoteResponseClaim>>,
         _origin: Option<lk_agents_abi::session::ToolCallRef>,
-    ) -> BoxFuture<'a, Result<(), AgentClientError>> {
+    ) -> BoxFuture<'a, Result<(), RemoteInputFailure>> {
         Box::pin(async { panic!("the native receipt test drives its original journal directly") })
     }
 
     fn resume<'a>(
         &'a self,
+        _call_id: &'a str,
         _request_id: String,
         _request: Box<lk_agents_abi::a2a::protocol::SendMessageRequest>,
         _streaming: bool,

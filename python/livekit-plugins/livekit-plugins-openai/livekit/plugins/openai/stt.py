@@ -226,7 +226,8 @@ class STT(stt.STT):
         if use_realtime and _is_realtime_only(model):
             if is_given(turn_detection):
                 logger.warning(
-                    "turn_detection is not supported for %s; ignoring the provided value", model
+                    "ignoring turn_detection because the model does not support it",
+                    extra={"model": model},
                 )
                 turn_detection = NOT_GIVEN
             if not is_given(vad):
@@ -487,9 +488,8 @@ class STT(stt.STT):
             languages = []
         elif detect_language is False and not self._opts.languages:
             logger.warning(
-                "detect_language=False names no language, falling back to %s; "
-                "pass `language` to transcribe in another",
-                self._specified_languages,
+                "using default languages because detect_language is false; pass language to select another",
+                extra={"languages": self._specified_languages},
             )
             languages = self._specified_languages
         else:

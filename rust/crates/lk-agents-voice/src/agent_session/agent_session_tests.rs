@@ -526,6 +526,8 @@ fn a_say_released_before_its_step_reports_keeps_its_source() {
         tools_running: false,
         item: Some(Box::new(said)),
         cut_at: None,
+        heard: "One moment.".into(),
+        cut_short: false,
     };
     driver.on_generation(Ts::ZERO, spoken);
     let sources: Vec<Source> = driver

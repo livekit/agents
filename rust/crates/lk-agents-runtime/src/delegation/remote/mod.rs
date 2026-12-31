@@ -10,13 +10,14 @@ use lk_agents_abi::a2a::remote::{
     RemoteTaskDriver,
 };
 use lk_agents_abi::delegation::remote::{A2ARequest, RemoteRecovery};
+use lk_agents_abi::delegation::routing::{CallAdmission, CallRoute, CallRoutingRequest};
 use lk_agents_abi::errors::{HostError, ProviderError};
 use lk_agents_abi::invoke::{CallContext, Cancellation as _};
 use lk_agents_abi::llm::tool_executor::ToolOutcome;
 use lk_agents_abi::{ApiConnectOptions, ChatItem, FunctionCall, HOST_TEARDOWN_TIMEOUT};
 use lk_agents_core::a2a::caller_history::{CallerHistory, HistorySharing};
 use lk_agents_core::delegation::remote::{
-    DelegationUpdate, InteractionId, RemoteInteraction as Policy, facts, retained,
+    DelegationUpdate, InteractionId, InteractionPhase, RemoteInteraction as Policy, facts, retained,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -34,6 +35,8 @@ pub mod control;
 mod driver;
 mod exchange;
 pub mod journal;
+
+use configuration::Project;
 
 #[cfg(test)]
 #[path = "remote_tests.rs"]
@@ -317,7 +320,7 @@ impl RemoteInteraction {
                 })
             }),
         );
-        let (output_id, configuration) = {
+        let (call_id, output_id, configuration) = {
             let state = self.inner.0.lock();
             let mut configuration = configuration::Configuration::new(
                 &state.policy.snapshot().id.endpoint,
@@ -326,9 +329,10 @@ impl RemoteInteraction {
                 request.shared.as_ref().map(|(thread, _)| thread.as_str()),
             )?;
             configuration.share_transcript = request.history.is_some();
-            (state.call.output_id(), configuration)
+            (state.call.id.clone(), state.call.output_id(), configuration)
         };
-        let (driver, commands) = driver::Driver::channel(&background, output_id, configuration);
+        let (driver, commands) =
+            driver::Driver::channel(&background, call_id, output_id, configuration);
         let delegation = Delegation {
             interaction: self.inner.clone(),
             client,
@@ -338,6 +342,12 @@ impl RemoteInteraction {
             driver,
             commands,
             response_claim: None,
+            ended_task: None,
+            followed: Vec::new(),
+            repeats: false,
+            answers: false,
+            routed: None,
+            unconfirmed: Vec::new(),
         };
         // The process's task: a dropped `run` leaves it to the host, which stops it in the same
         // turn (`cancelled()`), and `settled()` waits for its cleanup.
@@ -363,6 +373,23 @@ struct Delegation {
     driver: Arc<driver::Driver>,
     commands: tokio::sync::mpsc::Receiver<driver::Command>,
     response_claim: Option<Arc<RemoteResponseClaim>>,
+    /// The ID this call named, when that task has ended and the call became new work.
+    ended_task: Option<String>,
+    /// The tasks this call's work was found in after its own, each merged into the next.
+    followed: Vec<String>,
+    /// The routing model found that existing work covers this call: it never starts new work.
+    repeats: bool,
+    /// This call carries the answer to a task's question: it never starts new work.
+    answers: bool,
+    /// What admitted this call to an existing task, to admit it again when that task has ended.
+    routed: Option<CallRoutingRequest>,
+    /// The message and call IDs of the changes sent since the last one the peer confirmed.
+    unconfirmed: Vec<(String, String)>,
+}
+
+/// The call as one that names no task.
+fn new_work(routing: CallRoutingRequest) -> CallRoutingRequest {
+    CallRoutingRequest { selected_task: None, ..routing }
 }
 
 enum Prepared {
@@ -443,13 +470,14 @@ impl Delegation {
                 Default::default(),
             ),
         };
-        use lk_agents_abi::delegation::routing::CallAdmission;
+        self.repeats = matches!(verdict, Some(Ok(CallRoute::Skip(_))));
+        self.answers = matches!(verdict, Some(Ok(CallRoute::Respond(_) | CallRoute::Answer(_))));
         let candidate: Arc<dyn RemoteTaskDriver> = self.driver.clone();
-        let admitted = owner
-            .admit_call(&routing, verdict, usage, Arc::downgrade(&candidate))
+        let mut admitted = owner
+            .admit_call(&routing, verdict.clone(), usage, Arc::downgrade(&candidate))
             .await
             .map_err(input_error)?;
-        let (task, selected, structured) = match admitted.admission {
+        let (mut task, mut selected, structured) = match admitted.admission {
             CallAdmission::New => (None, None, self.request.structured),
             CallAdmission::Continue(task) => (Some(task), None, self.request.structured),
             CallAdmission::Respond { request, message } => {
@@ -469,19 +497,40 @@ impl Delegation {
         if let Some(driver) = admitted.driver
             && !Arc::ptr_eq(&driver, &candidate)
         {
-            let sent = driver
-                .input(
-                    DelegationInput { arguments, structured, input_request: selected },
-                    admitted.response_claim,
-                    self.request.origin.clone(),
-                )
-                .await;
-            return match sent {
-                Err(AgentClientError::TerminalFollowUp) => {
-                    Ok(Some(Prepared::Message { arguments: routing.proposed, structured }))
-                }
-                result => result.map(|()| Some(Prepared::Settled(facts::FORWARDED))),
+            let input = DelegationInput {
+                arguments: arguments.clone(),
+                structured,
+                input_request: selected.take(),
             };
+            let origin = self.request.origin.clone();
+            let claim = admitted.response_claim.take();
+            let target = task.take().ok_or_else(|| protocol("a live task's message names it"))?;
+            let sent = driver.input(Some(self.driver.call_id()), target, input, claim, origin);
+            let Err(failure) = sent.await else {
+                return Ok(Some(Prepared::Settled(facts::FORWARDED)));
+            };
+            if matches!(failure.error, AgentClientError::Unconfirmed) {
+                return Ok(Some(Prepared::Settled(facts::UNCONFIRMED)));
+            }
+            if !failure.not_taken {
+                return Err(failure.error);
+            }
+            // an ended task never took this message: it is new work, but an answer or a repeat is not
+            let candidate = Arc::downgrade(&candidate);
+            let (again, verdict) = if failure.ended && !(self.answers || self.repeats) {
+                (new_work(routing), Some(Ok(CallRoute::New)))
+            } else {
+                (routing, verdict)
+            };
+            let again = owner.admit_call(&again, verdict, Default::default(), candidate).await;
+            if again.map_err(input_error)?.admission != CallAdmission::New {
+                return Err(failure.error);
+            }
+        } else if task.is_some() {
+            self.routed = Some(routing);
+        }
+        if task.is_none() {
+            self.ended_task = task_id;
         }
         self.response_claim = admitted.response_claim;
         let mut state = self.interaction.0.lock();
@@ -511,13 +560,7 @@ impl Delegation {
                 }
             }
         };
-        self.commands.close();
-        while let Some(command) = self.commands.recv().await {
-            command.done.resolve(Err(AgentClientError::InvalidInput(
-                "the remote task observer ended before this command ran".into(),
-            )));
-        }
-        self.driver.close().await;
+        self.end_commands().await;
         if let Some(reply) = reply
             && close_observation(reply).await.is_err()
         {
@@ -551,13 +594,13 @@ impl Delegation {
         if let Some(recovery) = &recovery {
             let restoring = self.recover_live(recovery);
             tokio::pin!(restoring);
-            let forwarded = tokio::select! {
+            let settling = tokio::select! {
                 biased;
                 restored = &mut restoring => restored?,
                 () = stop.cancelled() => return Ok(cancelled()),
             };
-            if forwarded {
-                return Ok(settled(facts::TRACKED));
+            if let Some(fact) = settling {
+                return Ok(settled(fact));
             }
         }
         let prepared = if recovery.is_none() {
@@ -611,7 +654,8 @@ impl Delegation {
                     .client
                     .resume_send(*request, streaming, &self.request.cx, observer)
                     .await?;
-                *reply = self.claim_reply(resumed).await?;
+                let driver = self.driver.clone();
+                *reply = self.claim_reply(resumed, Some(driver.call_id())).await?;
                 if reply.is_none() {
                     return Ok(settled(facts::FORWARDED));
                 }
@@ -642,15 +686,71 @@ impl Delegation {
                 let Some(Prepared::Message { arguments, structured }) = prepared else {
                     return Err(protocol("a new delegation needs prepared business input"));
                 };
-                let mut sent = self.send_prepared(arguments, structured).await;
-                if matches!(sent, Err(AgentClientError::TerminalFollowUp)) && !stop.is_cancelled() {
-                    // The refused task may have come from the router or the tool arguments.
-                    let mut request = self.request.arguments.clone();
-                    lk_agents_core::a2a::client::take_task_id(&mut request)?;
-                    let id = self.interaction.0.lock().policy.snapshot().id;
-                    self.interaction.0.lock().policy = Policy::new(id).map_err(protocol)?;
-                    sent = self.send_prepared(request, structured).await;
-                }
+                let driver = self.driver.clone();
+                let mut asked = None;
+                let sent = 'sent: loop {
+                    match self.send_prepared(arguments.clone(), structured).await? {
+                        Ok(reply) => break self.claim_reply(reply, Some(driver.call_id())).await,
+                        Err(error) => {
+                            let Some(ended) = self.refused_as_ended(&error).await else {
+                                break Err(error.into());
+                            };
+                            if self.answers {
+                                break Err(AgentClientError::InvalidInput(
+                                    lk_agents_core::session::remote::TASK_ENDED.into(),
+                                ));
+                            }
+                            // no message to the ended task can reach what this call does next
+                            (self.driver, self.commands) = driver::Driver::channel(
+                                &self.background,
+                                self.driver.call_id().into(),
+                                self.interaction.0.lock().call.output_id(),
+                                self.driver.configuration.clone(),
+                            );
+                            if self.repeats {
+                                let mut event = ended?;
+                                // nobody watches the open task that has its work now
+                                while let RemoteEvent::Follow { task_id, thread_id } = event {
+                                    match self.follow(task_id, thread_id, reply).await? {
+                                        Some(next) => event = next,
+                                        None => break 'sent Ok(reply.take()),
+                                    }
+                                }
+                                let open =
+                                    self.journal.as_ref().and_then(|read| read.observed_input());
+                                match event {
+                                    RemoteEvent::Outcome { .. } => {
+                                        self.progress(&mut event).await?;
+                                        return Ok(event);
+                                    }
+                                    RemoteEvent::InputRequired { .. } if open.is_some() => {
+                                        asked = Some(event);
+                                        break Ok(None);
+                                    }
+                                    _ => return Ok(settled(facts::TRACKED)),
+                                }
+                            }
+                            // the saved task had ended unseen: the same words are new work
+                            if let (Some(owner), Some(routing)) =
+                                (&self.request.owner, self.routed.take())
+                            {
+                                let (routing, verdict) =
+                                    (new_work(routing), Some(Ok(CallRoute::New)));
+                                let candidate: Arc<dyn RemoteTaskDriver> = self.driver.clone();
+                                let candidate = Arc::downgrade(&candidate);
+                                owner
+                                    .admit_call(&routing, verdict, Default::default(), candidate)
+                                    .await
+                                    .map_err(input_error)?;
+                            }
+                            let mut state = self.interaction.0.lock();
+                            state.policy =
+                                Policy::new(state.policy.snapshot().id).map_err(protocol)?;
+                            let named = self.request.arguments.get("task_id");
+                            self.ended_task = named.and_then(Value::as_str).map(str::to_owned);
+                        }
+                    }
+                };
                 drop(self.response_claim.take());
                 match sent {
                     Ok(observed) => *reply = observed,
@@ -663,10 +763,10 @@ impl Delegation {
                         accepted = false;
                     }
                 }
-                if reply.is_none() && accepted {
+                if reply.is_none() && accepted && asked.is_none() {
                     return Ok(settled(facts::FORWARDED));
                 }
-                None
+                asked
             }
         };
         if self.request.live && accepted {
@@ -678,7 +778,7 @@ impl Delegation {
                 .filter(|id| !id.is_empty())
                 .or_else(|| self.interaction.0.lock().policy.snapshot().pending_task_id);
             let request = facts::request_summary(&self.request.arguments);
-            let fact = facts::running(task_id.as_deref(), &request);
+            let fact = facts::running(task_id.as_deref(), &request, self.ended_task.as_deref());
             self.request
                 .host
                 .delegated(&self.request.cx, &self.request.context, fact)
@@ -686,8 +786,17 @@ impl Delegation {
                 .map_err(host_error)?;
         }
         loop {
+            let unwatched = reply.is_none() && self.commands.is_empty() && {
+                let state = self.interaction.0.lock().policy.snapshot();
+                // a session keeps the reference of a question for as long as it is open
+                state.phase != InteractionPhase::InputRequired
+                    || (self.journal.is_some() && state.input_request.is_none())
+            };
             let mut event = if let Some(event) = initial.take() {
                 event
+            } else if unwatched {
+                // no stream, queued message or answer can bring the outcome of this task
+                self.reconcile_task().await?
             } else {
                 // Only reads race here. A consumed update's host delivery and journal write
                 // finish outside the race; a queued terminal result wins over a correction.
@@ -723,36 +832,19 @@ impl Delegation {
                     Next::Stop => return Ok(cancelled()),
                 }
             };
+            // only a voice session writes an outcome on a later call
+            if self.request.live
+                && matches!(event, RemoteEvent::Outcome { .. })
+                && !self.unconfirmed.is_empty()
+            {
+                self.credit_taken_change().await;
+            }
             self.progress(&mut event).await?;
             match event {
                 RemoteEvent::Pending | RemoteEvent::Progress { .. } | RemoteEvent::Exact { .. } => {
                 }
                 RemoteEvent::Follow { task_id, thread_id } => {
-                    if let Some(done) = reply.take() {
-                        close_observation(done).await?;
-                    }
-                    if let Some(driver) = self
-                        .driver_elsewhere(&lk_agents_abi::delegation::remote::RemoteTaskRef {
-                            task_id: task_id.clone(),
-                            context_id: thread_id.clone(),
-                        })
-                        .await?
-                    {
-                        driver.reconcile().await;
-                        return Ok(settled(facts::TRACKED));
-                    }
-                    let task =
-                        lk_agents_core::a2a::rpc::TaskRef { id: task_id, context_id: thread_id };
-                    let observer = self.observer();
-                    let followed = self
-                        .client
-                        .subscribe_observed(task, None, &self.request.cx, observer)
-                        .await
-                        .map_err(AgentClientError::from)?;
-                    *reply = self.claim_reply(followed).await?;
-                    if reply.is_none() {
-                        return Ok(settled(facts::TRACKED));
-                    }
+                    initial = self.follow(task_id, thread_id, reply).await?;
                 }
                 RemoteEvent::InputRequired { question, verbatim_full, input_request, .. }
                     if self.request.live =>
@@ -1141,64 +1233,3 @@ impl lk_agents_abi::a2a::remote::RemoteConfiguration for RemoteInteraction {
 
 /// The identity of the tokens a remote tool mints for itself.
 const DELEGATE: &str = "delegate";
-
-/// The server's LiveKit project as the host passes it, with the base URL of the server's own
-/// endpoints; empty values when there is none.
-#[derive(Clone, PartialEq, Eq)]
-struct Project {
-    url: String,
-    api_key: String,
-    api_secret: String,
-    endpoints: String,
-}
-
-impl Project {
-    /// The project the host passes, serving the endpoints of the server this process runs.
-    fn new(url: String, api_key: String, api_secret: String) -> Self {
-        let endpoints =
-            lk_agents_net::env::server_setting("LIVEKIT_AGENT_ENDPOINTS_URL").unwrap_or_default();
-        Self { url, api_key, api_secret, endpoints }
-    }
-
-    /// The project with its URL as an HTTP origin, when `endpoint` is on that origin or is one
-    /// of the server's own endpoints, wherever its listener is: the project's credentials sign
-    /// for both, and the receiving endpoint authorizes the grant as it does any caller's.
-    fn serving(&self, endpoint: &str) -> Result<Option<Self>, AgentClientError> {
-        let Project { url, api_key, api_secret, endpoints } = self;
-        if api_key.is_empty() || api_secret.is_empty() {
-            return Ok(None);
-        }
-        let destination = url::Url::parse(endpoint).map_err(protocol)?;
-        let project = |url: url::Url| Project {
-            url: url.to_string(),
-            api_key: api_key.clone(),
-            api_secret: api_secret.clone(),
-            endpoints: endpoints.clone(),
-        };
-        if let Some(own) = http_url(endpoints)
-            && own.origin() == destination.origin()
-            && destination
-                .path()
-                .strip_prefix(own.path().trim_end_matches('/'))
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        {
-            return Ok(Some(project(own)));
-        }
-        match http_url(url) {
-            Some(url) if url.origin() == destination.origin() => Ok(Some(project(url))),
-            _ => Ok(None),
-        }
-    }
-}
-
-/// `value` as an HTTP(S) URL without credentials (`ws`/`wss` become `http`/`https`).
-fn http_url(value: &str) -> Option<url::Url> {
-    let mut url = url::Url::parse(value).ok()?;
-    let scheme = match url.scheme() {
-        "ws" | "http" => "http",
-        "wss" | "https" => "https",
-        _ => return None,
-    };
-    (url.set_scheme(scheme).is_ok() && url.username().is_empty() && url.password().is_none())
-        .then_some(url)
-}

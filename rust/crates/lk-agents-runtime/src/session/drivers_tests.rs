@@ -2,7 +2,7 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use lk_agents_abi::a2a::client::AgentClientError;
-use lk_agents_abi::a2a::remote::{DelegationInput, RemoteResponseClaim};
+use lk_agents_abi::a2a::remote::{DelegationInput, RemoteInputFailure, RemoteResponseClaim};
 use lk_agents_abi::delegation::remote::{RemoteAgentState, RemoteRequestState};
 use lk_agents_abi::session::ToolCallRef;
 use lk_agents_abi::{ChatMessage, Role};
@@ -40,6 +40,10 @@ impl RemoteTaskDriver for Driver {
         panic!("this admission fixture never dispatches a task control")
     }
 
+    fn call_id(&self) -> &str {
+        "call"
+    }
+
     fn is_live(&self) -> bool {
         self.live.load(Ordering::Acquire)
     }
@@ -50,15 +54,18 @@ impl RemoteTaskDriver for Driver {
 
     fn input<'a>(
         &'a self,
+        _call_id: Option<&'a str>,
+        _task: RemoteTaskRef,
         _input: DelegationInput,
         _response_claim: Option<Arc<RemoteResponseClaim>>,
         _origin: Option<ToolCallRef>,
-    ) -> lk_agents_abi::BoxFuture<'a, Result<(), AgentClientError>> {
+    ) -> lk_agents_abi::BoxFuture<'a, Result<(), RemoteInputFailure>> {
         Box::pin(async { Ok(()) })
     }
 
     fn resume<'a>(
         &'a self,
+        _call_id: &'a str,
         _request_id: String,
         _request: Box<lk_agents_abi::a2a::protocol::SendMessageRequest>,
         _streaming: bool,

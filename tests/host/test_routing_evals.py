@@ -71,7 +71,9 @@ async def test_an_incorrect_model_selection_keeps_the_failed_case_as_evidence(
         ("stop-flight", {"action": "unclear", "candidate": None, "response": None}, True),
         ("effect-ticket", {"action": "continue", "candidate": 0, "response": None}, True),
         ("talk-again-reworded", {"action": "skip", "candidate": 0, "response": None}, True),
+        ("unheld-date", {"action": "respond", "candidate": 0, "response": None}, True),
         ("unheard-is-it-done", {"action": "skip", "candidate": 0, "response": None}, True),
+        ("named-card", {"action": "continue", "candidate": 0, "response": None}, True),
     ],
 )
 async def test_a_recorded_call_verdict_is_judged_against_its_label(

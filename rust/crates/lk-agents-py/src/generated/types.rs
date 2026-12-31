@@ -447,7 +447,7 @@ impl ::lk_agents_abi::types::provider::ProviderEvents for ProviderEventsProxy {
         ) {
             Ok(value) => value,
             Err(error) => {
-                log::warn!(target: ::lk_agents_abi::LOG_TARGET, "ProviderEvents._core_failed failed: {error}");
+                log::warn!(target: ::lk_agents_abi::LOG_TARGET, (::lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "ProviderEvents._core_failed failed");
                 return;
             }
         };
@@ -666,7 +666,7 @@ impl ::lk_agents_abi::types::provider::AttemptHost for AttemptHostProxy {
         ) {
             Ok(value) => value,
             Err(error) => {
-                log::warn!(target: ::lk_agents_abi::LOG_TARGET, "AttemptHost._core_retrying failed: {error}");
+                log::warn!(target: ::lk_agents_abi::LOG_TARGET, (::lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "AttemptHost._core_retrying failed");
                 return;
             }
         };

@@ -484,7 +484,7 @@ impl Shared {
             }
             let options = ApiConnectOptions::default();
             if let Err(error) = mux.connect(&Cx::NONE, &options, &opener, 0).await {
-                log::debug!(target: lk_agents_abi::LOG_TARGET, "prewarming a shared socket failed: {error}");
+                log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "prewarming a shared socket failed");
             }
         });
     }
@@ -638,7 +638,7 @@ async fn close_transport(
         match lk_agents_abi::before(clock, Some(deadline), goodbye).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                log::debug!(target: lk_agents_abi::LOG_TARGET, "a shared socket's goodbye failed: {error}");
+                log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "a shared socket's goodbye failed");
             }
             Err(_) => {
                 log::debug!(target: lk_agents_abi::LOG_TARGET, "a shared socket's goodbye ran out of time");
@@ -852,7 +852,7 @@ impl Context {
         let socket = &self.socket;
         let failed = |error: ProviderError| {
             log::debug!(target: lk_agents_abi::LOG_TARGET,
-                "closing a multiplexed context failed: {error}");
+                (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "closing a multiplexed context failed");
             Closed::Failed
         };
         let cancel = match lk_agents_abi::before(

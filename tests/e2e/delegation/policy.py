@@ -41,6 +41,8 @@ NOTES = (
     "Open questions for this message.",
     "Response routing was unclear or unavailable",
 )
+# The framework's note after a reply the person cut off; a scenario states what is said next.
+UNHEARD = "Your last reply may not have told the user these results:"
 WAITING = "waiting for the person's answer to: "
 # What a tool's output reads while its body runs on after reporting progress.
 UPDATED = re.compile(
@@ -49,12 +51,13 @@ UPDATED = re.compile(
     r"message above\.",
     re.DOTALL,
 )
-RUNNING = (
-    "Remote task ",
-    "The remote request (",
+# What a call reads whose task's state or outcome is on another call.
+NO_OUTCOME = (
     "This request is already tracked by the existing remote task",
     "Follow-up forwarded to the existing task",
+    "The request (",
 )
+RUNNING = ("Remote task ", "The remote request (", *NO_OUTCOME)
 # What a backend's tool returns to have its model hand a request to a nested backend.
 HAND_OVER = "Hand this request to the {} backend: "
 HANDED_OVER = re.compile(r"Hand this request to the (\S+) backend: (.*)", re.DOTALL)
@@ -79,7 +82,11 @@ def default(
 
 
 def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> list[Any]:
-    items = chat_ctx.items
+    items = [
+        item
+        for item in chat_ctx.items
+        if not (isinstance(item, ChatMessage) and (item.text_content or "").startswith(UNHEARD))
+    ]
     last = items[-1]
     instruction = (
         last.text_content or ""
@@ -171,17 +178,24 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
 
 
 def _record(task: Task, chat_ctx: ChatContext) -> str:
-    """What the request shows of `task`: the output of the call that started it."""
+    """What the request shows of `task`: its outcome on the newest call that sent it a message,
+    or, until it ends, the output of the call that started it."""
     calls = {
         item.call_id
         for item in chat_ctx.items
         if item.type == "function_call"
-        and json.loads(item.arguments).get("request") == task.messages[0]
+        and json.loads(item.arguments).get("request") in task.messages
     }
-    for item in chat_ctx.items:
-        if item.type == "function_call_output" and item.call_id in calls:
-            return item.output
-    raise PolicyFailure(f"the request shows no output of the call that started {task}")
+    outputs = [
+        item.output
+        for item in chat_ctx.items
+        if item.type == "function_call_output"
+        and item.call_id in calls
+        and not item.output.startswith(NO_OUTCOME)
+    ]
+    if not outputs:
+        raise PolicyFailure(f"the request shows no output of a call that messaged {task}")
+    return outputs[-1]
 
 
 def _answered(chat_ctx: ChatContext) -> bool:

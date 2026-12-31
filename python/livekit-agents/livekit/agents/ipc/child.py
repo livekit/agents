@@ -23,7 +23,8 @@ from typing import Any, TypeVar, cast
 
 from livekit import rtc
 
-from .. import _core, telemetry
+from .. import _core, _hosted_logs, telemetry
+from .._generated import semconv
 from .._generated.cli import LogLevel, LogStyle
 from .._generated.worker_ipc import StartJob
 from ..http import client as http_client
@@ -144,11 +145,18 @@ class _JobProc:
         ...
 
     async def aclose(self) -> None:
-        await self._tasks.aclose()
+        try:
+            await self._tasks.aclose()
+        finally:
+            # Storage setup can fail before the job task takes over cleanup.
+            if ctx := getattr(self, "_job_ctx", None):
+                ctx._close_hosted_output()
 
     def _start_job(self, info: RunningJobInfo) -> _core.JobRun:
         job = info.job
-        self.log_fields.update(job_id=job.id, room=job.room.name, room_id=job.room.sid)
+        self.log_fields.update(
+            {"job_id": job.id, semconv.LK_PII_ROOM_NAME: job.room.name, "room_id": job.room.sid}
+        )
         if info.fake_job:
             self._room = cast(rtc.Room, _mock_room())
         else:
@@ -175,6 +183,14 @@ class _JobProc:
             server_env=self._server_env,
         )
         self._job_ctx._simulation_end_fnc = self._args.simulation_end_fnc
+        if _hosted_logs.logs_handed_off():
+            fields = {**self.log_fields, "agent_name": job.agent_name}
+            if self._executor_type == JobExecutorType.THREAD:
+                _hosted_logs.install_thread_router()
+                output = _hosted_logs.thread_job_output
+            else:
+                output = _hosted_logs.redirect_job_output
+            self._job_ctx._hosted_output = output(job.id, fields, redaction=job.enable_redaction)
 
         return self._run
 
@@ -182,6 +198,7 @@ class _JobProc:
         self._job_ctx._on_setup()
 
         job_ctx_token = _JobContextVar.set(self._job_ctx)
+        output_token = _hosted_logs.current_job_output.set(self._job_ctx._hosted_output)
         http_client._new_session_ctx()
         # The core calls the steps below from its own tasks; _in_job restores this context.
         self._http_session = http_client._ContextVar.get()
@@ -194,11 +211,13 @@ class _JobProc:
 
             await self._job_ctx._on_cleanup()
             await http_client._close_http_ctx()
+            _hosted_logs.current_job_output.reset(output_token)
             _JobContextVar.reset(job_ctx_token)
 
     def _in_job(self, awaitable: Awaitable[_T], name: str) -> asyncio.Task[_T]:
         ctx = contextvars.copy_context()
         ctx.run(_JobContextVar.set, self._job_ctx)
+        ctx.run(_hosted_logs.current_job_output.set, self._job_ctx._hosted_output)
         ctx.run(http_client._ContextVar.set, self._http_session)
 
         async def run() -> _T:

@@ -52,7 +52,7 @@ impl Worker {
                 Err(error) => {
                     let failure = Some(std::mem::discriminant(&error));
                     if std::mem::replace(&mut self.load_failure, failure) != failure {
-                        log::warn!(target: lk_agents_abi::LOG_TARGET, "the worker keeps its last load: {error}");
+                        log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the worker keeps its last load");
                     }
                 }
             }
@@ -64,7 +64,7 @@ impl Worker {
             Ok(permit) => permit,
             Err(error) => {
                 self.load_pending = false;
-                log::debug!(target: lk_agents_abi::LOG_TARGET, "worker CPU sample deferred: {error}");
+                log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "worker CPU sample deferred");
                 self.finish_load(outbox);
                 return;
             }
@@ -90,7 +90,7 @@ impl Worker {
                 }
             }
             Err(error) => {
-                log::error!(target: lk_agents_abi::LOG_TARGET, "worker CPU sampler failed: {error}")
+                log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "worker CPU sampler failed")
             }
         }
         self.finish_load(outbox);

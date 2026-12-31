@@ -112,7 +112,7 @@ fn a_remote_question_keeps_every_task_when_a_child_agent_that_asked_it_ends() {
         ("task-45", Some(&flight)),
         ("task-46", Some(&hotel)),
     ] {
-        let offered = restored.offered(task, true);
+        let offered = restored.offered(None, task, true);
         assert_eq!(offered.iter().map(|asked| &asked.reference).next(), question, "{task}");
         assert_eq!(offered.len(), usize::from(question.is_some()), "{task}");
     }
@@ -191,8 +191,8 @@ fn a_question_asked_on_no_task_is_offered_to_no_delegated_message() {
     let mut driver = Driver::new(config(false, ChatHistory::Fresh, false), None, "Find flights");
     let asked = vec![question(&mut driver.session), local_question(&mut driver.session)];
     present_unasked(&mut driver, asked);
-    assert!(driver.session.offered("task-42", true).is_empty());
-    assert_eq!(driver.session.offered("task-42", false).len(), 2);
+    assert!(driver.session.offered(None, "task-42", true).is_empty());
+    assert_eq!(driver.session.offered(None, "task-42", false).len(), 2);
 }
 
 /// The waiting task's question went with the child, or another message answered it.

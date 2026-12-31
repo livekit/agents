@@ -864,20 +864,28 @@ async def test_a_running_tool_does_not_hold_back_a_changes_own_answer(a2a_door: 
         service.gate.set()
 
 
+@pytest.mark.parametrize("late", [False, True], ids=["beside-the-tool", "after-the-tool"])
 async def test_a_delegating_call_ends_with_its_live_tasks_result_after_a_change(
-    a2a_door: Door,
+    a2a_door: Door, late: bool
 ) -> None:
     """A change forwarded after the held tool's progress keeps the caller's call open until the
-    task's result."""
+    task's result, which the change's call carries, also when the tool ends before the change's
+    handler calls `agent.run`."""
     service = BookingService()
     desk = front_desk(service)
+    entered, resume = asyncio.Event(), asyncio.Event()
     threads: list[str] = []
     relayed: list[str] = []
 
     async def handler(ctx: A2ASessionContext) -> object:
         threads.append(ctx.thread.id)
         app = await ctx.store.load_context(Desk())
-        return await desk.run(ctx.message, context=ctx.store.bind(app))
+        if late and len(threads) == 2:
+            entered.set()
+            await resume.wait()
+        result = await desk.run(ctx.message, context=ctx.store.bind(app))
+        resume.set()
+        return result
 
     def frontend(history: ChatContext) -> Reply:
         last = before_status(history)[-1]
@@ -913,16 +921,21 @@ async def test_a_delegating_call_ends_with_its_live_tasks_result_after_a_change(
             ):
                 await asyncio.sleep(0.01)
 
-        def call() -> FunctionCallOutput:
-            return next(i for i in session.history.items if i.type == "function_call_output")
+        def outputs() -> list[FunctionCallOutput]:
+            return [i for i in session.history.items if i.type == "function_call_output"]
 
         await session.generate_reply(user_input="Make it two nights.")
-        await until(lambda: relayed or call().is_error, "the change's reply never arrived", 5)
-        assert not call().is_error, call().output
-        service.gate.set()
         await until(
-            lambda: "Booked reservation R1." in call().output, "the result never arrived", 5
+            lambda: entered.is_set() if late else relayed or outputs()[0].is_error,
+            "the change had no turn",
+            5,
         )
+        assert not outputs()[0].is_error, outputs()[0].output
+        service.gate.set()
+        result = "Noted: two nights." if late else "Booked reservation R1."
+        await until(lambda: result in outputs()[-1].output, "the result never arrived", 5)
+        first, _change = outputs()
+        assert "has ended" in first.output
     assert service.effects == [service.started[0]]
 
 
