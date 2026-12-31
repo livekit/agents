@@ -411,9 +411,11 @@ def test_hyphenate_word():
         ("كِتَاب", ["كِتَ", "اب"]),
         ("كتـــاب", ["كتـــ", "اب"]),
         ("ٱلْعَٰلَمِينَ", ["ٱ", "لْعَٰ", "لَمِ", "ينَ"]),
-        # punctuation and spaces are no syllable of their own
+        ("عَلَيۡهِمۡ", ["عَ", "لَيۡ", "هِمۡ"]),
+        # punctuation, spaces and a tatweel on its own are no syllable
         (" كتاب،", [" كت", "اب،"]),
         ("«كتاب»؟", ["«كت", "اب»؟"]),
+        ("ــ«كتاب»ــ", ["ــ«كت", "اب»ــ"]),
         # the text around the Arabic letters is split as before
         ("الـcommunication", ["الـ", "com", "mu", "ni", "ca", "tion"]),
         ("5دقائق", ["5", "د", "قا", "ئق"]),
