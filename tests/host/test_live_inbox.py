@@ -286,6 +286,51 @@ async def test_an_answered_question_leaves_its_task_to_the_tool_that_still_runs(
     assert booking.answer()[-1] == "Booked reservation R1."
 
 
+async def test_a_handler_that_only_writes_does_not_keep_the_waiting_task(a2a_door: Door) -> None:
+    """The tool's question ends the turn of a message whose handler has not returned yet."""
+    gate, released, finish = (asyncio.Event() for _ in range(3))
+
+    def reply(chat_ctx: ChatContext) -> Reply:
+        first = chat_ctx.items[-1].type == "message" and last_said(chat_ctx) == "Reserve a room."
+        return tool_call("reserve") if first else "Noted."
+
+    agent = Agent(name="desk", instructions="Help.", llm=FakeLLM(reply))
+
+    @agent.tool
+    async def reserve(ctx: RunContext) -> InputRequired:
+        """Reserve the room."""
+        await ctx.update("Checking.")
+        await gate.wait()
+        return InputRequired("Single or double?")
+
+    answers = tool_call("route_input_response", candidates=[0], unclear=False)
+    run = handler_for(agent, DelegationOptions(routing_model=FakeLLM(lambda _: answers)))
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        result = await run(ctx)  # type: ignore[misc]
+        if ctx.messages[0].message_id == "m-early":
+            released.set()
+            await finish.wait()
+        return result
+
+    async with (
+        a2a_door(handler, inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(booking.progress, "the tool did not start")
+        task, thread = str(booking.task["id"]), str(booking.task["contextId"])
+        body = send("When is check-in?", "m-early", context_id=thread, task_id=task)
+        async with streaming(door, body) as early:
+            await until(early.progress, "no reply beside the tool")
+            gate.set()
+            await until(released.is_set, "the question did not release the early handler")
+            await door.post("/v1", json=send("The double.", "m-answer", context_id=thread))
+            closed = await get_task(door, task, thread)
+            finish.set()
+            assert closed["status"]["state"] == "TASK_STATE_COMPLETED"  # type: ignore[index]
+            await asyncio.wait_for(asyncio.gather(booking.reader, early.reader), timeout=5)
+
+
 async def test_a_follow_up_to_a_live_agent_is_a_turn_beside_its_running_tool(
     a2a_door: Door,
 ) -> None:
@@ -2136,7 +2181,7 @@ async def waiting_booking(
 async def test_a_task_ends_when_the_remote_question_it_forwarded_closes(
     a2a_door: Door, thread_storage: Storage, peer: Peer, closing: str
 ) -> None:
-    """It names the task that answered, if a task did, and a later answer to it is refused."""
+    """It names the task whose turn closed it, if a task did, and a later answer is refused."""
     async with waiting_booking(a2a_door, thread_storage, peer, "flight") as booking:
         door, asked, call = booking
         thread, merged = asked["contextId"], None
@@ -2147,7 +2192,8 @@ async def test_a_task_ends_when_the_remote_question_it_forwarded_closes(
             await call.generate_reply(user_input="Visa for the flight")
             await call.wait_for_idle()
         else:
-            await door.post("/v1", json=send("Drop the flight", "m-drop", context_id=thread))
+            drop = send("Drop the flight", "m-drop", context_id=thread)
+            merged = (await door.post("/v1", json=drop)).json()["result"]["task"]["id"]
 
         saved = await get_task(door, asked["id"], thread)
         late = send("Visa", "m-late", context_id=thread, task_id=asked["id"])
@@ -2456,11 +2502,8 @@ async def test_an_answer_given_outside_an_endpoint_names_no_other_waiting_task(
     assert MERGED_INTO not in json.dumps(saved)
 
 
-@pytest.mark.parametrize("inbox", ["queue", "batch"])
-async def test_without_a_routing_model_the_agents_own_call_answers_and_ends_the_waiting_task(
-    a2a_door: Door, peer: Peer, inbox: str
-) -> None:
-    """The desk's model sees the open questions and names the remote task it answers."""
+def forwarding_desk(peer: Peer, *held: Hang) -> Agent:
+    """A desk whose own call forwards a yes to the remote task that asked, after `held`."""
 
     def events(message: dict[str, Any]) -> list[dict[str, Any]]:
         text = message["parts"][0]["text"]
@@ -2475,12 +2518,21 @@ async def test_without_a_routing_model_the_agents_own_call_answers_and_ends_the_
             return outputs(chat_ctx)[-1]
         if said == "Where can I park?":
             return "Behind the hotel."
-        known = {"task_id": said.split()[-1]} if said.startswith("Yes") else {}
-        return tool_call("travel", request=said, **known)
+        if said.startswith("Yes"):
+            return [*held, tool_call("travel", request=said, task_id=said.split()[-1])]
+        return tool_call("travel", request=said)
 
     peer.events = events
     tools = [RemoteAgent(peer.url, name="travel").as_tool()]
-    desk = Agent(name="desk", instructions="Help.", llm=FakeLLM(reply), tools=tools)
+    return Agent(name="desk", instructions="Help.", llm=FakeLLM(reply), tools=tools)
+
+
+@pytest.mark.parametrize("inbox", ["queue", "batch"])
+async def test_without_a_routing_model_the_agents_own_call_answers_and_ends_the_waiting_task(
+    a2a_door: Door, peer: Peer, inbox: str
+) -> None:
+    """The desk's model sees the open questions and names the remote task it answers."""
+    desk = forwarding_desk(peer)
     async with a2a_door(handler_for(desk), inbox=inbox) as door:
         tasks = await waiting_days(door, "friday", "monday")
         thread, states = tasks[0]["contextId"], []
@@ -2490,6 +2542,33 @@ async def test_without_a_routing_model_the_agents_own_call_answers_and_ends_the_
             states.append([task["status"]["state"] for task in saved])
     waiting = "TASK_STATE_INPUT_REQUIRED"
     assert states == [[waiting, waiting], ["TASK_STATE_COMPLETED", waiting]]
+
+
+@pytest.mark.parametrize("closing", ["forwarded", "asked again"])
+@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
+async def test_words_for_a_waiting_task_are_answered_after_the_turn_that_closes_its_question(
+    a2a_door: Door, peer: Peer, inbox: str, closing: str
+) -> None:
+    hang, routed = Hang(), None
+    if closing == "forwarded":
+        desk = forwarding_desk(peer, hang)
+    else:  # only friday is shown, so the yes books it and monday is asked again
+        desk, _, routed = yes_to_days("friday", "monday", routing=hang)
+    async with a2a_door(handler_for(desk, routed), inbox=inbox) as door:
+        [asked] = await waiting_days(door, "friday and monday")
+        thread = asked["contextId"]
+        late = send("Where can I park?", "m-late", context_id=thread, task_id=asked["id"])
+        async with streaming(
+            door, send("Yes, friday and monday", "m-yes", context_id=thread)
+        ) as yes:
+            await asyncio.wait_for(hang.started.wait(), timeout=5)
+            async with streaming(door, late) as words:
+                await until(lambda: words.events, "the late words were not admitted")
+                hang.release()
+                await asyncio.wait_for(asyncio.gather(yes.reader, words.reader), timeout=5)
+        answer: Any = await get_task(door, str(yes.task["id"]), thread)
+    assert answer["artifacts"][0]["parts"][0]["text"] == "Behind the hotel."
+    assert words.final()["metadata"][MERGED_INTO] == yes.task["id"]  # type: ignore[index]
 
 
 async def test_a_per_channel_map_runs_delegation_live_and_batches_direct_messages(

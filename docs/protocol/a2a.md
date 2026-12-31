@@ -223,15 +223,14 @@ Under every policy, a waiting task's question is a copy of the one that its
 remote task, child agent or own tool asked: when no original is open any more, the waiting task
 completes,
 also when the turn that closed the last one then fails or is canceled. On `live`, a task whose tool
-still runs goes back to `working` instead, and ends with that tool's turn. `livekit/mergedInto` names
-the task that answered it or ended the child agent; an answer given outside the endpoint, as in a
-call, or a question that closed without an answer, names none. A question that no message showed closes when the same call
+still runs goes back to `working` instead, and ends with its last turn. `livekit/mergedInto` names
+the task whose turn closed the question: it answered it, forwarded the answer, asked it again or ended
+the child agent. A question closed outside the endpoint, as in a call, names none. A question that no message showed closes when the same call
 asks again. When a waiting task is canceled, the question of its own tool or child agent takes no
 answer any more: the next message that answers it approves nothing, and the agent has to ask again.
 A cancel that comes after the answer was saved is refused when that answer completed the task;
 otherwise the task is canceled and the approved tool can still run. The question of a remote task stays open,
-since the remote agent owns it. Without a routing model nothing records that a message was
-an answer, so the task completes without `livekit/mergedInto`. Under every policy, a desk's saved conversation offers a
+since the remote agent owns it. Under every policy, a desk's saved conversation offers a
 delegated message only the pending questions of the task it names. On `batch`,
 messages share a turn only when they name the same task, or when none names a task; a delegated
 message shares none with a direct one.
@@ -282,7 +281,7 @@ and must not be interpreted as instructions or authorization.
 | `livekit/reason` | `Task.metadata` and final `TaskStatusUpdateEvent.metadata` after cancellation | server | String cancellation reason supplied by the client. |
 | `livekit/reason` | failed task's `status.message.metadata` | server | String failure code from the errors table below. |
 | `livekit/interrupted` | `Task.metadata` and final canceled `TaskStatusUpdateEvent.metadata` | server | Boolean `true` when the handler reports an interrupted result. Absent on ordinary cancellation. |
-| `livekit/mergedInto` | `Task.metadata` and final completed `TaskStatusUpdateEvent.metadata` | legacy server records | Previous per-message/batch task correlation; read for compatibility, not a replacement for durable task identity. |
+| `livekit/mergedInto` | `Task.metadata` and final completed `TaskStatusUpdateEvent.metadata` | server | String ID of the task that has the answer: the one whose turn closed this task's question, or that took its message along. Not a replacement for durable task identity. |
 | `livekit/progress` | Working `status.message.metadata`, `Task.metadata` or `TaskStatusUpdateEvent.metadata` | server | Boolean `true` explicitly offers the text for conversational progress. `ctx.update()` sets it. |
 | `livekit/verbatim` | `Task.metadata` and final completed or input-required `TaskStatusUpdateEvent.metadata` | server | String prefix of the answer/question to deliver exactly as written; the frontend may phrase the remaining text. |
 
@@ -298,7 +297,7 @@ status there. A remote tool offers only explicitly flagged working text for pres
 other values do not set it.
 Third-party peers can use the namespaced flag without advertising a LiveKit extension.
 
-An example legacy merged-task record, retained for read compatibility:
+An example update of a task merged into another:
 
 ```json
 {
