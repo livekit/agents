@@ -72,6 +72,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
         self._pushed_duration: float = 0.0
         self._source_pushed_duration: float = 0.0
         self._source_discarded_duration: float = 0.0
+        self._pause_discarded: float = 0.0
         self._interruption_generation = 0
 
         # the playhead sits at `_source_pushed_duration - queued_duration`; `_dry_at` is when
@@ -185,9 +186,15 @@ class _ParticipantAudioOutput(io.AudioOutput):
         )
         self._interrupted_event.set()
 
+    @property
+    def _pause_discarded_duration(self) -> float:
+        return self._pause_discarded
+
     def pause(self) -> None:
         super().pause()
-        self._playback_enabled.clear()
+        if self._playback_enabled.is_set():
+            self._pause_discarded = 0.0
+            self._playback_enabled.clear()
         if self._bstream_flush_timer:
             self._bstream_flush_timer.cancel()
             self._bstream_flush_timer = None
@@ -308,6 +315,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
                 if not self._playback_enabled.is_set():
                     queued = self._audio_source.queued_duration
                     self._source_discarded_duration += queued
+                    self._pause_discarded += queued
                     # the dropped queue never plays, so the next run resumes past it
                     self._report_run(
                         offset=self._source_pushed_duration - queued,

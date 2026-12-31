@@ -148,6 +148,7 @@ class _SegmentSynchronizerImpl:
         self._pacing_stripper = TranscriptMarkupStripper()
 
         self._next_in_chain = next_in_chain
+        self._captioned_text = ""
         self._start_wall_time: float | None = None
         self._start_fut: asyncio.Event = asyncio.Event()
 
@@ -155,6 +156,7 @@ class _SegmentSynchronizerImpl:
         self._paused_duration: float = 0.0
         self._output_enabled_ev = asyncio.Event()
         self._output_enabled_ev.set()
+        self._waiting_for_audio: asyncio.Event | None = None
 
         self._speed = STANDARD_SPEECH_RATE * self._opts.speed  # hyphens per second
         self._speed_on_speaking_unit: float | None = None  # hyphens per speaking unit
@@ -216,7 +218,16 @@ class _SegmentSynchronizerImpl:
             return
 
         self._audio_data.sr_stream.push_frame(frame)
+
+        # Playback stalls while no audio is buffered. Count the stall as paused time, so the
+        # caption clock picks up where the audio does.
+        if self._start_wall_time is not None and self._paused_wall_time is None:
+            underrun = time.time() - self._start_wall_time - self._audio_data.pushed_duration
+            self._paused_duration = max(self._paused_duration, underrun)
+
         self._audio_data.pushed_duration += frame.duration
+        if self._waiting_for_audio is not None:
+            self._waiting_for_audio.set()
 
     def end_audio_input(self) -> None:
         if self.closed:
@@ -252,10 +263,19 @@ class _SegmentSynchronizerImpl:
             if not self._audio_data.annotated_rate:
                 self._audio_data.annotated_rate = _SpeakingRateData()
 
-            # accumulate the actual text length if time annotations are present
-            self._audio_data.annotated_rate.add_by_annotation(
-                text=text, start_time=start_time, end_time=end_time
-            )
+            annotated = self._audio_data.annotated_rate
+            annotated.add_by_annotation(text=text, start_time=start_time, end_time=end_time)
+            if start_time is not None and start_time > 0 and end_time is None and text.strip():
+                # Until this span's end arrives, pace it by the slower of the voice's rate so far
+                # and the estimate for its own text. Lagging is safer than showing unspoken words.
+                hyphens = len(self._calc_hyphens(text))
+                if hyphens > 0:
+                    estimated = len(text) * self._speed / hyphens
+                    measured = annotated.accumulate_to(start_time) / start_time
+                    annotated.add_by_rate(
+                        timestamp=start_time,
+                        speaking_rate=min(measured, estimated) if measured > 0 else estimated,
+                    )
 
         self._text_data.word_stream.push_text(text)
         self._text_data.pushed_text += text
@@ -288,7 +308,7 @@ class _SegmentSynchronizerImpl:
             self._paused_wall_time = time.time()
         self._output_enabled_ev.clear()
 
-    def resume(self) -> None:
+    def resume(self, discarded_duration: float) -> None:
         if self.closed:
             logger.warning(
                 "_SegmentSynchronizerImpl.resume called after close", extra={"impl_id": self._id}
@@ -302,6 +322,10 @@ class _SegmentSynchronizerImpl:
                 # a new impl is created while the synchronizer is already paused.
                 self._paused_duration += time.time() - max(
                     self._start_wall_time, self._paused_wall_time
+                )
+                # Queued audio can keep playing if no frame reaches the paused output.
+                self._audio_data.pushed_duration = max(
+                    0.0, self._audio_data.pushed_duration - discarded_duration
                 )
             self._paused_wall_time = None
         self._output_enabled_ev.set()
@@ -363,12 +387,14 @@ class _SegmentSynchronizerImpl:
         if self._playback_completed:
             return self._text_data.pushed_text
 
-        return self._text_data.forwarded_text
+        # A caption can reach the sink before its pacing delay ends. A blocked sink can lag behind.
+        return max(self._captioned_text, self._text_data.forwarded_text, key=len)
 
     @utils.log_exceptions(logger=logger)
     async def _capture_task(self) -> None:
         try:
             async for text in self._out_ch:
+                self._captioned_text += text
                 if self._next_in_chain:
                     await self._next_in_chain.capture_text(text)
         finally:
@@ -417,9 +443,7 @@ class _SegmentSynchronizerImpl:
             elapsed = time.time() - self._start_wall_time - self._paused_duration
 
             d_hyphens = 0
-            if (annotated := self._audio_data.annotated_rate) and (
-                annotated.pushed_duration >= elapsed
-            ):
+            if (annotated := self._audio_data.annotated_rate) and annotated.pushed_duration > 0:
                 # use the actual speaking rate
                 target_len = int(annotated.accumulate_to(elapsed))
                 forwarded_len = len(self._text_data.forwarded_text)
@@ -443,6 +467,23 @@ class _SegmentSynchronizerImpl:
                 delay = 0
 
             await self._sleep_if_not_closed(delay / 2.0)
+            if not self._output_enabled_ev.is_set():
+                await self._output_enabled_ev.wait()
+
+            # While more audio is still coming, a word due past the last buffered frame waits for
+            # it, or for the playback verdict: the audio may have stopped for good.
+            synchronized_elapsed = time.time() - self._start_wall_time - self._paused_duration
+            if (
+                not self.closed
+                and not self._audio_data.done
+                and synchronized_elapsed >= self._audio_data.pushed_duration
+            ):
+                self._waiting_for_audio = asyncio.Event()
+                await self._waiting_for_audio.wait()
+                self._waiting_for_audio = None
+
+            if self.closed and not self._playback_completed:
+                return
             self._out_ch.send_nowait(
                 TimedString(word, end_time=time.time() - self._start_wall_time)
             )
@@ -468,6 +509,8 @@ class _SegmentSynchronizerImpl:
             return
 
         self._close_future.set_result(None)
+        if self._waiting_for_audio is not None:
+            self._waiting_for_audio.set()
         if self._start_wall_time is None:
             # avoid assertion error in _main_task if playback completed
             self._start_wall_time = time.time()
@@ -761,7 +804,7 @@ class _SyncedAudioOutput(io.AudioOutput):
         # track pause state at synchronizer level so it persists across segment rotations
         self._synchronizer._paused = False
         if not self._synchronizer._impl.closed:
-            self._synchronizer._impl.resume()
+            self._synchronizer._impl.resume(self._pause_discarded_duration)
 
 
 class _SyncedTextOutput(io.TextOutput):

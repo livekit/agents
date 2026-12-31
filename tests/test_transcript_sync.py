@@ -265,6 +265,209 @@ async def test_cancelled_close_does_not_replace_closed_segment() -> None:
     await original_impl.aclose()
 
 
+class _CaptionSpeaker(io.AudioOutput):
+    def __init__(self, *, pause_discarded_duration: float = 0.0) -> None:
+        super().__init__(
+            label="caption-speaker",
+            capabilities=io.AudioOutputCapabilities(pause=True),
+            next_in_chain=None,
+        )
+        self._started = False
+        self._discarded = pause_discarded_duration
+
+    @property
+    def _pause_discarded_duration(self) -> float:
+        return self._discarded
+
+    async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+        await super().capture_frame(frame)
+        if not self._started:
+            self._started = True
+            self.on_playback_started(created_at=time.time())
+
+    def flush(self) -> None:
+        super().flush()
+
+    def clear_buffer(self) -> None:
+        pass
+
+
+class _Captioning:
+    def __init__(self, speaker: _CaptionSpeaker | None = None) -> None:
+        self.speaker = speaker or _CaptionSpeaker()
+        self.captions = _Collector()
+        self.sync = TranscriptSynchronizer(
+            next_in_chain_audio=self.speaker, next_in_chain_text=self.captions
+        )
+        self.duration = 0.0
+
+    async def audio(self, seconds: float) -> None:
+        samples = round(seconds * SAMPLE_RATE)
+        await self.sync.audio_output.capture_frame(
+            rtc.AudioFrame(bytes(samples * 2), SAMPLE_RATE, 1, samples)
+        )
+        self.duration += seconds
+
+    async def say(self, text: str, seconds: float, *, complete: bool = True) -> None:
+        start_time = self.duration
+        await self.audio(seconds)
+        await self.sync.text_output.capture_text(TimedString(text, start_time=start_time))
+        if complete:
+            await self.sync.text_output.capture_text(TimedString("", end_time=self.duration))
+        await asyncio.sleep(0)
+
+    async def finish(self, *, playback_position: float, interrupted: bool) -> str:
+        self.sync.audio_output.flush()
+        self.sync.text_output.flush()
+        await asyncio.sleep(0)
+        self.speaker.on_playback_finished(
+            playback_position=playback_position, interrupted=interrupted
+        )
+        result = (await self.sync.audio_output.wait_for_playout()).synchronized_transcript
+        await self.sync.aclose()
+        assert result is not None
+        return result
+
+
+async def _play(seconds: float) -> None:
+    for _ in range(round(seconds * 100)):
+        await asyncio.sleep(0.01)
+
+
+async def test_captions_hold_queued_words_while_audio_runs_dry() -> None:
+    captioning = _Captioning()
+    stalled = "The quick brown fox jumps over the lazy dog and runs away. "
+    await captioning.say(stalled, 0.4, complete=False)
+    await _play(0.75)
+    before = captioning.captions.text
+    await _play(3.0)
+
+    assert before.startswith("The")
+    assert captioning.captions.text == before
+    assert await captioning.finish(playback_position=0.4, interrupted=True) == before
+
+
+async def test_captions_continue_queued_words_when_more_audio_arrives() -> None:
+    captioning = _Captioning()
+    stalled = "The quick brown fox jumps over the lazy dog and runs away. "
+    await captioning.say(stalled, 0.4, complete=False)
+    await _play(3.0)
+    await captioning.audio(3.0)
+    await _play(0.8)
+    await captioning.finish(playback_position=1.2, interrupted=True)
+
+    assert captioning.captions.text.startswith("The quick brown fox")
+    assert "dog" not in captioning.captions.text
+
+
+async def test_captions_resume_at_spoken_word_after_gap_between_pieces() -> None:
+    captioning = _Captioning()
+    first = "Hello there. "
+    await captioning.say(first, 0.4)
+    await _play(1.4)
+    await captioning.say(
+        "This sentence is only spoken once the silence has ended, word by word. ", 2.0
+    )
+    await _play(0.5)
+    transcript = await captioning.finish(playback_position=0.9, interrupted=True)
+
+    assert captioning.captions.text.startswith(f"{first}This sentence")
+    assert "spoken" not in captioning.captions.text
+    assert transcript == captioning.captions.text
+
+
+async def test_captions_do_not_race_through_slow_piece_after_brisk_opener() -> None:
+    captioning = _Captioning()
+    first = "Okay, quick recap now. "
+    await captioning.say(first, 0.8)
+    await _play(0.8)
+    await captioning.say(
+        "The little horse is walking slowly down the road to the farm beside the red barn and "
+        "into the field. ",
+        0.1,
+        complete=False,
+    )
+    for _ in range(1, 25):
+        await _play(0.1)
+        await captioning.audio(0.1)
+    await _play(0.09)
+    transcript = await captioning.finish(playback_position=3.29, interrupted=True)
+
+    assert captioning.captions.text.startswith(f"{first}The little horse is walking")
+    assert "road" not in captioning.captions.text
+    assert transcript == captioning.captions.text
+
+
+async def test_captions_keep_to_slow_voice_before_next_end_mark() -> None:
+    captioning = _Captioning()
+    first = "The little horse is walking slowly down the road. "
+    await captioning.say(first, 6.0)
+    await _play(6.0)
+    await captioning.say("The old farmer is waiting beside the red barn. ", 6.0, complete=False)
+    await _play(3.0)
+    transcript = await captioning.finish(playback_position=9.0, interrupted=True)
+
+    assert captioning.captions.text.startswith(f"{first}The old farmer is waiting")
+    assert "red" not in captioning.captions.text
+    assert transcript == captioning.captions.text
+
+
+async def test_captions_keep_word_shown_just_before_interruption() -> None:
+    captioning = _Captioning()
+    await captioning.say("Yes, I can help.", 0.1, complete=False)
+    await _play(0.1)
+    await captioning.audio(0.1)
+    await _play(0.08)
+
+    assert captioning.captions.text == "Yes,"
+    assert await captioning.finish(playback_position=0.18, interrupted=True) == "Yes,"
+
+
+async def test_captions_keep_pacing_when_pause_clears_no_audio() -> None:
+    captioning = _Captioning()
+    stalled = "The quick brown fox jumps over the lazy dog and runs away. "
+    await captioning.say(stalled, 2.0, complete=False)
+    await _play(0.3)
+    captioning.sync.audio_output.pause()
+    before = captioning.captions.text
+    await _play(0.1)
+    captioning.sync.audio_output.resume()
+    await _play(1.0)
+    after = captioning.captions.text
+    await captioning.finish(playback_position=1.4, interrupted=True)
+
+    assert len(after) > len(before)
+
+
+async def test_captions_drop_audio_cleared_by_pause_from_clock() -> None:
+    captioning = _Captioning(_CaptionSpeaker(pause_discarded_duration=0.15))
+    await captioning.say("Yes, I can help you with your homework today.", 0.45, complete=False)
+    await _play(0.3)
+    captioning.sync.audio_output.pause()
+    before_pause = captioning.captions.text
+    await _play(2.0)
+    assert captioning.captions.text == before_pause
+    captioning.sync.audio_output.resume()
+    await captioning.audio(0.1)
+    await _play(0.25)
+    await captioning.audio(0.5)
+    await _play(0.01)
+    transcript = await captioning.finish(playback_position=0.41, interrupted=True)
+
+    assert captioning.captions.text == "Yes, I"
+    assert transcript == captioning.captions.text
+
+
+async def test_captions_deliver_remaining_words_when_playback_completes() -> None:
+    captioning = _Captioning()
+    text = "The quick brown fox."
+    await captioning.say(text, 0.4)
+    await _play(0.4)
+
+    assert await captioning.finish(playback_position=0.4, interrupted=False) == text
+    assert captioning.captions.text == text
+
+
 # --- aligned transcript fallback ---
 
 
