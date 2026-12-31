@@ -1663,8 +1663,7 @@ async def test_a_follow_up_that_arrives_while_another_reads_the_end_is_its_own_w
         await judging.started.wait()
         await until(lambda: "GetTask" in peer.methods, "the end was never read")
         judging.release()
-        # nothing outside shows that the second message is queued
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.2)  # real wait: nothing outside shows the second message queued
         peer.read_gate.set()
         await turn
         await until(lambda: len(peer.messages) == 4, "a follow-up was never sent")
@@ -1702,8 +1701,7 @@ async def test_a_result_is_not_lost_when_a_message_fails_with_another_queued(
         held = "GetTask" if sendable else "SendStreamingMessage"
         await until(lambda: held in peer.methods[1:], "the hotel message was never sent")
         judging.release()
-        # nothing outside shows that the second message is queued
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.2)  # real wait: nothing outside shows the second message queued
         gate.set()
         await turn
         await until(
@@ -1733,8 +1731,7 @@ async def test_a_question_is_not_lost_when_a_message_fails_with_another_queued(
         await judging.started.wait()
         await until(lambda: "GetTask" in peer.methods, "the task was never read")
         judging.release()
-        # nothing outside shows that the second message is queued
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.2)  # real wait: nothing outside shows the second message queued
         gate.set()
         await turn
         llm: Any = session.current_agent.llm
