@@ -199,6 +199,19 @@ For `decision.completed`, read `envelope.event["decision"]["answers"]`.
 ## Connection options
 
 `APIConnectOptions` is immutable and exported from `livekit.agents`.
+Give an LLM its own when it needs others than the defaults, such as a reasoning model that is
+silent for longer than 10 seconds:
+
+```python
+llm = openai.responses.LLM(model="gpt-5.1", conn_options=APIConnectOptions(read_timeout=90))
+```
+
+`inference.LLM` and the OpenAI plugin's `LLM` and `responses.LLM` take `conn_options`; a plugin's
+own LLM class passes them to `llm.LLM.__init__`. A request runs under the options of the call
+(`chat(conn_options=)`), else a voice session's `llm_conn_options`, else the LLM's own, else the
+defaults. A `TextSession`, an `Agent.run()` and an agent tool's child have no options of their
+own, so each LLM keeps its own there.
+
 Durations are seconds. Each timeout accepts a finite nonnegative number or
 `None` to disable that limit; invalid values raise `ValueError` before I/O.
 

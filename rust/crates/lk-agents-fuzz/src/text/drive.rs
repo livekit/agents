@@ -240,7 +240,6 @@ impl Env {
             tools_host: None,
             host: Arc::new(FakeHost(fakes)),
             clock: self.clock.clone(),
-            conn_options: Default::default(),
             entry: Invocation {
                 operation: 0,
                 speech: None,
@@ -360,7 +359,6 @@ impl Env {
             task_id: None,
             message: ChatItem::Message(self.message(&format!("m_{id}"))),
             delegated: false,
-            conn_options: Default::default(),
         };
         let mut updates = runner.run(request).expect("the session starts");
         let clock = self.clock.clone();

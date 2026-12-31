@@ -18,7 +18,6 @@ if TYPE_CHECKING:
     from livekit.agents._core import SpeechHandle, _core_HandlerTurn
 
     from .chat_items import ChatItem, FunctionCall
-    from .connect import APIConnectOptions
     from .run_result import RunResult
     from .session_snapshot import FrameId
     from .storage_turn import PendingCall
@@ -421,7 +420,6 @@ class RunRequest:
     history: list[ChatItem]
     delegated: bool
     """Another agent asked this run: questions pass up as written."""
-    conn_options: APIConnectOptions
     host_context: object
     tools_host: object | None = None
     """Canonical host tool objects offered by this invocation."""

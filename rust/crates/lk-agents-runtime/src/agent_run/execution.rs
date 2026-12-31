@@ -316,7 +316,6 @@ impl Execution {
             tools_host: self.setup.tools_host.clone(),
             chat_ctx,
             tools,
-            conn_options: self.setup.conn_options,
             ..Default::default()
         };
         let llm = self.setup.llm.clone();
@@ -672,8 +671,7 @@ async fn stream_request(
     cancelled: CancellationToken,
     mut trace: telemetry::LlmTrace,
 ) {
-    let deadline = req
-        .conn_options
+    let deadline = lk_agents_inference::llm::conn_options(llm.as_ref(), &req)
         .total_timeout
         .map(|seconds| clock.now().saturating_add(Duration::from_secs_f64(seconds)));
     let attempt = trace.attempt();
@@ -804,10 +802,10 @@ mod tests {
                 closed_at: closed_at.clone(),
             });
             let req = ChatRequest {
-                conn_options: lk_agents_abi::ApiConnectOptions {
+                conn_options: Some(lk_agents_abi::ApiConnectOptions {
                     total_timeout,
                     ..Default::default()
-                },
+                }),
                 ..Default::default()
             };
             let trace = telemetry::LlmTrace::start(&telemetry::Cx::NONE, model.as_ref(), &req);

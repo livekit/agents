@@ -52,6 +52,8 @@ pub struct GatewayLlm {
     requests: Arc<AtomicU64>,
     /// The host object it was built as, which hears the attempts it retries fail.
     events: Option<Arc<dyn ProviderEvents>>,
+    /// The policy it was given, for the requests that supply none.
+    conn_options: Option<ApiConnectOptions>,
     prewarm: Mutex<Option<OwnedTask>>,
 }
 
@@ -70,6 +72,7 @@ impl GatewayLlm {
             clock,
             requests: Arc::new(AtomicU64::new(1)),
             events: None,
+            conn_options: None,
             prewarm: Mutex::new(None),
         }
     }
@@ -136,6 +139,7 @@ impl lk_agents_abi::llm::inference::InferenceLlm for GatewayLlm {
         inference_class: Option<String>,
         extra_kwargs: Option<Extra>,
         endpoint: Option<ProviderEndpoint>,
+        conn_options: Option<ApiConnectOptions>,
     ) -> Result<Self, Invalid> {
         use lk_agents_abi::inference::InferenceCredentials as _;
         let unavailable = |e: lk_agents_net::env::ProcessError| Invalid(e.to_string());
@@ -168,7 +172,7 @@ impl lk_agents_abi::llm::inference::InferenceLlm for GatewayLlm {
             extra_kwargs: extra_kwargs.unwrap_or_default(),
         };
         let llm = GatewayLlm::new(opts, http, spawner, env.clock.clone());
-        Ok(GatewayLlm { label, events: Some(events), ..llm })
+        Ok(GatewayLlm { label, events: Some(events), conn_options, ..llm })
     }
 
     fn model(&self) -> String {
@@ -181,6 +185,10 @@ impl lk_agents_abi::llm::inference::InferenceLlm for GatewayLlm {
 
     fn inference_class(&self) -> Option<String> {
         self.options().inference_class
+    }
+
+    fn conn_options(&self) -> ApiConnectOptions {
+        self.conn_options.unwrap_or_default()
     }
 
     fn update_options(
@@ -217,7 +225,7 @@ impl lk_agents_abi::llm::inference::InferenceLlm for GatewayLlm {
         inference_class: Option<String>,
         extra_kwargs: Option<Extra>,
     ) -> Result<LlmChunks, ApiError> {
-        let conn_options = conn_options.unwrap_or_default();
+        let conn_options = conn_options.or(self.conn_options).unwrap_or_default();
         conn_options
             .validate()
             .map_err(|e| ApiError::new(ErrorKind::InvalidRequest, e.to_string()))?;
@@ -243,6 +251,10 @@ impl Llm for GatewayLlm {
 
     fn label(&self) -> String {
         self.label.clone()
+    }
+
+    fn conn_options(&self) -> Option<ApiConnectOptions> {
+        self.conn_options
     }
 
     fn model(&self) -> String {
@@ -289,10 +301,11 @@ impl Llm for GatewayLlm {
     ) -> lk_agents_abi::BoxFuture<'a, Result<LlmStream, ProviderError>> {
         let cx = cx.clone();
         Box::pin(async move {
-            req.conn_options
+            let conn_options = crate::llm::conn_options(self, req);
+            conn_options
                 .validate()
                 .map_err(|e| ApiError::new(ErrorKind::InvalidRequest, e.to_string()))?;
-            let policy = Policy::from_options(&req.conn_options);
+            let policy = Policy::from_options(&conn_options);
             let args = ChatArgs {
                 extra_kwargs: req.extra.clone(),
                 parallel_tool_calls: req.parallel_tool_calls,

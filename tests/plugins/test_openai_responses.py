@@ -17,6 +17,7 @@ from pydantic import JsonValue
 
 from livekit.agents import (
     NOT_GIVEN,
+    Agent,
     APIConnectOptions,
     APIError,
     NotGivenOr,
@@ -355,6 +356,27 @@ async def test_a_dropped_stream_is_retried_only_before_any_text(
             await model.aclose()
 
     assert len(peer.requests) == requests
+
+
+async def test_a_request_given_no_options_retries_under_the_models_own() -> None:
+    peer = _Peer([DROP])
+    async with _serve(peer) as url:
+        model = responses.LLM(
+            api_key="test",
+            base_url=f"{url}/responses",
+            model="gpt-4.1",
+            conn_options=APIConnectOptions(max_retry=1, retry_interval=0),
+        )
+        with pytest.raises(APIError):
+            await model.chat(chat_ctx=_hi()).collect()
+        assert len(peer.requests) == 2
+        with pytest.raises(APIError):
+            await Agent(instructions="Help.", llm=model).run("hi")
+        assert len(peer.requests) == 4
+        with pytest.raises(APIError):
+            await _reply(model, _hi(), NO_RETRY)
+        assert len(peer.requests) == 5
+        await model.aclose()
 
 
 async def test_a_completed_response_is_continued_with_only_the_new_input() -> None:

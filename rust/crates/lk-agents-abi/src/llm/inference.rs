@@ -39,6 +39,7 @@ pub trait InferenceLlm: Send + Sync + Sized + 'static {
         #[host(default = None)] inference_class: Option<String>,
         #[host(default = None)] extra_kwargs: Option<Extra>,
         #[host(default = None)] endpoint: Option<ProviderEndpoint>,
+        #[host(default = None)] conn_options: Option<ApiConnectOptions>,
     ) -> Result<Self, Invalid>;
 
     #[host(getter)]
@@ -51,6 +52,10 @@ pub trait InferenceLlm: Send + Sync + Sized + 'static {
     /// The scheduling class of its requests.
     #[host(getter, name = "_core_inference_class")]
     fn inference_class(&self) -> Option<String>;
+
+    /// The policy this client was given, which a session or run that supplies none keeps.
+    #[host(call, name = "_core_conn_options")]
+    fn conn_options(&self) -> ApiConnectOptions;
 
     /// Read by the next ``chat()``. ``extra_kwargs`` replaces the persistent kwargs, and
     /// ``endpoint`` the provider endpoint.
@@ -143,6 +148,8 @@ pub trait InferenceLlmFacade {
     ///     inference_class: The scheduling class of its requests.
     ///     extra_kwargs: Request options sent with every completion.
     ///     endpoint: A provider plugin's own endpoint in place of the gateway.
+    ///     conn_options: The timeouts and retries of its requests, unless the session or the call
+    ///         sets its own.
     #[host(
         new,
         not_given,
@@ -166,6 +173,7 @@ pub trait InferenceLlmFacade {
         #[host(default = None)] inference_class: Option<String>,
         #[host(default = None)] extra_kwargs: Option<Extra>,
         #[host(default = None)] endpoint: Option<ProviderEndpoint>,
+        #[host(default = None)] conn_options: Option<ApiConnectOptions>,
     ) -> Self;
 
     #[host(getter)]
@@ -202,7 +210,8 @@ pub trait InferenceLlmFacade {
         native_retries,
         method = "chat",
         base_args(chat_ctx, tools, conn_options),
-        default(tools = "builtins.None", conn_options = "..types.DEFAULT_API_CONNECT_OPTIONS"),
+        default(tools = "builtins.None"),
+        provider_default(conn_options),
         annotation(
             chat_ctx = "livekit.agents.llm.ChatContext",
             tools = "list[livekit.agents.llm.Tool] | None",

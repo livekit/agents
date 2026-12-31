@@ -201,7 +201,7 @@ impl Llm for FakeLlm {
         req: &'a ChatRequest,
     ) -> lk_agents_abi::BoxFuture<'a, Result<LlmStream, ProviderError>> {
         Box::pin(async move {
-            self.seen.lock().push(req.conn_options);
+            self.seen.lock().push(req.conn_options.expect("the chain sets them"));
             if self.outages.load(Ordering::SeqCst) > 0 {
                 self.outages.fetch_sub(1, Ordering::SeqCst);
                 return Err(boom(&format!("{} is down for now", self.label)));
@@ -310,7 +310,8 @@ async fn a_wrapped_llm_receives_the_chains_conn_options_not_the_callers() {
     let backup = FakeLlm::new("b", Some(vec![chunk("hi")]));
     let fb = llm_chain(vec![primary.clone(), backup.clone()]);
 
-    let req = ChatRequest { conn_options: ApiConnectOptions::default(), ..Default::default() };
+    let req =
+        ChatRequest { conn_options: Some(ApiConnectOptions::default()), ..Default::default() };
     let mut stream = within("chat", fb.chat(&lk_agents_abi::telemetry::Cx::NONE, &req))
         .await
         .expect("the adapter hands back a stream");

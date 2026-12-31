@@ -419,7 +419,6 @@ async fn restart_with_input(
             task_id: None,
             message: ChatMessage::text("new-human", Role::User, human, env.wall()).into(),
             delegated: false,
-            conn_options: Default::default(),
         })
         .unwrap();
     let mut delivered = BTreeMap::<String, String>::new();

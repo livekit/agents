@@ -173,7 +173,6 @@ impl Runner {
             llm: self.llm.clone(),
             host: self.host.clone(),
             clock: self.clock.clone(),
-            conn_options: request.conn_options,
             entry: Invocation {
                 operation: 0,
                 speech: None,

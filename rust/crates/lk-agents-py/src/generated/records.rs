@@ -3094,9 +3094,6 @@ pub mod agent_run {
             delegated: crate::py_values::attr_with(obj, "RunRequest", "delegated", |v| {
                 v.extract::<bool>()
             })?,
-            conn_options: crate::py_values::attr_with(obj, "RunRequest", "conn_options", |v| {
-                crate::generated::records::connect::api_connect_options_from_py(v)
-            })?,
             host_context: crate::py_values::attr_with(obj, "RunRequest", "host_context", |v| {
                 crate::py_objects::object_ref_from_py(v)
             })?,
@@ -25753,12 +25750,6 @@ pub mod text_session {
             delegated: crate::py_values::attr_with(obj, "TextSessionRequest", "delegated", |v| {
                 v.extract::<bool>()
             })?,
-            conn_options: crate::py_values::attr_with(
-                obj,
-                "TextSessionRequest",
-                "conn_options",
-                |v| crate::generated::records::connect::api_connect_options_from_py(v),
-            )?,
         })
     }
 

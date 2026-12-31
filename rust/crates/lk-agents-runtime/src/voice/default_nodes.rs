@@ -163,14 +163,14 @@ impl lk_agents_abi::voice::nodes::DefaultNodes for DefaultNodes {
         calls: Option<Arc<dyn ProviderCalls>>,
         cx: telemetry::Cx,
     ) -> Result<NodeOutput<LlmChunk>, ApiConnectOptionsError> {
-        let conn_options = policy(conn_options, None)?;
+        let conn_options = policy(conn_options, llm.conn_options())?;
         let req = ChatRequest {
             chat_ctx: ChatContext { items: chat_ctx },
             chat_ctx_host: Some(chat_ctx_host),
             tools,
             tools_host,
             tool_choice,
-            conn_options,
+            conn_options: Some(conn_options),
             ..ChatRequest::default()
         };
         let calls = node_calls(calls);

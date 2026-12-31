@@ -337,15 +337,17 @@ class LLM(llm.LLM):
         verbosity: NotGivenOr[Verbosity] = NOT_GIVEN,
         max_output_tokens: NotGivenOr[int] = NOT_GIVEN,
         timeout: httpx.Timeout | None = None,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         _provider: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
         """
         Create a new instance of OpenAI Responses LLM.
 
         ``api_key`` must be set to your OpenAI API key, either using the argument or by setting the
-        ``OPENAI_API_KEY`` environmental variable.
+        ``OPENAI_API_KEY`` environmental variable. ``conn_options`` are the timeouts and retries of
+        its requests, unless the session or the call sets its own.
         """
-        super().__init__()
+        super().__init__(conn_options=conn_options)
 
         if not is_given(reasoning) and supports_reasoning_effort(model):
             if model in [
@@ -444,11 +446,13 @@ class LLM(llm.LLM):
         *,
         chat_ctx: ChatContext,
         tools: list[Tool] | None = None,
-        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
         tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
         extra_kwargs: NotGivenOr[dict[str, object]] = NOT_GIVEN,
     ) -> LLMStream:
+        if not is_given(conn_options):
+            conn_options = self._core_conn_options() or DEFAULT_API_CONNECT_OPTIONS
         opts = self._opts
         # the caller's own fields; an option this model sets replaces one of the same name
         extra: dict[str, object] = dict(extra_kwargs) if is_given(extra_kwargs) else {}

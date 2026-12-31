@@ -19,7 +19,7 @@ from livekit import rtc
 
 from .. import _bindings, _core
 from ..types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, APIConnectOptions, NotGivenOr
-from ..utils import aio
+from ..utils import aio, is_given
 from .chat_items import ChatRole, MetricsMetadata
 from .types import ProviderId
 from .usage import TokenUsage
@@ -119,8 +119,10 @@ class LLM(
     chunks.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN) -> None:
+        """``conn_options`` apply to the requests of a session, run or call that supplies none."""
         super().__init__()
+        self._conn_options = conn_options if is_given(conn_options) else None
         self._label = f"{type(self).__module__}.{type(self).__name__}"
         self._prewarm_task: asyncio.Task[None] | None = None
 
@@ -251,6 +253,9 @@ class LLM(
 
     def _core_retries_itself(self) -> bool:
         return False
+
+    def _core_conn_options(self) -> APIConnectOptions | None:
+        return self._conn_options
 
     async def _core_chat(
         self, req: _core.ChatRequest, conn: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS

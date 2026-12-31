@@ -5,6 +5,14 @@ pub mod models;
 pub mod parse;
 pub mod request;
 
+/// The connection policy `req` runs under: its own, else the LLM's, else the defaults.
+pub fn conn_options(
+    llm: &dyn lk_agents_abi::Llm,
+    req: &lk_agents_abi::ChatRequest,
+) -> lk_agents_abi::ApiConnectOptions {
+    req.conn_options.or_else(|| llm.conn_options()).unwrap_or_default()
+}
+
 /// Open a completion with one retry owner ([`crate::retry::owner`]): this request retries each
 /// attempt of a provider, or runs once over one that retries itself (a fallback chain).
 pub async fn chat(
@@ -14,7 +22,7 @@ pub async fn chat(
     clock: std::sync::Arc<dyn lk_agents_abi::Clock>,
     observer: Option<crate::retry::Observer>,
 ) -> Result<lk_agents_abi::LlmStream, lk_agents_abi::errors::ProviderError> {
-    let options = req.conn_options;
+    let options = conn_options(llm.as_ref(), req);
     options.validate().map_err(|error| {
         lk_agents_abi::errors::ApiError::new(
             lk_agents_abi::errors::ErrorKind::InvalidRequest,
@@ -22,7 +30,7 @@ pub async fn chat(
         )
     })?;
     let (given, options) = crate::retry::owner(llm.retries_itself(), options);
-    let attempt = lk_agents_abi::ChatRequest { conn_options: given, ..req.clone() };
+    let attempt = lk_agents_abi::ChatRequest { conn_options: Some(given), ..req.clone() };
     let provider = llm.with_conn_options(&given).unwrap_or_else(|| llm.clone());
     let cx = cx.clone();
     let open = std::sync::Arc::new(move || {

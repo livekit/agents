@@ -369,7 +369,6 @@ impl TurnHost for ManagedHandler {
                     task_id: Some(ctx.task_id.clone()),
                     message: ctx.message.clone(),
                     delegated: ctx.delegated,
-                    conn_options: Default::default(),
                 })
                 .unwrap();
             let owner =

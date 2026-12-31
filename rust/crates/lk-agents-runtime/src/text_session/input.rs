@@ -16,7 +16,6 @@ impl Driver {
         let delegation = self.delegation.clone();
         let background = self.routing_background.clone();
         let cx = self.cx.clone();
-        let options = self.request.conn_options;
         let (done, result) = signal::once();
         let task = self.routing_background.tasks.scoped(
             &*self.spawner,
@@ -29,7 +28,7 @@ impl Driver {
                             &background,
                             &cx,
                             input,
-                            options,
+                            None,
                         )
                         .await;
                         SessionEvent::InputRouted { request_id, result: Some(result), usage }

@@ -212,8 +212,9 @@ class FakeLLM(llm.LLM):
         *,
         prewarm_error: Exception | None = None,
         model: str = "unknown",
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
-        super().__init__()
+        super().__init__(conn_options=conn_options)
         self._model = model
         self.replies: deque[Reply] | Mapping[str, Reply] | Callable[[llm.ChatContext], Reply] = (
             replies if isinstance(replies, Mapping) or callable(replies) else deque(replies)

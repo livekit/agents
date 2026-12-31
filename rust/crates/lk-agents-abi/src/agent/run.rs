@@ -5,7 +5,7 @@ use serde_json::Value;
 use super::{AgentCallbacks, AgentDefinition};
 use crate::errors::Invalid;
 use crate::utils::stream::StreamOutput;
-use crate::{ApiConnectOptions, ChatItem, HostRef, Llm};
+use crate::{ChatItem, HostRef, Llm};
 
 /// One output candidate's host validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -325,7 +325,6 @@ pub struct RunRequest {
     pub history: Vec<ChatItem>,
     /// Another agent asked this run: questions pass up as written.
     pub delegated: bool,
-    pub conn_options: ApiConnectOptions,
     pub host_context: HostRef,
     /// Canonical host tool objects offered by this invocation.
     #[host(default = None)]

@@ -9,6 +9,7 @@ struct Script {
     chunks: Vec<Result<LlmChunk, ProviderError>>,
     closed: Arc<Mutex<usize>>,
     pending: bool,
+    own: Option<ApiConnectOptions>,
 }
 
 struct Chunks {
@@ -40,6 +41,10 @@ impl lk_agents_abi::utils::stream::ProviderStream<LlmChunk> for Chunks {}
 impl Llm for Script {
     fn label(&self) -> String {
         "routing-only".into()
+    }
+
+    fn conn_options(&self) -> Option<ApiConnectOptions> {
+        self.own
     }
 
     fn chat<'a>(
@@ -95,20 +100,20 @@ fn background() -> Background {
 }
 
 fn script(chunks: Vec<Result<LlmChunk, ProviderError>>) -> Arc<Script> {
-    Arc::new(Script { requests: Mutex::default(), chunks, closed: Arc::default(), pending: false })
+    Arc::new(Script {
+        requests: Mutex::default(),
+        chunks,
+        closed: Arc::default(),
+        pending: false,
+        own: None,
+    })
 }
 
 #[tokio::test]
 async fn call_routing_uses_its_configured_model_and_named_tool_and_preserves_usage() {
     let model = script(vec![Ok(verdict(r#"{"action":"new","candidate":null,"response":null}"#))]);
-    let (result, usage) = classify(
-        model.clone(),
-        &background(),
-        &telemetry::Cx::NONE,
-        input(),
-        lk_agents_abi::DEFAULT_API_CONNECT_OPTIONS,
-    )
-    .await;
+    let (result, usage) =
+        classify(model.clone(), &background(), &telemetry::Cx::NONE, input(), None).await;
     assert_eq!(result.unwrap(), CallRoute::New);
     assert_eq!(usage.input_tokens(), 11);
     assert_eq!(usage.output_tokens(), 3);
@@ -118,6 +123,26 @@ async fn call_routing_uses_its_configured_model_and_named_tool_and_preserves_usa
     assert_eq!(requests[0].tools[0].name, routing::TOOL);
     assert_eq!(requests[0].tool_choice, Some(ToolChoice::Named(routing::TOOL.into())));
     assert_eq!(requests[0].parallel_tool_calls, Some(false));
+}
+
+// Catches: a slow routing model cut off at the framework's 10 s though it was given longer.
+#[tokio::test]
+async fn call_routing_runs_under_the_sessions_policy_else_the_routing_models_own() {
+    let options = |read| ApiConnectOptions { read_timeout: Some(read), ..Default::default() };
+    for (session, own, applied) in [
+        (None, None, 10.0),
+        (None, Some(options(90.0)), 90.0),
+        (Some(options(30.0)), Some(options(90.0)), 30.0),
+    ] {
+        let reply = verdict(r#"{"action":"new","candidate":null,"response":null}"#);
+        let mut model = script(vec![Ok(reply)]);
+        Arc::get_mut(&mut model).unwrap().own = own;
+        let (result, _) =
+            classify(model.clone(), &background(), &telemetry::Cx::NONE, input(), session).await;
+        assert_eq!(result.unwrap(), CallRoute::New);
+        let sent = model.requests.lock()[0].conn_options.unwrap();
+        assert_eq!(sent.read_timeout, Some(applied));
+    }
 }
 
 #[tokio::test]
@@ -138,7 +163,7 @@ async fn unusable_or_partial_call_verdicts_fail_without_accepting_or_leaking_the
             &background(),
             &telemetry::Cx::NONE,
             input(),
-            ApiConnectOptions { max_retry: 0, ..lk_agents_abi::DEFAULT_API_CONNECT_OPTIONS },
+            Some(ApiConnectOptions { max_retry: 0, ..Default::default() }),
         )
         .await;
         assert!(result.is_err());
@@ -154,13 +179,8 @@ async fn cancelling_call_classification_still_closes_its_owned_stream() {
     let mut model = script(vec![]);
     Arc::get_mut(&mut model).unwrap().pending = true;
     let background = background();
-    let mut running = Box::pin(classify(
-        model.clone(),
-        &background,
-        &telemetry::Cx::NONE,
-        input(),
-        lk_agents_abi::DEFAULT_API_CONNECT_OPTIONS,
-    ));
+    let mut running =
+        Box::pin(classify(model.clone(), &background, &telemetry::Cx::NONE, input(), None));
     assert!(matches!(
         running.as_mut().poll(&mut Context::from_waker(Waker::noop())),
         Poll::Pending

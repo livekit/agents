@@ -332,7 +332,7 @@ impl CoreLocalInteraction {
     /// tools' progress reaches `host.progress`; on a call (`live`) the request is announced
     /// through `host.delegated` and each question it asks is answered through `host.ask`, the
     /// answer resuming it. Returns the call's outcome; off a call, the child's question.
-    #[pyo3(signature = (host, arguments, history, live, conn_options))]
+    #[pyo3(signature = (host, arguments, history, live))]
     fn run<'py>(
         &self,
         py: Python<'py>,
@@ -340,7 +340,6 @@ impl CoreLocalInteraction {
         arguments: Bound<'_, PyAny>,
         history: Bound<'_, PyAny>,
         live: bool,
-        conn_options: Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
@@ -354,13 +353,11 @@ impl CoreLocalInteraction {
                 })
                 .collect::<PyResult<Vec<_>>>()
         })?;
-        let conn_options =
-            crate::generated::records::connect::api_connect_options_from_py(conn_options.as_any())?;
         let context = crate::py_calls::entered();
         let cx = crate::py_calls::entry_cx()?;
         let this = ::std::sync::Arc::clone(&self.0);
         crate::py_calls::future_into_py(py, async move {
-            let out = <CoreLocalInteractionImpl as ::lk_agents_abi::text_session::LocalInteraction>::run(&this, &env, host, arguments, history, live, conn_options, context, cx)
+            let out = <CoreLocalInteractionImpl as ::lk_agents_abi::text_session::LocalInteraction>::run(&this, &env, host, arguments, history, live, context, cx)
                 .await.map_err(|e: ::lk_agents_abi::errors::Invalid| <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e))?;
             Python::attach(|py| {
                 ::pyo3::IntoPyObjectExt::into_py_any(

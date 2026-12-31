@@ -166,7 +166,10 @@ impl KeytermSlot {
             tools: vec![record_keyterms_spec()],
             tools_host: self.tools_host.clone(),
             // One attempt: a pass that fails makes no change and the next gate runs another.
-            conn_options: lk_agents_abi::ApiConnectOptions { max_retry: 0, ..Default::default() },
+            conn_options: Some(lk_agents_abi::ApiConnectOptions {
+                max_retry: 0,
+                ..Default::default()
+            }),
             tool_choice: Some(lk_agents_abi::ToolChoice::Required),
             ..Default::default()
         }

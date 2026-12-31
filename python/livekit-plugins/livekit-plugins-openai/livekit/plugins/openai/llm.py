@@ -106,6 +106,7 @@ class LLM(inference.LLM):
         extra_body: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
         extra_headers: NotGivenOr[dict[str, str]] = NOT_GIVEN,
         extra_query: NotGivenOr[dict[str, str]] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         _strict_tool_schema: bool = True,
         _gzip_body: bool = False,
         _msgpack_body: bool = False,
@@ -116,7 +117,8 @@ class LLM(inference.LLM):
 
         ``api_key`` must be set to your OpenAI API key, either using the argument or by setting the
         ``OPENAI_API_KEY`` environmental variable. ``base_url`` defaults to ``OPENAI_BASE_URL``,
-        else ``https://api.openai.com/v1``.
+        else ``https://api.openai.com/v1``. ``conn_options`` are the timeouts and retries of its
+        requests, unless the session or the call sets its own.
         """
         key = api_key if is_given(api_key) else os.environ.get("OPENAI_API_KEY")
         if not key:
@@ -156,6 +158,7 @@ class LLM(inference.LLM):
                 msgpack_body=_msgpack_body,
                 provider=self._provider,
             ),
+            conn_options=conn_options,
         )
 
     @property

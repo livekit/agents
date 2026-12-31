@@ -496,7 +496,9 @@ impl DriverBuilder {
 
         let (conversation, commands) = crate::session::CommandPort::channel(
             32,
-            self.delegation.as_ref().and_then(|options| options.routing_model.clone()),
+            self.delegation
+                .as_ref()
+                .and_then(|options| Some((options.routing_model.clone()?, self.conn.llm))),
         );
         let conversation = Arc::new(conversation);
         if let Some(sink) = &self.session_sink {
@@ -758,7 +760,8 @@ pub fn stt_leg(
 /// reasoning, template tokens and text-form tool calls are taken out here, under any `llm_node`
 /// override, so an override's own output is its own.
 pub fn llm_leg(llm: Arc<dyn Llm>, conn: Option<lk_agents_abi::ApiConnectOptions>) -> Arc<dyn Llm> {
-    let llm = llm.with_conn_options(&conn.unwrap_or_default()).unwrap_or(llm);
+    let conn = conn.or_else(|| llm.conn_options()).unwrap_or_default();
+    let llm = llm.with_conn_options(&conn).unwrap_or(llm);
     lk_agents_inference::llm::model_text::ModelText::wrap(llm)
 }
 

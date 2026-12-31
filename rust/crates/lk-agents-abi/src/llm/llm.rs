@@ -74,7 +74,8 @@ pub struct ChatRequest {
     /// Further pools of host tools the session added on top of the agent's (the IVR navigator's
     /// `send_dtmf_events`); narrowed with `tools_host` to `tools`, first name wins.
     pub tools_host_extra: Vec<HostRef>,
-    pub conn_options: ApiConnectOptions,
+    /// `None`: the LLM's own policy, else the defaults.
+    pub conn_options: Option<ApiConnectOptions>,
     /// `NOT_GIVEN` is `None`; the provider's own default applies. R2b: this is not "false".
     pub parallel_tool_calls: Option<bool>,
     pub tool_choice: Option<ToolChoice>,
@@ -301,6 +302,13 @@ pub trait Llm: Send + Sync {
     // request's own are the chain's). See [`Stt::with_conn_options`](crate::Stt::with_conn_options).
     #[host(bind)]
     fn with_conn_options(&self, _conn: &ApiConnectOptions) -> Option<std::sync::Arc<dyn Llm>> {
+        None
+    }
+
+    // The connection policy this LLM was given at construction, which applies to the requests
+    // that supply none (models.md); a bound view's is its binding; `None`: the defaults.
+    #[host(read_once, name = "_core_conn_options")]
+    fn conn_options(&self) -> Option<ApiConnectOptions> {
         None
     }
 

@@ -50,7 +50,7 @@ impl LlmBackend {
     ) -> Result<LlmStream, ProviderError> {
         // `dataclasses.replace(self._conn_options, ...)`, on a clone of the request.
         let mut attempt = req.req.clone();
-        attempt.conn_options = *conn;
+        attempt.conn_options = Some(*conn);
         let llm = self.inner.with_conn_options(conn).unwrap_or_else(|| self.inner.clone());
         let mut trace = if recovery {
             telemetry::LlmTrace::recovery(&req.cx, llm.as_ref(), &attempt)
@@ -234,7 +234,7 @@ impl lk_agents_abi::llm::fallback::FallbackLlm for FallbackLlm {
             chat_ctx_host: Some(chat_ctx.host),
             tools,
             tools_host,
-            conn_options: conn_options.unwrap_or_else(crate::fallback::caller_default),
+            conn_options: Some(conn_options.unwrap_or_else(crate::fallback::caller_default)),
             parallel_tool_calls,
             tool_choice: tool_choice.as_ref().and_then(ToolChoice::from_host_json),
             extra: extra_kwargs,
@@ -306,12 +306,12 @@ impl Llm for FallbackLlm {
     ) -> lk_agents_abi::BoxFuture<'a, Result<LlmStream, ProviderError>> {
         let span = self.adapter_span(cx);
         Box::pin(async move {
-            let req = LlmAttempt { req: req.clone(), cx: span.cx().clone() };
             let call = ChainCall {
-                conn_options: req.req.conn_options,
+                conn_options: crate::llm::conn_options(self, req),
                 accepted_at: self.chain.clock().now(),
                 slot: RecoveryMode::OneShot,
             };
+            let req = LlmAttempt { req: req.clone(), cx: span.cx().clone() };
             let settled = move |chain: &FallbackChain<LlmBackend>,
                                 result: Result<(), &ProviderError>| {
                 match result {

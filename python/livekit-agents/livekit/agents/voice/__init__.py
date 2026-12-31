@@ -423,7 +423,6 @@ class Agent(Generic[Context_T, Output_T]):
                 message_history=message_history,
                 context=context,
                 retries=retries,
-                conn_options=DEFAULT_API_CONNECT_OPTIONS,
             )
 
             def settle(finished: RunFinished | None) -> RunResult[Output_T]:
