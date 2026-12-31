@@ -626,7 +626,7 @@ checkpoint and final result keep their original task and handler output boundary
 turn cannot consume them. Finalizing a handler waits for its admitted output.
 
 A new unaddressed message reaches the current local agent without automatically creating a task.
-Recognized answers continue their original waiting work; side conversation remains taskless.
+An answer without a task ID gets its own task and completes the waiting one; other messages leave it waiting.
 An explicit `taskId` selects existing work under the [A2A continuation contract](protocol/a2a.md#answering-a-task);
 a message that names a working task is a turn of that task beside its running tool, but the
 running turn's answer can still be sent first and then ends the task.
