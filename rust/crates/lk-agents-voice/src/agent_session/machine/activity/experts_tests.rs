@@ -16,7 +16,7 @@ use lk_agents_abi::llm::provider_format::tools::{DuplicateMode, DuplicateScope};
 use lk_agents_abi::{FunctionCallOutput, HostRef, ToolSpec};
 use lk_agents_core::agent_run::{AgentRun, Opening, RunInput};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 const NOW: Now = Now { at: Ts::ZERO, wall: UNIX_EPOCH };
 
@@ -190,44 +190,6 @@ fn a_result_is_maybe_covered_once_the_agent_spoke_after_it() {
         driver.release_user_turn(Ts::ZERO);
         let requests = replies(&mut driver);
         assert!(matches!(requests.as_slice(), [r] if r.contains(wording)), "{requests:?}");
-    }
-}
-
-/// Once the work ended, a request repeats the result only while no whole reply that started after
-/// it was heard. A result takes the place of an earlier output, so older replies can follow it.
-#[test]
-fn an_ended_result_is_repeated_until_a_later_reply_was_heard_to_its_end() {
-    let speech = SpeechId(7);
-    for (started, interrupted, told) in [
-        (None, false, false),
-        (Some(1), false, false),
-        (Some(9), true, false),
-        (Some(9), false, true),
-    ] {
-        for (outcome, fact, tell) in [
-            (value("The refund is $114.", false), UNHEARD, TELL_REST),
-            (ToolOutcome::ToolError("No seats.".into()), FAILED, TELL_FAILURE),
-        ] {
-            let mut driver = delegating(&["a"]);
-            driver.handle(None, Now { at: Ts::ZERO, wall: UNIX_EPOCH + Duration::from_secs(5) });
-            finish(&mut driver, "a", outcome);
-            if let Some(started) = started {
-                let at = UNIX_EPOCH + Duration::from_secs(started);
-                let mut reply =
-                    ChatMessage::text("reply", lk_agents_abi::Role::Assistant, "Still on it.", at);
-                reply.interrupted = interrupted;
-                driver.commit_item(reply.into(), Source::HostCtx, Visibility::Both);
-            }
-            let asked = ChatMessage::text("ask", lk_agents_abi::Role::User, "Any news?", NOW.wall);
-            let spec = PlanSpec { new_message: Some(asked), ..Default::default() };
-            driver.activity.tools.replies.insert(speech, lookup_reply(spec));
-            let spec = PlanSpec { tools: lookup_agent().specs.clone(), ..Default::default() };
-            let context = driver.session.chat_ctx.agent_chat_ctx();
-            let (facts, rule) = driver.task_status(speech, &spec, None, &context);
-            assert_eq!(rule.as_deref(), Some(SEND));
-            let result = json!(output(&driver, "a"));
-            assert_eq!(facts, (!told).then(|| format!("{DATA}\n{fact}{result}\n{tell}")));
-        }
     }
 }
 

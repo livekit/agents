@@ -466,14 +466,12 @@ reply stays hidden. It gives facts as JSON, then one rule:
 | The person's message is not sent yet, and a tool can take it | A rule to call the right tool with a new detail, answer, correction or request in this reply, after one short sentence |
 | No message is left to send | A reminder that the running work is not done |
 | A question waits | The question, and a rule to ask it in this reply |
-| The last work ended, and the person has not heard a whole reply since | The result or the failure, and a rule to tell it |
 | The person answered a read-back | That the call has not run yet, and how to run it, until it ran |
 
 A question that another speech asks at that moment is left out, so the person does not hear it
-twice. Work that ended is not mentioned once the person heard its result. While any delegation is
-open, no ended work is mentioned. A verbatim result is shown only once the session has started to
-say it. Once a call targets a task, only that task's entry changes, even if another task uses the
-same tool. The next reply starts with a fresh decision for the new message.
+twice. Work that ended is not mentioned: its result is in the history. Once a call targets a
+task, only that task's entry changes, even if another task uses the same tool. The next reply
+starts with a fresh decision for the new message.
 
 The block belongs to one request and is never saved, in a voice session and in a text session, so
 the history has no instruction that was true only for an earlier reply. A note on how the person's

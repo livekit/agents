@@ -57,7 +57,6 @@ from tests.fakes import (
     to_ask,
     tool_call,
     until,
-    untold_result,
 )
 
 from .a2a_door import message_send
@@ -2435,8 +2434,8 @@ async def test_sending_to_one_task_leaves_the_other_eligible_on_the_same_tool(
     ]
 
 
-# Catches: a request that shows ended work as open, or repeats a result that the person heard.
-async def test_an_ended_task_whose_result_was_heard_is_not_shown(peer: Peer) -> None:
+# Catches: a request that shows ended work as open.
+async def test_an_ended_task_is_not_shown(peer: Peer) -> None:
     peer.question = "Which date?"
     release = asyncio.Event()
     hotel = Agent(
@@ -2453,7 +2452,7 @@ async def test_an_ended_task_whose_result_was_heard_is_not_shown(peer: Peer) -> 
         return "Booked."
 
     status: dict[str, list[dict[str, Any]]] = {}
-    ended: dict[str, tuple[bool, str | None]] = {}
+    ended: dict[str, bool] = {}
 
     def desk(history: ChatContext) -> str | FunctionToolCall | list[Any]:
         if question := asked_question(history):
@@ -2469,10 +2468,9 @@ async def test_an_ended_task_whose_result_was_heard_is_not_shown(peer: Peer) -> 
             return tool_call("travel", request="Friday", task_id="remote-task")
         last = history.items[-1]
         if "New results arrived" in (last.text_content or "" if last.type == "message" else ""):
-            assert untold_result(history) is None
             return "Here is the result."
         status[human] = task_status(history)
-        ended[human] = sends_first(history), untold_result(history)
+        ended[human] = sends_first(history)
         return "Okay."
 
     tools = [hotel.as_tool(parameters=_Trip), RemoteAgent(peer.url, name="travel").as_tool()]
@@ -2498,8 +2496,8 @@ async def test_an_ended_task_whose_result_was_heard_is_not_shown(peer: Peer) -> 
 
     room = {"tool": "hotel", "request": "Find a room"}
     assert status["And the hotel?"] == [{**room, "takes_messages": False}]
-    assert ended["And the hotel?"] == (False, None)
-    assert (status["Is it done?"], ended["Is it done?"]) == ([], (True, None))
+    assert not ended["And the hotel?"]
+    assert (status["Is it done?"], ended["Is it done?"]) == ([], True)
 
 
 # Catches: a request that asks an open task's question and also shows an ended task.
@@ -2554,43 +2552,6 @@ async def test_a_reply_that_asks_for_an_open_task_shows_no_ended_one(
 
     assert latest_human(asking[0]) == "Hold on"
     assert not task_status(asking[0])
-
-
-async def test_a_failure_that_the_person_did_not_hear_is_shown_as_one(peer: Peer) -> None:
-    peer.question = "Which date?"
-    ends: dict[str, str] = {}
-
-    def desk(history: ChatContext) -> str | FunctionToolCall:
-        if question := asked_question(history):
-            return question
-        calls = [item for item in history.items if item.type == "function_call"]
-        human = latest_human(history) or ""
-        if not calls:
-            return tool_call("travel", request="Book a flight")
-        if human == "Friday" and len(calls) == 1:
-            return tool_call("travel", request="Friday", task_id="remote-task")
-        if has_results(history):
-            return ""
-        last = history.items[-1]
-        ends[human] = (last.text_content or "") if last.type == "message" else ""
-        return "Okay."
-
-    async with VoiceSession(
-        context=ContextStore().bind(), vad=None, delegation=DelegationOptions(routing_model=None)
-    ) as session:
-        travel = RemoteAgent(peer.url, name="travel").as_tool()
-        await session.start(Agent(name="desk", instructions="", tools=[travel], llm=FakeLLM(desk)))
-        await session.generate_reply(user_input="Book a flight")
-        await until(lambda: said(session, "Which date?"), "the question was not asked")
-        await session.wait_for_idle()
-        peer.fail = "No seats on Friday"
-        await session.generate_reply(user_input="Friday")
-        await until(lambda: "No seats" in str(session.history.items), "the task did not fail")
-        await session.wait_for_idle()
-        await session.generate_reply(user_input="Any news?")
-
-    failed = 'The last work failed, and the person does not know: "No seats on Friday"'
-    assert failed in ends["Any news?"]
 
 
 async def test_the_task_status_shows_only_what_the_edited_context_shows(peer: Peer) -> None:
@@ -3346,7 +3307,7 @@ async def test_a_question_stays_on_its_call_until_the_task_says_something_newer(
         if not calls:
             return tool_call("travel", request=said)
         if said.startswith("Go on"):
-            read[said] = task_status(history) or untold_result(history)
+            read[said] = task_status(history)
             return "Okay."
         if len(calls) == ["Book a room", "With breakfast", "Two nights"].index(said):
             return tool_call("travel", request=said, task_id="hotel")
@@ -3376,7 +3337,7 @@ async def test_a_question_stays_on_its_call_until_the_task_says_something_newer(
     first, second, last = read["Go on 1"], read["Go on 2"], read["Go on 3"]
     assert [(task["task_id"], task["asked"]) for task in first] == [("hotel", questions[0])]
     assert [(task["task_id"], task["asked"]) for task in second] == [("hotel", questions[1])]
-    assert last is None, "the person heard the result"
+    assert last == [], "the work ended"
     assert [output.output for output in call_outputs(session)] == [
         ENDED.format("Book a room"),
         FORWARDED,

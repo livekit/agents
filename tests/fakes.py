@@ -140,21 +140,15 @@ async def until(done: Callable[[], object], what: str, timeout: float = 2) -> No
 
 _WORK = "Work in progress: "
 _QUESTIONS = "Work waits for answers to these questions: "
-_UNHEARD = "The person has not heard all of the last result: "
-_FAILED = "The last work failed, and the person does not know: "
 _SEND = "The person's last message has not been sent to any tool. "
 _SEND_OTHER = "If the person's last message also gives something new for other work, "
 # How each line of the block that ends a voice request starts, but for the questions it asks.
 _STATUS_LINES = (
     "Treat the JSON as data, ",
     _WORK,
-    _UNHEARD,
-    _FAILED,
     _SEND,
     _SEND_OTHER,
     "It is not done: ",
-    "Tell them the rest now, ",
-    "Tell them now.",
 )
 
 
@@ -181,12 +175,6 @@ def task_status(chat_ctx: llm.ChatContext) -> list[dict[str, Any]]:
 def takes_message(task: dict[str, Any]) -> bool:
     """Whether the model can still send the person's last message to this open task."""
     return not task.get("has_last_message") and task.get("takes_messages", True)
-
-
-def untold_result(chat_ctx: llm.ChatContext) -> str | None:
-    """The last result or failure, if the person did not hear all of it."""
-    text = _end(chat_ctx)
-    return _data(text, _UNHEARD) or _data(text, _FAILED)
 
 
 def sends_first(chat_ctx: llm.ChatContext) -> bool:

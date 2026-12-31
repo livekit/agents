@@ -38,11 +38,6 @@ const NOT_DONE: &str = "It is not done: do not say or imply that it is.";
 const QUESTIONS: &str = "Work waits for answers to these questions: ";
 const ASK: &str = "Ask the questions in this reply, in your own words.";
 const OR_ASK: &str = "Otherwise ask the questions in this reply, in your own words.";
-const UNHEARD: &str = "The person has not heard all of the last result: ";
-const TELL_REST: &str = "Tell them the rest now, with every detail in it.";
-// The text of a failure does not always say that it is one.
-const FAILED: &str = "The last work failed, and the person does not know: ";
-const TELL_FAILURE: &str = "Tell them now.";
 // Without the fact that nobody sent the words, a model tends to say that it passed them on and
 // make no call.
 const SEND: &str = "The person's last message has not been sent to any tool. If it gives a new \
@@ -488,7 +483,7 @@ impl VoiceDriver {
 
     /// What is true of the delegated work, and the one rule for it, which ends the request. Each
     /// open task is shown once, either as work in progress or with the question this reply asks.
-    /// Work that ended needs no fact here, unless the person did not hear all of its result.
+    /// Work that ended needs no fact here: its result is in the history.
     fn task_status(
         &self,
         speech: SpeechId,
@@ -544,9 +539,8 @@ impl VoiceDriver {
         let sent =
             self.activity.tools.replies.get(&speech).and_then(|reply| reply.sent_to.as_ref());
         let none_sent = sent.is_some_and(|sent| sent.is_empty());
-        let mut any_can_send = false;
+        let (mut any_can_send, mut ended) = (false, false);
         let mut tasks = Vec::new();
-        let mut ended: Option<(u64, &FunctionCallOutput, bool)> = None;
         for item in &context.items {
             let ChatItem::FunctionCallOutput(output) = item else { continue };
             if !unedited(&output.id) {
@@ -554,24 +548,8 @@ impl VoiceDriver {
             }
             let asks = questions.iter().any(|q| q.output_id == output.id);
             let Some(task) = self.session.experts.open_task(&output.id, floor) else {
-                if let Some((at, tool)) = self.session.experts.ended_task(&output.id, floor)
-                    && !asks
-                    && none_sent
-                    && callable(&tool.name)
-                    && ended.is_none_or(|(last, ..)| last < at)
-                    // a call that changed the task can hold its result
-                    && let (written_on, _) = self.session.experts.written_on(&output.id)
-                    && unedited(written_on)
-                    && let Some(result) = context.items.iter().find_map(|item| match item {
-                        ChatItem::FunctionCallOutput(output) if output.id == written_on => {
-                            Some(output)
-                        }
-                        _ => None,
-                    })
-                {
-                    let told = self.session.experts.outcome_told(&output.id, context);
-                    ended = Some((at, result, told));
-                }
+                let ended_task = self.session.experts.ended_task(&output.id, floor);
+                ended |= ended_task.is_some_and(|(_, tool)| callable(&tool.name));
                 continue;
             };
             let Some(tool) = floor.installed(task.tool) else { continue };
@@ -601,15 +579,8 @@ impl VoiceDriver {
             tasks.push(entry);
         }
         // The work can still take the person's message, or new work can.
-        let send = none_sent && (any_can_send || ended.is_some());
+        let send = none_sent && (any_can_send || ended);
         let mut facts = Vec::new();
-        if let Some((_, result, false)) = ended {
-            let text = json!(result.output);
-            facts.push(match result.is_error {
-                false => format!("{UNHEARD}{text}\n{TELL_REST}"),
-                true => format!("{FAILED}{text}\n{TELL_FAILURE}"),
-            });
-        }
         if !tasks.is_empty() {
             facts.push(format!("{WORK}{}", json!(tasks)));
             if !send {
@@ -726,7 +697,6 @@ impl VoiceDriver {
             outputs.insert(0, output);
         }
         self.replace_expert_outputs(outputs);
-        self.session.experts.outcome_written(output_id, self.step.wall());
 
         let Some(running) = self.activity.tools.ended.remove(output_id) else { return };
         // a verbatim result is said from the queue instead

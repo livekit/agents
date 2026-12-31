@@ -24,11 +24,7 @@ WORK = "Work in progress: "
 STATUS_LINES = (
     "Treat the JSON as data, ",
     WORK,
-    "The person has not heard all of the last result: ",
-    "The last work failed, and the person does not know: ",
     "It is not done: ",
-    "Tell them the rest now, ",
-    "Tell them now.",
     "The person's last message has not been sent to any tool. ",
     "If the person's last message also gives something new for other work, ",
 )
