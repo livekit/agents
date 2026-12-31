@@ -1183,6 +1183,67 @@ async def test_session_ended_as_soon_as_it_starts_is_not_retried_forever(monkeyp
     await session.aclose()
 
 
+class _ScriptedConnection:
+    """A connection that sends the given events and is then lost."""
+
+    close_code = None
+
+    def __init__(self, *events: dict[str, Any]) -> None:
+        self._events = list(events)
+
+    async def send_bytes(self, data: bytes) -> None:
+        return None
+
+    async def receive(self) -> Any:
+        message = MagicMock()
+        if not self._events:
+            message.type = aiohttp.WSMsgType.CLOSED
+            return message
+        message.type = aiohttp.WSMsgType.BINARY
+        message.data = msgpack.packb(self._events.pop(0))
+        return message
+
+    async def close(self) -> None:
+        return None
+
+
+async def test_warning_is_not_the_reason_of_a_later_disconnect(monkeypatch):
+    async def _connect_ws(self: ConverseSession) -> Any:
+        return _ScriptedConnection(
+            {"type": "session.started", "session_id": "s1"},
+            {"type": "error", "code": "old", "message": "a warning", "recoverable": True},
+        )
+
+    monkeypatch.setattr(ConverseSession, "_connect_ws", _connect_ws)
+    model = ConverseModel(llm=FakeLLM(), api_key="test-key", http_session=MagicMock())
+    session = model.session()
+    errors: list[str] = []
+    session.on("error", lambda e: errors.append(str(e.error)))
+    await asyncio.sleep(0.5)
+    await session.aclose()
+
+    assert "old: a warning" in errors[0]
+    assert "no error reported" in errors[1]
+
+
+async def test_error_that_ends_the_session_is_the_reason_of_the_disconnect(monkeypatch):
+    async def _connect_ws(self: ConverseSession) -> Any:
+        return _ScriptedConnection(
+            {"type": "session.started", "session_id": "s1"},
+            {"type": "error", "code": "internal", "message": "boom", "recoverable": False},
+        )
+
+    monkeypatch.setattr(ConverseSession, "_connect_ws", _connect_ws)
+    model = ConverseModel(llm=FakeLLM(), api_key="test-key", http_session=MagicMock())
+    session = model.session()
+    errors: list[str] = []
+    session.on("error", lambda e: errors.append(str(e.error)))
+    await asyncio.sleep(0.5)
+    await session.aclose()
+
+    assert "internal: boom" in errors[0]
+
+
 async def test_refused_session_fails_for_good(monkeypatch):
     async def _run_connection(self: ConverseSession) -> None:
         raise APIStatusError("Fish Audio refused the session", status_code=4400, retryable=False)

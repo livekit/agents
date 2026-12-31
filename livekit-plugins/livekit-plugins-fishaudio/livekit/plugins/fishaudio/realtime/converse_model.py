@@ -972,13 +972,14 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
             self._send(frame)
 
     def _on_error(self, event: dict[str, Any]) -> None:
-        self._last_error = f"{event.get('code')}: {event.get('message')}"
+        error = f"{event.get('code')}: {event.get('message')}"
         if event.get("recoverable"):
-            logger.warning("Fish Audio reported an error", extra={"error": self._last_error})
-            self._emit_error(APIError(f"Fish Audio error: {self._last_error}"), recoverable=True)
+            logger.warning("Fish Audio reported an error", extra={"error": error})
+            self._emit_error(APIError(f"Fish Audio error: {error}"), recoverable=True)
             return
         # the server closes the session next, and the close is what gets reported
-        logger.error("Fish Audio ended the session", extra={"error": self._last_error})
+        self._last_error = error
+        logger.error("Fish Audio ended the session", extra={"error": error})
 
     def _item_id(self, turn_id: str) -> str:
         return f"fish_{self._conn_tag}_{turn_id}"
