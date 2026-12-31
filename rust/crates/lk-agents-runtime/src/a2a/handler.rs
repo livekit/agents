@@ -92,7 +92,7 @@ pub struct ExactOutput {
 pub struct SessionWrite {
     pub state: serde_json::Value,
     pub history: Vec<lk_agents_abi::ChatItem>,
-    pub reply: oneshot::Sender<Result<(), lk_agents_abi::storage::StorageError>>,
+    pub reply: oneshot::Sender<Result<serde_json::Value, lk_agents_abi::storage::StorageError>>,
 }
 
 /// What the handler reports through.
@@ -238,13 +238,10 @@ impl HandlerPort for HandlerTurn {
         Box::pin(async move {
             let (reply, received) = oneshot::channel();
             self.wait_output_admissions().await;
-            self.reports
-                .send(Report::Session(SessionWrite { state: state.clone(), history, reply }))
-                .await;
+            self.reports.send(Report::Session(SessionWrite { state, history, reply })).await;
             received.await.map_err(|_| {
                 lk_agents_abi::storage::StorageError::Invalid("the turn has ended".into())
-            })??;
-            Ok(state)
+            })?
         })
     }
     fn progress(&self, text: String) -> BoxFuture<'_, ()> {
@@ -385,7 +382,7 @@ impl Handler {
                 && let Ok(output) = &result
                 && let Some(err) = &output.error
             {
-                log::error!(target: lk_agents_abi::LOG_TARGET, partition_key = ctx.partition_key.as_str(); "the a2a_session handler raised; the task fails: {err}");
+                log::error!(target: lk_agents_abi::LOG_TARGET, partition_key = ctx.partition_key.as_str(), (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = err; "the a2a_session handler raised; the task fails");
             }
             result
         }));

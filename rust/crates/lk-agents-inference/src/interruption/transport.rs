@@ -524,7 +524,7 @@ async fn run_once(
         match send_task.await {
             Ok(Err(error)) => log::debug!(
                 target: lk_agents_abi::LOG_TARGET,
-                "interruption send failed after the connection ended: {error}"
+                (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "interruption send failed after the connection ended"
             ),
             // cancelled here, or a panic the executor reported
             Ok(Ok(())) | Err(TaskError::Cancelled | TaskError::Panicked(_)) => {}

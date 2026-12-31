@@ -56,6 +56,13 @@ pub struct LocalInputDelivery {
     owner: DeliveryOwner,
 }
 
+impl LocalInputDelivery {
+    /// The question this delivery answers.
+    pub fn request(&self) -> &InputRequestRef {
+        &self.request
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct LocalInputs {
     requests: BTreeMap<String, Request>,

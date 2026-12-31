@@ -206,6 +206,16 @@ impl TelemetrySpan {
 type TelemetryImpl =
     <crate::generated::implementations::Selected as super::Implementations>::Telemetry;
 
+/// Whether a GenAI attribute carries content in a hosted log.
+#[pyfunction]
+#[pyo3(signature = (key))]
+pub fn _core_genai_content(py: Python<'_>, key: ::std::string::String) -> PyResult<bool> {
+    let out = crate::py_calls::detached(py, || {
+        <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_genai_content(key)
+    });
+    ::pyo3::PyResult::Ok(out)
+}
+
 /// Starts the process's exporter, stamping `sdk_version`, with the application endpoint from
 /// the `OTEL_EXPORTER_OTLP_*` environment, and the process's product statistics unless they
 /// are opted out of. Later calls do nothing.

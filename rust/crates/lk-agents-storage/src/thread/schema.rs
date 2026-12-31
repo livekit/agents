@@ -115,8 +115,8 @@ statement! {
 statement! {
     /// Takes the partition when nobody holds it, its lease lapsed, or this holder already has it,
     /// unless an older message is still waiting for it: waiters go in arrival order. A waiting
-    /// message stops counting once its row is older than `wait_ms`
-    /// (its waiter died) or once it is queued in the inbox (drained as one batch). A run with no
+    /// message stops counting once its waiter has not confirmed it for `wait_ms`
+    /// ([`ConfirmWaiting`]: the waiter died) or once it is queued in the inbox (drained as one batch). A run with no
     /// task row is not ordered. Answers the partition's version when taken.
     TakeLease<'a> {
         partition_key: &'a str,
@@ -267,6 +267,8 @@ INSERT OR IGNORE INTO tasks
   (task_id, partition_key, endpoint, name, message_id, status, data, internal, updated_at_ms)
 SELECT :task_id, :partition_key, :endpoint,
   :name, :message_id, 'submitted', jsonb(:data), jsonb(:internal), CAST(unixepoch('subsec') * 1000 AS INTEGER)
+WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE partition_key = :partition_key
+  AND task_id = json_extract(:data, '$.history[0].taskId') AND status IN ('completed', 'failed', 'canceled', 'rejected'))
 "#
 }
 
@@ -292,12 +294,23 @@ WHERE partition_key = :partition_key AND message_id = :message_id AND task_id = 
 }
 
 statement! {
+    /// The message's waiter is alive: its row keeps its place in [`TakeLease`]'s order.
+    ConfirmWaiting<'a> { partition_key: &'a str, task_id: &'a str } => r#"
+UPDATE tasks SET updated_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+WHERE partition_key = :partition_key AND task_id = :task_id AND status = 'submitted'
+"#
+}
+
+statement! {
     /// The pickup's first half: the status of a row still runnable (`working` means a dead
-    /// holder had it; a row a turn answered `working` is no run's).
+    /// holder had it; a row a turn answered `working` is no run's). A receipt holds one
+    /// message and only a turn appends to it, so a row with a second message had its turn: a
+    /// message that continues it took it along.
     SelectPickupStatus<'a> { partition_key: &'a str, task_id: &'a str } => r#"
 SELECT status FROM tasks
 WHERE partition_key = :partition_key AND task_id = :task_id AND status IN ('submitted', 'working')
   AND NOT COALESCE(json_extract(internal, '$.answered'), 0)
+  AND COALESCE(json_array_length(data, '$.history'), 0) < 2
 "#
 }
 
@@ -308,6 +321,7 @@ UPDATE tasks
 SET status = 'working', updated_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
 WHERE partition_key = :partition_key AND task_id = :task_id AND status IN ('submitted', 'working')
   AND NOT COALESCE(json_extract(internal, '$.answered'), 0)
+  AND COALESCE(json_array_length(data, '$.history'), 0) < 2
 "#
 }
 
@@ -318,6 +332,7 @@ UPDATE tasks
 SET status = 'working', updated_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
 WHERE partition_key = :partition_key AND task_id = :task_id AND status IN ('submitted', 'working')
   AND NOT COALESCE(json_extract(internal, '$.answered'), 0)
+  AND COALESCE(json_array_length(data, '$.history'), 0) < 2
   AND EXISTS (SELECT 1 FROM partitions WHERE partition_key = :partition_key AND lease_token = :token)
 "#
 }
@@ -330,22 +345,45 @@ SELECT status FROM tasks WHERE partition_key = :partition_key AND task_id = :tas
 }
 
 statement! {
-    /// Fails a `working` row whose holder died.
-    FailOrphan<'a> { partition_key: &'a str, task_id: &'a str, status_message: SqlValue } => r#"
+    /// Fails a row no turn answered: a dead holder's, or one that never had its turn, which alone
+    /// fails when `only_submitted`. A queued or claimed continuation still owns its target across
+    /// the lease handoff. Only the replies are kept of its `internal`.
+    FailOrphan<'a> {
+        partition_key: &'a str,
+        task_id: &'a str,
+        status_message: SqlValue,
+        merged_path: &'a str,
+        only_submitted: bool,
+    } => r#"
 UPDATE tasks
-SET status = 'failed', internal = NULL, data = jsonb_set(data, '$.status_message', jsonb(:status_message)),
+SET status = 'failed',
+  internal = CASE WHEN internal -> '$.replies' IS NOT NULL
+    THEN jsonb_object('replies', internal -> '$.replies') END,
+  data = jsonb_set(data, '$.status_message', jsonb(:status_message)),
   updated_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
-WHERE partition_key = :partition_key AND task_id = :task_id AND status = 'working'
+WHERE partition_key = :partition_key AND task_id = :task_id
+  AND (status = 'submitted' OR (status = 'working' AND NOT :only_submitted))
+  AND NOT COALESCE(json_extract(internal, '$.answered'), 0)
+  AND NOT EXISTS (SELECT 1 FROM tasks receipt
+    WHERE receipt.partition_key = :partition_key AND receipt.status IN ('submitted', 'working')
+      AND (json_extract(receipt.data, '$.history[0].taskId') = :task_id OR EXISTS (
+        SELECT 1 FROM tasks merged
+        WHERE merged.partition_key = :partition_key
+          AND merged.task_id = json_extract(receipt.data, '$.history[0].taskId')
+          AND json_extract(merged.data, :merged_path) = :task_id)))
 "#
 }
 
 statement! {
     /// `tasks/cancel`: a row not yet terminal goes `canceled`, `metadata` merged over its own,
-    /// its pending question dropped. A terminal row is left as it is.
+    /// its status message removed and only the replies kept of its `internal`. A terminal row is
+    /// left as it is.
     CancelTask<'a> { partition_key: &'a str, task_id: &'a str, metadata: SqlValue } => r#"
 UPDATE tasks
-SET status = 'canceled', internal = NULL,
-  data = jsonb_set(data, '$.metadata', jsonb(json_patch(COALESCE(data -> '$.metadata', '{}'), :metadata))),
+SET status = 'canceled',
+  internal = CASE WHEN internal -> '$.replies' IS NOT NULL
+    THEN jsonb_object('replies', internal -> '$.replies') END,
+  data = jsonb_set(jsonb_remove(data, '$.status_message'), '$.metadata', jsonb(json_patch(COALESCE(data -> '$.metadata', '{}'), :metadata))),
   updated_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
 WHERE partition_key = :partition_key AND task_id = :task_id AND status IN ('submitted', 'working', 'input-required')
 "#
@@ -361,6 +399,8 @@ INSERT OR IGNORE INTO inbox (id, partition_key, task_id, message_id, message, re
 SELECT MAX(COALESCE((SELECT MAX(id) FROM inbox), 0), COALESCE((SELECT MAX(drained_id) FROM partitions), 0)) + 1,
   :partition_key, :task_id, :message_id, jsonb(:message), CAST(unixepoch('subsec') * 1000 AS INTEGER)
 WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE partition_key = :partition_key AND message_id = :message_id)
+  AND NOT EXISTS (SELECT 1 FROM tasks WHERE partition_key = :partition_key
+    AND task_id = json_extract(:message, '$.taskId') AND status IN ('completed', 'failed', 'canceled', 'rejected'))
 "#
 }
 
@@ -501,6 +541,12 @@ WHERE partition_key = :partition_key AND NOT EXISTS (SELECT 1 FROM events WHERE 
 statement! {
     /// Inserts a task row or updates every column but its `pos`; a terminal row stays as it is,
     /// and a task id another partition holds fails the commit as [`InsertItem`] does.
+    /// Check for a submitted follow-up in this same transaction. Either it wins
+    /// and the next turn supplies the outcome, or completion wins and admission
+    /// refuses a late follow-up. A picked-up one is no longer submitted: its owner says it is
+    /// `changing`, and then no end of another turn counts. Never publish the superseded
+    /// answer, question or failure, nor a `Working` that would end the exchange.
+    /// A follow-up to a task merged into this one is this one's.
     /// A task stored as ended loses its private `caller_transcript`.
     UpsertTask<'a> {
         partition_key: &'a str,
@@ -512,16 +558,34 @@ statement! {
         status: &'a str,
         data: SqlValue,
         internal: SqlValue,
+        verbatim_path: &'a str,
+        merged_path: &'a str,
+        interrupted_path: &'a str,
+        changing: bool,
     } => r#"
 INSERT INTO tasks
   (task_id, partition_key, name, message_id, status, data, internal, updated_at_ms)
 SELECT :task_id, :partition_key,
-  :name, :message_id, :status, jsonb(:data),
-  CASE WHEN :status IN ('completed', 'failed', 'canceled', 'rejected')
+  :name, :message_id, CASE WHEN pending THEN 'working' ELSE :status END,
+  CASE WHEN pending THEN jsonb_remove(:data, '$.artifacts', '$.status_message', :verbatim_path, :interrupted_path) ELSE jsonb(:data) END,
+  CASE WHEN pending THEN jsonb_remove(:internal, '$.ask', '$.answered')
+    WHEN :status IN ('completed', 'failed', 'canceled', 'rejected')
     THEN jsonb(NULLIF(json_remove(:internal, '$.caller_transcript'), '{}'))
     ELSE jsonb(:internal) END,
   CAST(unixepoch('subsec') * 1000 AS INTEGER)
-FROM partitions
+FROM partitions, (
+  SELECT CASE WHEN :changing AND (:status <> 'working' OR json_extract(:internal, '$.answered')) THEN 1
+    WHEN (:status = 'completed' AND json_type(:data, '$.artifacts') IS NOT NULL)
+    OR :status IN ('failed', 'input-required') OR json_extract(:internal, '$.answered') THEN EXISTS (
+    SELECT 1 FROM tasks receipt
+    WHERE receipt.partition_key = :partition_key AND receipt.status = 'submitted'
+      AND (json_extract(receipt.data, '$.history[0].taskId') = :task_id OR EXISTS (
+        SELECT 1 FROM tasks merged
+        WHERE merged.partition_key = :partition_key
+          AND merged.task_id = json_extract(receipt.data, '$.history[0].taskId')
+          AND json_extract(merged.data, :merged_path) = :task_id))
+  ) ELSE 0 END AS pending
+)
 WHERE partition_key = :partition_key AND version = :version AND lease_token = :token
 ON CONFLICT(task_id) DO UPDATE SET
   status = excluded.status, name = excluded.name, message_id = excluded.message_id,
@@ -938,11 +1002,18 @@ mod tests {
             (InsertItem::SQL, InsertItemUnfenced::SQL),
             (DeleteItem::SQL, DeleteItemUnfenced::SQL),
             (InsertEvent::SQL, InsertEventUnfenced::SQL),
-            (UpsertTask::SQL, UpsertTaskUnfenced::SQL),
         ] {
             assert!(fenced.contains(fence), "{fenced}");
             assert_eq!(fenced.replace(fence, run_not_ended), unfenced);
         }
+        // Only the leased projection can defer completion to a queued turn. The
+        // fence and the terminal-row guard still match the append-only write.
+        let guard =
+            |sql: &'static str| sql.split_once("\nWHERE partition_key = :partition_key").unwrap().1;
+        assert_eq!(
+            guard(UpsertTask::SQL).replace(fence, run_not_ended),
+            guard(UpsertTaskUnfenced::SQL)
+        );
         assert_eq!(
             CommitAndRelease::SQL.replace(
                 "lease_expires_at_ms = 0, lease_token = NULL",

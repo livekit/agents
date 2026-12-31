@@ -7,6 +7,7 @@ use crate::tool_executor::{Delivery, Handling, StepEnd, ToolFollowUp, ToolsExecu
 use crate::trace::{CoreStep, ToolStep};
 use lk_agents_abi::{ChatItem, Ts};
 use lk_agents_core::agent_run::AgentRunContinuation;
+use lk_agents_core::delegation::remote::facts;
 use std::collections::BTreeMap;
 
 // AgentRun selects the tool outcome; voice only adds floor and interruption constraints.
@@ -59,6 +60,24 @@ impl VoiceDriver {
                 _ => {}
             }
         }
+        // The model spoke, then delegated: it knows nothing new until the task reports, so a
+        // second reply only repeats the first or makes something up.
+        // Keep a mandatory server reply on this speech until the provider sends it.
+        let must_reply = self.activity.realtime_activity().is_some_and(|rt| {
+            let caps = rt.session.capabilities;
+            caps.auto_tool_reply_generation && !caps.supports_silent_tool_replies
+        });
+        if !end.forwarded_text_empty && !must_reply {
+            let delegations = self.activity.expert_tools();
+            for output in &mut event.function_call_outputs {
+                let running = end.executions.iter().any(|execution| {
+                    execution.call.call_id == output.call_id
+                        && execution.raw_update.is_some()
+                        && delegations.iter().any(|tool| tool.name == execution.call.name)
+                });
+                output.reply_required &= !running;
+            }
+        }
         let handling = Handling { speech, step, end, items, terminal_call, event };
         if !handling.event.function_calls.is_empty() && self.activity.hook_bound.is_some() {
             let id = self.activity.hooks.mint();
@@ -91,6 +110,27 @@ impl VoiceDriver {
             }
         }
         self.finish_tool_results(handling, true);
+    }
+
+    /// Lists a result the person must hear, which the receipt of a message to a running task is
+    /// not. A realtime server is sent no note on it, so a realtime session lists none.
+    pub(super) fn must_hear(&mut self, output: &lk_agents_abi::FunctionCallOutput) {
+        let receipt = matches!(output.output.as_str(), facts::FORWARDED | facts::TRACKED);
+        if !receipt && self.activity.realtime().is_none() {
+            self.activity.tools.unheard.add(output);
+        }
+    }
+
+    /// The planned step of `speech` ended with `text` heard; a discarded preemptive reply never
+    /// was one.
+    pub(super) fn step_heard(&mut self, speech: SpeechId, text: &str, cut: bool) {
+        let state = self.activity.speech_scheduler.speech(speech);
+        let unheard = &mut self.activity.tools.unheard;
+        if state.is_some_and(|s| s.scheduled()) {
+            unheard.reply_ended(speech, text, cut);
+        } else {
+            unheard.forget(speech);
+        }
     }
 
     fn finish_tool_results(&mut self, handling: Handling, hosted: bool) {
@@ -148,6 +188,21 @@ impl VoiceDriver {
                 // Recorded now: after every item the session stamped before it, so the
                 // history holds two replies' questions in the order they were put.
                 output.created_at = output.created_at.max(self.step.wall());
+            }
+        }
+        for item in &items {
+            // a running call has no result yet, and no reply tells one said as written
+            let untold = |output: &lk_agents_abi::FunctionCallOutput| {
+                end.executions.iter().any(|execution| {
+                    execution.call.call_id == output.call_id
+                        && (execution.end.is_none()
+                            || matches!(execution.delivery, Some(Delivery::Say(_))))
+                })
+            };
+            if let ChatItem::FunctionCallOutput(output) = item
+                && !untold(output)
+            {
+                self.must_hear(output);
             }
         }
         if let Some(rt) = self.activity.realtime_activity()

@@ -254,6 +254,31 @@ impl Trace {
         push_event(self, span.context.span_id, at, E::NAME, &event);
     }
 
+    /// At session close, split the declared SIP fields from the open set of custom headers.
+    /// Only the exact phoneNumber key is private on the 1.x wire.
+    pub fn session_sip(
+        &mut self,
+        span: &ManualSpan<AgentSession>,
+        mut fields: BTreeMap<String, String>,
+    ) -> lk_agents_abi::telemetry::spans::session::SipAttrs {
+        use lk_agents_abi::telemetry::{decl::Content, record::Value, spans::session::SipAttrs};
+        let fixed = SipAttrs {
+            sip_phone_number: fields.remove("phoneNumber").map(Content),
+            call_id: fields.remove("callID"),
+            call_id_full: fields.remove("callIDFull"),
+            trunk_id: fields.remove("trunkID"),
+            rule_id: fields.remove("ruleID"),
+        };
+        if let Some(open) = self.open.get_mut(&span.context.span_id) {
+            open.attributes.extend(
+                fields.into_iter().map(|(key, value)| {
+                    (Key::Owned(format!("lk.sip.{key}")), Value::String(value))
+                }),
+            );
+        }
+        fixed
+    }
+
     /// Replaces `span`'s start attributes, as OpenTelemetry's `set_attributes` does on a live
     /// span: for what the entity learns after the span opened.
     pub fn set<D: SpanDecl>(&mut self, span: &ManualSpan<D>, decl: D) {

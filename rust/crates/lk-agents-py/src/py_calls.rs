@@ -312,7 +312,7 @@ pub(crate) fn off_thread(what: &'static str, work: impl FnOnce() + Send + 'stati
             if let Err(lost) =
                 lk_agents_runtime::net::blocking_io::blocking_io().run((), work).await
             {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "{what}: {lost}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = lost; "{what}");
             }
         }),
         Err(_) => {
@@ -802,7 +802,7 @@ impl Notifier {
         };
         if schedule && let Err(e) = Python::attach(|py| self.schedule(py, &context)) {
             // The drain was never queued: dropped, it already released the queue.
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "{label} failed: {e}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = e; "{label} failed");
         }
     }
 
@@ -875,7 +875,7 @@ fn deliver(py: Python<'_>, notices: &Notices) {
                 Ok(())
             })();
             if let Err(e) = delivered {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "{label} failed: {e}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = e; "{label} failed");
             }
         }
     }
@@ -894,8 +894,8 @@ where
     boxed_future_into_py(py, Box::pin(fut))
 }
 
-/// The synchronous half of an awaited `_core` entry, [`detached`] in the running loop's context:
-/// the tasks it spawns are driven by the entry, as its future's are.
+/// Run a synchronous call or the synchronous part of an awaited call in the caller's
+/// context so that proxies built before the loop started can deliver callbacks.
 pub fn detach_in_entry<R: Send>(py: Python<'_>, call: impl FnOnce() -> R + Send) -> R {
     let context = capture_context(py).ok();
     detached(py, || match context {

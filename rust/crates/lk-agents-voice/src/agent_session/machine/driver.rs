@@ -96,6 +96,11 @@ pub enum VoiceEvent {
     RemoteInputRetired {
         request: lk_agents_abi::session::InputRequestRef,
     },
+    /// The running task that `first_call_id` started took the message of the call `call_id`.
+    CallForwarded {
+        call_id: String,
+        first_call_id: String,
+    },
     /// The session could not deliver an answer it was forwarding: the words it tried, and why.
     RemoteResponseFailed {
         request: lk_agents_abi::session::InputRequestRef,
@@ -534,6 +539,9 @@ impl VoiceDriver {
             }
             Some(VoiceEvent::RemoteInputRetired { request }) => {
                 self.expert_response_queued(&request);
+            }
+            Some(VoiceEvent::CallForwarded { call_id, first_call_id }) => {
+                self.call_forwarded(&call_id, &first_call_id);
             }
             Some(VoiceEvent::RemoteResponseFailed { request, message, error }) => {
                 self.remote_response_failed(now, request, *message, &error);

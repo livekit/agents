@@ -240,7 +240,7 @@ fn method(p: &Proxy, m: &ProxyMethod) -> Result<String, String> {
         if m.kind == ProxyCall::Notify && matches!(q.ty, Ty::Error(_)) {
             // A later raise may consume the captured host exception before this notice drains.
             moved.push_str(&format!(
-                "        let {name}_arg = match ::pyo3::Python::attach(|py| -> ::pyo3::PyResult<::pyo3::Py<::pyo3::PyAny>> {{ Ok(({value}).unbind()) }}) {{\n            Ok(value) => value,\n            Err(error) => {{\n                log::warn!(target: ::lk_agents_abi::LOG_TARGET, \"{label} failed: {{error}}\");\n                return;\n            }}\n        }};\n",
+                "        let {name}_arg = match ::pyo3::Python::attach(|py| -> ::pyo3::PyResult<::pyo3::Py<::pyo3::PyAny>> {{ Ok(({value}).unbind()) }}) {{\n            Ok(value) => value,\n            Err(error) => {{\n                log::warn!(target: ::lk_agents_abi::LOG_TARGET, (::lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; \"{label} failed\");\n                return;\n            }}\n        }};\n",
                 name = q.name,
             ));
             args.push(format!("{}_arg.into_bound(py)", q.name));

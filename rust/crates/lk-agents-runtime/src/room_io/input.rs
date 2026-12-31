@@ -596,7 +596,7 @@ impl ParticipantAudioInput {
         };
         let (frames, dropped) = replayed_head(handler.wait_for_data(sid).await);
         if let Some(error) = dropped {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "pre-connect audio dropped for track {sid}: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "pre-connect audio dropped for track {sid}");
         }
         if let Some((span, _)) = self.first_frame.lock().as_ref() {
             let duration: Duration =

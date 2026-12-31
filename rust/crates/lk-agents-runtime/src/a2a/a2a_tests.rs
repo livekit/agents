@@ -655,10 +655,8 @@ async fn input_required_task_correlation_does_not_fabricate_a_tools_output(backe
         "the handler sees the previous items without a fabricated tool result"
     );
     assert_eq!(host.calls()[0].message, vec!["here it is"]);
-    let answered = s.partition(PARTITION_KEY).task(&first.task.task_id).await.unwrap().unwrap();
-    assert_eq!(answered.status, TaskState::Completed);
-    assert_eq!(answered.data.metadata.get(MERGED_INTO_KEY), Some(&json!(second.task.task_id)));
-    assert!(answered.internal.is_none(), "a completed row holds no pending transition");
+    let waiting = s.partition(PARTITION_KEY).task(&first.task.task_id).await.unwrap().unwrap();
+    assert_eq!(waiting, first.task, "a message that names no task leaves the question waiting");
     fx.cleanup(&[&s]).await;
 }
 
@@ -910,6 +908,9 @@ lk_agents_storage::contract!(
     a_lease_timeout_fails_the_early_row,
     a_rejected_message_leaves_no_submitted_row,
 );
+
+#[path = "correction_tests.rs"]
+mod corrections;
 
 /// A save refused past its resends fails the original task `storage-unavailable`, its staged
 /// changes absent: no new task, no answer in the history. A save refused as too large does too:

@@ -175,6 +175,10 @@ pub trait SessionCommands: std::any::Any + Send + Sync {
         driver: std::sync::Weak<dyn crate::a2a::remote::RemoteTaskDriver>,
     );
 
+    /// The task that `first_call_id` observes took the message of the call `call_id`; both are
+    /// item IDs. A text run ignores it: its result is the call's own return value.
+    fn call_forwarded(&self, call_id: &str, first_call_id: &str);
+
     /// Resolve through the saved operation-to-task association under the conversation owner.
     /// A claimant is the call whose peer just named this task. A lookup alone has none.
     fn remote_driver<'a>(

@@ -11,7 +11,7 @@ from collections.abc import Coroutine, Mapping
 from typing import Any
 
 from . import _core
-from ._bindings import CLIError
+from ._bindings import APIConnectionError, APIError, APIStatusError, CLIError
 from ._generated.cli import (
     CliArgs,
     CliArgsConsole,
@@ -78,7 +78,9 @@ def _dispatch(server: AgentServer, args: CliArgs) -> int:
 _RECORD_ATTRIBUTES = frozenset(logging.makeLogRecord({}).__dict__) | {"asctime", "message"}
 
 
-def _log_record(record: logging.LogRecord, formatter: logging.Formatter) -> LogRecord:
+def _log_record(
+    record: logging.LogRecord, formatter: logging.Formatter, *, code_location: bool
+) -> LogRecord:
     fields = {
         key: _lenient(value)
         for key, value in record.__dict__.items()
@@ -86,6 +88,27 @@ def _log_record(record: logging.LogRecord, formatter: logging.Formatter) -> LogR
     }
     if isinstance(record.msg, dict):
         fields.update(_lenient_mapping(record.msg))
+    if record.exc_info and (error := record.exc_info[1]) is not None:
+        fields.setdefault("exception.type", type(error).__name__)
+        if isinstance(error, APIError):
+            fields.setdefault("retryable", error.retryable)
+            status = error.__cause__ if isinstance(error, APIConnectionError) else error
+            if isinstance(status, APIStatusError):
+                fields.setdefault("status_code", status.status_code)
+            if request_id := error.request_id or getattr(status, "request_id", None):
+                fields.setdefault("request_id", request_id)
+            if error.detail:
+                fields.setdefault("lk.pii.provider_detail", error.detail)
+        elif isinstance(error, OSError) and error.errno is not None:
+            fields.setdefault("errno", error.errno)
+    if code_location:
+        for key, value in (
+            ("code.file.path", record.pathname),
+            ("code.function.name", record.funcName),  # None on a line the core logged
+            ("code.line.number", record.lineno),
+        ):
+            if value:
+                fields.setdefault(key, value)
     return LogRecord(
         level=record.levelname,
         logger=record.name,
@@ -125,7 +148,8 @@ class _LogFormatter(logging.Formatter):
         self._ensure_ascii = ensure_ascii
 
     def format(self, record: logging.LogRecord) -> str:
-        line = _core.format_log_record(_log_record(record, self), self._line_style)
+        normalized = _log_record(record, self, code_location=self._line_style == "json")
+        line = _core.format_log_record(normalized, self._line_style)
         if self._ensure_ascii and self._line_style == "json":
             return json.dumps(json.loads(line), ensure_ascii=True, separators=(",", ":"))
         return line
@@ -218,7 +242,7 @@ def _run_worker(server: AgentServer, args: CliArgsStart, *, unregistered: bool =
         loop.run_until_complete(_run_until_exit(server, shutdown, serve, drain=not devmode))
     except Exception as error:
         # Message first: the launcher shows it, and the traceback only on request.
-        logger.error("worker failed: %s", error, exc_info=error)
+        logger.error("worker failed", exc_info=error)
         return 1
     finally:
         _close_loop(loop, shutdown)

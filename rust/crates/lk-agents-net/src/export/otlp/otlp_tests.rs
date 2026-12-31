@@ -251,6 +251,7 @@ async fn cloud_requests_carry_one_job_and_its_identity() {
             ("lk.job_id", job.as_str()),
             ("room_id", &format!("RM_{job}")),
             ("lk.room_id", &format!("RM_{job}")),
+            ("lk.room_sid", &format!("RM_{job}")),
             ("lk.agent_name", "front-desk"),
             ("lk.cloud_agent_id", "CA_agent"),
         ] {
@@ -675,4 +676,69 @@ fn a_protobuf_round_trip_keeps_values() {
     let a = &decoded.resource_spans[0].scope_spans[0].spans[0].attributes;
     assert_eq!(attr(a, "n"), Some(&Any::IntValue(3)));
     assert_eq!(attr(a, "b"), Some(&Any::BytesValue(vec![1])));
+}
+
+// A process log can precede the recording decision. A report shares the wire format but
+// never goes to the application or follows the process log switch.
+#[tokio::test]
+async fn process_logs_follow_each_destination_and_reports_stay_on_cloud() {
+    for (enabled, redact, allow) in
+        [(true, true, true), (true, false, false), (false, false, false)]
+    {
+        let (url, mut rx) = endpoint(ok).await;
+        let (app_url, mut app_rx) = endpoint(ok).await;
+        let exporter = exporter(Limits::default());
+        exporter.configure_cloud(cloud(&url));
+        exporter.configure_app(Some(AppConfig {
+            allow_pii: allow,
+            ..AppConfig::with_endpoint(&app_url)
+        }));
+        exporter.open_job(key("AJ_1"), identity("AJ_1"));
+        let log = LogRecord {
+            scope: "customer".into(),
+            body: "request failed".into(),
+            time_unix_nanos: 5,
+            severity_number: 17,
+            severity_text: "ERROR".into(),
+            attributes: vec![
+                ("lk.pii.error".into(), "secret".into()),
+                ("exception.stacktrace".into(), "secret".into()),
+                ("exception.message".into(), "secret".into()),
+                ("status_code".into(), 429_i64.into()),
+            ],
+            span: None,
+            job: Some(key("AJ_1")),
+        };
+        exporter.record(Record::ProcessLog(log.clone()));
+        assert!(exporter.flush(None, LIMIT).await);
+        assert!(received(&mut rx).is_empty());
+        let check = |request: &Received, private: bool| {
+            let logs: ExportLogsServiceRequest = request.decode();
+            let record = &logs.resource_logs[0].scope_logs[0].log_records[0];
+            assert_eq!(attr(&record.attributes, "status_code"), Some(&Any::IntValue(429)));
+            assert_eq!(attr(&record.attributes, "lk.pii.error").is_some(), !private);
+            assert_eq!(attr(&record.attributes, "exception.stacktrace").is_some(), !private);
+            assert_eq!(
+                attr(&record.attributes, "exception.message").cloned(),
+                string(if private { REDACTED_EXCEPTION } else { "secret" })
+            );
+        };
+        let app = received(&mut app_rx);
+        assert_eq!(app[0].path, "/v1/logs");
+        check(&app[0], !allow);
+        exporter.register_job(
+            &key("AJ_1"),
+            CloudRecording { process_logs: enabled, redaction: redact, ..recording() },
+        );
+        assert!(exporter.flush(None, LIMIT).await);
+        let sent = received(&mut rx);
+        assert_eq!(sent.len(), usize::from(enabled));
+        if enabled {
+            check(&sent[0], redact);
+        }
+        exporter.record(Record::Log(LogRecord { scope: "chat_history".into(), ..log }));
+        assert!(exporter.flush(None, LIMIT).await);
+        assert_eq!(received(&mut rx).len(), 1);
+        assert!(received(&mut app_rx).is_empty());
+    }
 }

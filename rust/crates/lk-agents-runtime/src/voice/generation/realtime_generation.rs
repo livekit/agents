@@ -203,7 +203,7 @@ pub(crate) async fn realtime_generation_task(
         tools_running,
         request_ids,
     );
-    let forwarded_text_empty = finished.outcome.forwarded_text.is_empty();
+    let forwarded_text_empty = finished.outcome.forwarded_text.trim().is_empty();
     let next = run_tools(shared, handle, ctx, tools, forwarded_text_empty).await;
     Ok(deliver_realtime(handle, ctx.plan.step, wake, next, has_calls, finished))
 }
@@ -304,7 +304,11 @@ impl Generation<'_> {
     async fn end_message(&mut self) {
         let tail = self.segment.take().map(|mut segment| segment.finish());
         if let Some(leg) = self.leg.take() {
-            if let Some(tail) = tail {
+            // After a cut the synchronizer has retired this audio. A buffered text
+            // fragment would otherwise become the next speech's first word.
+            if let Some(tail) = tail
+                && !(self.state.has_audio_output() && self.handle.interrupted())
+            {
                 capture(Some(&leg), &tail.shown).await;
             }
             leg.flush();
@@ -655,8 +659,16 @@ impl RealtimeSpans {
                 );
                 telemetry::end(late, ());
             }
-            None => remember(&mut state.early, m.clone()),
+            None => {
+                remember(&mut state.early, m.clone());
+                drop(state);
+            }
         }
+        lk_agents_inference::telemetry::realtime_tokens(
+            session,
+            &m.tokens,
+            &model.unwrap_or_default(),
+        );
     }
 }
 

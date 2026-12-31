@@ -356,6 +356,7 @@ impl Dialect {
             per_response_tool_choice: c.per_response_tool_choice.unwrap_or(true),
             supports_say: c.supports_say.unwrap_or(false),
             supports_overlapping_speech: false,
+            supports_silent_tool_replies: false,
         }
     }
 }

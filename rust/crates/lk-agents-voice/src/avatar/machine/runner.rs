@@ -826,7 +826,7 @@ impl RunnerCore {
 }
 
 fn log_error(what: &str, e: &ProviderError) {
-    log::error!(target: lk_agents_abi::LOG_TARGET, error = e.to_string().as_str(); "Error in {what}");
+    log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = e.to_string().as_str(); "Error in {what}");
 }
 
 #[cfg(test)]
