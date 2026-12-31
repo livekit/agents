@@ -182,12 +182,12 @@ impl Drivers {
         state: &SessionSnapshot,
         remote_id: &str,
         endpoint: &str,
-        admission: CallAdmission,
+        mut admission: CallAdmission,
         candidate: Weak<dyn RemoteTaskDriver>,
     ) -> Result<RemoteCallAdmission, StorageError> {
         self.admit_configuration(remote_id, endpoint, &candidate)?;
         let task = match &admission {
-            CallAdmission::Continue(task) => task.clone(),
+            CallAdmission::Continue(task) | CallAdmission::Skip(task) => task.clone(),
             CallAdmission::Respond { request, .. } => request
                 .remote()
                 .ok_or_else(|| StorageError::Invalid("a remote response needs its task".into()))?
@@ -202,10 +202,17 @@ impl Drivers {
         let operations = operations(remote, remote_id, endpoint, &task);
         let key = (remote_id.into(), endpoint.into(), task.clone());
         let mut registry = self.0.lock();
-        let driver =
-            registry.driver(&key, &operations).or_else(|| live(&candidate)).ok_or_else(|| {
-                StorageError::Invalid("the remote task owner ended before admission".into())
-            })?;
+        let watching = registry.driver(&key, &operations);
+        if matches!(admission, CallAdmission::Skip(_)) {
+            if watching.is_some() {
+                return Ok(RemoteCallAdmission { admission, driver: None, response_claim: None });
+            }
+            // no running call brings the task's result: the call continues the task instead
+            admission = CallAdmission::Continue(task.clone());
+        }
+        let driver = watching.or_else(|| live(&candidate)).ok_or_else(|| {
+            StorageError::Invalid("the remote task owner ended before admission".into())
+        })?;
         let configured = live(&candidate).ok_or_else(|| {
             StorageError::Invalid("the remote configuration owner ended before admission".into())
         })?;

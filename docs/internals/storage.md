@@ -410,8 +410,10 @@ service. See [application records and transactions](../persistence.md#applicatio
 
 Runs waiting for a partition execute in the order their messages arrived: each
 message's `submitted` row is written before its run waits for the lease,
-and the rows' order is the order the waiters run in. Under `queue`, a waiter that has not taken the partition within 60 seconds gives up,
-and its task fails with `livekit/reason` `lease-timeout`. Under `batch` a
+and the rows' order is the order the waiters run in. A waiter confirms its row's
+`updated_at_ms` while it waits; a row not confirmed for 60 seconds is a dead waiter's and
+no longer holds back newer messages. Under `queue`, a waiter that has not taken the partition within 60 seconds gives up,
+and its task fails with `livekit/reason` `lease-timeout`, unless it continues a task that is still open or a waiting message continues its own. Under `batch` a
 waiter keeps waiting: the run that drains the inbox owns its messages.
 
 The `concurrent` policy is the one exception: its runs take no lease and

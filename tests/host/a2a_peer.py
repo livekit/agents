@@ -15,6 +15,14 @@ URI = "https://livekit.io/a2a/ext/agents/v1"
 
 Json = Any  # parsed JSON-RPC: whatever `json.loads` returns
 
+TERMINAL_TEXT = "a follow-up to a terminal task must start a new task"
+TASK_ENDED: Json = {
+    "code": -32004,
+    "message": TERMINAL_TEXT,
+    "data": {"taskState": "TASK_STATE_COMPLETED"},
+}
+"""How a LiveKit server refuses a message to an ended task."""
+
 
 class Peer:
     """``hold=True`` keeps each task working until it is cancelled or the peer closes;
@@ -43,14 +51,14 @@ class Peer:
         self.methods: list[str] = []
         self.cancelled: list[str] = []
         """The id of each task a ``CancelTask`` named."""
+        self.refuses: Callable[[Json], Json | None] = lambda message: None
+        """The JSON-RPC error a sent message gets instead of a task, if any."""
         self.cancel_reply = "canceled"
         """How a ``CancelTask`` ends: ``canceled``; ``refused`` (not cancelable); ``lost``, which
         cancels the task but drops the reply; or ``lost_unconfirmed``, which drops the reply and
         leaves the task working. A later ``GetTask`` reads the task's state."""
         self.lose_follow_ups: Literal["refused", "dropped"] | None = None
         """How a message for a known task fails: an error reply, or a closed connection."""
-        self.follow_up_error: str | None = None
-        """An unsupported-operation error for a follow-up to a known task."""
         self.read_gate: asyncio.Event | None = None
         """An optional boundary holding each reply to a ``GetTask`` of ``task_snapshot``."""
         self._task_states: dict[str, Json] = {}
@@ -150,13 +158,14 @@ class Peer:
         message = params["message"]
         self.messages.append(message)
         self.received.set()
-        if "taskId" in message and (self.lose_follow_ups or self.follow_up_error):
+        if (error := self.refuses(message)) is not None:
+            body = json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "error": error})
+            await self._respond(writer, "application/json", body.encode())
+            return
+        if "taskId" in message and self.lose_follow_ups is not None:
             if self.lose_follow_ups == "dropped":
                 raise ConnectionError
-            if self.follow_up_error:
-                error = {"code": -32004, "message": self.follow_up_error}
-            else:
-                error = {"code": -32603, "message": "The expert is unavailable"}
+            error = {"code": -32603, "message": "The expert is unavailable"}
             body = json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "error": error}).encode()
             await self._respond(writer, "application/json", body)
             return

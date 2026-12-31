@@ -19,15 +19,12 @@ fn machine() -> TaskMachine {
 fn admit(machine: &mut TaskMachine, task: &str) -> String {
     let mut wire = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text(task)]);
     wire.message_id = format!("wire_{task}");
-    machine.start_turn(
+    let Operation::Handle(handle) = machine.start_turn(
         vec![Message::from_a2a(&wire, 0.0, None).unwrap()],
         vec![task.into()],
         Path::Main,
         Duration::ZERO,
-    );
-    let Some(Operation::Handle(handle)) =
-        machine.turn_step(Step::Pending, Completion::Task(None), Duration::ZERO).unwrap()
-    else {
+    ) else {
         panic!("a source opens its own handler")
     };
     assert_eq!(
@@ -190,28 +187,6 @@ fn an_explicit_task_id_still_reads_the_question_it_continues() {
 }
 
 #[test]
-fn a_task_id_that_names_no_waiting_question_answers_no_other_question() {
-    let mut machine = machine();
-    let mut wire = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text("Friday.")]);
-    wire.message_id = "named".into();
-    wire.task_id = Some("task_done".into());
-    machine.start_turn(
-        vec![Message::from_a2a(&wire, 0.0, None).unwrap()],
-        vec!["task_received".into()],
-        Path::Main,
-        Duration::ZERO,
-    );
-
-    let Phase::Turn(step) = machine.phase else { panic!("the turn reads the named question") };
-    let next = machine.turn_step(step, Completion::Task(None), Duration::ZERO).unwrap();
-
-    let Some(Operation::Handle(handle)) = next else {
-        panic!("the message opens its own handler, got {next:?}")
-    };
-    assert_eq!(handle.task_id, "task_received");
-}
-
-#[test]
 fn a_live_continuation_is_announced_as_the_task_it_names() {
     let mut wire = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text("High.")]);
     wire.message_id = "answer".into();
@@ -303,4 +278,19 @@ fn a_drain_with_nothing_to_run_keeps_the_open_live_turn() {
         machine.complete(statuses, Duration::ZERO).unwrap(),
         Some(Operation::LiveWait { .. })
     ));
+}
+
+/// Two reports of one turn are one turn; a later message's turn on the task overtakes it.
+#[test]
+fn only_another_messages_turn_overtakes_a_tasks_turn() {
+    let mut machine = machine();
+    let source = admit(&mut machine, "task_A");
+    let turn = machine.live.turns[&source].clone();
+    let mut later = turn.clone();
+    later.task_ids = vec!["task_C".into()];
+    for (turn, overtaken) in [(turn.clone(), false), (turn, false), (later, true)] {
+        machine.turn = Some(turn);
+        machine.turn_step(Step::Settle, Completion::Done, Duration::ZERO).unwrap();
+        assert_eq!(machine.overtaken, overtaken);
+    }
 }

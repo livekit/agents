@@ -98,6 +98,42 @@ async fn waiters_take_the_partition_in_the_order_their_rows_were_submitted(backe
     fx.cleanup(&[&s]).await;
 }
 
+/// A waiter that confirms its row keeps its place however old the message is; one that stopped
+/// gives way after the lease timeout.
+async fn a_waiter_keeps_its_place_only_while_it_confirms_it(backend: Backend) {
+    let fx = backend.fixture(None).await;
+    let s = fx.thread().await;
+    let (partition, owner) = (s.partition(PARTITION_KEY), crate::Holder::new("test"));
+    let mut run = partition.open(RunOptions::new("r0", ""), &owner).await.unwrap();
+    run.commit(CommitOptions::default()).await.unwrap();
+    for task_id in ["AST_first", "AST_second"] {
+        assert!(partition.submit(&submitted(task_id)).await.unwrap());
+    }
+    let age = || async {
+        // a second past the lease timeout
+        let sql = "UPDATE tasks SET updated_at_ms = updated_at_ms - 61000";
+        s.conn().batch(vec![crate::sql::Statement::ddl(sql)]).await.unwrap();
+    };
+    let take = |task_id| {
+        let options = RunOptions {
+            access: PartitionAccess::Exclusive(WhenHeld::Reject),
+            pickup: TaskPickup::Claim,
+            ..RunOptions::new(task_id, task_id)
+        };
+        partition.open(options, &owner)
+    };
+    age().await;
+    partition.confirm_waiting("AST_first").await.unwrap();
+    assert!(matches!(take("AST_second").await, Err(StorageError::Rejected { .. })));
+    age().await;
+    for task_id in ["AST_second", "AST_first"] {
+        let mut run = take(task_id).await.expect("nobody alive waits before it");
+        assert!(run.picked_up());
+        run.commit(CommitOptions::default()).await.unwrap();
+    }
+    fx.cleanup(&[&s]).await;
+}
+
 /// A lost handle cannot restart renewal. Takeover replaces its token even before the new
 /// owner commits, so the old owner's unchanged version is not enough to authorize a write.
 async fn an_expired_owner_cannot_restart_or_commit_after_takeover(backend: Backend) {
@@ -213,6 +249,7 @@ async fn a_runs_cleanup_ends_it_after_its_holder_re_entered(backend: Backend) {
 
 crate::contract!(
     waiters_take_the_partition_in_the_order_their_rows_were_submitted,
+    a_waiter_keeps_its_place_only_while_it_confirms_it,
     an_expired_owner_cannot_restart_or_commit_after_takeover,
     a_dropped_run_stops_renewing_and_its_lease_lapses,
     cloned_handles_do_not_replace_an_active_runs_lease,

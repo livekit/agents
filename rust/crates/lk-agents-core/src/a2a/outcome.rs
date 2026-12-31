@@ -76,9 +76,9 @@ pub struct PendingAnswer {
 
 /// Correlate an incoming message with transport tasks. The conversation owner recognizes a
 /// human response; transport admission never turns arbitrary input into a tool result.
-/// Continuing the waiting task (`taskId`) makes it the answer, working again with the message
-/// appended to its history, and merges the row the message came in under into it; a message that
-/// names no waiting task answers under its own.
+/// Continuing an open task (`taskId`, or the task it was merged into) makes it the answer,
+/// working again with the message appended to its history, and merges the row the message came in
+/// under into it; a message that names no open task answers under its own.
 pub fn answer_pending(
     pending: Option<&TaskRow>,
     last: &Message,
@@ -90,11 +90,12 @@ pub fn answer_pending(
         continued: None,
     };
     let Some(pending) = pending else { return out };
-    let Some(ask) = pending.internal.as_ref().and_then(|internal| internal.ask.as_ref()) else {
+    let ask = pending.internal.as_ref().and_then(|internal| internal.ask.as_ref());
+    if ask.is_none() && !matches!(pending.status, TaskState::Submitted | TaskState::Working) {
         return out;
-    };
+    }
     out.answer_task = pending.task_id.clone();
-    out.continued = Some(ask.clone());
+    out.continued = ask.cloned();
     out.transitions.push(TaskTransition {
         task_id: received_task.to_owned(),
         status: TaskState::Completed,
@@ -184,6 +185,7 @@ pub fn settle(s: Settle<'_>) -> Result<Settlement, StorageError> {
         interrupted: s.stop.is_some() || out.interrupted,
     };
     let answer = s.answer_task.to_owned();
+    // before the answer's row: its write looks for messages that name a task merged into it
     settled.merge_batch(s.batch, s.task_ids, &answer);
     if s.stop == Some(Stop::ClientCanceled) || (settled.interrupted && s.answer_canceled) {
         return Ok(settled.client_canceled(answer, s.answer_canceled, s.continued));
@@ -470,6 +472,7 @@ pub fn result_for(record: TaskRow, thread_id: &str, run_id: Option<&str>) -> Tur
         task: record,
         thread_id: thread_id.to_owned(),
         run_id: run_id.map(str::to_owned),
+        overtaken: false,
     }
 }
 

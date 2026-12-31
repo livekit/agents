@@ -32,7 +32,7 @@ from livekit.agents import (
     persisted,
 )
 from livekit.agents.a2a import RemoteAgent
-from livekit.agents.llm import ChatContext, FunctionToolCall
+from livekit.agents.llm import ChatContext, FunctionCallOutput, FunctionToolCall
 from livekit.agents.storage import ContextStore
 from tests.fakes import (
     FakeAudioInput,
@@ -51,7 +51,7 @@ from tests.fakes import (
     until,
 )
 
-from .a2a_peer import Peer
+from .a2a_peer import TASK_ENDED, Peer
 
 
 @dataclass
@@ -831,6 +831,76 @@ def said(session: VoiceSession, text: str) -> bool:
     )
 
 
+@pytest.mark.parametrize("asks", [False, True], ids=["work-finishes", "work-asks"])
+@pytest.mark.parametrize("inbox", ["queue", "live", "batch"])
+async def test_a_follow_up_to_a_working_task_loses_no_result(
+    a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]],
+    inbox: Literal["queue", "live", "batch"],
+    asks: bool,
+) -> None:
+    """An accepted correction and its result belong to the original task."""
+    release = asyncio.Event()
+    received: list[tuple[str, str]] = []
+
+    async def travel(ctx: agents_a2a.A2ASessionContext) -> str | InputRequired:
+        received.append((ctx.task_id, ctx.message.text_content or ""))
+        if len(received) > 1:
+            return "Changed to Saturday"
+        await release.wait()
+        return InputRequired("Window or aisle?") if asks else "Booked for Friday"
+
+    store = ContextStore()
+    task_ids: list[str] = []
+
+    def frontend(history: ChatContext) -> str | FunctionToolCall:
+        calls = [item for item in history.items if item.type == "function_call"]
+        if not calls:
+            return tool_call("travel", request="Book Friday")
+        if latest_human(history) == "Actually Saturday" and len(calls) == 1:
+            return tool_call("travel", request="Actually Saturday", task_id=task_ids[0])
+        return "Okay."
+
+    async def started() -> bool:
+        remotes = (await store.load_session()).remote_agents.values()
+        task_ids[:] = [task_id for remote in remotes for task_id in remote.tasks]
+        return bool(received and task_ids)
+
+    async with a2a_door(travel, inbox=inbox) as door:
+        async with VoiceSession(
+            context=store.bind(), vad=None, delegation=DelegationOptions(routing_model=None)
+        ) as session:
+            remote = RemoteAgent(str(door.base_url).rstrip("/"), name="travel", token="t")
+            await session.start(
+                Agent(
+                    name="desk",
+                    instructions="Help with travel.",
+                    tools=[remote.as_tool()],
+                    llm=FakeLLM(frontend),
+                )
+            )
+            await session.generate_reply(user_input="Book Friday")
+            async with asyncio.timeout(5):
+                while not await started():
+                    await asyncio.sleep(0.01)
+            await session.generate_reply(user_input="Actually Saturday")
+            release.set()
+            await until(lambda: len(received) == 2, "the follow-up never reached the backend")
+
+            def outputs() -> list[FunctionCallOutput]:
+                return [i for i in session.history.items if i.type == "function_call_output"]
+
+            await until(
+                lambda: any(o.is_error or "Changed to Saturday" in o.output for o in outputs()),
+                "the follow-up's result never arrived",
+            )
+            await session.wait_for_idle()
+            assert not [o.output for o in outputs() if o.is_error]
+            assert received == [(task_ids[0], "Book Friday"), (task_ids[0], "Actually Saturday")]
+            original, change = (o.output for o in outputs())
+            assert "Changed to Saturday" in original
+            assert change == "Follow-up forwarded to the existing task."
+
+
 async def test_a_working_task_correction_keeps_the_original_call_as_the_only_result_owner(
     peer: Peer,
 ) -> None:
@@ -898,7 +968,8 @@ async def test_a_working_task_correction_keeps_the_original_call_as_the_only_res
         accepted = [item for item in outputs if "Confirmed" in item.output]
         assert len(accepted) == 1 and accepted[0].id == f"{original.id}_out"
         correction = next(item for item in outputs if item.id == f"{calls[1].id}_out")
-        assert not correction.is_error and "already tracked" in correction.output
+        assert not correction.is_error
+        assert correction.output == "Follow-up forwarded to the existing task."
         saved = await store.load_session()
         remote = saved.remote_agents[peer.url]
         assert sum(event.kind == "request_recorded" for event in remote.events) == 2
@@ -906,6 +977,96 @@ async def test_a_working_task_correction_keeps_the_original_call_as_the_only_res
             artifact.artifact_id for artifact in remote.tasks["remote-task"].task.artifacts
         ] == ["answer"]
     assert peer.cancelled == []
+
+
+@contextlib.asynccontextmanager
+async def travel_desk(peer: Peer, action: str, task_id: str) -> AsyncIterator[VoiceSession]:
+    """A desk that hands each of the person's messages to the travel agent once. The routing
+    model answers `action` for the ones after the first."""
+
+    def frontend(history: ChatContext) -> str | FunctionToolCall:
+        latest = latest_human(history)
+        calls = [item for item in history.items if item.type == "function_call"]
+        if any(json.loads(call.arguments)["request"] == latest for call in calls):
+            return "I'm on it."
+        return tool_call("travel", request=latest)
+
+    routing = FakeLLM(lambda history: call_route(routing_input(history), action, task_id))
+    async with VoiceSession(
+        vad=None, delegation=DelegationOptions(routing_model=routing)
+    ) as session:
+        await session.start(
+            Agent(
+                name="desk",
+                instructions="Help with travel.",
+                tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+                llm=FakeLLM(frontend),
+            )
+        )
+        await session.generate_reply(user_input="Book Friday")
+        await until(lambda: len(call_outputs(session)) == 1, "the task never started")
+        yield session
+
+
+def call_outputs(session: VoiceSession) -> list[FunctionCallOutput]:
+    return [item for item in session.history.items if item.type == "function_call_output"]
+
+
+async def test_a_call_that_running_work_covers_sends_nothing(peer: Peer) -> None:
+    """A skipped call ends at once, and the result still resolves the original call."""
+    release = asyncio.Event()
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        [ended] = travel_task(message, "friday", "Booked for Friday", completed=True)
+        working = {"task": {**ended["task"], "status": {"state": "TASK_STATE_WORKING"}}}
+        return [working, release, ended]
+
+    peer.events = events
+    async with travel_desk(peer, "skip", "friday") as session:
+        await session.generate_reply(user_input="Is it booked?")
+        await until(lambda: len(call_outputs(session)) == 2, "the covered call never ended")
+        release.set()
+        await until(
+            lambda: "Booked for Friday" in call_outputs(session)[0].output,
+            "the result never arrived",
+        )
+        covered = call_outputs(session)[1]
+        assert not covered.is_error and "already tracked" in covered.output
+        assert peer.methods == ["SendStreamingMessage"]
+
+
+@pytest.mark.parametrize(
+    ("error", "sent_again"),
+    [
+        (TASK_ENDED, True),
+        ({"code": -32004, "message": "the task is terminal"}, False),
+        ({"code": -32004, "message": "busy", "data": {"runningTaskId": "other"}}, False),
+        ({"code": -32602, "message": "invalid message"}, False),
+    ],
+)
+async def test_only_a_follow_up_refused_with_an_ended_state_is_sent_again(
+    peer: Peer, error: dict[str, Any], sent_again: bool
+) -> None:
+    """The words go out once more as new work, and the original call reads its task's result."""
+    peer.hold = True
+    peer.refuses = lambda message: error if "taskId" in message else None
+    async with travel_desk(peer, "continue", "remote-task") as session:
+        first = {"contextId": "remote-context"}
+        [ended] = travel_task(first, "remote-task", "Booked for Friday", completed=True)
+        peer.task_snapshot = ended["task"]
+        peer.new_task_id = "saturday"
+        await session.generate_reply(user_input="Actually Saturday")
+        await until(
+            lambda: "Booked for Friday" in call_outputs(session)[0].output,
+            "the result never arrived",
+        )
+        await until(lambda: len(call_outputs(session)) == 2, "the refused call never went on")
+        assert call_outputs(session)[1].is_error is not sent_again
+        sent = ["SendStreamingMessage", "SendStreamingMessage", "GetTask"]
+        assert peer.methods == sent + ["SendStreamingMessage"] * sent_again
+        if sent_again:
+            assert "taskId" not in peer.messages[2]
+            assert peer.messages[2]["parts"][0] == peer.messages[1]["parts"][0]
 
 
 @pytest.mark.parametrize(
@@ -1862,7 +2023,7 @@ async def test_a_new_request_merged_into_an_idle_task_resolves_only_its_original
         final = [item for item in outputs if "Flight and hotel confirmed" in item.output]
         assert len(final) == 1 and final[0].id == f"{original.id}_out"
         merged = next(item for item in outputs if item.id == f"{calls[1].id}_out")
-        assert not merged.is_error and "already tracked" in merged.output
+        assert not merged.is_error and "Follow-up forwarded" in merged.output
         assert peer.methods.count("SendStreamingMessage") == 2, "business input was resent"
         assert peer.methods.count("GetTask") == 1, "the sole owner reconciles the merged task"
         assert "SubscribeToTask" not in peer.methods

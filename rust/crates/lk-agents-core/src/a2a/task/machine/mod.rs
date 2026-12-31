@@ -10,12 +10,12 @@ use super::effects::A2aTaskEffect;
 use std::time::Duration;
 
 use lk_agents_abi::a2a::metadata::MERGED_INTO_KEY;
+use lk_agents_abi::a2a::options::LEASE_WAIT_TIMEOUT;
 use lk_agents_abi::a2a_protocol as a2a;
-use lk_agents_abi::storage::StorageError;
-use lk_agents_abi::storage::TaskState;
 use lk_agents_abi::storage::thread::{
     Backoff, InboxRow, RunOutcome, TaskData, TaskReason, TaskRow, TaskWrite,
 };
+use lk_agents_abi::storage::{StorageError, TASK_TERMINAL, TaskInternal, TaskState};
 use serde_json::Value;
 
 use crate::a2a::{
@@ -90,6 +90,9 @@ pub enum Operation {
         access: Access,
         /// What the acquire does with `task_id`'s row.
         pickup: TaskPickup,
+        /// While the open waits, `task_id`'s row is confirmed each time this passed since its
+        /// last write; `None` never.
+        confirm_every: Option<Duration>,
     },
     ReadTask(String),
     ReadInbox,
@@ -97,12 +100,12 @@ pub enum Operation {
     Pickup(String),
     /// The open run's `working` rows, as of its acquire.
     ReadWorking,
-    /// Ends each named `working` task `failed` with its status message, which names `reason`.
+    /// Ends each named unanswered task `failed` with its status message, which names `reason`.
     FailOrphans {
         reason: TaskReason,
         failed: Vec<(String, a2a::Message)>,
     },
-    /// The task the message names, in the open run, while it still waits on its question.
+    /// The open task the message names, in the open run, or the open one it was merged into.
     ReadPending(String),
     /// Applies history edits, task rows, journal entries and, once the turn settled, how it
     /// ended to the open run; nothing is committed.
@@ -390,6 +393,8 @@ enum RunStep {
     Orphan,
     /// A dead holder's `working` rows were failed: the turn follows.
     Recover,
+    /// A follow-up's wait ran out: the task it continues decides whether it waits again.
+    Target,
     Commit,
 }
 
@@ -418,6 +423,10 @@ pub struct TaskMachine {
     pending: Option<u64>,
     /// The task being answered and the output of this worker's turn.
     answer: Option<(String, Option<Value>)>,
+    /// The message whose turn ended last on the task this request announced.
+    last_turn: Option<String>,
+    /// Another turn's outcome replaces the one a turn gave that task.
+    overtaken: bool,
     error: Option<StorageError>,
     run_id: Option<String>,
     poll: Option<Backoff>,
@@ -426,6 +435,9 @@ pub struct TaskMachine {
     /// When the watched `submitted` row's own waiter has surely given up the partition: its wait
     /// started at most a debounce after this machine first saw the row.
     waiter_gone_at: Option<Duration>,
+    /// A recovery just ran: a task it left `working` is open for a waiting message, so the next
+    /// look at it comes after a pause.
+    recovered: bool,
     /// The receive or the drain holds the lease between runs.
     leased: bool,
     rows: Vec<InboxRow>,
@@ -471,11 +483,14 @@ impl TaskMachine {
             sequence: 0,
             pending: None,
             answer: None,
+            last_turn: None,
+            overtaken: false,
             error: None,
             run_id: None,
             poll: None,
             ended: None,
             waiter_gone_at: None,
+            recovered: false,
             leased: false,
             rows: Vec::new(),
             index: 0,
@@ -524,6 +539,7 @@ impl TaskMachine {
             result.answered_by = answered_by;
             result.output = answer.output;
         }
+        result.overtaken = self.overtaken;
         result
     }
 
@@ -577,14 +593,18 @@ impl TaskMachine {
         vec![A2aTaskEffect::Execute { id: self.sequence, operation }]
     }
 
+    /// The caller's lines stay private: the public history excludes them.
     fn submitted(&self) -> TaskWrite {
+        let mut lines = Vec::new();
+        crate::a2a::caller_history::model_context(std::slice::from_ref(&self.message), &mut lines);
         TaskWrite {
             task_id: self.task_id.clone(),
             status: TaskState::Submitted,
             message_id: Some(self.message.message_id.clone()),
             name: None,
             data: TaskData { history: vec![self.message.to_a2a()], ..Default::default() },
-            internal: None,
+            internal: (!lines.is_empty())
+                .then(|| TaskInternal { caller_transcript: lines, ..Default::default() }),
         }
     }
 
@@ -610,6 +630,9 @@ impl TaskMachine {
                     channel: Some(self.message.channel.clone()),
                     access,
                     pickup,
+                    // one confirmation may fail before the row counts as a dead waiter's
+                    confirm_every: (access == Access::Exclusive(WhenHeld::Wait))
+                        .then_some(LEASE_WAIT_TIMEOUT / 3),
                 }
             }
         }
@@ -624,13 +647,27 @@ impl TaskMachine {
         }
     }
 
-    /// Whether `row` is this live message's receipt, merged into the task the message names.
-    fn continued_elsewhere(&self, row: &TaskRow) -> bool {
-        self.policy == Policy::Live
-            && row.task_id == self.task_id
-            && self.message.task_id.is_some()
-            && row.data.metadata.get(MERGED_INTO_KEY).and_then(Value::as_str)
-                == self.message.task_id.as_deref()
+    /// The task this message names, when its request is announced and answered under that id.
+    fn target(&self) -> Option<&String> {
+        self.message
+            .task_id
+            .as_ref()
+            .filter(|_| matches!(self.policy, Policy::Queue | Policy::Batch | Policy::Live))
+    }
+
+    /// The task to read after `row`: a merged row refers to the task that answers it, and once
+    /// that one is answered the request ends on the task it named.
+    fn continuation(&self, row: &TaskRow) -> Option<String> {
+        let target = self.target().filter(|target| **target != row.task_id)?;
+        if let Some(owner) = row.data.metadata.get(MERGED_INTO_KEY) {
+            return owner.as_str().map(str::to_owned);
+        }
+        let own = row.message_id.as_ref() == Some(&self.message.message_id);
+        (!own && answered(row)).then(|| target.clone())
+    }
+
+    fn accepted_task(&self) -> String {
+        self.target().unwrap_or(&self.task_id).clone()
     }
 
     fn observe(&mut self) -> Operation {
@@ -641,7 +678,8 @@ impl TaskMachine {
     /// Waits for the task. A `batch` receipt is never abandoned: the inbox drains it. A
     /// `concurrent` task has no partition to tell a live run from a dead one: once the wait ran out the
     /// request answers the task as it stands. Any other task still unanswered once the partition could
-    /// have taken it is a dead waiter's (`stale`).
+    /// have taken it is taken for a dead waiter's (`stale`), though a follow-up's waiter outlives
+    /// that while the task it continues is open.
     fn poll(&mut self, now: Duration) -> Option<Operation> {
         let poll = self.poll.get_or_insert_with(|| Backoff::new(now, self.wait_timeout));
         let (at, wake) = match poll.next(now) {
@@ -661,6 +699,12 @@ impl TaskMachine {
         None
     }
 
+    /// Opens this message's run again once a partition-poll pause has passed.
+    fn open_after_pause(&mut self, now: Duration) -> Option<Operation> {
+        self.phase = Phase::Debounce { at: now + PARTITION_POLL_PAUSE, next: Next::Open };
+        None
+    }
+
     /// Takes the partition without waiting, to fail what a dead holder left.
     fn recovery_open(&mut self, recovery: Recovery) -> Operation {
         self.phase = Phase::Run { path: Path::Recovery(recovery), step: RunStep::Open };
@@ -670,6 +714,7 @@ impl TaskMachine {
             channel: None,
             access: Access::Exclusive(WhenHeld::Reject),
             pickup: TaskPickup::Leave,
+            confirm_every: None,
         }
     }
 
@@ -716,7 +761,7 @@ impl TaskMachine {
             Phase::FailRun | Phase::RunFailed | Phase::Abandon(_) => {
                 self.on_run_failure(completion)
             }
-            Phase::Uncertain | Phase::Answer { .. } => self.on_answered(completion),
+            Phase::Uncertain | Phase::Answer { .. } => self.on_answered(completion, now),
             Phase::Observe => self.on_observed(completion, now),
             Phase::Inbox => self.on_inbox(completion, now),
             Phase::Release => self.on_released(completion),
@@ -740,6 +785,10 @@ impl TaskMachine {
         match completion {
             Completion::Task(Some(row)) => {
                 self.task_id = row.task_id.clone();
+                if let Some(target) = self.continuation(&row) {
+                    self.task_id = target;
+                    return Ok(Some(self.observe()));
+                }
                 if answered(&row) {
                     let answer = Answer::row(row.task_id.clone(), Some(row), None);
                     return Err(Finish::Answer(Box::new(answer)));
@@ -762,9 +811,7 @@ impl TaskMachine {
         match completion {
             Completion::Task(Some(row)) if row.partition_key == self.partition_key => {
                 if row.terminal() {
-                    return Err(Finish::Error(StorageError::Invalid(
-                        "a follow-up to a terminal task must start a new task".into(),
-                    )));
+                    return Err(Finish::Error(StorageError::Invalid(TASK_TERMINAL.into())));
                 }
                 Ok(Some(self.arrive()))
             }
@@ -781,7 +828,7 @@ impl TaskMachine {
         let operation = match (self.phase, completion) {
             (Phase::Submit, Completion::Submitted(true)) => {
                 self.phase = Phase::Accepted(Next::Open);
-                Operation::Accepted(self.task_id.clone())
+                Operation::Accepted(self.accepted_task())
             }
             (Phase::Submit, Completion::Submitted(false)) => self.find_receipt(),
             (Phase::RejectSubmit, Completion::Submitted(true)) => {
@@ -823,12 +870,7 @@ impl TaskMachine {
             Completion::Received { duplicate: None, leased } => {
                 self.leased = leased;
                 self.phase = Phase::Accepted(if leased { Next::Drain } else { Next::Open });
-                // A live continuation is observed as the task it names, never its receipt.
-                let announced = match &self.message.task_id {
-                    Some(target) if self.policy == Policy::Live => target.clone(),
-                    _ => self.task_id.clone(),
-                };
-                Ok(Some(Operation::Accepted(announced)))
+                Ok(Some(Operation::Accepted(self.accepted_task())))
             }
             other => Err(self.unexpected(other)),
         }
@@ -870,7 +912,41 @@ impl TaskMachine {
                 return self.on_drain_picked(was);
             }
             (path, RunStep::Recover, Completion::Done) => self.on_recovered(path, now),
+            (Path::Main, RunStep::Target, Completion::Task(target)) => {
+                // a merged task is open: the turn reads its owner
+                let open = |row: TaskRow| {
+                    !row.terminal() || row.data.metadata.contains_key(MERGED_INTO_KEY)
+                };
+                if target.is_some_and(open) {
+                    if self.wait_timeout < PARTITION_POLL_PAUSE {
+                        // a wait too short to pause in would try the partition again at once
+                        return Ok(self.open_after_pause(now));
+                    }
+                    self.next(Next::Open)
+                } else {
+                    let then = Phase::Answer { reason: Some(TaskReason::LeaseTimeout) };
+                    self.fail_task(self.task_id.clone(), TaskReason::LeaseTimeout, then)
+                }
+            }
             (Path::Main, RunStep::Commit, Completion::Committed { task, run_id }) => {
+                // A newer message already owns the next turn of this task. Wait for
+                // its answer after releasing the lease, without publishing stale output.
+                if let Some(row) = &task
+                    && row.status == TaskState::Working
+                    && !answered(row)
+                {
+                    self.task_id = row.task_id.clone();
+                    self.run_id = Some(run_id);
+                    self.answer = None;
+                    self.overtaken = true;
+                    return Ok(self.poll(now));
+                }
+                if self.target().is_some_and(|target| *target != self.answering()) {
+                    // the turn answered another task, or none: the named task says which
+                    self.run_id = Some(run_id);
+                    self.answer = None;
+                    return Ok(Some(self.observe()));
+                }
                 return Err(self.on_committed(task, run_id));
             }
             (Path::Drain, RunStep::Commit, Completion::Committed { run_id, .. }) => {
@@ -928,13 +1004,16 @@ impl TaskMachine {
         match path {
             Path::Main => self.single_turn(now),
             Path::Drain => self.start_turn(self.batch.clone(), self.task_ids.clone(), path, now),
-            Path::Recovery(_) => self.close(After::Observe),
+            Path::Recovery(_) => {
+                self.recovered = true;
+                self.close(After::Observe)
+            }
         }
     }
 
-    /// This message's turn committed: the answer is its reply.
+    /// This message's turn committed: the answer is its reply, or its own row when nothing ran.
     fn on_committed(&mut self, task: Option<TaskRow>, run_id: String) -> Finish {
-        let (task_id, output) = self.answer.take().unwrap_or_default();
+        let (task_id, output) = self.answer.take().unwrap_or((self.task_id.clone(), None));
         Finish::Answer(Box::new(Answer {
             output,
             answered_by: Some(task_id.clone()),
@@ -970,7 +1049,11 @@ impl TaskMachine {
         Ok(Some(operation))
     }
 
-    fn on_answered(&mut self, completion: Completion) -> Result<Option<Operation>, Finish> {
+    fn on_answered(
+        &mut self,
+        completion: Completion,
+        now: Duration,
+    ) -> Result<Option<Operation>, Finish> {
         match (self.phase, completion) {
             (Phase::Uncertain, Completion::Done) => Ok(Some(self.answer_task(None))),
             (Phase::Answer { reason }, Completion::Done) => Ok(Some(self.answer_task(reason))),
@@ -979,6 +1062,13 @@ impl TaskMachine {
                 // under the lease, before the turn): a failure would name a task no row holds,
                 // so the client hears the error
                 Err(Finish::Error(self.error.take().expect("the run's error")))
+            }
+            (
+                Phase::Answer { reason: Some(TaskReason::LeaseTimeout) },
+                Completion::Task(Some(row)),
+            ) if !answered(&row) => {
+                // a waiting message continues this task, so its own message keeps its turn
+                Ok(self.open_after_pause(now))
             }
             (Phase::Answer { reason }, Completion::Task(task)) => {
                 let answer = Answer::row(self.answering(), task, reason);
@@ -994,27 +1084,21 @@ impl TaskMachine {
         completion: Completion,
         now: Duration,
     ) -> Result<Option<Operation>, Finish> {
+        let recovered = std::mem::take(&mut self.recovered);
         let row = match completion {
-            Completion::Task(Some(row)) if self.continued_elsewhere(&row) => {
-                // Under live the response to a continuation is the task it names, once that
-                // task settles; its own receipt only points there.
-                self.task_id = row.data.metadata[MERGED_INTO_KEY]
-                    .as_str()
-                    .expect("a checked continuation target")
-                    .to_owned();
-                return Ok(Some(self.observe()));
-            }
-            Completion::Task(Some(row)) if answered(&row) => {
-                let answer =
-                    Answer::row(row.task_id.clone(), Some(row), Some(TaskReason::NotWritten));
-                return Err(Finish::Answer(Box::new(Answer {
-                    run_id: self.run_id.take(),
-                    ..answer
-                })));
-            }
             Completion::Task(row) => row,
             other => return Err(self.unexpected(other)),
         };
+        if let Some(target) = row.as_ref().and_then(|row| self.continuation(row)) {
+            self.task_id = target;
+            return Ok(Some(self.observe()));
+        }
+        if let Some(ref task) = row
+            && answered(task)
+        {
+            let answer = Answer::row(task.task_id.clone(), row, Some(TaskReason::NotWritten));
+            return Err(Finish::Answer(Box::new(Answer { run_id: self.run_id.take(), ..answer })));
+        }
         // timed on this machine's clock, not the row's: the database's may disagree.
         // The waiter's last try may come one partition-poll pause after its wait ran out.
         let submitted = row.as_ref().is_some_and(|r| r.status == TaskState::Submitted);
@@ -1023,7 +1107,9 @@ impl TaskMachine {
         if matches!(self.policy, Policy::Batch | Policy::Live) {
             return Ok(Some(self.read_inbox()));
         }
-        if row.as_ref().is_some_and(|r| r.status == TaskState::Working)
+        if !recovered
+            && self.run_id.is_none()
+            && row.as_ref().is_some_and(|r| r.status == TaskState::Working)
             && self.policy != Policy::Concurrent
         {
             // the row's holder may have died: whoever takes the partition fails it

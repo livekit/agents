@@ -285,8 +285,9 @@ task's question. Input-occurrence IDs remain framework correlation and do not ap
 model's arguments.
 
 With `task_id` omitted or null, the owner routes the proposed tool call separately from human
-response recognition. It can forward a captured response, continue known work or start new
-work. One human turn can answer a flight question and start an independent hotel search.
+response recognition. It can forward a captured response, continue known work, start new work
+or, for a call that running work already covers, send nothing. One human turn can answer a
+flight question and start an independent hotel search.
 
 When a voice session automatically forwards an answer to a live task, the task
 gets the caller's entire message, including any additional request. For this
@@ -315,9 +316,10 @@ conversations; each ID retains its own default context.
 
 When a follow-up names a task already known to have finished, the framework starts
 new work with the original request and no task ID. If the peer rejects a continuation
-because the task ended, the framework makes one fresh request. This applies whether
-the tool supplied the ID or the router selected the task. A reserved answer,
-cancellation, busy peer or uncertain delivery cannot trigger this fallback.
+and its error names a terminal [`taskState`](protocol/a2a.md#errors), the framework makes
+one fresh request. This applies whether the tool supplied the ID or the router selected the
+task. A reserved answer, cancellation, uncertain delivery or any other refusal cannot trigger
+this fallback.
 
 ### Caller transcript
 
@@ -755,12 +757,23 @@ The frontend identifies affected work and preserves unchanged constraints. An ea
 cannot satisfy a revised request. Repetition alone does not authorize another business action.
 An explicit `task_id` continues known work; continuation does not undo committed effects.
 
-**Unspecified:** whether automatic routing continues or replaces changed/repeated work, how
-replacement links old and new tasks, and what happens if cancellation or replacement fails.
+With a routing model, a change, a correction or an added detail continues the running task:
+the backend receives it as one more message. On a `queue` backend the running turn ends first,
+its effects kept, and only the outcome of the turn with the change is sent. A repeat, or a
+question about how the work is going, sends nothing while a running call brings the task's
+result, or its question that the person has not heard yet; otherwise the call is sent. Routing
+never cancels or replaces a task. The call reads:
+
+| The call | What the model reads |
+| --- | --- |
+| Its message went to an existing task | `Follow-up forwarded to the existing task.` |
+| It sent nothing, because an open task already covers it | `This request is already tracked by the existing remote task; ...` |
+| The backend refused its message because the task had ended there | The same as for any new work |
+| It passed on the answer to a question of a task that has ended | `the task has ended; start new work without task_id` |
 
 **Example:** "Find a table Friday for six" becomes "Make it Saturday". Six remains the party
-size, and a Friday result cannot be presented as Saturday's booking. Continuing versus
-replacing the task is unspecified.
+size, and a Friday result cannot be presented as Saturday's booking. The same task receives
+"Make it Saturday".
 
 #### C2. A change answers an open question
 
@@ -774,7 +787,8 @@ those words and can search Saturday or ask which time.
 
 A held answer can change until local delivery or remote send preparation. A prepared
 send keeps its identity even if a routing decision started earlier and finished before
-dispatch. Corrections do not undo committed effects.
+dispatch. Corrections do not undo committed effects. After dispatch, a correction continues the
+task as in C1.
 
 **Example** — The person says "Six" and then "Sorry, seven". If the session still holds
 the answer, it sends only seven. If it already prepared the message for six, that send
@@ -783,8 +797,8 @@ proceeds and the frontend can send seven as a follow-up to the same task.
 #### C4. Several tasks are running when a change arrives
 
 Only identified tasks receive the change; unrelated work continues unchanged. An ambiguous
-destination requires clarification. This also applies to tasks on one backend. Continuation
-versus replacement follows the unspecified rule in C1.
+destination requires clarification. This also applies to tasks on one backend. Each change
+continues its task as in C1.
 
 **Example:** "Seven people for Friday" changes Friday only; "Seven for both" changes both
 dinner bookings. "Seven" requires clarification if either booking is plausible.
@@ -886,8 +900,7 @@ same effective request when they refer to the same work.
 
 The frontend does not wait through a debounce period to discover whether more text is coming.
 Endpoint queue, batch and live policies govern admission. They do not by themselves establish
-that an earlier task was canceled. Automatic continuation or replacement follows the
-unspecified rule in C1.
+that an earlier task was canceled. Automatic routing follows the rule in C1.
 
 **Example:** The person sends "Book dinner Friday", "seven people" and "at eight" as
 three messages before a reply. The effective request retains Friday, seven people and 8 pm.

@@ -473,8 +473,8 @@ async fn a_commit_never_overwrites_a_canceled_task(backend: Backend) {
     fx.cleanup(&[&s1, &s2]).await;
 }
 
-/// A row a turn answered `working` (its handler's `Working` outcome) is no run's: a pickup leaves
-/// it as the turn answered it rather than failing it as a dead holder's.
+/// A row a turn answered `working` (its handler's `Working` outcome) is no run's: a pickup and a
+/// failure leave it as the turn answered it.
 async fn a_pickup_leaves_a_row_answered_working(backend: Backend) {
     let fx = backend.fixture(None).await;
     let s = fx.thread().await;
@@ -489,9 +489,43 @@ async fn a_pickup_leaves_a_row_answered_working(backend: Backend) {
     run.commit(CommitOptions::default()).await.unwrap();
 
     assert_eq!(partition_key.pickup("AST_1").await.unwrap(), None, "no dead holder's row");
+    let failed = crate::thread::run::agent_message(Vec::new(), "AST_1", "msg_failed".into());
+    let lost = lk_agents_abi::storage::thread::TaskReason::WorkerLost;
+    assert!(!partition_key.fail_orphan("AST_1", lost, &failed).await.unwrap());
     let row = partition_key.task("AST_1").await.unwrap().unwrap();
     assert_eq!(row.status, TaskState::Working);
     assert!(row.internal.is_some_and(|i| i.answered));
+    fx.cleanup(&[&s]).await;
+}
+
+/// A row whose history another message's turn extended had its turn: no pickup runs it again,
+/// whether that turn left it `submitted` or `working`.
+async fn a_pickup_leaves_a_row_another_turn_extended(backend: Backend) {
+    let fx = backend.fixture(None).await;
+    let s = fx.thread().await;
+    let partition_key = s.partition(PARTITION_KEY);
+    for (id, status) in [("AST_1", TaskState::Working), ("AST_2", TaskState::Submitted)] {
+        partition_key.submit(&submitted(id)).await.unwrap();
+        let mut run = partition_key
+            .open(RunOptions::new(format!("r_{id}"), id), &crate::Holder::new("test"))
+            .await
+            .unwrap();
+        let message = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text("hi")]);
+        let history = Some(vec![message.clone(), message]);
+        let extended = TaskPatch { history, ..TaskPatch::default() };
+        run.tasks().write(id, status, extended).await.unwrap();
+        run.commit(CommitOptions::default()).await.unwrap();
+
+        assert_eq!(partition_key.pickup(id).await.unwrap(), None);
+        let claim = RunOptions {
+            pickup: TaskPickup::Claim,
+            ..RunOptions::new("claim_".to_owned() + id, id)
+        };
+        let mut run = partition_key.open(claim, &crate::Holder::new("test")).await.unwrap();
+        assert!(!run.picked_up());
+        run.abandon(RunOutcome::Failed, "unused").await.unwrap();
+        assert_eq!(partition_key.task(id).await.unwrap().unwrap().status, status);
+    }
     fx.cleanup(&[&s]).await;
 }
 
@@ -678,6 +712,7 @@ crate::contract!(
     an_item_id_of_another_partition_fails_the_commit_without_mutation,
     a_cancel_never_overwrites_a_terminal_task,
     a_pickup_leaves_a_row_answered_working,
+    a_pickup_leaves_a_row_another_turn_extended,
     a_task_stored_as_ended_loses_its_caller_transcript,
     a_commit_never_overwrites_a_canceled_task,
     a_concurrent_write_keeps_a_row_canceled_mid_turn,

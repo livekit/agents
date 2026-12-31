@@ -909,6 +909,9 @@ lk_agents_storage::contract!(
     a_rejected_message_leaves_no_submitted_row,
 );
 
+#[path = "correction_tests.rs"]
+mod corrections;
+
 /// A save refused past its resends fails the original task `storage-unavailable`, its staged
 /// changes absent: no new task, no answer in the history. A save refused as too large does too:
 /// it reached the client as the raw `TooLarge`, the task left `working`.

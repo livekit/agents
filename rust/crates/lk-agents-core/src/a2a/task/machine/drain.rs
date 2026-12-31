@@ -11,10 +11,10 @@ use crate::a2a::Message;
 
 impl TaskMachine {
     /// The rows of the next turn, from the head of the inbox, in arrival order: the drain cursor
-    /// only moves forward. One endpoint's rows share a turn. A live owner serves a live-channel
-    /// row alone, its own task and result source, and a burst of other channels' rows as one
-    /// merged turn, as `batch` would; any other run merges every row. Rows share a turn only when
-    /// they name the same task or all name none, and a delegating caller's share none with others.
+    /// only moves forward. One endpoint's rows share a turn when they all name the same task, or
+    /// when none names a task: a turn answers one task. A delegating caller's share none with
+    /// others. A live owner serves a live-channel row alone, its own task and result source, and a
+    /// burst of other channels' rows as one merged turn, as `batch` would.
     pub(super) fn next_drain(
         &mut self,
         routed: Vec<lk_agents_abi::storage::thread::RoutedInbox>,
@@ -77,7 +77,14 @@ impl TaskMachine {
         self.task_ids.clear();
         self.phase = Phase::Run { path: Path::Drain, step: RunStep::Open };
         let access = if self.leased { Access::Kept } else { Access::Exclusive(WhenHeld::Reject) };
-        Ok(Some(Operation::Open { run_id, task_id, channel, access, pickup: TaskPickup::Leave }))
+        Ok(Some(Operation::Open {
+            run_id,
+            task_id,
+            channel,
+            access,
+            pickup: TaskPickup::Leave,
+            confirm_every: None,
+        }))
     }
 
     /// The next inbox row to pick up; past the last, the batch's turn or the commit of nothing.

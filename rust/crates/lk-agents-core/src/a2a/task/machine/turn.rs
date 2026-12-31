@@ -1,7 +1,7 @@
 use super::PARTITION_POLL_PAUSE;
 use std::time::Duration;
 
-use lk_agents_abi::storage::thread::{ItemRow, TaskRow};
+use lk_agents_abi::storage::thread::{ItemRow, TaskPatch, TaskRow};
 use lk_agents_abi::storage::{Ask, StorageError, TaskState};
 
 use super::{
@@ -9,8 +9,8 @@ use super::{
     RunStep, Stage, TASKS_IN_CONTEXT, TaskMachine,
 };
 use crate::a2a::{
-    HandlerOutput, Message, Policy, Settle, Stop, TurnIds, answer_pending, batch_to_chat_message,
-    settle,
+    HandlerOutput, Message, Policy, Settle, Stop, TaskTransition, TurnIds, answer_pending,
+    batch_to_chat_message, merged_into, settle,
 };
 
 // Every storage read and the handler's stream are separate steps, so other requests and clients
@@ -18,7 +18,7 @@ use crate::a2a::{
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Step {
-    /// Reading the question of the task the message names.
+    /// Reading the open task the message names.
     Pending,
     Prepare,
     Handle,
@@ -32,9 +32,11 @@ pub(super) enum Step {
 /// One turn's inputs and what it learned so far.
 #[derive(Debug, Clone)]
 pub(super) struct Turning {
+    /// The message of the task this turn continues, when that task did not have its turn yet.
+    waiting: Option<Message>,
     batch: Vec<Message>,
     /// One received task per message, in order.
-    task_ids: Vec<String>,
+    pub(super) task_ids: Vec<String>,
     /// A batch inbox's drain, under the runner's kept lease.
     pub(super) drain: bool,
     /// Unix seconds: after everything the run loaded.
@@ -70,6 +72,7 @@ impl TaskMachine {
         let named = batch.last().and_then(|m| m.task_id.clone());
         let answer_task = task_ids.last().cloned().unwrap_or_default();
         self.turn = Some(Turning {
+            waiting: None,
             batch,
             task_ids,
             drain,
@@ -107,7 +110,29 @@ impl TaskMachine {
             {
                 return self.managed_turn(*report, now);
             }
-            (Step::Pending, Completion::Task(pending)) => self.prepare(pending.as_ref()),
+            // the named task ended after the message was admitted: its requests end with it
+            (Step::Pending, Completion::Task(None)) => {
+                let turn = self.turning();
+                let named = turn.batch.last().and_then(|m| m.task_id.as_deref());
+                let metadata = Some(merged_into(named.expect("a named continuation")));
+                let ended = |task_id: &String| TaskTransition {
+                    task_id: task_id.clone(),
+                    status: TaskState::Completed,
+                    patch: TaskPatch { metadata: metadata.clone(), ..TaskPatch::default() },
+                };
+                let transitions = turn.task_ids.iter().map(ended).collect();
+                self.phase = Phase::Turn(Step::Settle);
+                Operation::Stage(Box::new(Stage { transitions, ..Stage::default() }))
+            }
+            (Step::Pending, Completion::Task(pending)) => {
+                let waiting = pending.as_ref().filter(|row| row.status == TaskState::Submitted);
+                if let Some(message) = waiting.and_then(|row| row.data.history.first()) {
+                    let turn = self.turning();
+                    let message = Message::from_a2a(message, turn.at, None);
+                    turn.waiting = Some(message.map_err(Finish::Error)?);
+                }
+                self.prepare(pending.as_ref())
+            }
             (Step::Prepare, Completion::Done) => self.open_handler(),
             (Step::Handle, Completion::Done) => {
                 self.phase = Phase::Turn(Step::Next);
@@ -183,6 +208,14 @@ impl TaskMachine {
                 return self.settle_turn(canceled, now);
             }
             (Step::Settle, Completion::Done) => {
+                let turn = self.turning();
+                let (answer_task, message) =
+                    (turn.answer_task.clone(), turn.task_ids.last().cloned());
+                if answer_task == self.accepted_task() {
+                    // a managed turn that reports twice is still one turn
+                    self.overtaken |= self.last_turn.is_some() && self.last_turn != message;
+                    self.last_turn = message;
+                }
                 if self.policy == Policy::Live {
                     return Ok(Some(self.commit_live_turn()));
                 }
@@ -238,10 +271,16 @@ impl TaskMachine {
         };
         let live = self.policy == Policy::Live;
         let turn = self.turning();
-        let message = batch_to_chat_message(&turn.batch, turn.at, id);
+        let batch: Vec<_> = turn.waiting.iter().chain(&turn.batch).cloned().collect();
+        let message = batch_to_chat_message(&batch, turn.at, id);
         turn.user_message = Some(message.clone());
+        let mut spoken = batch.clone();
+        if turn.waiting.is_some() {
+            // the message taken along made the task, so its lines are the task's own
+            spoken[0].task_id = Some(turn.answer_task.clone());
+        }
         let caller_transcript =
-            crate::a2a::caller_history::model_context(&turn.batch, &mut turn.caller_transcript);
+            crate::a2a::caller_history::model_context(&spoken, &mut turn.caller_transcript);
         let saved = live.then(|| (message.id.clone(), turn.clone()));
         let handle = Handle {
             endpoint,
@@ -250,7 +289,7 @@ impl TaskMachine {
             read_only,
             recent_tasks: TASKS_IN_CONTEXT,
             message,
-            batch: turn.batch.clone(),
+            batch,
             caller_transcript,
             task_id: turn.answer_task.clone(),
             policy: self.policy,
@@ -308,7 +347,7 @@ impl TaskMachine {
         // A live continuation answers with the task it continues, even when this request
         // drained its own message: the receipt only points there.
         let own_continuation =
-            live && turn.continued.is_some() && turn.task_ids.contains(&own_task);
+            live && turn.answer_task != own_task && turn.task_ids.contains(&own_task);
         if !turn.drain || own_continuation {
             self.answer = Some((turn.answer_task.clone(), settled.output));
         }
