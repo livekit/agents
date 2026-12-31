@@ -192,9 +192,15 @@ async fn ready_file_pcm_yields_to_control_without_dropping_audio() {
     let limits = DecoderLimits { output_chunk_samples: 1, ..limits() };
     let mut decoder =
         AudioDecoder::open_file(&media_pool(), file.path(), false, 24_000, 1, limits).unwrap();
-    while !decoder.shared.state.try_lock().is_some_and(|state| state.done) {
-        decoder.ready.changed().await.unwrap();
-    }
+    // The worker can lock the queue again after its final notification. Check
+    // completion under the lock before waiting for another notification.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !decoder.shared.state.lock().done {
+            decoder.ready.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("file decoder did not finish filling the PCM queue");
     let (ready, mut control) = tokio::sync::oneshot::channel();
     let started = thread_cpu();
     let control_task = tokio::spawn(async move {

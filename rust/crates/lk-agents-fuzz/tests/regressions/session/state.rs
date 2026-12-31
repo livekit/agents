@@ -1,6 +1,6 @@
 mod close_ends_its_tasks {
     //! A closing session's tasks end within its cleanup bound: its close cancels nothing still running.
-    use lk_agents_fuzz::drive::{Case, Outcome, Setup, run};
+    use lk_agents_fuzz::drive::{Case, Ending, Outcome, Setup, run};
     use lk_agents_fuzz::input::{AgentText, Input, Millis, Models, Ref, SayInput};
 
     // Catches: an interrupted `say` whose caller's text stream stays open went on reading it, and its
@@ -38,6 +38,18 @@ mod close_ends_its_tasks {
             vec![Input::UpdateModels { models: Models::All }, Input::Advance { ms: Millis(20) }],
         );
         assert!(outcome.ok(), "{:#?}", outcome.failures);
+    }
+
+    // Seed 4332: the host's watchdog must run even if the driver is still closing
+    // and the case sends no more inputs before the deadline.
+    #[test]
+    fn the_close_watchdog_runs_while_the_driver_waits_for_exit() {
+        let outcome = closed(
+            Setup { hook_bound_ms: Some(40_000), ..Setup::default() },
+            vec![Input::Advance { ms: Millis(10) }],
+        );
+        assert_eq!(outcome.ending, Ending::Completed, "{:#?}", outcome.failures);
+        assert!(outcome.expectations["every_wait_resolves"] > 0);
     }
 
     /// `inputs`, then the close, waited out before anything still pending is released.

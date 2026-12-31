@@ -277,6 +277,8 @@ pub struct StorageSetup {
     pub lose_commit_answer_at: Option<u64>,
     /// Every lease take answers this long after it applied: a slow acknowledgment.
     pub take_answer_ms: Option<u64>,
+    /// Delay the receipt of a history commit after its write applies.
+    pub commit_answer_ms: Option<u64>,
     /// A selected checkpoint's receipt is held after its real write: `(sequence, delay_ms)`.
     pub checkpoint_answer_ms: Option<(u64, u64)>,
     /// Immutable session-content reads answer this long after the query applied.
