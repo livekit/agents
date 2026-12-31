@@ -312,6 +312,11 @@ class JobContext:
             return
 
         self._early_log_handler = _BufferingHandler()
+        if self.proc.executor_type == JobExecutorType.THREAD:
+            # Only process jobs own the whole root logger, including context-free records.
+            self._early_log_handler.addFilter(
+                lambda record: get_job_context(required=False) is self
+            )
         logging.getLogger().addHandler(self._early_log_handler)
 
     def _job_token(self, claims: str) -> str | None:
