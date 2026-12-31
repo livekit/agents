@@ -10,6 +10,7 @@ import pytest
 
 from livekit import rtc
 from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, llm, utils
+from livekit.agents.metrics import RealtimeModelMetrics
 from livekit.agents.utils.aio.channel import ChanEmpty
 from livekit.plugins.fishaudio.realtime import ConverseModel, ConverseSession
 from livekit.plugins.fishaudio.realtime.converse_model import (
@@ -390,6 +391,29 @@ async def test_cut_reply_is_picked_up_before_the_llm_finishes_writing(make_harne
     await _settle()
     frames = harness.frames()
     assert frames == [{"type": "reply.text", "reply_id": resumed_id, "text": "", "last": True}]
+
+
+@pytest.mark.parametrize("picked_up", [True, False])
+async def test_cut_reply_reports_the_usage_its_llm_sends_later(make_harness, picked_up):
+    usage = llm.CompletionUsage(prompt_tokens=100, completion_tokens=20, total_tokens=120)
+    slow = FakeLLMResponse(input=_QUESTION, content=_ANSWER, ttft=0.0, duration=1.0, usage=usage)
+    harness = make_harness(slow)
+    metrics: list[RealtimeModelMetrics] = []
+    harness.session.on("metrics_collected", metrics.append)
+
+    harness.eager()
+    await _settle()
+    reply_id = harness.frames()[0]["reply_id"]
+    harness.committed()
+    harness.done(reply_id, _HEARD, _UNHEARD, status="interrupted", by="caller")
+    if picked_up:
+        harness.event("turn.dropped", reason="nonuser")
+    await asyncio.sleep(1)
+    if picked_up:
+        harness.done(harness.frames()[-1]["reply_id"], _UNHEARD)
+
+    expected = [(100, 20), (0, 0)] if picked_up else [(100, 20)]
+    assert [(m.input_tokens, m.output_tokens) for m in metrics] == expected
 
 
 async def test_new_turn_cancels_a_reply_not_yet_spoken(make_harness):
