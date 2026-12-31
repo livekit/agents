@@ -38,6 +38,19 @@ async def cut_first_words(session: VoiceSession, output: FakeAudioOutput) -> Non
     await session.wait_for_idle()
 
 
+async def cut_result(
+    session: VoiceSession, tts: FakeTTS, output: FakeAudioOutput, result: asyncio.Event
+) -> None:
+    """A backend's result arrives, and the person cuts the reply that tells it."""
+    tts.seconds = 30
+    output.captured.clear()
+    result.set()
+    await until(output.captured.is_set, "the result was not told")
+    await session.interrupt()
+    await session.wait_for_idle()
+    tts.seconds = 0.1
+
+
 async def ask_again(session: VoiceSession, tts: FakeTTS) -> None:
     """The person's next words, answered to the end."""
     tts.seconds = 0.1
@@ -178,13 +191,7 @@ async def test_a_backends_question_reply_tells_the_result(peer: Peer) -> None:
         await session.start(Agent(instructions="Book an evening.", tools=tools))
         await session.generate_reply(user_input="Book both")
         await session.wait_for_idle()
-        tts.seconds = 30
-        output.captured.clear()
-        table.set()
-        await until(output.captured.is_set, "the table was not told")
-        await session.interrupt()
-        await session.wait_for_idle()
-        tts.seconds = 0.1
+        await cut_result(session, tts, output, table)
         cinema.set()
         await until(lambda: len(model.requests) == 4, "the question was not asked")
         await session.wait_for_idle()
@@ -192,3 +199,50 @@ async def test_a_backends_question_reply_tells_the_result(peer: Peer) -> None:
 
     question, after = model.requests[-2:]
     assert '1. "Table at seven."' in note_of(question) and not note_of(after)
+
+
+async def test_a_receipt_is_not_a_result_and_the_tasks_later_result_is(peer: Peer) -> None:
+    booked = asyncio.Event()
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        task = {"id": "booking", "contextId": message.get("contextId", "dinner")}
+        said = {"messageId": "m1", "role": "ROLE_AGENT", "parts": [{"text": "Table at eight."}]}
+        ended = {"state": "TASK_STATE_COMPLETED", "message": said}
+        update = {"taskId": "booking", "contextId": task["contextId"], "status": ended}
+        working = {**task, "status": {"state": "TASK_STATE_WORKING"}}
+        return [{"task": working}, booked, {"statusUpdate": update}]
+
+    peer.events = events
+    change = tool_call("restaurant", request="Make it eight", task_id="booking")
+    model = FakeLLM(
+        [
+            tool_call("restaurant", request="Book a table"),
+            "One moment.",
+            change,
+            "I passed that on.",
+            "Sorry.",
+            "Your table is at eight.",
+            "Sorry.",
+        ]
+    )
+    tts, output = FakeTTS(seconds=0.1), FakeAudioOutput()
+    tools = [RemoteAgent(peer.url, name="restaurant").as_tool()]
+    async with VoiceSession(
+        llm=model, tts=tts, vad=None, delegation=DelegationOptions(routing_model=None)
+    ) as session:
+        session.output.audio = output
+        await session.start(Agent(instructions="Book a table.", tools=tools))
+        await session.generate_reply(user_input="Book a table")
+        await session.wait_for_idle()
+        tts.seconds = 30
+        output.captured.clear()
+        await cut_first_words(session, output)
+        await ask_again(session, tts)
+        receipt = model.requests[-1]
+        await cut_result(session, tts, output, booked)
+        await ask_again(session, tts)
+
+    outputs = [item.output for item in receipt.items if item.type == "function_call_output"]
+    assert outputs[-1] == "Follow-up forwarded to the existing task." and not note_of(receipt)
+    note = note_of(model.requests[-1])
+    assert '1. "Table at eight."' in note and "2." not in note
