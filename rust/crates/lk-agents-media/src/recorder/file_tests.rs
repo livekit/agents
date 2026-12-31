@@ -204,17 +204,82 @@ fn an_interrupted_segment_is_truncated_where_playback_stopped() {
     }
 }
 
-/// Back-to-back segments a few tens of milliseconds apart each start where they played; the
+/// Back-to-back segments 5 ms apart each start where they played; the
 /// second is not pulled onto the end of the first.
 #[test]
 fn close_segments_each_start_at_their_own_playback_start() {
     for rate in [24_000, 48_000] {
         for sink in [Sink::Silent, Sink::Reporting(0.02)] {
             let segments =
-                [segment(rate, 100.5, 0.5, 0.5, 300.0), segment(rate, 101.03, 0.5, 0.5, 700.0)];
+                [segment(rate, 100.5, 0.5, 0.5, 300.0), segment(rate, 101.005, 0.5, 0.5, 700.0)];
             let agent = record(&segments, (rate / 100) as usize, sink);
             assert_heard(&agent, &segments, &format!("{rate} Hz, {sink:?}"));
         }
+    }
+}
+
+#[test]
+fn a_late_report_cannot_mix_the_tail_into_the_next_segment() {
+    for rate in [24_000, 48_000] {
+        for (finish, end) in [(None, 100.430), (Some(100.405), 100.430), (Some(101.0), 101.0)] {
+            let first = tone(rate, rate as usize * 3 / 10, 300.0);
+            let second = tone(rate, rate as usize / 10, 700.0);
+            let limits = RecordingLimits::default().file();
+            let mut file = RecordingFile::new(RawEncoder, Vec::new(), RATE, Some(T0), limits);
+            let mut apply = |command| file.apply(command, &mut || Ok(())).expect("applied");
+            apply(RecordingCommand::Capture(T0, frame(&first, rate)));
+            apply(RecordingCommand::PlaybackStarted(T0));
+            apply(RecordingCommand::Progress(T0, 0.0, 0.1));
+            apply(RecordingCommand::Progress(100.130, 0.1, 0.1));
+            apply(RecordingCommand::Progress(100.200, 0.2, 0.1));
+            apply(RecordingCommand::PlaybackFinished(100.300, 0.3));
+            // Playback resumed after 5 ms, but the delayed report put the recorded end at 330 ms.
+            apply(RecordingCommand::Capture(100.305, frame(&second, rate)));
+            apply(RecordingCommand::PlaybackStarted(100.305));
+            apply(RecordingCommand::Progress(100.305, 0.0, 0.1));
+            apply(RecordingCommand::PlaybackFinished(100.405, 0.1));
+            apply(RecordingCommand::Flush(100.405));
+            apply(RecordingCommand::FinishRecording(finish));
+            let pcm = crate::pcm_samples(&file.writer);
+            let agent: Vec<_> = pcm.as_chunks::<2>().0.iter().map(|pair| pair[1]).collect();
+            assert_eq!(agent.len(), index(end));
+            let (start, tail) = first.split_at(rate as usize / 10);
+            let heard = [
+                (T0, at_recording_rate(start, rate)),
+                (100.130, at_recording_rate(tail, rate)),
+                (100.330, at_recording_rate(&second, rate)),
+            ];
+            assert_channel(&agent, &heard, &format!("{rate} Hz"));
+        }
+    }
+}
+
+#[test]
+fn continuous_output_ignores_report_jitter_but_keeps_a_pause() {
+    for rate in [24_000, 48_000] {
+        let pcm = tone(rate, rate as usize, 300.0);
+        let limits = RecordingLimits::default().file();
+        let mut file = RecordingFile::new(RawEncoder, Vec::new(), RATE, Some(T0), limits);
+        let mut apply = |command| file.apply(command, &mut || Ok(())).expect("applied");
+        apply(RecordingCommand::Capture(100.5, frame(&pcm, rate)));
+        apply(RecordingCommand::PlaybackStarted(100.5));
+        apply(RecordingCommand::Progress(100.5, 0.0, 0.1));
+        apply(RecordingCommand::Progress(100.607, 0.1, 0.1));
+        apply(RecordingCommand::Input(100.710, frame(&[0; 480], RATE)));
+        apply(RecordingCommand::Flush(100.710));
+        apply(RecordingCommand::Progress(100.650, 0.2, 0.1));
+        apply(RecordingCommand::Progress(100.819, 0.3, 0.1));
+        // Only 6 ms later than the previous report predicts, but 25 ms behind the samples.
+        apply(RecordingCommand::Progress(100.925, 0.4, 0.6));
+        apply(RecordingCommand::PlaybackFinished(101.525, 1.0));
+        apply(RecordingCommand::FinishRecording(Some(103.0)));
+        assert_eq!(file.summary().dropped_output_samples, 0);
+        let pcm_out = crate::pcm_samples(&file.writer);
+        let agent: Vec<_> = pcm_out.as_chunks::<2>().0.iter().map(|pair| pair[1]).collect();
+        let (first, rest) = pcm.split_at(rate as usize * 4 / 10);
+        let heard =
+            [(100.5, at_recording_rate(first, rate)), (100.925, at_recording_rate(rest, rate))];
+        assert_channel(&agent, &heard, &format!("{rate} Hz"));
     }
 }
 
@@ -232,16 +297,16 @@ fn audio_the_sink_discarded_is_skipped_and_the_rest_plays_where_it_resumed() {
         apply(RecordingCommand::Capture(100.5, frame(&pcm, rate)));
         apply(RecordingCommand::PlaybackStarted(100.5));
         apply(RecordingCommand::Progress(100.5, 0.0, 0.3));
-        // Paused 40 ms later, 50 ms of the buffer discarded, the rest played out.
-        apply(RecordingCommand::Progress(100.84, 0.35, 0.65));
-        apply(RecordingCommand::PlaybackFinished(101.49, 0.95));
+        // Paused 5 ms later, 50 ms of the buffer discarded, the rest played out.
+        apply(RecordingCommand::Progress(100.805, 0.35, 0.65));
+        apply(RecordingCommand::PlaybackFinished(101.455, 0.95));
         apply(RecordingCommand::FinishRecording(Some(103.0)));
         assert_eq!(file.summary().dropped_output_samples, 0);
         let pcm_out = crate::pcm_samples(&file.writer);
         let agent: Vec<_> = pcm_out.as_chunks::<2>().0.iter().map(|pair| pair[1]).collect();
         let heard = [
             (100.5, at_recording_rate(&pcm[..cut(0.3)], rate)),
-            (100.84, at_recording_rate(&pcm[cut(0.35)..], rate)),
+            (100.805, at_recording_rate(&pcm[cut(0.35)..], rate)),
         ];
         assert_channel(&agent, &heard, &format!("{rate} Hz"));
     }

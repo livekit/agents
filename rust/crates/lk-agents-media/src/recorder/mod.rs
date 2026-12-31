@@ -23,6 +23,9 @@ pub const INPUT_STALL_TIMEOUT: f64 = 1.0;
 /// Re-anchoring beyond this keeps a drifting capture clock from sliding the channel.
 pub const RESYNC_TOLERANCE: f64 = 0.1;
 
+/// A continuous playback report can arrive this late without opening a gap.
+const OUTPUT_JITTER_TOLERANCE: f64 = 0.020;
+
 pub const INPUT_CHANNEL: usize = 0;
 pub const OUTPUT_CHANNEL: usize = 1;
 
@@ -158,13 +161,6 @@ impl Track {
             Some(expected) => (started_at - expected).abs() > RESYNC_TOLERANCE,
         };
         self.append(started_at, frame, resync);
-    }
-
-    /// `started_at` is where the last frame received ended, to within one of its samples at
-    /// `rate`: a report's positions are rounded to them.
-    fn follows(&self, started_at: f64, rate: u32) -> bool {
-        let slack = (1.0 + 1e-6) / f64::from(rate);
-        self.received_until.is_some_and(|until| (started_at - until).abs() <= slack)
     }
 
     /// `resync` starts a new run at `started_at`; otherwise `frame` follows the run's last sample.
@@ -526,14 +522,19 @@ impl<E: OggOpusEncoder> Recorder<E> {
         self.input_settled = track.emitted_until().unwrap_or(self.input_settled);
     }
 
-    /// The sink's timestamps are where the audio played: a placement that does not continue its
-    /// segment (the segment's start, or audio after a discarded stretch), or that resumes after
-    /// the speaker paused, starts a new run there.
+    /// Only continuous playback can absorb a small delay. A new segment or a discard keeps
+    /// any gap, but cannot start before the previous audio ends on the recording.
     pub fn on_output_placed(&mut self, placed: &Placed) {
         let track = &mut self.mixer.tracks[OUTPUT_CHANNEL];
-        let resync =
-            !placed.continues || !track.follows(placed.started_at, placed.frame.sample_rate);
-        track.append(placed.started_at, &placed.frame, resync);
+        if placed.continues
+            && let Some(expected) = track.received_until
+            && placed.started_at <= expected + OUTPUT_JITTER_TOLERANCE
+        {
+            track.append(expected, &placed.frame, false);
+        } else {
+            let end = track.received_until.unwrap_or(placed.started_at);
+            track.append(placed.started_at.max(end), &placed.frame, true);
+        }
     }
 
     /// A stalled source is waited on only for [`INPUT_STALL_TIMEOUT`]; nothing past an in-flight
@@ -545,6 +546,13 @@ impl<E: OggOpusEncoder> Recorder<E> {
             .iter()
             .filter_map(|track| track.pending_resampler_until(now))
             .fold(self.input_settled.max(now - INPUT_STALL_TIMEOUT), f64::min);
+        // A delayed report can put the pending timestamp ahead of the actual samples.
+        // Do not commit silence where the next continuous frame will be written.
+        if let Some(end) = self.mixer.tracks[OUTPUT_CHANNEL].received_until
+            && pending_since.unwrap_or(now) <= end + OUTPUT_JITTER_TOLERANCE
+        {
+            return settled.min(end).min(pending_since.unwrap_or(now));
+        }
         match pending_since {
             Some(pending) => settled.min(pending),
             None => settled,
@@ -555,6 +563,12 @@ impl<E: OggOpusEncoder> Recorder<E> {
     /// samples retained by a resampler would be replaced with silence in that block.
     pub fn flush_resamplers(&mut self) -> Result<(), RecordingFailure> {
         self.mixer.flush_resamplers().map_err(|error| RecordingFailure::Encode(error.to_string()))
+    }
+
+    fn pending_output_end(&self) -> Option<f64> {
+        let track = &self.mixer.tracks[OUTPUT_CHANNEL];
+        let (start, samples) = track.placed.last()?;
+        Some(track.t0 + (*start + samples.len() as i64) as f64 / f64::from(track.sample_rate))
     }
 
     /// Empty output is normal: opus buffers. A block reaching past what a track's resampler has
