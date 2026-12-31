@@ -31,6 +31,25 @@ from livekit.plugins.sarvam.llm.client import (
 pytestmark = pytest.mark.unit
 
 _CONVERSATIONS = "sarvam-105b-conversations"
+_V2_REASONING_DEFAULT_OFF_MODELS = (
+    "sarvam-105b",
+    "deepseekv4.1-flash-1017",
+    "deepseekv4.1-flash-1017-interactive",
+    "deepseekv4.1-flash-1214",
+    "qwen38-27b",
+)
+_V2_REASONING_ON_MODELS = ("glm5.3", "glm5.3-flash")
+_V2_REASONING_MODELS = ("gemma4", *_V2_REASONING_DEFAULT_OFF_MODELS, *_V2_REASONING_ON_MODELS)
+_VISION_MODELS = (
+    "gemma4",
+    "glm5.3-flash",
+    "deepseekv4.1-flash-1017",
+    "deepseekv4.1-flash-1017-interactive",
+    "deepseekv4.1-flash-1214",
+    "qwen38-27b",
+)
+_NON_VISION_MODELS = ("sarvam-105b", "glm5.3", _CONVERSATIONS)
+_ALL_MODELS = (*_V2_REASONING_MODELS, _CONVERSATIONS)
 
 
 def _llm(**kwargs: Any) -> SarvamLLM:
@@ -79,7 +98,9 @@ async def _sent_body(llm: SarvamLLM, **chat_kwargs: Any) -> dict[str, Any]:
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
     await original.close()
-    async with llm.chat(chat_ctx=_chat_ctx(), **chat_kwargs) as stream:
+    if "chat_ctx" not in chat_kwargs:
+        chat_kwargs["chat_ctx"] = _chat_ctx()
+    async with llm.chat(**chat_kwargs) as stream:
         async for _ in stream:
             pass
     await llm._client.close()
@@ -88,13 +109,13 @@ async def _sent_body(llm: SarvamLLM, **chat_kwargs: Any) -> dict[str, Any]:
     return cast(dict[str, Any], json.loads(request.content))
 
 
-@pytest.mark.parametrize("model", ["sarvam-unknown", "sarvam-30b"])
+@pytest.mark.parametrize("model", ["sarvam-unknown", "sarvam-30b", "glm5.2"])
 def test_unsupported_model_is_rejected(model: str) -> None:
     with pytest.raises(ValueError, match="Unsupported Sarvam model"):
         _llm(model=model)
 
 
-@pytest.mark.parametrize("model", ["gemma4", "sarvam-105b", _CONVERSATIONS, "glm5.2"])
+@pytest.mark.parametrize("model", _ALL_MODELS)
 def test_supported_models_are_accepted(model: str) -> None:
     assert _llm(model=model).model == model
     assert _llm().model == "sarvam-105b"
@@ -218,8 +239,7 @@ async def test_session_affinity_survives_model_switches(
     ("kwargs", "base_url"),
     [
         ({}, SARVAM_LLM_BASE_URL_V2),
-        ({"model": "gemma4"}, SARVAM_LLM_BASE_URL_V2),
-        ({"model": "glm5.2"}, SARVAM_LLM_BASE_URL_V2),
+        *[({"model": m}, SARVAM_LLM_BASE_URL_V2) for m in _V2_REASONING_MODELS],
         ({"model": _CONVERSATIONS}, SARVAM_LLM_BASE_URL_V1),
         ({"base_url": "https://custom.sarvam.ai/v2"}, "https://custom.sarvam.ai/v2"),
         (
@@ -234,8 +254,9 @@ async def test_base_url_routing(kwargs: dict[str, Any], base_url: str) -> None:
     await llm.aclose()
 
 
-async def test_sarvam_105b_reasoning_is_off_by_default() -> None:
-    stream = _llm(model="sarvam-105b").chat(chat_ctx=_chat_ctx())
+@pytest.mark.parametrize("model", _V2_REASONING_DEFAULT_OFF_MODELS)
+async def test_reasoning_is_off_by_default_for_toggleable_reasoning_models(model: str) -> None:
+    stream = _llm(model=model).chat(chat_ctx=_chat_ctx())
     assert stream._extra_kwargs["reasoning_effort"] == "none"
     await stream.aclose()
 
@@ -260,7 +281,8 @@ async def test_sarvam_105b_keeps_an_explicit_reasoning_effort(
     "kwargs",
     [
         {"model": "gemma4"},
-        {"model": "glm5.2"},
+        {"model": "glm5.3"},
+        {"model": "glm5.3-flash"},
         {"model": "sarvam-105b", "base_url": "https://api.sarvam.ai/v1"},
         {"model": "sarvam-105b", "base_url": "https://proxy.example/sarvam/v1/"},
     ],
@@ -283,15 +305,18 @@ async def test_reasoning_default_with_a_pinned_non_v1_base_url(base_url: str) ->
 
 async def test_reasoning_default_follows_model_switches() -> None:
     llm = _llm(model="gemma4")
-    llm.update_options(model="sarvam-105b")
-    stream = llm.chat(chat_ctx=_chat_ctx())
-    assert stream._extra_kwargs["reasoning_effort"] == "none"
-    await stream.aclose()
+    for model in _V2_REASONING_DEFAULT_OFF_MODELS:
+        llm.update_options(model=model)
+        stream = llm.chat(chat_ctx=_chat_ctx())
+        assert stream._extra_kwargs["reasoning_effort"] == "none"
+        await stream.aclose()
 
-    llm.update_options(model="glm5.2")
-    stream = llm.chat(chat_ctx=_chat_ctx())
-    assert "reasoning_effort" not in stream._extra_kwargs
-    await stream.aclose()
+    for model in ("gemma4", *_V2_REASONING_ON_MODELS):
+        llm.update_options(model="deepseekv4.1-flash-1214")
+        llm.update_options(model=model)
+        stream = llm.chat(chat_ctx=_chat_ctx())
+        assert "reasoning_effort" not in stream._extra_kwargs
+        await stream.aclose()
 
 
 def test_explicit_base_url_survives_model_switch() -> None:
@@ -326,7 +351,6 @@ def test_request_fields_are_forwarded_and_unsupported_ones_dropped() -> None:
         "seed": 42,
         "frequency_penalty": 0.5,
         "presence_penalty": 0.3,
-        "wiki_grounding": True,
     }
     assert repr(NOT_GIVEN) not in repr(llm._opts.extra_body) + repr(llm._opts.extra_headers)
 
@@ -384,9 +408,117 @@ def test_optional_fields_omitted_when_unset() -> None:
     assert not is_given(llm._opts.reasoning_effort)
 
 
-@pytest.mark.parametrize("model", ["sarvam-105b", "gemma4", "glm5.2"])
+@pytest.mark.parametrize("model", _V2_REASONING_MODELS)
 def test_reasoning_effort_is_kept_on_reasoning_models(model: str) -> None:
     assert _llm(model=model, reasoning_effort="high")._opts.reasoning_effort == "high"
+
+
+@pytest.mark.parametrize("model", _V2_REASONING_ON_MODELS)
+@pytest.mark.parametrize("effort", ["none", "medium", "minimal", "xhigh"])
+async def test_unsupported_reasoning_effort_dropped_for_glm_models(model: str, effort: str) -> None:
+    llm = _llm(model=model, reasoning_effort=effort)
+    assert not is_given(llm._opts.reasoning_effort)
+
+    body = await _sent_body(SarvamLLM(api_key="sk_test", model=model, reasoning_effort=effort))
+    assert "reasoning_effort" not in body
+
+    body = await _sent_body(
+        SarvamLLM(api_key="sk_test", model=model),
+        extra_kwargs={"reasoning_effort": effort},
+    )
+    assert "reasoning_effort" not in body
+
+    caller_body = {"reasoning_effort": effort, "max_tokens": 64}
+    body = await _sent_body(
+        SarvamLLM(api_key="sk_test", model=model),
+        extra_kwargs={"extra_body": caller_body},
+    )
+    assert "reasoning_effort" not in body
+    assert body["max_tokens"] == 64
+    assert caller_body == {"reasoning_effort": effort, "max_tokens": 64}
+
+
+@pytest.mark.parametrize("model", _V2_REASONING_ON_MODELS)
+@pytest.mark.parametrize("effort", ["low", "high", "max", None])
+async def test_supported_reasoning_effort_kept_for_glm_models(
+    model: str, effort: str | None
+) -> None:
+    body = await _sent_body(SarvamLLM(api_key="sk_test", model=model, reasoning_effort=effort))
+    assert body["reasoning_effort"] == effort
+
+
+@pytest.mark.parametrize(
+    ("start_model", "effort", "target_model"),
+    [
+        ("sarvam-105b", "none", "glm5.3"),
+        ("sarvam-105b", "none", "glm5.3-flash"),
+        ("sarvam-105b", "medium", "glm5.3"),
+        ("deepseekv4.1-flash-1214", "medium", "glm5.3-flash"),
+        ("sarvam-105b", "high", _CONVERSATIONS),
+    ],
+)
+async def test_explicit_reasoning_effort_follows_model_switches(
+    start_model: str, effort: str, target_model: str
+) -> None:
+    llm = SarvamLLM(api_key="sk_test", model=start_model, reasoning_effort=effort)
+    assert llm._opts.reasoning_effort == effort
+
+    llm.update_options(model=target_model)
+    assert not is_given(llm._opts.reasoning_effort)
+    body = await _sent_body(llm)
+    assert "reasoning_effort" not in body
+
+    llm = SarvamLLM(api_key="sk_test", model=start_model, reasoning_effort=effort)
+    llm.update_options(model=target_model)
+    llm.update_options(model=start_model)
+    assert llm._opts.reasoning_effort == effort
+    body = await _sent_body(llm)
+    assert body["reasoning_effort"] == effort
+
+
+async def test_reasoning_effort_none_not_restored_onto_pinned_v1() -> None:
+    llm = SarvamLLM(
+        api_key="sk_test",
+        model=_CONVERSATIONS,
+        base_url="https://api.sarvam.ai/v1",
+        reasoning_effort="none",
+    )
+    llm.update_options(model="sarvam-105b")
+    assert not is_given(llm._opts.reasoning_effort)
+    body = await _sent_body(llm)
+    assert "reasoning_effort" not in body
+
+
+@pytest.mark.parametrize("model", _ALL_MODELS)
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"wiki_grounding": True},
+        {"wiki_grounding": False},
+        {"extra_body": {"wiki_grounding": True}},
+        {"wiki_grounding": True, "extra_body": {"max_tokens": 64}},
+    ],
+)
+def test_wiki_grounding_dropped_for_all_models(model: str, kwargs: dict[str, Any]) -> None:
+    llm = _llm(model=model, **kwargs)
+    if "max_tokens" in kwargs.get("extra_body", {}):
+        assert llm._opts.extra_body == {"max_tokens": 64}
+    else:
+        assert not is_given(llm._opts.extra_body)
+
+
+async def test_wiki_grounding_dropped_from_chat_extra_body() -> None:
+    body = {"wiki_grounding": True}
+    stream = _llm(model="glm5.3").chat(chat_ctx=_chat_ctx(), extra_kwargs={"extra_body": body})
+    assert "extra_body" not in stream._extra_kwargs
+    assert body == {"wiki_grounding": True}
+    await stream.aclose()
+
+    mixed = {"wiki_grounding": True, "max_tokens": 64}
+    stream = _llm(model="glm5.3").chat(chat_ctx=_chat_ctx(), extra_kwargs={"extra_body": mixed})
+    assert stream._extra_kwargs["extra_body"] == {"max_tokens": 64}
+    assert mixed == {"wiki_grounding": True, "max_tokens": 64}
+    await stream.aclose()
 
 
 async def test_conversations_drops_unsupported_options() -> None:
@@ -400,16 +532,43 @@ async def test_conversations_drops_unsupported_options() -> None:
     await stream.aclose()
 
 
-@pytest.mark.parametrize("model", ["sarvam-105b", "glm5.2", _CONVERSATIONS])
+@pytest.mark.parametrize("model, role", [("qwen38-27b", "system"), ("glm5.3", "developer")])
+@pytest.mark.parametrize("with_tools", [False, True])
+async def test_only_qwen_sends_developer_messages_as_system(
+    model: str, role: str, with_tools: bool
+) -> None:
+    ctx = ChatContext.empty()
+    ctx.add_message(role="developer", content="Be concise.")
+    ctx.add_message(role="user", content="Hello")
+    ctx.add_message(role="developer", content="Answer in Hindi.")
+
+    body = await _sent_body(
+        SarvamLLM(api_key="sk_test", model=model),
+        chat_ctx=ctx,
+        tools=[get_weather] if with_tools else [],
+    )
+    assert body["messages"] == [
+        {"role": role, "content": "Be concise."},
+        {"role": "user", "content": "Hello"},
+        {"role": role, "content": "Answer in Hindi."},
+    ]
+    assert [msg.role for msg in ctx.messages()] == ["developer", "user", "developer"]
+
+
+@pytest.mark.parametrize("model", _NON_VISION_MODELS)
 def test_image_rejected_on_non_vision_model(model: str) -> None:
-    with pytest.raises(ValueError, match="Image input is not supported"):
+    with pytest.raises(ValueError, match="Image input is not supported") as excinfo:
         _llm(model=model).chat(chat_ctx=_image_ctx())
+    message = str(excinfo.value)
+    for vision_model in _VISION_MODELS:
+        assert f"'{vision_model}'" in message
 
 
-async def test_vision_check_accepts_images_and_non_message_items() -> None:
+@pytest.mark.parametrize("model", _VISION_MODELS)
+async def test_vision_check_accepts_images_and_non_message_items(model: str) -> None:
     ctx = _image_ctx()
     ctx.insert(FunctionCallOutput(call_id="call", output="result", is_error=False))
-    await _llm(model="gemma4").chat(chat_ctx=ctx).aclose()
+    await _llm(model=model).chat(chat_ctx=ctx).aclose()
 
 
 def test_tool_choice_without_tools_raises() -> None:
