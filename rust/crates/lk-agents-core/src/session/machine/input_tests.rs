@@ -755,6 +755,7 @@ fn an_unrouted_message_names_only_open_questions_with_an_installed_tool() {
 #[test]
 fn side_questions_ambiguous_verdicts_and_router_death_preserve_the_open_request() {
     for result in [Some(Ok(InputRoute::NoMatch)), Some(Ok(InputRoute::Unclear)), None] {
+        let noted = !matches!(result, Some(Ok(InputRoute::NoMatch)));
         let mut previous =
             Driver::new(config(false, ChatHistory::Fresh, false), None, "Find flights");
         let reference = question(&mut previous.session);
@@ -765,7 +766,7 @@ fn side_questions_ambiguous_verdicts_and_router_death_preserve_the_open_request(
             SessionEvent::Start(message("reply", Role::User, "Why do you need that?")),
             Ts::ZERO,
         );
-        session.handle(
+        let effects = session.handle(
             SessionEvent::InputRouted {
                 request_id: routing_id(&session),
                 result,
@@ -780,6 +781,18 @@ fn side_questions_ambiguous_verdicts_and_router_death_preserve_the_open_request(
                 .state,
             InputRequestState::Open
         );
+        // The note ends the request, and only that.
+        let request = effects.iter().find_map(|effect| match effect {
+            SessionEffect::Run {
+                effect: agent_run::AgentRunEffect::LlmRequestStart { chat_ctx, .. },
+                ..
+            } => chat_ctx.items.last()?.as_message(),
+            _ => None,
+        });
+        assert_eq!(request.unwrap().role == Role::System, noted);
+        let history = &session.state.frames[&session.state.active_frame_id].history;
+        let mut messages = history.iter().filter_map(ChatItem::as_message);
+        assert!(messages.all(|message| message.role != Role::System));
     }
 }
 

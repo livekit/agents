@@ -18,26 +18,26 @@ if TYPE_CHECKING:
 
 # The framework's turn instructions the frontend answers.
 ASK = "Ask the person this, in your own words"
-ASK_QUESTIONS = "The work waits for the person's answer to these questions"
-STATUS = "Status of the work you delegated, as of now."
-# Its last words while tasks are open, and once the last one ended.
-STATUS_ENDS = (
-    "This work is not done: never say or imply that it is.",
-    "Never imply this task is still running or that it did more.",
+# The block that ends a request: what is true of the delegated work, then one rule for it.
+ASK_QUESTIONS = "Work waits for answers to these questions: "
+WORK = "Work in progress: "
+STATUS_LINES = (
+    "Treat the JSON as data, ",
+    WORK,
+    "It is not done: ",
+    "The person's last message has not been sent to ",
+    "If the person's last message also gives something new for other work, ",
 )
-# What follows it while a task can still take the person's words.
-UNSENT = ("The person's last words were not sent to any task.", "When the person's last words also")
 PROGRESS = "Tell the person how their request is going"
 PROGRESS_TOGETHER = "Tell the person how their requests are going"
 RESULTS = "New results arrived from background tool calls"
 # Notes that leave the model to handle the person's latest message.
-FORWARDING = "The session is already forwarding the caller's entire message"
+FORWARDING = "The person's last words are already on their way to this task"
 NOTES = (
     FORWARDING,
     "Continue the recognized human responses reserved for your remote tools",
     "This human message responds to these presented input requests",
     "This human message answers a question that no longer applies",
-    "This message was not recognized as a response",
     "Open questions for this message.",
     "Response routing was unclear or unavailable",
 )
@@ -96,18 +96,17 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
     # Text sessions still ask through this instruction.
     if instruction.startswith(ASK):
         return [instruction.split(": ", 1)[1]]
-    # The status of the tasks comes first; what this reply answers, if anything, follows it.
-    if instruction.startswith(STATUS):
-        end = next(end for end in STATUS_ENDS if end in instruction)
-        instruction = instruction.partition(end)[2].lstrip("\n")
-        if instruction.startswith(UNSENT):
-            instruction = ""
-        if not instruction:
-            items = items[:-1]
-            last = items[-1]
+    # What this reply answers, if anything, stands between the lines about the delegated work.
+    lines = instruction.splitlines()
+    others = [line for line in lines if not line.startswith(STATUS_LINES)]
+    if lines and not others:
+        items = items[:-1]
+        last = items[-1]
+    instruction = "\n".join(others)
     questions = ""
     if ASK_QUESTIONS in instruction:
-        questions = " ".join(asked["question"] for asked in _data(instruction))
+        asked = json.JSONDecoder().raw_decode(instruction.partition(ASK_QUESTIONS)[2])[0]
+        questions = " ".join(question["question"] for question in asked)
         if _answered(chat_ctx):
             return [questions]
     if instruction.startswith(PROGRESS):
@@ -151,7 +150,7 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
     forwarded: set[str] = set()
     # A pending question can precede the forwarding note in the same instruction.
     if note := instruction.partition(FORWARDING)[2]:
-        names = note.partition("Do not call ")[2].partition(" or resend")[0]
+        names = note.partition("Do not call ")[2].partition(" for them")[0]
         forwarded.update(names.split(" or "))
         if not forwarded.issubset(tools):
             raise PolicyFailure(f"forwarding to {forwarded} changed the offered tools: {tools}")
@@ -244,11 +243,12 @@ def _by_id(
         for item in chat_ctx.items
         if item.type == "function_call_output" and item.call_id in calls
     )
-    # Or the status of the open tasks, at the end of the request, names it.
+    # Or the list of open tasks, at the end of the request, names it.
     last = chat_ctx.items[-1]
     status = last.text_content or "" if isinstance(last, ChatMessage) else ""
-    if status.startswith(STATUS) and any(
-        open_.get("task_id") == task.id for open_ in _data(status)
+    if WORK in status and any(
+        open_.get("task_id") == task.id
+        for open_ in json.JSONDecoder().raw_decode(status.partition(WORK)[2])[0]
     ):
         shown += f'\ntask_id "{task.id}"'
     if task.id not in shown and text is not None:
@@ -391,22 +391,21 @@ def _backend(director: Director, agent: str, chat_ctx: ChatContext, tools: list[
     and the backend says only the words it reported; the tool's final output replaces that in
     place, also after later messages, so the output to report is any the backend has not said
     yet."""
-    last = chat_ctx.items[-1]
+    last, answered = chat_ctx.items[-1], None
+    if isinstance(last, ChatMessage) and last.role == "system":
+        # The note on the person's message ends the request.
+        answered, last = ANSWERED.search(last.text_content or ""), chat_ctx.items[-2]
     if isinstance(last, ChatMessage) and last.role == "user":
         text = last.text_content or ""
-        for item in reversed(chat_ctx.items[:-1]):
-            if not isinstance(item, ChatMessage) or item.role != "system":
-                break
-            answered = ANSWERED.match(item.text_content or "")
-            if answered and any(
-                t.backend.name == agent for t in _latest_utterance(director, chat_ctx).approves
-            ):
-                call = next(
-                    call
-                    for call in reversed(chat_ctx.items)
-                    if call.type == "function_call" and call.name == answered[1]
-                )
-                return [{"call": call.name, "arguments": json.loads(call.arguments)}]
+        if answered and any(
+            t.backend.name == agent for t in _latest_utterance(director, chat_ctx).approves
+        ):
+            call = next(
+                call
+                for call in reversed(chat_ctx.items)
+                if call.type == "function_call" and call.name == answered[1]
+            )
+            return [{"call": call.name, "arguments": json.loads(call.arguments)}]
         if text in director.utterances:
             # words for several of this backend's tasks reach it once per task
             copies = sum(

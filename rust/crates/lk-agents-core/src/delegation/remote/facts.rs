@@ -8,7 +8,7 @@ const REQUEST_CHARS: usize = 120;
 
 /// Said with every presentation that carries task IDs.
 pub const IDS_ARE_NOT_SPOKEN: &str =
-    "Task IDs are only for your tool calls: never say them to the person. ";
+    "Task IDs are only for your tool calls: never say them to the person.";
 
 /// The fact that releases a call delegated to a local agent: it has no remote task to target.
 pub const LOCAL_RUNNING: &str =

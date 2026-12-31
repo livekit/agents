@@ -12,6 +12,23 @@ pub enum DelegationCheckpoint {
 }
 
 impl AgentRun {
+    pub fn with_note(mut self, note: Option<String>) -> Self {
+        self.note = note;
+        self
+    }
+
+    /// What ends this request about the person's message. A coordinated reply gets it from its
+    /// coordinator instead.
+    pub(super) fn end_notes(&mut self) -> Option<String> {
+        if self.input.opening.coordinated() {
+            return None;
+        }
+        let words = |id: &str| self.input_answers.get(id).cloned();
+        let mut notes = crate::approval::answered_notes(&self.history, words);
+        notes.extend(self.note.take());
+        (!notes.is_empty()).then(|| notes.join("\n"))
+    }
+
     /// Starts a fresh invocation from a history whose pending calls have already been answered.
     /// This appends no synthetic user message and infers no human answer from history. Origins
     /// already admitted by the conversation owner still authorize a validated approval repeat.
@@ -25,7 +42,7 @@ impl AgentRun {
             return Vec::new();
         }
         self.history = std::mem::take(&mut self.input.history);
-        self.approval_answers = std::mem::take(&mut self.input_answers);
+        self.approval_answers = self.input_answers.keys().cloned().collect();
         self.first_new = self.history.len();
         let mut effects = Vec::new();
         if let Some(first) = requirements.first() {
