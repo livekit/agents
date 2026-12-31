@@ -13,7 +13,7 @@ import aiohttp
 import pytest
 
 from livekit import rtc
-from livekit.agents import APIConnectOptions, APIStatusError
+from livekit.agents import APIConnectOptions, APIStatusError, APITimeoutError
 from livekit.agents.stt import SpeechEventType
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
@@ -966,6 +966,27 @@ async def test_flush_send_on_a_closed_socket_raises_the_retryable_close_error():
         with pytest.raises(APIStatusError, match="closed unexpectedly") as excinfo:
             await _collect_until(stream, lambda ev: False)
         assert excinfo.value.retryable is True
+    finally:
+        await stream.aclose()
+
+
+class HangingSession:
+    """A server that never completes the websocket handshake."""
+
+    async def ws_connect(self, url: str, **kwargs: Any) -> FakeWebSocket:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+
+async def test_stream_times_out_on_hung_connect():
+    from livekit.plugins.gradium import STT
+
+    stt = STT(api_key="test-key", http_session=HangingSession())  # type: ignore[arg-type]
+    stream = stt.stream(conn_options=APIConnectOptions(max_retry=0, timeout=0.2))
+    stream.push_frame(_audio_frame())
+    try:
+        with pytest.raises(APITimeoutError):
+            await _collect_until(stream, lambda ev: False)
     finally:
         await stream.aclose()
 

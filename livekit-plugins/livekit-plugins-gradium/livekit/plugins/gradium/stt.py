@@ -758,8 +758,12 @@ class SpeechStream(stt.SpeechStream):
                     await ws.close()
 
     async def _connect_ws(self) -> aiohttp.ClientWebSocketResponse:
-        ws = await self._session.ws_connect(
-            self._model_endpoint, headers=ws_headers(self._api_key), autoping=False
+        # the shared aiohttp session has no connect timeout of its own
+        ws = await asyncio.wait_for(
+            self._session.ws_connect(
+                self._model_endpoint, headers=ws_headers(self._api_key), autoping=False
+            ),
+            self._conn_options.timeout,
         )
 
         # Build and send the setup payload as the first message
