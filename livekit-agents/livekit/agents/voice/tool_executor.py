@@ -666,10 +666,13 @@ class _ToolExecutor:
         if not pending_items:
             return
 
-        # only insert again if delivery target differs (session-scoped handoff)
+        # only insert again if delivery target differs (session-scoped handoff) and lacks the item
         chat_ctx: NotGivenOr[ChatContext] = NOT_GIVEN
         items_to_insert = [
-            item for u in updates for item in u.items if u.target is not target_agent
+            item
+            for u in updates
+            for item in u.items
+            if u.target is not target_agent and target_agent.chat_ctx.get_by_id(item.id) is None
         ]
         if items_to_insert:
             logger.warning(
