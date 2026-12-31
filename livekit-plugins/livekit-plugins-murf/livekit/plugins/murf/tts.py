@@ -27,6 +27,7 @@ import aiohttp
 from livekit.agents import (
     APIConnectionError,
     APIConnectOptions,
+    APIError,
     APIStatusError,
     APITimeoutError,
     tokenize,
@@ -379,6 +380,14 @@ class SynthesizeStream(tts.SynthesizeStream):
                         # close only if the input stream is closed
                         output_emitter.end_input()
                         break
+                elif data.get("error"):
+                    # Murf can leave the socket open after an error and sends no `final`
+                    code = data.get("error_code")
+                    raise APIError(
+                        f"Murf AI returned error: {code}: {data['error']}",
+                        body=data,
+                        retryable=code not in ("INVALID_VOICE", "REGION_ACCESS_DENIED"),
+                    )
                 else:
                     logger.warning("unexpected Murf message", extra={"lk.pii.data": data})
 
@@ -404,6 +413,8 @@ class SynthesizeStream(tts.SynthesizeStream):
             raise APIStatusError(
                 message=e.message, status_code=e.status, request_id=None, body=None
             ) from None
+        except APIError:
+            raise
         except Exception as e:
             raise APIConnectionError() from e
 
