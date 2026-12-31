@@ -3,8 +3,9 @@ use crate::agent_session::machine::activity::ConfigDiff;
 use crate::agent_session::machine::activity::false_interruption::{
     AudioInterruptTrigger, InterruptOutcome, InterruptRefusal,
 };
+use crate::agent_session::machine::activity::input::ReplyInputScope;
 use crate::agent_session::machine::activity::scheduling::{
-    PreemptiveDiscard, PreemptiveRefusal, SpeechKind, Status,
+    PreemptiveDiscard, PreemptiveRefusal, SpeechId, SpeechKind, Status,
 };
 use crate::agent_session::machine::activity::speech::SpeechSpec;
 use crate::agent_session::options::ConfigLayer;
@@ -1060,6 +1061,28 @@ impl VoiceDriver {
                     self.session.config.effective.turn.interruption.enabled(),
                 )
             },
+        );
+    }
+
+    /// Keep the identity the model saw, with the final transcript and turn metrics.
+    pub(super) fn commit_preemptive_turn(
+        &mut self,
+        speech: SpeechId,
+        turn: TurnId,
+        mut user: ChatMessage,
+    ) {
+        if let Some(reply) = self.activity.tools.replies.get(&speech)
+            && let ReplyInputScope::Human(planned) = &reply.input_scope
+        {
+            user.id.clone_from(&planned.id);
+        }
+        if let Some(state) = self.activity.speech_scheduler.speech_mut(speech) {
+            state.set_user_metrics(user.metrics.clone());
+        }
+        self.commit_item(
+            ChatItem::Message(user),
+            crate::agent::Source::UserTurn { turn },
+            crate::agent::Visibility::Both,
         );
     }
 }
