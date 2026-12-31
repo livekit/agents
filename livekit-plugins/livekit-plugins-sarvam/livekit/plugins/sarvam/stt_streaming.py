@@ -630,11 +630,6 @@ class RealtimeSpeechStream(stt.SpeechStream):
         self._last_audio_sent_at = time.monotonic()
         # audio and flushes read from the input but not sent yet; they outlive a connection
         self._unsent: deque[rtc.AudioFrame | RealtimeSpeechStream._FlushSentinel] = deque()
-        # audio a new connection starts with, captured before the first frame it reads
-        self._carried_duration = 0.0
-        # stream-timeline position of that audio until the first frame is read; None leaves
-        # it to the base class's anchor
-        self._connection_offset: float | None = None
         # loop time at which the current connection opened
         self._connected_at = 0.0
         # started utterances whose final Sarvam hasn't sent, which may come after the next one
@@ -1048,13 +1043,12 @@ class RealtimeSpeechStream(stt.SpeechStream):
 
     def _start_next_session(self) -> None:
         """Reset what belongs to one Sarvam session, keeping the unsent audio."""
-        carry_start = self._timeline_offset() + self._input_audio_time(self._audio_position)
-        self._carried_duration = sum(
-            item.duration for item in self._unsent if isinstance(item, rtc.AudioFrame)
+        # Sarvam times each session from zero: from the unsent audio, or else the next frame read
+        self._restart_connection_clock(
+            unsent_duration=sum(
+                item.duration for item in self._unsent if isinstance(item, rtc.AudioFrame)
+            )
         )
-        self._connection_offset = carry_start if self._carried_duration else None
-        # Sarvam times each session from zero, so re-anchor on its first audio
-        self._input_ch.restart_provider_clock()
         self._audio_position = 0.0
         self._keepalive_silence.clear()
 
@@ -1078,12 +1072,6 @@ class RealtimeSpeechStream(stt.SpeechStream):
         self._endpointing_update_acknowledged = False
         self._endpointing_update_sent = False
         self._pending_config_update = None
-
-    def _timeline_offset(self) -> float:
-        """Position of the current session's first audio on the caller's timeline."""
-        if self._connection_offset is not None:
-            return self._connection_offset
-        return self.start_time_offset - self._carried_duration
 
     def _reset_utterance_state(self) -> None:
         self._utterance_idx = None
@@ -1197,7 +1185,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
 
         That timeout counts audio only, so pings alone don't keep the stream open. The
         silence is real audio on Sarvam's clock: it advances the audio position and is
-        metered like any other audio.
+        metered like any other audio. It is recorded too, so transcript times leave it out.
         """
         self._logger.debug(
             "no audio for a while, sending silence to keep the Sarvam stream open",
@@ -1276,10 +1264,6 @@ class RealtimeSpeechStream(stt.SpeechStream):
                 continue
 
             if isinstance(data, rtc.AudioFrame):
-                # Reading it anchored start_time_offset for this connection. Carried audio
-                # (at most one input frame and a partial chunk) counts as just before it,
-                # even after a pause, so that everything from here on is timed right.
-                self._connection_offset = None
                 self._unsent.extend(audio_bstream.write(data.data.tobytes()))
             if isinstance(data, self._FlushSentinel):
                 self._flush_observed = True
@@ -1662,8 +1646,8 @@ class RealtimeSpeechStream(stt.SpeechStream):
         speech_data = stt.SpeechData(
             language=LanguageCode(language),
             text=text,
-            start_time=start_time + self._timeline_offset() if end_time > 0 else 0.0,
-            end_time=end_time + self._timeline_offset() if end_time > 0 else 0.0,
+            start_time=start_time if end_time > 0 else 0.0,
+            end_time=end_time,
             confidence=float(confidence),
             metadata=metadata or None,
         )

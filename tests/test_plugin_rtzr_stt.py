@@ -22,6 +22,7 @@ from livekit.agents import (
 from livekit.plugins.rtzr import stt as rtzr_stt
 from livekit.plugins.rtzr.rtzrapi import RTZROpenAPIClient, RTZRStatusError
 
+from .fake_stt import attach_provider_audio_channels
 from .stt_reconnect import FakeWebSocket, ReconnectClock, wait_until
 
 pytestmark = pytest.mark.unit
@@ -30,7 +31,7 @@ pytestmark = pytest.mark.unit
 @pytest.fixture
 def bare_stream() -> rtzr_stt.SpeechStream:
     stream = object.__new__(rtzr_stt.SpeechStream)
-    stream._input_ch = SimpleNamespace(start_time_offset=7.0)
+    attach_provider_audio_channels(stream, start_time_offset=7.0)
     stream._opts = SimpleNamespace(language=LanguageCode("ko"))
     return stream
 
@@ -78,7 +79,9 @@ def test_endpoint_uses_word_timing_relative_to_the_stream(bare_stream):
         ],
     }
     events, _ = stream._process_transcript_event(message, False)
-    transcript, endpoint = events[-2:]
+    for event in events:
+        stream._event_ch.send_nowait(event)
+    transcript, endpoint = stream._event_ch.events[-2:]
     words = transcript.alternatives[0].words
     assert words[0].start_time == pytest.approx(7.0 + 7.025)
     assert words[-1].end_time == pytest.approx(7.0 + 9.485)

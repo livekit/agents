@@ -63,9 +63,6 @@ EOS_FALLBACK_TIMEOUT = 1.0
 END_OF_INPUT_GRACE = 0.5
 # How long a reconnect waits for the old connection to transcribe an open utterance.
 RECONNECT_SETTLE_TIMEOUT = 2.0
-# How much recent audio an idle reconnect replays, so speech Sarvam's VAD hadn't reported
-# yet isn't lost with the old connection.
-RECONNECT_REPLAY_S = 0.5
 
 # Sarvam API details
 SARVAM_STT_BASE_URL = "https://api.sarvam.ai/speech-to-text"
@@ -996,8 +993,8 @@ class SpeechStream(stt.SpeechStream):
         # set when Sarvam closed the current connection at its session limit
         self._session_limit_error: WebSocketCloseError | None = None
 
-        self._utterance_speech_start_wall: float | None = None
-        self._utterance_speech_end_wall: float | None = None
+        # audio sent on this connection when END_SPEECH arrived, in seconds
+        self._utterance_speech_end: float | None = None
         self._pending_final_data: dict[str, Any] | None = None
         self._pending_eos = False
         self._eos_fallback_task: asyncio.Task[None] | None = None
@@ -1010,21 +1007,15 @@ class SpeechStream(stt.SpeechStream):
         # while a reconnect settles the open utterance, it emits END_OF_SPEECH itself, after
         # the flushed final
         self._settling_for_reconnect = False
-        # samples short of a full chunk; kept on the stream so a reconnect doesn't drop them
+        # samples not sent yet; a requested reconnect sends them to the old connection, and
+        # the next one gets them when Sarvam closed the old one at its session limit
         self._audio_buffer: list[Any] = []
         # samples sent on the current connection, which is Sarvam's clock for it
         self._sent_samples = 0
-        # _sent_samples when an END_SPEECH no transcript has used yet arrived
-        self._end_speech_sample: int | None = None
-        # a transcript with no usable speech_end came before its END_SPEECH
-        self._release_at_end_speech = False
-        # a flush signal not written yet; the next connection sends it if this one closes first
+        # where the last transcript with a speech_end ended, in samples on this connection
+        self._transcribed_samples = 0
+        # a flush signal not written yet; after a session limit the next connection sends it
         self._flush_unsent = False
-        # PCM sent that no finished utterance covers, up to RECONNECT_REPLAY_S
-        self._recent_audio = bytearray()
-        # stream-timeline position of the current connection's first sample when it opened
-        # with carried audio; None leaves it to the base class's anchor
-        self._connection_offset: float | None = None
 
         # Task management for cleanup
         self._audio_task: asyncio.Task | None = None
@@ -1082,20 +1073,13 @@ class SpeechStream(stt.SpeechStream):
             return None
         if value <= 0:
             return None
-        # Map connection-relative timestamps onto the caller's audio timeline.
-        return float(value) + self._timeline_offset()
-
-    def _timeline_offset(self) -> float:
-        if self._connection_offset is not None:
-            return self._connection_offset
-        return self.start_time_offset
+        return float(value)
 
     def _reset_utterance_state(self) -> None:
         self._cancel_eos_fallback()
         self._pending_final_data = None
         self._pending_eos = False
-        self._utterance_speech_start_wall = time.time()
-        self._utterance_speech_end_wall = None
+        self._utterance_speech_end = None
         self._final_received_for_utterance = False
         self._eos_emitted_for_utterance = False
         self._utterance_resolved.clear()
@@ -1153,12 +1137,12 @@ class SpeechStream(stt.SpeechStream):
         self._cancel_eos_fallback()
 
         # Bare END_OF_SPEECH (no alternatives), like other plugins' EOS events.
-        # speech_end_time is when Sarvam's VAD speech-end signal arrived.
+        # speech_end_time is where the audio was when Sarvam's VAD reported the end.
         self._event_ch.send_nowait(
             stt.SpeechEvent(
                 type=stt.SpeechEventType.END_OF_SPEECH,
                 request_id=self._server_request_id or "",
-                speech_end_time=self._utterance_speech_end_wall,
+                speech_end_time=self._utterance_speech_end,
             )
         )
         self._eos_emitted_for_utterance = True
@@ -1331,14 +1315,19 @@ class SpeechStream(stt.SpeechStream):
         request_id = utils.shortuuid()
         self._client_request_id = request_id
         self._server_request_id = None
+        # samples a failed connection read but never sent are lost with it
+        self._audio_buffer.clear()
+        self._flush_unsent = False
         try:
             # update_options() and keyterm updates end a connection to reopen it with the
             # new options, and Sarvam ends one at its 2-hour session limit; the input channel
             # carries on into the next connection
             while await self._run_connection():
-                # Sarvam times each connection from zero, so re-anchor on its first audio
-                self._input_ch.restart_provider_clock()
-                self._carry_audio_into_next_connection()
+                # Sarvam times each connection from zero: from the audio a session limit left
+                # unsent, or else from the next frame read
+                self._restart_connection_clock(
+                    unsent_duration=len(self._audio_buffer) / self._opts.sample_rate
+                )
                 self._server_request_id = None
                 self.start_time = time.time()
         except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as e:
@@ -1398,6 +1387,8 @@ class SpeechStream(stt.SpeechStream):
         self._ws = ws
         self._connected_at = asyncio.get_running_loop().time()
         self._session_limit_error = None
+        self._sent_samples = 0
+        self._transcribed_samples = 0
 
         async with self._connection_lock:
             self._connection_state = ConnectionState.CONNECTED
@@ -1434,27 +1425,36 @@ class SpeechStream(stt.SpeechStream):
             # drain once the utterance open at end of input settles. final_response_timeout
             # fails an utterance still open then, and ends an idle stream cleanly.
             error: APIError | None = None
+            reconnect = False
             try:
-                if await self._run_connection_tasks(
+                reconnect = await self._run_connection_tasks(
                     sender,
                     receiver,
                     reconnect=reconnect_ready,
                     drain_started=self._drain_started,
                     require_completion=self._utterance_open,
-                ):
-                    return True
+                )
             except APIError as e:
                 error = e
 
+            # The tasks have stopped, so no event can open a turn now. Close one still
+            # open, rather than leave it to the fallback timer that the cleanup below
+            # cancels. That includes a turn Sarvam opened after a reconnect's settle step:
+            # the next connection starts with no turn open.
             if (self._speaking or self._pending_eos) and not self._eos_emitted_for_utterance:
-                # the socket is closing, so close the turn rather than leave it to the
-                # fallback timer that the cleanup below cancels
                 self._try_commit_utterance()
                 self._emit_end_of_speech()
             if self._session_limit_error is not None:
                 return self._reconnect_after_session_limit(self._session_limit_error)
+            self._mark_utterance_settled()
             if error is not None:
                 raise error
+            if reconnect:
+                # ending the turn may queue keyterms, which the new connection picks up anyway
+                self._reconnect_event.clear()
+                # the audio it closes went to the old connection
+                self._flush_unsent = False
+                return True
         finally:
             # Clean up tasks
             all_tasks = tasks
@@ -1494,7 +1494,7 @@ class SpeechStream(stt.SpeechStream):
         if self._input_ch.closed and self._input_ch.empty() and not self._audio_buffer:
             # a flush cut off before it was written leaves the audio it closes without a final,
             # even if an earlier final or a late START_SPEECH means no utterance looks open
-            flush_due = self._flush_unsent and bool(self._recent_audio)
+            flush_due = self._flush_unsent and self._sent_samples > self._transcribed_samples
             if self._utterance_open.is_set() or flush_due:
                 raise error
             return False
@@ -1522,7 +1522,7 @@ class SpeechStream(stt.SpeechStream):
         A reconnect request while audio is still flowing settles the open utterance on
         this connection, then sets ``reconnect_ready``. Once input has ended, an
         update_options() doesn't reconnect: the old connection finishes what it has,
-        and a new one would only replay it.
+        and a new one would have no audio to send.
         """
         self._audio_task = asyncio.create_task(self._process_audio(ws))
         reconnect_task = asyncio.create_task(self._reconnect_event.wait())
@@ -1583,13 +1583,33 @@ class SpeechStream(stt.SpeechStream):
         Only the old connection can transcribe speech it has started on, so its buffered
         audio and a flush go there, and the turn ends with END_OF_SPEECH either way. That
         includes an utterance whose END_SPEECH arrived but whose final hasn't yet, even
-        after the fallback timer has emitted END_OF_SPEECH. With no utterance open, unsent
-        audio carries into the new connection instead.
+        after the fallback timer has emitted END_OF_SPEECH. With no utterance open, the
+        buffered audio still goes to the old connection: the new one starts with the next
+        frame read, and audio is never sent twice.
         """
         # after the fallback's END_OF_SPEECH, the final is still due on the old connection
         final_due = self._eos_emitted_for_utterance and not self._utterance_resolved.is_set()
         if not self._speaking and not self._pending_eos and not final_due:
-            return
+            if self._audio_task is not None:
+                await utils.aio.cancel_and_wait(self._audio_task)
+            if self._audio_buffer:
+                import numpy as np
+
+                tail = np.array(self._audio_buffer, dtype=np.int16).tobytes()
+                self._audio_buffer.clear()
+                try:
+                    await self._send_pcm(ws, tail)
+                except aiohttp.ClientError as e:
+                    self._logger.warning(
+                        "buffered audio was not sent before reconnect",
+                        extra=self._build_log_context(),
+                        exc_info=e,
+                    )
+            # The receiver keeps running during the write: an utterance Sarvam opened
+            # meanwhile is closed here like any other.
+            final_due = self._eos_emitted_for_utterance and not self._utterance_resolved.is_set()
+            if not self._speaking and not self._pending_eos and not final_due:
+                return
 
         self._settling_for_reconnect = True
         try:
@@ -1600,9 +1620,6 @@ class SpeechStream(stt.SpeechStream):
         # settled either way, so neither a later reconnect nor end of input on the next
         # connection waits for this utterance again
         self._mark_utterance_settled()
-        # the flush closed the utterance on the old connection, so nothing needs replaying
-        self._recent_audio.clear()
-        self._flush_unsent = False
         self._try_commit_utterance()
         self._emit_end_of_speech()
 
@@ -1632,28 +1649,8 @@ class SpeechStream(stt.SpeechStream):
                 exc_info=e,
             )
 
-    def _carry_audio_into_next_connection(self) -> None:
-        """Queue audio the previous connection may not have transcribed for the next one.
-
-        That is the sent audio no finished utterance covers (speech may have started in it
-        before Sarvam's VAD reported it) plus samples never sent. It continues the previous
-        connection's timeline, so the new connection is anchored where it starts there
-        rather than on the next frame read, which may come later or not at all.
-        """
-        replay_samples = len(self._recent_audio) // 2
-        if replay_samples or self._audio_buffer:
-            start = self._sent_samples - replay_samples
-            self._connection_offset = self._timeline_offset() + start / self._opts.sample_rate
-            self._audio_buffer[:0] = memoryview(bytes(self._recent_audio)).cast("h").tolist()
-            self._recent_audio.clear()
-        else:
-            self._connection_offset = None
-        self._sent_samples = 0
-        self._end_speech_sample = None
-        self._release_at_end_speech = False
-
     async def _send_pcm(self, ws: aiohttp.ClientWebSocketResponse, pcm: bytes) -> None:
-        """Send 16-bit PCM samples in Sarvam's audio message and keep them for replay."""
+        """Send 16-bit PCM samples in Sarvam's audio message."""
         import base64
 
         await ws.send_str(
@@ -1667,15 +1664,7 @@ class SpeechStream(stt.SpeechStream):
                 }
             )
         )
-        self._remember_sent_audio(pcm)
-
-    def _remember_sent_audio(self, pcm: bytes) -> None:
-        """Count sent PCM and keep the latest of it for replay after a reconnect."""
         self._sent_samples += len(pcm) // 2
-        self._recent_audio += pcm
-        excess = len(self._recent_audio) - int(RECONNECT_REPLAY_S * self._opts.sample_rate) * 2
-        if excess > 0:
-            del self._recent_audio[:excess]
 
     async def _process_audio(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         """Process audio frames and send them in chunks."""
@@ -1687,13 +1676,24 @@ class SpeechStream(stt.SpeechStream):
         chunks_sent = 0
         flushed = False  # whether the last message sent was a flush
 
-        async def send_tail() -> None:
+        async def send_samples(count: int) -> None:
             nonlocal flushed
-            if not audio_buffer:
-                return
-            await self._send_pcm(ws, np.array(audio_buffer, dtype=np.int16).tobytes())
-            audio_buffer.clear()
+            samples = audio_buffer[:count]
+            # Taken out before the write: a write cut off by a reconnect may have reached
+            # Sarvam, so the reconnect must not send these samples again.
+            del audio_buffer[:count]
+            try:
+                await self._send_pcm(ws, np.array(samples, dtype=np.int16).tobytes())
+            except (aiohttp.ClientError, ConnectionError, asyncio.CancelledError) as e:
+                # Sarvam closed the connection first, so these are still to be transcribed
+                if not isinstance(e, asyncio.CancelledError) or self._session_limit_error:
+                    audio_buffer[:0] = samples
+                raise
             flushed = False
+
+        async def send_tail() -> None:
+            if audio_buffer:
+                await send_samples(len(audio_buffer))
 
         self._logger.debug(
             "starting audio processing",
@@ -1701,15 +1701,10 @@ class SpeechStream(stt.SpeechStream):
         )
 
         async def send_full_chunks() -> None:
-            nonlocal chunks_sent, flushed
+            nonlocal chunks_sent
             while len(audio_buffer) >= chunk_size:
-                chunk_bytes = np.array(audio_buffer[:chunk_size], dtype=np.int16).tobytes()
-                await self._send_pcm(ws, chunk_bytes)
+                await send_samples(chunk_size)
                 chunks_sent += 1
-                flushed = False
-
-                # Remove sent data from buffer
-                del audio_buffer[:chunk_size]
 
                 # Log progress periodically
                 if chunks_sent % 100 == 0:
@@ -1724,11 +1719,9 @@ class SpeechStream(stt.SpeechStream):
             await ws.send_str(json.dumps({"type": "flush"}))
             self._flush_unsent = False
             flushed = True
-            # the flush closes whatever was open, so none of it needs replaying
-            self._recent_audio.clear()
 
         try:
-            # audio carried over from the previous connection goes out first
+            # audio a session limit left unsent goes out first
             await send_full_chunks()
             if self._flush_unsent:
                 await send_flush()
@@ -1910,38 +1903,11 @@ class SpeechStream(stt.SpeechStream):
         except Exception as e:
             raise APIStatusError(f"Message processing error: {e}") from e
 
-    def _release_claimed_audio(self, speech_end: object) -> None:
-        """Drop replay audio up to where a finished utterance ended; what follows stays."""
-        if (
-            not isinstance(speech_end, bool)
-            and isinstance(speech_end, (int, float))
-            and speech_end > 0
-        ):
-            boundary = int(speech_end * self._opts.sample_rate)
-            # a real boundary beats waiting for END_SPEECH, which may come after more audio
-            self._release_at_end_speech = False
-        elif self._end_speech_sample is not None:
-            # no usable speech_end (Sarvam sends 0 when it has none), so go by what had
-            # been sent when END_SPEECH arrived
-            boundary = self._end_speech_sample
-        else:
-            # nothing marks where it ended yet, so wait for END_SPEECH rather than guess
-            self._release_at_end_speech = True
-            return
-        self._end_speech_sample = None
-        self._release_up_to(boundary)
-
-    def _release_up_to(self, boundary: int) -> None:
-        """Drop replay audio before ``boundary``, a sample position on this connection."""
-        start = self._sent_samples - len(self._recent_audio) // 2
-        covered = boundary - start
-        if covered > 0:
-            del self._recent_audio[: covered * 2]
-
     async def _handle_transcript_data(self, data: dict) -> None:
         """Handle transcription result messages."""
         transcript_data = data.get("data", {})
-        self._release_claimed_audio(transcript_data.get("speech_end"))
+        if speech_end := self._positive_time(transcript_data.get("speech_end")):
+            self._transcribed_samples = round(speech_end * self._opts.sample_rate)
         transcript_text = transcript_data.get("transcript", "")
         self._maybe_set_server_request_id(transcript_data)
         # Prefer the per-message request_id from the server; fall back to the
@@ -2022,21 +1988,15 @@ class SpeechStream(stt.SpeechStream):
                 start_event = stt.SpeechEvent(
                     type=stt.SpeechEventType.START_OF_SPEECH,
                     request_id=self._server_request_id or "",
-                    speech_start_time=self._utterance_speech_start_wall,
                 )
                 self._event_ch.send_nowait(start_event)
                 self._logger.debug("speech started", extra=self._build_log_context())
 
         elif signal_type == "END_SPEECH":
-            if self._release_at_end_speech:
-                self._release_at_end_speech = False
-                self._release_up_to(self._sent_samples)
-            else:
-                self._end_speech_sample = self._sent_samples
             if self._speaking:
                 self._speaking = False
-                # wall-clock receipt of Sarvam's VAD speech-end signal, sent as speech_end_time
-                self._utterance_speech_end_wall = time.time()
+                # END_SPEECH has no audio offset, so go by the audio sent when it arrived
+                self._utterance_speech_end = self._sent_samples / self._opts.sample_rate
                 self._pending_eos = True
                 self._try_commit_utterance()
                 if self._settling_for_reconnect:

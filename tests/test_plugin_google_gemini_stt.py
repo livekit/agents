@@ -641,13 +641,15 @@ async def test_local_vad_delays_only_the_next_activity_start(configured: bool) -
                 stream.push_frame(frame)
             stream.end_input()
             events = [event async for event in stream]
-            origin = stream._input_ch.input_started_at
+            session_start = stream._session_clock.session_start
 
     config = connect.call_args.kwargs["config"].realtime_input_config
     assert config.automatic_activity_detection.disabled
-    assert origin is not None
+    assert session_start is not None
     assert [
-        e.speech_start_time - origin for e in events if e.speech_start_time is not None
+        e.speech_start_time - session_start.wall_timestamp
+        for e in events
+        if e.speech_start_time is not None
     ] == pytest.approx([0.02, 0.07], abs=1e-6)
     assert [
         e.alternatives[0].end_time for e in events if e.type == stt.SpeechEventType.END_OF_SPEECH
@@ -1517,16 +1519,16 @@ async def test_voice_activity_preserves_audio_offsets() -> None:
 
         stream = STT(api_key="test-key").stream()
         stream.start_time_offset = 7.0
-        input_started_at = stream._input_ch.input_started_at
+        session_start = stream._session_clock.session_start
         stream.push_frame(_frame())
         stream.end_input()
         events = [event async for event in stream]
 
     start = next(e for e in events if e.type == stt.SpeechEventType.START_OF_SPEECH)
     end = next(e for e in events if e.type == stt.SpeechEventType.END_OF_SPEECH)
-    assert input_started_at is not None
+    assert session_start is not None
     assert start.speech_start_time is not None
-    assert start.speech_start_time - input_started_at == pytest.approx(
+    assert start.speech_start_time - session_start.wall_timestamp == pytest.approx(
         stream.start_time_offset + 0.25
     )
     assert len(end.alternatives) == 1

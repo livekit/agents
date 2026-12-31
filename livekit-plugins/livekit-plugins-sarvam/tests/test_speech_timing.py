@@ -28,9 +28,7 @@ def _make_stream_under_test(
     instance._opts = SimpleNamespace(language="en-IN", sample_rate=16000)  # type: ignore[attr-defined]
     instance._speaking = False  # type: ignore[attr-defined]
     instance._should_flush = False  # type: ignore[attr-defined]
-    instance._input_ch = SimpleNamespace(start_time_offset=0.0)  # type: ignore[attr-defined]
-    instance._utterance_speech_start_wall = None  # type: ignore[attr-defined]
-    instance._utterance_speech_end_wall = None  # type: ignore[attr-defined]
+    instance._utterance_speech_end = None  # type: ignore[attr-defined]
     instance._pending_final_data = None  # type: ignore[attr-defined]
     instance._pending_eos = False  # type: ignore[attr-defined]
     instance._eos_fallback_task = None  # type: ignore[attr-defined]
@@ -43,10 +41,6 @@ def _make_stream_under_test(
     instance._pending_keyterms = NOT_GIVEN  # type: ignore[attr-defined]
     instance._settling_for_reconnect = False  # type: ignore[attr-defined]
     instance._sent_samples = 0  # type: ignore[attr-defined]
-    instance._end_speech_sample = None  # type: ignore[attr-defined]
-    instance._release_at_end_speech = False  # type: ignore[attr-defined]
-    instance._connection_offset = None  # type: ignore[attr-defined]
-    instance._recent_audio = bytearray()  # type: ignore[attr-defined]
     return instance, captured
 
 
@@ -74,14 +68,16 @@ def _events_of_type(captured: list[Any], event_type: stt.SpeechEventType) -> lis
     return [ev for ev in captured if ev.type == event_type]
 
 
-async def test_start_speech_sets_speech_start_time() -> None:
+async def test_start_speech_reports_no_onset_time() -> None:
+    # START_SPEECH has no audio offset, and its arrival is not the onset: the voice
+    # pipeline times the event itself.
     instance, captured = _make_stream_under_test()
 
     await instance._handle_events(_event("START_SPEECH"))
 
     start_events = _events_of_type(captured, stt.SpeechEventType.START_OF_SPEECH)
     assert len(start_events) == 1
-    assert start_events[0].speech_start_time is not None
+    assert start_events[0].speech_start_time is None
     assert start_events[0].request_id == "req-session"
 
 
@@ -99,25 +95,24 @@ async def test_end_speech_emits_bare_end_of_speech() -> None:
     assert end_events[0].request_id == "req-session"
 
 
-async def test_end_of_speech_carries_speech_end_wall_clock() -> None:
-    # speech_end_time is the wall-clock moment the plugin received END_SPEECH, not
-    # the later moment the EOS fallback task emits the event.
+async def test_end_of_speech_carries_the_audio_position_of_end_speech() -> None:
+    # speech_end_time is the audio sent when END_SPEECH arrived, not what had been sent
+    # by the later moment the EOS fallback task emits the event.
     instance, captured = _make_stream_under_test()
 
     await instance._handle_events(_event("START_SPEECH"))
+    instance._sent_samples = 24000  # type: ignore[attr-defined]
     await instance._handle_events(_event("END_SPEECH"))
+    instance._sent_samples = 40000  # type: ignore[attr-defined]
     await asyncio.sleep(0.05)
 
     end_events = _events_of_type(captured, stt.SpeechEventType.END_OF_SPEECH)
     assert len(end_events) == 1
-    speech_end = end_events[0].speech_end_time
-    assert speech_end is not None
-    # The fallback task emits EOS one timeout after END_SPEECH; an anchor taken at
-    # emission would match created_at instead.
-    assert end_events[0].created_at - speech_end >= instance._eos_fallback_timeout
+    # the base class turns this connection time into wall-clock time
+    assert end_events[0].speech_end_time == pytest.approx(1.5)
 
 
-async def test_speech_end_wall_clock_resets_on_new_utterance() -> None:
+async def test_speech_end_resets_on_new_utterance() -> None:
     # A stale anchor from the previous utterance must not leak into the next
     # turn: _reset_utterance_state clears it on START_SPEECH.
     instance, captured = _make_stream_under_test()
@@ -129,7 +124,7 @@ async def test_speech_end_wall_clock_resets_on_new_utterance() -> None:
     assert first_end.speech_end_time is not None
 
     await instance._handle_events(_event("START_SPEECH"))
-    assert instance._utterance_speech_end_wall is None  # type: ignore[attr-defined]
+    assert instance._utterance_speech_end is None  # type: ignore[attr-defined]
 
 
 async def test_final_end_time_is_zero_when_provider_omits_timing() -> None:
@@ -161,15 +156,15 @@ async def test_final_end_time_uses_speech_end_when_present() -> None:
 
 
 async def test_final_timing_includes_start_time_offset() -> None:
-    # Provider times are stream-relative; the base class accrues start_time_offset
-    # across reconnects, so present speech_start/speech_end must be shifted by it.
-    instance, captured = _make_stream_under_test()
-    instance._input_ch = SimpleNamespace(start_time_offset=2.0)  # type: ignore[attr-defined]
+    instance, _ = _make_stream_under_test()
+    instance._init_channels(translate_timestamps=True)
+    instance.start_time_offset = 2.0
 
     await instance._handle_events(_event("START_SPEECH"))
     await instance._handle_transcript_data(_ws_message(speech_start=0.5, speech_end=1.7))
 
-    final = _events_of_type(captured, stt.SpeechEventType.FINAL_TRANSCRIPT)[0]
+    queued = list(instance._event_ch._queue)
+    final = _events_of_type(queued, stt.SpeechEventType.FINAL_TRANSCRIPT)[0]
     assert final.alternatives[0].start_time == pytest.approx(2.5)
     assert final.alternatives[0].end_time == pytest.approx(3.7)
 
@@ -303,5 +298,5 @@ async def test_occured_at_is_ignored() -> None:
     end = _events_of_type(captured, stt.SpeechEventType.END_OF_SPEECH)[0]
     assert final.alternatives[0].end_time == 0.0
     assert end.alternatives == []
-    # The wall-clock anchor still rides on the EOS event itself.
+    # The speech-end anchor still rides on the EOS event itself.
     assert end.speech_end_time is not None
