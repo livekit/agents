@@ -190,3 +190,47 @@ def test_quota_is_used_when_host_count_and_affinity_are_unavailable(
     monkeypatch.setattr(monitor, "_read_cpu_max", lambda: ("250000", 100000))
 
     assert monitor.cpu_count() == 2.5
+
+
+def test_cgroup_usage_is_not_normalized_by_process_affinity(
+    monitor: CGroupV2CPUMonitor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The process is restricted to one CPU, but the cgroup can use eight.
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: {0})
+    monkeypatch.setattr(monitor, "_read_cpuset_cpu_count", lambda: 8)
+
+    assert monitor.cpu_count() == 1.0
+
+    # Another workload in the cgroup consumes 0.6 CPU-seconds
+    # during a 0.5-second interval.
+    pct = sample(monitor, monkeypatch, 5_000_000_000, 5_000_600_000)
+
+    # 0.6 / (0.5 * 8) = 0.15, not 1.0.
+    assert pct == pytest.approx(0.15)
+
+
+def test_cgroup_capacity_uses_tighter_quota(
+    monitor: CGroupV2CPUMonitor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(monitor, "_read_cpu_max", lambda: ("400000", 100000))
+    monkeypatch.setattr(monitor, "_read_cpuset_cpu_count", lambda: 8)
+
+    assert monitor._cgroup_cpu_capacity() == 4.0
+
+
+def test_cgroup_capacity_uses_tighter_cpuset(
+    monitor: CGroupV2CPUMonitor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(monitor, "_read_cpu_max", lambda: ("max", 100000))
+    monkeypatch.setattr(monitor, "_read_cpuset_cpu_count", lambda: 2)
+
+    assert monitor._cgroup_cpu_capacity() == 2.0
+
+
+def test_cgroup_capacity_falls_back_to_host(
+    monitor: CGroupV2CPUMonitor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(monitor, "_read_cpu_max", lambda: ("max", 100000))
+    monkeypatch.setattr(monitor, "_read_cpuset_cpu_count", lambda: None)
+
+    assert monitor._cgroup_cpu_capacity() == float(HOST_CPUS)
