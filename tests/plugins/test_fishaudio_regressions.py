@@ -288,8 +288,11 @@ async def test_any_other_error_event_is_retried_on_a_new_socket(
     ]
 
 
-async def test_an_error_event_after_audio_fails_the_stream(ws_peer: WsPeer, fish: Fish) -> None:
-    """What already played is not spoken again.
+@pytest.mark.parametrize("audio", [PCM[:480], PCM], ids=["10 ms", "100 ms"])
+async def test_an_error_event_after_audio_fails_the_stream(
+    ws_peer: WsPeer, fish: Fish, audio: bytes
+) -> None:
+    """The caller hears what Fish sent before the error, however short, and it is not spoken again.
 
     https://github.com/livekit/agents/pull/9318
     """
@@ -300,14 +303,21 @@ async def test_an_error_event_after_audio_fails_the_stream(ws_peer: WsPeer, fish
         if msgpack.unpackb(message)["event"] != "stop":
             return []
         return [
-            msgpack.packb({"event": "audio", "audio": PCM}),
+            msgpack.packb({"event": "audio", "audio": audio}),
             msgpack.packb({"event": "error", "error": text}),
         ]
 
     ws_peer.reply = reply
-    with pytest.raises(APIError):
-        await _say(provider)
+    heard = b""
+    options = APIConnectOptions(max_retry=1, retry_interval=0)
+    async with provider.stream(conn_options=options) as stream:
+        stream.push_text("Hello.")
+        stream.end_input()
+        with pytest.raises(APIError):
+            async for ev in stream:
+                heard += bytes(ev.frame.data)
 
+    assert heard == audio
     assert errors == [(REPORTED, "server", text, False)]
     assert len(ws_peer.connections) == 1
 
