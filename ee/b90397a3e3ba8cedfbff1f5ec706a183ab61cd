@@ -1,0 +1,50 @@
+rust/crates/lk-agents-worker/src/ipc/owner_tests.rs
+  s_317cb676bd8a72::t_479ab0cd9447f2 269,271-277
+  s_317cb676bd8a72::t_6ff5071555cb3c 234-242,252-255,278,280
+rust/crates/lk-agents-worker/src/ipc/process_pool.rs
+  s_317cb676bd8a72::t_479ab0cd9447f2 104-106,274,277,279
+  s_317cb676bd8a72::t_54cbef1f8d844e 275-276,278,280-281
+rust/crates/lk-agents-worker/src/ipc/supervisor.rs
+  s_317cb676bd8a72::t_479ab0cd9447f2 316-319
+rust/crates/lk-agents-worker/src/ipc/pool.rs
+  s_317cb676bd8a72::t_479ab0cd9447f2 166,552,704,734
+  s_317cb676bd8a72::t_8584b1065139ca 853-855,859-862
+  s_317cb676bd8a72::t_9e1a5636ce6d28 14,167,695,698-701,843-844,850-852,856-858,863
+rust/crates/lk-agents-worker/src/server/host.rs
+  s_317cb676bd8a72::t_479ab0cd9447f2 174-177,414-419
+  s_317cb676bd8a72::t_9134ce6e09555f 420
+rust/crates/lk-agents-worker/src/worker/jobs.rs
+  s_317cb676bd8a72::t_479ab0cd9447f2 269-273,346,355,663,667-672,674,677-678,924
+rust/crates/lk-agents-worker/src/ipc/owner.rs
+  s_317cb676bd8a72::t_479ab0cd9447f2 81-84
+rust/crates/lk-agents-worker/src/ipc/pool_tests.rs
+  s_317cb676bd8a72::t_479ab0cd9447f2 337
+  s_317cb676bd8a72::t_1c847c74fe049e 342
+rust/crates/lk-agents-worker/src/worker/mod.rs
+  s_317cb676bd8a72::t_479ab0cd9447f2 309,733,836,1109-1112,1135-1139
+  s_317cb676bd8a72::t_5658d2616f036a 1140
+rust/crates/lk-agents-worker/src/ipc/process.rs
+  s_317cb676bd8a72::t_8834f413b4bbcc 937-952
+rust/crates/lk-agents-worker/src/worker/jobs_termination_tests.rs
+  s_317cb676bd8a72::t_78c7ca3f1352dd 6,19-21,25,50,56,64,70,77,83-84,88-102
+rust/crates/lk-agents-worker/src/worker/jobs_tests.rs
+  s_317cb676bd8a72::t_836e5b99c4a7ad 71-73,76-87,93
+rust/crates/lk-agents-worker/src/worker/worker_tests.rs
+  s_317cb676bd8a72::t_b7ba53c8345f3e 307-308,316,352,356-360,383,405,428,446
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "eeb90397a3e3ba8cedfbff1f5ec706a183ab61cd",
+  "prompts": {},
+  "sessions": {
+    "s_317cb676bd8a72": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a7a1-dcdf-7dd2-a365-f97958b756c9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
