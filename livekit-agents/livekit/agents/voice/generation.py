@@ -64,6 +64,9 @@ class _LLMGenerationData:
     tps: float | None = None
 
 
+# shorter client-side windows reflect coalesced socket reads rather than model decode speed
+_MIN_TPS_WINDOW_S = 0.02
+
 # output for an injected in-progress tool call, phrased so the model waits instead of
 # re-issuing the call.
 _RUNNING_TOOL_PLACEHOLDER = "The tool call is still in progress."
@@ -295,8 +298,8 @@ async def _llm_inference_task(
 
     # forward llm stream to output channels
     usage: CompletionUsage | None = None
-    first_content_at: float | None = None
-    last_content_at = 0.0
+    first_output_at: float | None = None
+    last_output_at = 0.0
     try:
         async for chunk in llm_node:
             # extract text content from either str or ChatChunk
@@ -352,15 +355,15 @@ async def _llm_inference_task(
                 )
                 content = None
 
-            if generated and data.ttft is None:
-                data.ttft = time.perf_counter() - start_time
+            if generated:
+                now = time.perf_counter()
+                if first_output_at is None:
+                    first_output_at = now
+                    data.ttft = now - start_time
+                last_output_at = now
 
             # route text content to output channels
             if content:
-                now = time.perf_counter()
-                if first_content_at is None:
-                    first_content_at = now
-                last_content_at = now
                 data.generated_text += content
                 text_ch.send_nowait(content)
     except BaseException as exc:
@@ -373,12 +376,15 @@ async def _llm_inference_task(
         if isinstance(llm_node, _ACloseable):
             await llm_node.aclose()
 
+    # window spans visible output (text and tool calls); hidden reasoning is decoded before
+    # it opens, and shorter client-side windows reflect coalesced reads rather than decode speed
     if (
         usage is not None
-        and first_content_at is not None
-        and (streaming_window := last_content_at - first_content_at) > 0
+        and first_output_at is not None
+        and (output_window := last_output_at - first_output_at) >= _MIN_TPS_WINDOW_S
     ):
-        data.tps = usage.completion_tokens / streaming_window
+        visible_tokens = max(0, usage.completion_tokens - usage.reasoning_tokens)
+        data.tps = visible_tokens / output_window
 
     current_span.set_attribute(trace_types.ATTR_RESPONSE_TEXT, data.generated_text)
     current_span.set_attribute(

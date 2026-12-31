@@ -4,6 +4,7 @@ and the metrics consumer that adapter streams tee off."""
 from __future__ import annotations
 
 import asyncio
+import itertools
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -17,6 +18,7 @@ from livekit.agents.llm import (
     ChoiceDelta,
     CompletionUsage,
     FallbackAdapter as LLMFallbackAdapter,
+    FunctionToolCall,
 )
 from livekit.agents.llm.tool_context import ToolContext
 from livekit.agents.metrics import (
@@ -104,10 +106,21 @@ def test_unreliable_anchors_skip_the_metrics(
 # -- llm node --
 
 
-async def _run_inference(*chunks: ChatChunk) -> _LLMGenerationData:
+async def _run_inference(*chunks: ChatChunk, step_s: float = 0.05) -> _LLMGenerationData:
     async def node(chat_ctx, tools, model_settings):  # type: ignore[no-untyped-def]
         for chunk in chunks:
-            await asyncio.sleep(0)
+            await asyncio.sleep(step_s)
+            yield chunk
+
+    data = _LLMGenerationData(text_ch=aio.Chan(), function_ch=aio.Chan())
+    await _llm_inference_task(node, ChatContext.empty(), ToolContext.empty(), ModelSettings(), data)
+    return data
+
+
+async def _run_timed_inference(*steps: tuple[float, ChatChunk]) -> _LLMGenerationData:
+    async def node(chat_ctx, tools, model_settings):  # type: ignore[no-untyped-def]
+        for delay, chunk in steps:
+            await asyncio.sleep(delay)
             yield chunk
 
     data = _LLMGenerationData(text_ch=aio.Chan(), function_ch=aio.Chan())
@@ -119,11 +132,21 @@ def _content(text: str) -> ChatChunk:
     return ChatChunk(id="c", delta=ChoiceDelta(content=text))
 
 
-def _usage(completion_tokens: int) -> ChatChunk:
+def _tool_call(arguments: str) -> ChatChunk:
+    return ChatChunk(
+        id="c",
+        delta=ChoiceDelta(
+            tool_calls=[FunctionToolCall(name="lookup", arguments=arguments, call_id="call_1")]
+        ),
+    )
+
+
+def _usage(completion_tokens: int, reasoning_tokens: int = 0) -> ChatChunk:
     return ChatChunk(
         id="c",
         usage=CompletionUsage(
             completion_tokens=completion_tokens,
+            reasoning_tokens=reasoning_tokens,
             prompt_tokens=5,
             total_tokens=completion_tokens + 5,
         ),
@@ -132,7 +155,7 @@ def _usage(completion_tokens: int) -> ChatChunk:
 
 async def test_tps_set_when_usage_reported() -> None:
     data = await _run_inference(_content("Hello there, "), _content("friend."), _usage(30))
-    assert data.tps is not None and data.tps > 0
+    assert data.tps == pytest.approx(600, rel=0.01)
     # ttfs is measured from here, so the inference task must always stamp it
     assert data.started_at is not None
 
@@ -153,21 +176,45 @@ async def test_tps_none_when_reply_arrived_in_one_chunk() -> None:
     assert data.tps is None
 
 
-async def test_tps_excludes_time_to_first_token() -> None:
-    # 10 tokens over a 50 ms stream after a 200 ms prefill: ~200 tok/s, not ~40
-    async def slow_first_token(chat_ctx, tools, model_settings):  # type: ignore[no-untyped-def]
-        await asyncio.sleep(0.2)
-        yield _content("Hello there, ")
-        await asyncio.sleep(0.05)
-        yield _content("friend.")
-        yield _usage(10)
-
-    data = _LLMGenerationData(text_ch=aio.Chan(), function_ch=aio.Chan())
-    await _llm_inference_task(
-        slow_first_token, ChatContext.empty(), ToolContext.empty(), ModelSettings(), data
+@pytest.mark.parametrize(
+    ("first_kind", "window_s", "reasoning_tokens"),
+    list(itertools.product(("text", "tool_call"), (0.0, 0.005, 0.1), (0, 90, 120))),
+)
+async def test_tps_visible_output_window_and_reasoning_matrix(
+    first_kind: str, window_s: float, reasoning_tokens: int
+) -> None:
+    first = _content("Hello ") if first_kind == "text" else _tool_call('{"query": "hi"}')
+    data = await _run_timed_inference(
+        (0.2, first),
+        (window_s, _content("friend.")),
+        (0.0, _usage(100, reasoning_tokens=reasoning_tokens)),
     )
-    assert data.tps is not None
-    assert data.tps > 100
+    if window_s < 0.02:
+        assert data.tps is None
+    else:
+        expected = max(0, 100 - reasoning_tokens) / window_s
+        assert data.tps == pytest.approx(expected, rel=0.01)
+
+
+async def test_tps_window_opens_at_the_first_tool_call() -> None:
+    # 20 tokens of arguments and text over 200 ms: 100 tok/s, not 20 tokens over the 50 ms of text
+    data = await _run_timed_inference(
+        (0.0, _tool_call('{"query": ')),
+        (0.15, _content("Let me ")),
+        (0.05, _content("check.")),
+        (0.0, _usage(20)),
+    )
+    assert data.tps == pytest.approx(100, rel=0.01)
+
+
+async def test_tps_excludes_time_to_first_token() -> None:
+    # 10 tokens over a 50 ms stream after a 200 ms prefill: 200 tok/s, not 40
+    data = await _run_timed_inference(
+        (0.2, _content("Hello there, ")),
+        (0.05, _content("friend.")),
+        (0.0, _usage(10)),
+    )
+    assert data.tps == pytest.approx(200, rel=0.01)
 
 
 @pytest.mark.parametrize(
