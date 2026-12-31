@@ -84,6 +84,11 @@ _GPT6_SAMPLING = {
         ),
         # the Responses shape carries effort as `reasoning`, an object or a dict
         (
+            "gpt-5.4",
+            {"temperature": 0.2, "reasoning": {"effort": "low"}},
+            {"reasoning": {"effort": "low"}},
+        ),
+        (
             "gpt-5.6-luna",
             {"temperature": 0.2, "top_p": 0.9, "reasoning": Reasoning(effort="none")},
             {"temperature": 0.2, "top_p": 0.9, "reasoning": Reasoning(effort="none")},
@@ -188,7 +193,9 @@ def test_drop_unsupported_params(model: str, params: dict[str, Any], expected: d
             {"temperature": 0.2, "reasoning_effort": "none"},
             {"temperature": 0.2, "reasoning_effort": "none"},
         ),
-        # tool-incompatible models lose reasoning_effort first, and then temperature with it
+        # GPT-5.4 defaults to no reasoning when tools remove the effort.
+        ("openai/gpt-5.4", {"temperature": 0.2, "reasoning_effort": "low"}, {"temperature": 0.2}),
+        ("openai/gpt-5.4-mini", {"temperature": 0.2, "reasoning_effort": "low"}, {}),
         ("openai/gpt-5.2", {"temperature": 0.2, "reasoning_effort": "low"}, {}),
         ("openai/gpt-5.2", {"temperature": 0.2, "reasoning_effort": "none"}, {}),
     ],

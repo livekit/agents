@@ -148,6 +148,33 @@ async def test_chat_wire_default_model_accepts_function_tools() -> None:
     assert [tool["function"]["name"] for tool in body["tools"]] == ["ping"]
 
 
+@pytest.mark.parametrize(
+    ("with_tools", "options", "expected_effort", "keep_sampling"),
+    [
+        (True, {}, None, True),
+        (True, {"reasoning_effort": "low"}, None, True),
+        (False, {"reasoning_effort": "low"}, "low", False),
+        (True, {"extra_body": {"reasoning_effort": "low"}}, "low", False),
+        (False, {"extra_body": {"reasoning_effort": "low"}}, "low", False),
+        (True, {"extra_body": {"model": "gpt-5"}}, None, False),
+    ],
+)
+async def test_chat_wire_sampling_follows_effective_effort(
+    with_tools: bool, options: dict[str, Any], expected_effort: str | None, keep_sampling: bool
+) -> None:
+    body = await _chat_wire_body(
+        tools=[ping] if with_tools else [], temperature=0.2, top_p=0.9, **options
+    )
+
+    assert body.get("reasoning_effort") == expected_effort
+    if keep_sampling:
+        assert body["temperature"] == 0.2
+        assert body["top_p"] == 0.9
+    else:
+        assert "temperature" not in body
+        assert "top_p" not in body
+
+
 async def test_chat_wire_carries_breakpoint_and_cache_options_for_gpt_5_6() -> None:
     body = await _chat_wire_body("gpt-5.6", prompt_cache_options={"ttl": "30m"})
 

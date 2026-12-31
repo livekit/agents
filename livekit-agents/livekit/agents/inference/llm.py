@@ -134,7 +134,8 @@ def drop_unsupported_params(
     """Remove parameters that are not supported by the given model.
 
     Strips any provider prefix (e.g. ``openai/o3-pro`` -> ``o3-pro``) before
-    matching against known model prefixes.
+    matching against known model prefixes. Chat Completions passes a tool list
+    (possibly empty). Responses omits it and uses the nested reasoning object.
     """
     model_name = model.split("/")[-1] if "/" in model else model
     if tools and any(
@@ -147,7 +148,7 @@ def drop_unsupported_params(
             if (
                 kept_at_none
                 and min_reasoning_effort(model_name) == "none"
-                and _reasoning_effort_is_none(params)
+                and _reasoning_effort_is_none(model_name, params, chat=tools is not None)
             ):
                 # These models accept their sampling params again at effort
                 # "none" (their lowest supported effort). Verified against the
@@ -165,7 +166,14 @@ def drop_unsupported_params(
     return params
 
 
-def _reasoning_effort_is_none(params: dict[str, Any]) -> bool:
+def _reasoning_effort_is_none(model: str, params: dict[str, Any], *, chat: bool) -> bool:
+    if chat and model == "gpt-5.4":
+        # GPT-5.4 defaults to no reasoning after tool filtering. The OpenAI
+        # client merges extra_body last, so its overrides still apply.
+        extra_body = params.get("extra_body") or {}
+        effort = extra_body.get("reasoning_effort", params.get("reasoning_effort", "none"))
+        return extra_body.get("model", model) in ("gpt-5.4", "openai/gpt-5.4") and effort == "none"
+
     # chat completions sends effort as params["reasoning_effort"]; the
     # responses LLMs send it as params["reasoning"], an openai Reasoning
     # object or a plain dict
