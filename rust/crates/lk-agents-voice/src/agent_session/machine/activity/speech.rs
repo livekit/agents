@@ -64,7 +64,7 @@ pub(crate) struct SpeechSpec {
     pub(crate) end_of_turn: Option<EndOfTurnInfo>,
     /// The id a host's `say()` / `generate_reply()` answered with: the speech is created under it.
     pub(crate) host_speech: Option<SpeechId>,
-    /// A reply that only presents (a question, progress) tells no result.
+    /// A reply that only presents (progress, a local tool's question) tells no result.
     pub(crate) presents: bool,
 }
 

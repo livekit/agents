@@ -729,7 +729,7 @@ pub struct PlanSpec {
     pub running_tool_calls: Vec<crate::generation::RunningToolCall>,
     /// This turn's expressive layers, its guide rendered per request; `None` is off.
     pub expressive: Option<Box<ExpressiveLayers>>,
-    /// A reply that only presents (a question, progress) tells no result.
+    /// A reply that only presents (progress, a local tool's question) tells no result.
     pub presents: bool,
 }
 

@@ -783,10 +783,10 @@ fn a_realtime_session_lists_no_result() {
     assert!(driver.activity.tools.unheard.is_empty(), "{:?}", driver.activity.tools.unheard);
 }
 
-/// A backend's question asked after a cut-off reply gets no note, and when it plays to its end
-/// the results stay for the next request.
+/// The reply that asks a backend's question after a cut-off reply gets the note, and tells the
+/// results when it plays to its end.
 #[test]
-fn a_question_neither_hears_of_nor_tells_unheard_results() {
+fn a_backends_question_hears_of_and_tells_unheard_results() {
     let mut driver = cut_deferred_reply(Cut::Person);
     delegate(&mut driver, "b");
     record_running(&mut driver, "b");
@@ -794,11 +794,41 @@ fn a_question_neither_hears_of_nor_tells_unheard_results() {
     finish(&mut driver, "b", asks);
     let requests = replies(&mut driver);
     let [request] = requests.as_slice() else { panic!("one question: {requests:?}") };
-    assert!(!request.contains("may not have told"), "{request}");
+    assert!(request.contains("may not have told"), "{request}");
     let speech = driver.activity.speech_scheduler.current_speech().expect("the question plays");
-    driver.on_generation(Ts::ZERO, spoken(speech, "Which day?", false, false));
+    driver.on_generation(Ts::ZERO, spoken(speech, "Table at seven. Which day?", false, false));
     end_reply(&mut driver, speech);
-    assert!(note_in_next_request(&mut driver).contains("\"Table at seven.\""));
+    assert_eq!(note_in_next_request(&mut driver), "");
+}
+
+/// Progress and a local tool's question are asked for alone: their reply gets no note, and when
+/// it plays to its end the results stay for the next request.
+#[test]
+fn a_reply_that_only_presents_neither_hears_of_nor_tells_unheard_results() {
+    for progress in [true, false] {
+        let mut driver = cut_deferred_reply(Cut::Person);
+        if progress {
+            delegate(&mut driver, "b");
+            record_running(&mut driver, "b");
+            let (message, raw) = ("Checking.".into(), "Checking.".into());
+            let update = ToolUpdate::Progress { message, raw, reply_required: true };
+            driver.on_tool_update(Ts::ZERO, "b".into(), 1, "b".into(), update);
+        } else {
+            let question = lk_agents_abi::agent::run::RunQuestion {
+                question: "Which day?".into(),
+                verbatim: false,
+            };
+            let ask = crate::tool_executor::Delivery::Ask { question, call_id: "local".into() };
+            driver.deliver_outcome(Ts::ZERO, SpeechId(7), ask);
+        }
+        let requests = replies(&mut driver);
+        let [request] = requests.as_slice() else { panic!("one reply: {requests:?}") };
+        assert!(!request.contains("may not have told"), "{request}");
+        let speech = driver.activity.speech_scheduler.current_speech().expect("it plays");
+        driver.on_generation(Ts::ZERO, spoken(speech, "One moment.", false, false));
+        end_reply(&mut driver, speech);
+        assert!(note_in_next_request(&mut driver).contains("\"Table at seven.\""));
+    }
 }
 
 /// The task of `first` takes the message of a new call `id`, which then ends as forwarded.

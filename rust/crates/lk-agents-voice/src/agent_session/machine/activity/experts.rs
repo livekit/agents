@@ -677,7 +677,6 @@ impl VoiceDriver {
             SpeechSpec {
                 voice_run: outside,
                 asks: questions,
-                presents: true,
                 tool_choice: Some(ToolChoice::Forbidden),
                 ..SpeechSpec::new(SpeechKind::GenerateReply, ReplySource::Llm, interruptible)
             },

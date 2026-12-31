@@ -3,7 +3,7 @@
 import asyncio
 from typing import Any
 
-from livekit.agents import Agent, APIError, VoiceSession
+from livekit.agents import Agent, APIError, DelegationOptions, VoiceSession
 from livekit.agents.a2a import RemoteAgent
 from livekit.agents.llm import ChatContext
 from tests.fakes import FakeAudioOutput, FakeLLM, FakeTTS, tool_call, until
@@ -149,3 +149,46 @@ async def test_a_backends_running_output_is_not_a_result(peer: Peer) -> None:
 
     assert len(model.requests) == 3, "the person's next words were never answered"
     assert note_of(model.requests[-1]) == ""
+
+
+async def test_a_backends_question_reply_tells_the_result(peer: Peer) -> None:
+    table, cinema = asyncio.Event(), asyncio.Event()
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        name, gate, state, text = "cinema", cinema, "INPUT_REQUIRED", "Which film?"
+        if "table" in str(message["parts"]):
+            name, gate, state, text = "table", table, "COMPLETED", "Table at seven."
+        context = message.get("contextId", "evening")
+        said = {"messageId": f"m-{name}", "role": "ROLE_AGENT", "parts": [{"text": text}]}
+        ended = {"state": f"TASK_STATE_{state}", "message": said}
+        working = {"id": name, "contextId": context, "status": {"state": "TASK_STATE_WORKING"}}
+        update = {"taskId": name, "contextId": context, "status": ended}
+        return [{"task": working}, gate, {"statusUpdate": update}]
+
+    peer.events = events
+    both = [tool_call("evening", request=f"Book the {what}") for what in ("table", "cinema")]
+    asked = "Your table is at seven. Which film would you like?"
+    model = FakeLLM([both, "One moment.", "Your table is at seven.", asked, "Okay."])
+    tts, output = FakeTTS(seconds=0.1), FakeAudioOutput()
+    tools = [RemoteAgent(peer.url, name="evening").as_tool()]
+    async with VoiceSession(
+        llm=model, tts=tts, vad=None, delegation=DelegationOptions(routing_model=None)
+    ) as session:
+        session.output.audio = output
+        await session.start(Agent(instructions="Book an evening.", tools=tools))
+        await session.generate_reply(user_input="Book both")
+        await session.wait_for_idle()
+        tts.seconds = 30
+        output.captured.clear()
+        table.set()
+        await until(output.captured.is_set, "the table was not told")
+        await session.interrupt()
+        await session.wait_for_idle()
+        tts.seconds = 0.1
+        cinema.set()
+        await until(lambda: len(model.requests) == 4, "the question was not asked")
+        await session.wait_for_idle()
+        await session.generate_reply(user_input="Dune")
+
+    question, after = model.requests[-2:]
+    assert '1. "Table at seven."' in note_of(question) and not note_of(after)
