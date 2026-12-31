@@ -166,6 +166,32 @@ def test_restoring_vad_after_start_boundary_overlap_fallback_keeps_barge_in() ->
     assert activity._default_interruption_by_audio_activity_enabled is True
 
 
+def test_restoring_vad_after_adaptive_overlap_clears_stale_fallback() -> None:
+    activity, _ = _update_options_activity(boundary_active=False)
+    recognition, ch = _recognition_with_interruption_ch()
+    recognition._agent_speaking = True
+    recognition._agent_speech_started_at = 9.0
+    recognition._backchannel_boundary = (3.0, 0.5)
+    recognition._user_silence_ev.clear()
+    recognition._on_start_of_overlap_speech(started_at=9.5)
+    assert recognition._overlap_vad_fallback_active is True
+    # Switching to manual mode clears the live VAD switch but keeps adaptive ownership.
+    recognition._hooks.interruption_by_audio_activity_enabled = False
+
+    recognition._on_start_of_overlap_speech(started_at=12.5)
+
+    assert recognition._overlap_vad_fallback_active is False
+    assert len(ch.sent) == 1
+    assert isinstance(ch.sent[0], OverlapSpeechStartedEvent)
+    recognition._update_options = MagicMock()  # type: ignore[method-assign]
+    activity._audio_recognition = recognition
+
+    activity.update_options(turn_detection="vad")
+
+    assert activity.interruption_by_audio_activity_enabled is False
+    assert activity._default_interruption_by_audio_activity_enabled is True
+
+
 def test_audio_activity_waits_for_min_words() -> None:
     activity = AgentActivity.__new__(AgentActivity)
     activity._interruption_by_audio_activity_enabled = True

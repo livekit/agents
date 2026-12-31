@@ -705,6 +705,8 @@ class AudioRecognition:
             self._flush_held_transcripts()
             return
 
+        # adaptive inference owns this overlap; clear any VAD fallback from an earlier one
+        self._overlap_vad_fallback_active = False
         # overlap over agent speech started this turn; gates verdict acceptance below
         self._overlap_in_current_turn = True
         self._overlap_open = True
