@@ -1,0 +1,26 @@
+livekit-agents/livekit/agents/inference/llm.py
+  s_450232a8042895::t_74ca8c99b81599 137-138,151,169-175
+  s_450232a8042895::t_58f8968bdab332 176
+tests/test_drop_unsupported_params.py
+  s_450232a8042895::t_74ca8c99b81599 87-90
+  s_450232a8042895::t_9608e6ce95e4e2 196-198
+  s_450232a8042895::t_b1b42d5159197f 86
+tests/test_plugin_openai.py
+  s_450232a8042895::t_9608e6ce95e4e2 151-177
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "436034406e312cd84681d3d7d74a624fcecd78ce",
+  "prompts": {},
+  "sessions": {
+    "s_450232a8042895": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c3fc-88d0-7be2-93eb-1b89433252c9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
