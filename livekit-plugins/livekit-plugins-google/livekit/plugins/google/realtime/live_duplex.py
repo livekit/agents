@@ -91,6 +91,7 @@ class GeminiLiveDuplexModel(_impl.GeminiLiveDuplexModel):
             http_session=http_session,
             conn_options=conn_options,
         )
+        self._capabilities.supports_inactivity_pause = True
 
     def session(self) -> GeminiLiveDuplexSession:
         return GeminiLiveDuplexSession(self)

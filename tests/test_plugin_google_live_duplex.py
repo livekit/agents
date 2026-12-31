@@ -5,6 +5,8 @@ import base64
 import enum
 import json
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal, Union
 
 import aiohttp
@@ -27,6 +29,8 @@ class _FakeWS:
 
     def __init__(self, *, auto_create: bool = True) -> None:
         self.sent: list[dict[str, Any]] = []
+        self.incoming: asyncio.Queue[dict[str, Any] | Exception] = asyncio.Queue()
+        self.on_disconnect: dict[str, Any] | Exception | None = None
         self.pings = 0
         self.auto_create = auto_create
         self.session: GeminiLiveDuplexSession | None = None
@@ -34,14 +38,20 @@ class _FakeWS:
     async def send_str(self, data: str) -> None:
         event = json.loads(data)
         self.sent.append(event)
+        if event["event_type"] == "interaction.disconnect" and self.on_disconnect is not None:
+            self.incoming.put_nowait(self.on_disconnect)
+            self.on_disconnect = None
         if self.session is not None and self.auto_create:
             if event["event_type"] == "interaction.create":
                 self.session._handle_event(
                     {"event_type": "interaction.created", "interaction_id": "int_test"}
                 )
 
-    async def receive(self) -> None:
-        await asyncio.Event().wait()
+    async def receive(self) -> aiohttp.WSMessage:
+        event = await self.incoming.get()
+        if isinstance(event, Exception):
+            raise event
+        return aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps(event), "")
 
     async def ping(self) -> None:
         self.pings += 1
@@ -1610,3 +1620,293 @@ def test_long_text_counts_toward_the_size_limit(caplog: pytest.LogCaptureFixture
     assert built["parameters"] is schema
     assert "too large to inline" in caplog.text
     assert len(json.dumps(built)) < 100_000
+
+
+@asynccontextmanager
+async def _websocket(
+    ws: _FakeWS,
+    *,
+    pause_after_inactivity: float | None = 0.2,
+    conn_options: APIConnectOptions | None = None,
+    **config: Any,
+) -> AsyncIterator[tuple[llm.RealtimeSession, GeminiLiveDuplexSession]]:
+    options = conn_options or APIConnectOptions(retry_interval=0)
+    model = GeminiLiveDuplexModel(api_key="key", conn_options=options)
+    rt = llm.DuplexRealtimeAdapter(model, pause_after_inactivity=pause_after_inactivity).session()
+    try:
+        await rt._update_session(**config)
+        await asyncio.sleep(0.01)
+        raw = ws.session
+        assert raw
+        if raw._duplex_idle:
+            raw._duplex_idle.set_vad_available(True)
+        yield rt, raw
+    finally:
+        await rt.aclose()
+        await model.aclose()
+
+
+@pytest.mark.parametrize(
+    "status, finish",
+    [
+        ("in_progress", {"event_type": "interaction.status_update", "status": "idle"}),
+        ("requires_action", {"event_type": "interaction.completed"}),
+        ("in_progress", {"event_type": "interaction.cancelled"}),
+        ("in_progress", ConnectionError()),
+    ],
+    ids=["idle", "completed", "cancelled", "reconnect"],
+)
+async def test_idle_waits_for_gemini_to_finish_work(
+    ws: _FakeWS, status: str, finish: dict[str, Any] | Exception
+) -> None:
+    async with _websocket(ws):
+        ws.incoming.put_nowait({"event_type": "interaction.status_update", "status": status})
+        ws.incoming.put_nowait({"event_type": "interaction.status_update", "usage": {}})
+        await asyncio.sleep(0.35)
+        assert not ws.of_type("interaction.disconnect")
+        ws.incoming.put_nowait(finish)
+        await asyncio.sleep(0.1)
+        assert not ws.of_type("interaction.disconnect")
+        await asyncio.sleep(0.25)
+        assert ws.of_type("interaction.disconnect")
+
+
+async def test_idle_flushes_a_partial_packet_before_disconnect(ws: _FakeWS) -> None:
+    async with _websocket(ws, pause_after_inactivity=0.05) as (rt, _):
+        # The deadline comes before the next keepalive can flush the last half packet.
+        pcm = b"\x01\x00" * 800
+        rt.push_audio(rtc.AudioFrame(pcm, 16000, 1, 800))
+        await asyncio.sleep(0.4)
+        assert ws.of_type("interaction.disconnect")
+        audio = [base64.b64decode(e["data"]) for e in ws.of_type("input.audio.append")]
+        assert [chunk for chunk in audio if any(chunk)] == [pcm]
+
+
+async def test_clear_keeps_committed_audio_before_the_sender_runs(ws: _FakeWS) -> None:
+    async with _websocket(ws, pause_after_inactivity=1) as (rt, _):
+        first = len(ws.of_type("input.audio.append"))
+        # Identical partial packets must be kept through the second commit.
+        pcm = b"\x01\x00" * 4000
+        for _ in range(2):
+            rt.push_audio(rtc.AudioFrame(pcm, 16000, 1, 4000))
+            rt.commit_audio()
+        rt.push_audio(rtc.AudioFrame(b"\x02\x00" * 7200, 16000, 1, 7200))
+        rt.clear_audio()
+        # Keepalive silence is not due until the committed audio runs out.
+        await asyncio.sleep(0.3)
+        audio = ws.of_type("input.audio.append")[first:]
+        assert b"".join(base64.b64decode(e["data"]) for e in audio) == pcm * 2
+        await asyncio.sleep(0.4)
+        assert not any(base64.b64decode(ws.of_type("input.audio.append")[-1]["data"]))
+
+
+async def test_cleared_input_does_not_delay_pause_behind_a_stalled_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = _ResultStallingWS(stall={"interaction.update"})
+    _use(monkeypatch, ws)
+    async with _websocket(ws) as (rt, _):
+        await rt.update_tools([adopt])
+        await asyncio.sleep(0.05)
+        assert ws.of_type("interaction.update")
+        rt.push_audio(rtc.AudioFrame(b"\x01\x00" * 800, 16000, 1, 800))
+        rt.clear_audio()
+        await asyncio.sleep(0.3)
+        assert ws.of_type("interaction.disconnect")
+
+
+async def test_idle_final_usage_reaches_raw_events_and_metrics(ws: _FakeWS) -> None:
+    async with _websocket(ws) as (_, raw):
+        events: list[dict[str, Any]] = []
+        reports: list[float] = []
+        raw.on("gemini_server_event_received", events.append)
+        raw.on("metrics_collected", lambda ev: reports.append(ev.session_duration))
+        ws.incoming.put_nowait(
+            {"event_type": "interaction.status_update", "usage": {"total_audio_seconds": 3}}
+        )
+        ws.on_disconnect = {
+            "event_type": "interaction.completed",
+            "usage": {"total_audio_seconds": 4},
+        }
+        await asyncio.sleep(0.5)
+        assert raw._paused_for_inactivity
+    assert reports == [3, 1]
+    assert [e["usage"]["total_audio_seconds"] for e in events] == [3, 4]
+
+
+@pytest.mark.parametrize("late_start", [False, True])
+async def test_idle_finishes_the_user_turn_before_pause(ws: _FakeWS, late_start: bool) -> None:
+    async with _websocket(ws) as (rt, raw):
+        assert raw._duplex_idle
+        events: list[tuple[str, bool]] = []
+        rt.on(
+            "input_audio_transcription_completed",
+            lambda ev: (
+                events.append((ev.transcript, raw._paused_for_inactivity)) if ev.is_final else None
+            ),
+        )
+        rt.on(
+            "input_speech_stopped",
+            lambda ev: events.append(("stopped", raw._paused_for_inactivity)),
+        )
+        if late_start:
+            await asyncio.sleep(0.25)
+            assert ws.of_type("interaction.disconnect")
+        ws.incoming.put_nowait(
+            {"event_type": "output.transcript.start", "transcript_id": "u1", "source": "USER"}
+        )
+        delta = {"event_type": "output.transcript.delta", "transcript_id": "u1"}
+        ws.incoming.put_nowait({**delta, "text": "turn"})
+        if late_start:
+            ws.incoming.put_nowait(
+                {"event_type": "output.transcript.start", "transcript_id": "m1", "source": "model"}
+            )
+            ws.incoming.put_nowait({**delta, "transcript_id": "m1", "text": "unplayed"})
+            ws.incoming.put_nowait({**delta, "text": " left"})
+            ws.incoming.put_nowait({"event_type": "output.transcript.stop", "transcript_id": "u1"})
+        else:
+            ws.on_disconnect = {**delta, "text": " left"}  # No stop before the socket closes.
+        await asyncio.sleep(0.5)
+        assert events == [("turn left", False), ("stopped", False)]
+        assert raw._paused_for_inactivity
+
+        raw._duplex_idle.speech(True)
+        await asyncio.sleep(0.05)
+        _, fresh = ws.of_type("interaction.create")
+        assert [msg["content"][0]["text"] for msg in fresh["input"]] == ["turn left"]
+        ws.incoming.put_nowait({"event_type": "output.transcript.stop", "transcript_id": "u1"})
+        await asyncio.sleep(0.05)
+        assert not raw._paused_for_inactivity
+        assert events == [("turn left", False), ("stopped", False)]
+
+
+async def test_idle_wake_starts_a_new_interaction_with_history_and_current_tools(
+    ws: _FakeWS, caplog: pytest.LogCaptureFixture
+) -> None:
+    history = llm.ChatContext.empty()
+    history.add_message(role="user", content="My code is Amber.")
+    async with _websocket(ws, instructions="Be brief.", chat_ctx=history) as (rt, raw):
+        assert raw._duplex_idle
+        reports: list[float] = []
+        raw.on("metrics_collected", lambda ev: reports.append(ev.session_duration))
+        ws.incoming.put_nowait(
+            {"event_type": "interaction.status_update", "usage": {"total_audio_seconds": 9}}
+        )
+        await asyncio.sleep(0.6)
+        assert raw._paused_for_inactivity
+        assert len(ws.of_type("interaction.disconnect")) == 1
+        quiet = len(ws.sent)
+        await rt.update_tools([adopt])
+        await rt.update_tools([get_weather])
+        await asyncio.sleep(2)
+        assert len(ws.sent) == quiet
+        caplog.clear()
+        raw._duplex_idle.speech(True)
+        await asyncio.sleep(0.05)
+        assert not ws.of_type("interaction.connect")
+        assert not ws.of_type("interaction.update")
+        _, fresh = ws.of_type("interaction.create")
+        assert fresh["system_instruction"] == "Be brief."
+        assert fresh["input_mode"] == "silent"
+        assert fresh["input"][0]["content"][0]["text"] == "My code is Amber."
+        assert [tool["name"] for tool in fresh["tools"]] == ["get_weather"]
+        assert not raw._paused_for_inactivity
+        assert not any(r.levelno >= logging.WARNING for r in caplog.records)
+        raw._handle_event(
+            {"event_type": "interaction.status_update", "usage": {"total_audio_seconds": 4}}
+        )
+        assert reports == [9, 4]
+
+
+@pytest.mark.parametrize("error", ["lost", "NOT_FOUND", "PERMISSION_DENIED"])
+async def test_idle_disconnect_errors_do_not_reconnect_in_silence(ws: _FakeWS, error: str) -> None:
+    ws.on_disconnect = (
+        aiohttp.ClientConnectionError("link lost")
+        if error == "lost"
+        else {"event_type": "error", "error": {"status": error}}
+    )
+    async with _websocket(ws) as (rt, raw):
+        assert raw._duplex_idle
+        errors: list[llm.RealtimeModelError] = []
+        rt.on("error", errors.append)
+        await asyncio.sleep(0.5)
+        assert len(ws.of_type("interaction.create")) == 1 and not ws.of_type("interaction.connect")
+        if error == "PERMISSION_DENIED":
+            assert errors and not errors[-1].recoverable
+            return
+        assert raw._paused_for_inactivity and not errors
+        raw._duplex_idle.speech(True)
+        await asyncio.sleep(0.05)
+        assert len(ws.of_type("interaction.create")) == 2
+        rt.push_audio(rtc.AudioFrame(b"\x01\x00" * 1600, 16000, 1, 1600))
+        await asyncio.sleep(0.15)
+        assert any(any(base64.b64decode(e["data"])) for e in ws.of_type("input.audio.append"))
+
+
+@pytest.mark.parametrize("retry", [False, True])
+async def test_idle_wake_waits_for_creation_before_sending_speech(ws: _FakeWS, retry: bool) -> None:
+    opts = APIConnectOptions(max_retry=int(retry), timeout=1 if retry else 5)
+    async with _websocket(ws, conn_options=opts) as (rt, raw):
+        assert raw._duplex_idle
+        await asyncio.sleep(0.6)
+        assert raw._paused_for_inactivity
+        ws.auto_create = False
+        quiet = len(ws.sent)
+        raw._duplex_idle.speech(True)
+        pcm = b"\x01\x00" * 1600
+        rt.push_audio(rtc.AudioFrame(pcm, 16000, 1, 1600))
+        await asyncio.sleep(0.1)
+        assert [e["event_type"] for e in ws.sent[quiet:]] == ["interaction.create"]
+        if retry:
+            ws.auto_create = True
+        else:
+            await asyncio.sleep(2.5)
+            assert raw._paused_for_inactivity and len(ws.sent) == quiet + 1
+            ws.incoming.put_nowait({"event_type": "interaction.created", "interaction_id": "new"})
+        await asyncio.sleep(1.5 if retry else 0.1)
+        assert not raw._paused_for_inactivity
+        assert len(ws.of_type("interaction.create")) == (3 if retry else 2)
+        audio = [base64.b64decode(e["data"]) for e in ws.of_type("input.audio.append")]
+        assert [chunk for chunk in audio if any(chunk)] == [pcm]
+
+
+async def test_refused_interaction_after_idle_does_not_retry(ws: _FakeWS) -> None:
+    async with _websocket(ws) as (rt, raw):
+        assert raw._duplex_idle
+        errors: list[llm.RealtimeModelError] = []
+        rt.on("error", errors.append)
+        await asyncio.sleep(0.6)
+        ws.auto_create = False
+        raw._duplex_idle.speech(True)
+        await asyncio.sleep(0.05)
+        assert ws.sent[-1]["event_type"] == "interaction.create"
+        ws.incoming.put_nowait({"event_type": "error", "error": {"code": 400}})
+        await asyncio.sleep(0.5)
+        assert len(errors) == 1 and not errors[0].recoverable
+        assert len(ws.of_type("interaction.create")) == 2
+
+
+async def test_idle_wake_keeps_tool_results(ws: _FakeWS) -> None:
+    async with _websocket(ws, tools=[get_weather]) as (_, raw):
+        assert raw._duplex_idle
+        calls: list[llm.FunctionCall] = []
+        raw.on("function_call", calls.append)
+        call = {"event_type": "function_call", "name": "get_weather", "call_id": "once"}
+        raw._handle_event(call)
+        await asyncio.sleep(0.35)
+        assert not ws.of_type("interaction.disconnect")
+        answer = llm.FunctionCallOutput(
+            call_id=calls[0].call_id, name="get_weather", output="sunny", is_error=False
+        )
+        await raw._append_items([answer])
+        assert raw.background_work_running  # the result is still in the send queue
+        await asyncio.sleep(0.6)
+        assert raw._paused_for_inactivity
+        raw._duplex_idle.speech(True)
+        await asyncio.sleep(0.05)
+        _, fresh = ws.of_type("interaction.create")
+        results = [s["result"]["result"] for s in fresh["input"] if s["type"] == "function_result"]
+        assert results == ["sunny"]
+        assert len(ws.of_type("function_result")) == 1
+        raw._handle_event(call)
+        assert len(calls) == 2 and calls[0].call_id != calls[1].call_id

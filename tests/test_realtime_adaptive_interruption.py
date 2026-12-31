@@ -197,6 +197,7 @@ def test_replayed_start_preserves_confirmed_interruption() -> None:
 
 def test_agent_speech_end_clears_confirmed_interruption_after_recognition_teardown() -> None:
     activity = AgentActivity.__new__(AgentActivity)
+    activity._rt_session = None
     activity._interruption_detected = True
     activity._audio_recognition = MagicMock()
 

@@ -20,6 +20,7 @@ from .. import inference, llm, stt, tts, utils, vad
 from ..llm.async_toolset import AsyncToolset
 from ..llm.chat_context import Instructions
 from ..llm.delegation import _DelegatedResponse
+from ..llm.duplex_adapter import _DuplexRealtimeSession
 from ..llm.realtime_fallback_adapter import _FallbackRealtimeSession
 from ..llm.tool_context import (
     StopResponse,
@@ -130,6 +131,7 @@ from .turn import (
 if TYPE_CHECKING:
     from ..beta.guardrail import BlockResponse, DecisionGuardrail, _EagerEvaluation
     from ..llm import mcp
+    from ..llm._duplex_idle import _DuplexIdle
     from ._turn_hooks import TurnHooks
     from .agent_session import AgentSession, ExpressiveOptions
 
@@ -1338,7 +1340,9 @@ class AgentActivity(RecognitionHooks):
 
                 # clear any stale audio/generation state
                 self._rt_session.interrupt()
-                self._rt_session.clear_audio()
+                # The duplex buffer can still hold the caller's turn during reconnect.
+                if self._duplex_idle is None:
+                    self._rt_session.clear_audio()
             else:
                 # disable only when we resolved it off AND the model can (guards a model whose
                 # turn detection is explicitly pinned off from a spurious disable)
@@ -1367,6 +1371,8 @@ class AgentActivity(RecognitionHooks):
             # the fallback adapter's session needs the AgentSession to drive interrupt/generate_reply on swap
             if isinstance(self._rt_session, _FallbackRealtimeSession):
                 self._rt_session._agent_session = self._session
+            if isinstance(self._rt_session, _DuplexRealtimeSession) and self._duplex_idle:
+                self._rt_session._agent_busy = self._duplex_busy
             self._on_input_audio_changed()
 
             remove_instructions(self._agent._chat_ctx)
@@ -1426,7 +1432,8 @@ class AgentActivity(RecognitionHooks):
         await self._resume_scheduling_task()
         # skip default vad when llm does not need it
         wired_vad = self.vad
-        if wired_vad is not None and self.using_default_vad and self._rt_turn_detection_enabled:
+        observe_vad = self._duplex_idle is not None
+        if self.using_default_vad and self._rt_turn_detection_enabled and not observe_vad:
             wired_vad = None
         self._audio_recognition = AudioRecognition(
             self._session,
@@ -1451,6 +1458,7 @@ class AgentActivity(RecognitionHooks):
         if turn_detector_stream is not None:
             logger.debug("reusing turn detector stream from previous activity")
         self._audio_recognition._start(
+            observe_vad=observe_vad,
             stt_pipeline=stt_pipeline,
             turn_detector_stream=turn_detector_stream,
         )
@@ -1859,6 +1867,15 @@ class AgentActivity(RecognitionHooks):
     def _on_input_audio_changed(self) -> None:
         """Feed a duplex model silence while the user's audio input is disabled."""
         agent_input = self._session.input
+        # A detached or disabled microphone cannot deliver the end of a VAD segment.
+        # Keep speech already captured for push-to-talk.
+        if (
+            self._duplex_idle is not None
+            and (agent_input.audio is None or not agent_input.audio_enabled)
+            and self._audio_recognition is not None
+            and not self._session._is_closing()
+        ):
+            self._audio_recognition._restart_vad()
         if (
             isinstance(self.llm, llm.DuplexRealtimeAdapter)
             and self._rt_session is not None
@@ -2589,16 +2606,25 @@ class AgentActivity(RecognitionHooks):
         self._session._on_error(error)
 
     def _on_end_of_agent_speech(self, *, ended_at: float) -> None:
+        if (idle := self._duplex_idle) is not None:
+            idle.activity()
         if self._audio_recognition is not None:
             self._audio_recognition._on_end_of_agent_speech(ended_at=ended_at)
 
         self._interruption_detected = False
 
+    @property
+    def _use_provider_speech_events(self) -> bool:
+        if self._duplex_idle is not None and self._audio_recognition is not None:
+            # An explicitly selected detector owns turns only while its stream is live.
+            return self._audio_recognition._vad is None
+        return self.vad is None or self.using_default_vad
+
     def _on_input_speech_started(self, ev: llm.InputSpeechStartedEvent) -> None:
         self._rt_user_turn_count += 1
         # a new turn: the pending judgment is stale, and the new turn's judgment covers it
         self._cancel_delegation_check()
-        if self.vad is None or self.using_default_vad:
+        if self._use_provider_speech_events:
             turn_span = (
                 self._audio_recognition._on_realtime_speech_started(ev.started_at)
                 if self._audio_recognition is not None and ev.started_at is not None
@@ -2629,7 +2655,7 @@ class AgentActivity(RecognitionHooks):
                 )
 
     def _on_input_speech_stopped(self, ev: llm.InputSpeechStoppedEvent) -> None:
-        if self.vad is None or self.using_default_vad:
+        if self._use_provider_speech_events:
             if self._audio_recognition:
                 self._audio_recognition._on_end_of_speech(
                     ended_at=time.time(),
@@ -2957,6 +2983,41 @@ class AgentActivity(RecognitionHooks):
             self._interruption_detected = False
 
     # region recognition hooks
+
+    def _duplex_busy(self) -> bool:
+        check = self._delegation_check_atask
+        return (
+            self._is_agent_busy
+            or self._has_followup_work
+            # A delegation check waits for speech to end before it runs.
+            or (self._delegation_check_pending and self._session.user_state == "speaking")
+            or (check is not None and not check.done())
+            or self._session._user_turn_claims > 0
+            or self._session._idle_holds > 0
+        )
+
+    @property
+    def _duplex_idle(self) -> _DuplexIdle | None:
+        # A previous activity can still finish a VAD task after handing off the session.
+        if isinstance(self._rt_session, _DuplexRealtimeSession):
+            return self._rt_session.duplex_session._duplex_idle
+        return None
+
+    def on_vad_available(self, available: bool) -> None:
+        if not self._session._is_closing() and (idle := self._duplex_idle) is not None:
+            idle.set_vad_available(available)
+
+    def on_vad_activity(self, ev: vad.VADEvent, *, input_duration: float) -> None:
+        if (idle := self._duplex_idle) is None:
+            return
+        if ev.type == vad.VADEventType.START_OF_SPEECH:
+            # Keep input queued since the detector reached this position in the stream.
+            backlog = max(0.0, input_duration - ev.timestamp) if ev.timestamp > 0 else 0.0
+            idle.speech(
+                self._session.input.audio_enabled, speech_duration=ev.speech_duration + backlog
+            )
+        elif ev.type == vad.VADEventType.END_OF_SPEECH:
+            idle.speech(False)
 
     def on_start_of_speech(
         self,

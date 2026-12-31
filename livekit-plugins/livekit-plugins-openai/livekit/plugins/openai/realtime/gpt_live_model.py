@@ -32,5 +32,7 @@ from ..tools import OpenAITool
 class GPTLiveModel(_impl.GPTLiveModel):
     """OpenAI GPT-Live full-duplex voice model, ready to pass to ``AgentSession(llm=)``."""
 
+    _supports_inactivity_pause = True
+
     def _provider_tool_config(self, tool: llm.ProviderTool) -> dict[str, Any] | None:
         return tool.to_dict() if isinstance(tool, OpenAITool) else None

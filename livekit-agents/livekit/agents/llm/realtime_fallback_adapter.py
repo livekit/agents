@@ -14,6 +14,7 @@ from ..log import logger
 from ..types import NOT_GIVEN, NotGivenOr
 from ..utils import aio, is_given
 from .chat_context import ChatContext, MetricsMetadata
+from .duplex_adapter import DuplexRealtimeAdapter
 from .realtime import (
     EventTypes,
     GenerationCreatedEvent,
@@ -124,6 +125,12 @@ class RealtimeModelFallbackAdapter(
 
         RealtimeModel.__init__(self, capabilities=_merge_capabilities(models))
         rtc.EventEmitter.__init__(self)
+        if any(
+            isinstance(model, DuplexRealtimeAdapter) and model.pause_after_inactivity is not None
+            for model in models
+        ):
+            logger.warning("RealtimeModelFallbackAdapter ignores pause_after_inactivity")
+
         self._models = models
         self._cooldown = cooldown
         self._regenerate_on_swap = regenerate_on_swap

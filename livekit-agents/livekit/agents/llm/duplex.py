@@ -18,6 +18,7 @@ from .realtime import RealtimeError
 from .tool_context import Tool, ToolChoice, ToolContext
 
 if TYPE_CHECKING:
+    from ._duplex_idle import _DuplexIdle
     from .duplex_adapter import AudioGate
 
 
@@ -57,6 +58,8 @@ class DuplexCapabilities:
     """Whether the instructions can be updated mid-session"""
     mutable_tools: bool = False
     """Whether the tools can be updated mid-session"""
+    supports_inactivity_pause: bool = False
+    """Whether the model supports pause_after_inactivity on DuplexRealtimeAdapter."""
 
 
 DuplexEventTypes = Literal[
@@ -129,6 +132,7 @@ class DuplexSession(ABC, rtc.EventEmitter[DuplexEventTypes | TEvent], Generic[TE
         super().__init__()
         self._duplex_model = duplex_model
         self._closing = False
+        self._duplex_idle: _DuplexIdle | None = None
         # set once the whole configuration is applied; a model whose configuration is immutable
         # once started waits on it before connecting
         self._configured = asyncio.Event()
@@ -149,6 +153,25 @@ class DuplexSession(ABC, rtc.EventEmitter[DuplexEventTypes | TEvent], Generic[TE
     @property
     @abstractmethod
     def tools(self) -> ToolContext: ...
+
+    @property
+    def _paused_for_inactivity(self) -> bool:
+        """True from local idle disconnect until the next socket accepts input."""
+        return self._duplex_idle is not None and self._duplex_idle.parked
+
+    @property
+    def _idle_requested(self) -> bool:
+        return self._duplex_idle is not None and self._duplex_idle.requested.is_set()
+
+    def _flush_input(self) -> None:
+        """Send partial microphone input before an idle disconnect."""
+
+    @property
+    def _input_drained(self) -> bool:
+        return True
+
+    def _clear_idle_audio(self) -> None:
+        """Discard microphone input that the provider has not consumed."""
 
     @property
     def background_work_running(self) -> bool:
@@ -176,6 +199,8 @@ class DuplexSession(ABC, rtc.EventEmitter[DuplexEventTypes | TEvent], Generic[TE
         that the configuration was abandoned rather than applied.
         """
         self._closing = True
+        if self._duplex_idle is not None:
+            self._duplex_idle.close()
         self._configured.set()
 
     async def _release_and_close(self) -> asyncio.Future[None]:
