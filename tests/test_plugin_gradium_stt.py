@@ -1101,6 +1101,54 @@ async def test_interim_transcripts_are_cumulative():
     assert [alt.start_time for alt in interims] == pytest.approx([0.1, 0.1], abs=0.05)
 
 
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param({"type": "text", "start_s": 0.1}, id="no-text"),
+        pytest.param({"type": "text", "text": None, "start_s": 0.1}, id="text-not-a-string"),
+    ],
+)
+async def test_a_malformed_text_frame_is_skipped(bad: dict[str, Any]):
+    """A frame without usable text opens no turn and leaves the next words intact."""
+    stt, _, _ = _make_stt([READY, bad, _text("hello", 0.2), _text("world", 0.4)])
+
+    stream = stt.stream(conn_options=CONN_OPTS)
+    stream.push_frame(_audio_frame())
+    stream.end_input()
+    try:
+        events = await _collect_until(stream, lambda ev: False)
+    finally:
+        await stream.aclose()
+
+    events = [ev for ev in events if ev.type != SpeechEventType.RECOGNITION_USAGE]
+    assert [(ev.type, ev.alternatives[0].text if ev.alternatives else "") for ev in events] == [
+        (SpeechEventType.START_OF_SPEECH, ""),
+        (SpeechEventType.INTERIM_TRANSCRIPT, "hello"),
+        (SpeechEventType.INTERIM_TRANSCRIPT, "hello world"),
+        (SpeechEventType.FINAL_TRANSCRIPT, "hello world"),
+        (SpeechEventType.END_OF_SPEECH, ""),
+    ]
+    # the turn starts at the first usable word, not at the skipped frame
+    assert events[1].alternatives[0].start_time == pytest.approx(0.2, abs=0.05)
+
+
+async def test_a_word_without_timing_is_kept():
+    untimed = {"type": "text", "text": "flight"}  # no start_s
+    stt, _, _ = _make_stt([READY, _text("book", 0.1), untimed])
+
+    stream = stt.stream(conn_options=CONN_OPTS)
+    stream.push_frame(_audio_frame())
+    stream.end_input()
+    try:
+        events = await _collect_until(stream, lambda ev: False)
+    finally:
+        await stream.aclose()
+
+    final = next(ev for ev in events if ev.type == SpeechEventType.FINAL_TRANSCRIPT)
+    assert final.alternatives[0].text == "book flight"
+    assert final.alternatives[0].start_time == pytest.approx(0.1, abs=0.05)
+
+
 async def test_server_ending_the_session_mid_input_finalizes_then_reconnects():
     """The server's end_of_stream while audio still flows: keep the words, and raise so
     the base class reconnects rather than the next audio write failing raw."""
