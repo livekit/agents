@@ -1,0 +1,57 @@
+python/livekit-agents/livekit/agents/ipc/child.py
+  s_a5c1a18a41e3d7::t_cd47134d711269 161
+REVIEW.md
+  s_a5c1a18a41e3d7::t_cd47134d711269 12-14,16-23
+rust/crates/lk-agents-net/src/export/otlp/encode.rs
+  s_a5c1a18a41e3d7::t_cd47134d711269 36-46
+rust/crates/lk-agents-runtime/src/avatar/lifecycle.rs
+  s_a5c1a18a41e3d7::t_cd47134d711269 154,242,270,274
+tests/host/stalled_log_job.py
+  s_a5c1a18a41e3d7::t_cd47134d711269 69-70
+tests/host/test_logging_regressions.py
+  s_a5c1a18a41e3d7::t_cd47134d711269 369-370,391-392
+docs/internals/telemetry.md
+  s_a5c1a18a41e3d7::t_cd47134d711269 394
+docs/telemetry.md
+  s_a5c1a18a41e3d7::t_cd47134d711269 360-362
+rust/crates/lk-agents-net/src/export/otlp/mod.rs
+  s_a5c1a18a41e3d7::t_cd47134d711269 306
+rust/crates/lk-agents-runtime/src/voice/workflows/warm_transfer.rs
+  s_a5c1a18a41e3d7::t_cd47134d711269 480,501
+rust/crates/lk-agents-worker/src/ipc/supervisor.rs
+  s_a5c1a18a41e3d7::t_cd47134d711269 39,50
+rust/crates/lk-agents-runtime/src/room_io/input.rs
+  s_a5c1a18a41e3d7::t_cd47134d711269 456,462,685,694
+rust/crates/lk-agents-worker/src/server/mod.rs
+  s_a5c1a18a41e3d7::t_cd47134d711269 164
+rust/crates/lk-agents-runtime/src/avatar/output.rs
+  s_a5c1a18a41e3d7::t_cd47134d711269 177,182,187
+python/livekit-agents/livekit/agents/job.py
+  s_a5c1a18a41e3d7::t_cd47134d711269 182
+rust/crates/lk-agents-worker/src/worker/jobs.rs
+  s_a5c1a18a41e3d7::t_cd47134d711269 451
+tests/e2e/test_worker.py
+  s_a5c1a18a41e3d7::t_cd47134d711269 314-315
+rust/crates/lk-agents-net/src/export/otlp/destination.rs
+  s_a5c1a18a41e3d7::t_cd47134d711269 336-339
+python/livekit-plugins/livekit-plugins-spatius/livekit/plugins/spatius/avatar.py
+  s_a5c1a18a41e3d7::t_cd47134d711269 493-494
+rust/crates/lk-agents-net/src/export/otlp/otlp_tests.rs
+  s_a5c1a18a41e3d7::t_cd47134d711269 729,744-746
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3696f89017eacc6c2f111bf1d4594e89591e968b",
+  "prompts": {},
+  "sessions": {
+    "s_a5c1a18a41e3d7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c7d1-3335-78c1-8431-df9b76acde20",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
