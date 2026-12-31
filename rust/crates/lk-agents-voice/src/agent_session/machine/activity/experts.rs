@@ -17,6 +17,10 @@ use lk_agents_abi::{
 use lk_agents_core::delegation::remote::facts::{self, request_summary};
 use lk_agents_core::markup::ChatMessageExt;
 use serde_json::json;
+use std::collections::BTreeMap;
+
+/// Why a task takes no message from this reply, as its entry says it.
+type Limit = (&'static str, bool);
 
 // a detached remote tool call is a delegation: its outcome goes on the task's newest call
 
@@ -428,8 +432,14 @@ impl VoiceDriver {
         })
     }
 
-    /// The questions this reply asks, as the end of its request shows them.
-    fn questions_shown(&self, questions: &[Question], realtime: bool) -> String {
+    /// The questions this reply asks, as the end of its request shows them. `limits` has, by output,
+    /// those whose task can not take the person's message.
+    fn questions_shown(
+        &self,
+        questions: &[Question],
+        realtime: bool,
+        limits: &BTreeMap<&str, Limit>,
+    ) -> String {
         let record = &self.session.chat_ctx;
         let shown: Vec<_> = questions
             .iter()
@@ -448,6 +458,9 @@ impl VoiceDriver {
                 }
                 if let Some(request) = request {
                     shown["request"] = request;
+                }
+                if let Some((key, value)) = limits.get(q.output_id.as_str()) {
+                    shown[*key] = (*value).into();
                 }
                 Some(shown)
             })
@@ -471,7 +484,8 @@ impl VoiceDriver {
         let (status, rule) = self.task_status(speech, spec, tool_choice, context);
         // A realtime server reads the approval notice in its own history.
         let pipeline = self.activity.realtime().is_none();
-        let mut facts = if pipeline { self.approval_notes(speech, context) } else { Vec::new() };
+        let mut facts =
+            if pipeline { self.approval_notes(speech, spec, context) } else { Vec::new() };
         facts.extend(status);
         let facts = (!facts.is_empty()).then(|| facts.join("\n"));
         let (facts, rule) = (facts.as_deref(), rule.as_deref());
@@ -494,7 +508,8 @@ impl VoiceDriver {
         let questions = self.session.experts.questions(speech);
         // A realtime server reads its own history and needs only the questions.
         if self.activity.realtime().is_some() {
-            let ask = || format!("{DATA}\n{}\n{ASK}", self.questions_shown(questions, true));
+            let shown = || self.questions_shown(questions, true, &BTreeMap::new());
+            let ask = || format!("{DATA}\n{}\n{ASK}", shown());
             return ((!questions.is_empty()).then(ask), None);
         }
         let tools = self.activity.expert_tools();
@@ -540,7 +555,7 @@ impl VoiceDriver {
             self.activity.tools.replies.get(&speech).and_then(|reply| reply.sent_to.as_ref());
         let none_sent = sent.is_some_and(|sent| sent.is_empty());
         let (mut any_can_send, mut ended) = (false, false);
-        let mut tasks = Vec::new();
+        let (mut tasks, mut limits) = (Vec::new(), BTreeMap::new());
         for item in &context.items {
             let ChatItem::FunctionCallOutput(output) = item else { continue };
             if !unedited(&output.id) {
@@ -557,17 +572,21 @@ impl VoiceDriver {
             let takes_messages = tool.remote_scope.is_some() && callable(&tool.name);
             let has_it = sent.is_some_and(|sent| sent.contains(&output.id));
             any_can_send |= takes_messages && sent.is_some() && !has_it;
+            let limit: Option<Limit> = if has_it {
+                Some(("has_last_message", true))
+            } else {
+                (!takes_messages).then_some(("takes_messages", false))
+            };
             if asks {
+                limits.extend(limit.map(|limit| (output.id.as_str(), limit)));
                 continue;
             }
             let (mut entry, call) = entry(tool, output);
             if let Some(id) = task.task_id {
                 entry["task_id"] = id.into();
             }
-            if has_it {
-                entry["has_last_message"] = true.into();
-            } else if !takes_messages {
-                entry["takes_messages"] = false.into();
+            if let Some((key, value)) = limit {
+                entry[key] = value.into();
             }
             if let Some(question) = task.asked
                 && (spec.record.is_none()
@@ -594,7 +613,11 @@ impl VoiceDriver {
             rules.push(SEND_OTHER);
         }
         if !questions.is_empty() {
-            facts.push(self.questions_shown(questions, false));
+            // Needed only next to a rule to send the message.
+            if !any_can_send {
+                limits.clear();
+            }
+            facts.push(self.questions_shown(questions, false, &limits));
             rules.push(if send { OR_ASK } else { ASK });
         }
         if !facts.is_empty() {
@@ -611,7 +634,8 @@ impl VoiceDriver {
             if questions.is_empty() {
                 return;
             }
-            let instructions = format!("{DATA}\n{}\n{ASK}", self.questions_shown(&questions, true));
+            let shown = self.questions_shown(&questions, true, &BTreeMap::new());
+            let instructions = format!("{DATA}\n{shown}\n{ASK}");
             let speech = self.reply_with_instructions(now, instructions, None, outside, true);
             if let Some(speech) = speech {
                 self.session.experts.presenting(speech, questions);

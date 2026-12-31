@@ -465,7 +465,7 @@ reply stays hidden. It gives facts as JSON, then one rule:
 | Work runs | `Work in progress: [...]`: per task its `tool`, `task_id` and `request`; `asked`, the open question, once the person heard it; `has_last_message` once the task has the person's last message; `"takes_messages": false` if it takes none now |
 | The person's message is not sent yet, and a tool can take it | A rule to call the right tool with a new detail, answer, correction or request in this reply, after one short sentence |
 | No message is left to send | A reminder that the running work is not done |
-| A question waits | The question, and a rule to ask it in this reply |
+| A question waits | The question, and a rule to ask it in this reply; `has_last_message` or `takes_messages` as above, if other work can still take the message |
 | The person answered a read-back | That the call has not run yet, and how to run it, until it ran |
 
 A question that another speech asks at that moment is left out, so the person does not hear it

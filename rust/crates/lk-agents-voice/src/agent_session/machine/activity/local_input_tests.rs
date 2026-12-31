@@ -136,10 +136,18 @@ fn a_side_question_does_not_consume_a_local_approval_occurrence() {
     let speech = SpeechId(7);
     let plan = crate::generation::PlanSpec { new_message: Some(answer), ..Default::default() };
     driver.activity.tools.replies.insert(speech, lookup_reply(plan));
-    let context = driver.session.chat_ctx.agent_chat_ctx();
-    let note = lk_agents_core::approval::answered_text("book", "Yes, book it.");
-    assert_eq!(driver.approval_notes(speech, &context), [note]);
+    let mut context = driver.session.chat_ctx.agent_chat_ctx();
+    let note = |words| lk_agents_core::approval::answered_text("book", words);
+    let spec = crate::generation::PlanSpec::default();
+    assert_eq!(driver.approval_notes(speech, &spec, &context), [note("Yes, book it.")]);
     assert!(context.items.iter().all(|i| i.as_message().is_none_or(|m| m.role != Role::System)));
+
+    // What the application edited or hid for this reply stays edited or hidden.
+    let at = context.items.iter().position(|item| item.id() == "answer").unwrap();
+    context.items[at] = message("answer", Role::User, "Yes, [hidden].").into();
+    assert_eq!(driver.approval_notes(speech, &spec, &context), [note("Yes, [hidden].")]);
+    context.items.remove(at);
+    assert_eq!(driver.approval_notes(speech, &spec, &context), [""; 0]);
 }
 
 #[test]

@@ -412,6 +412,55 @@ fn a_question_waits_for_scheduling_to_resume() {
     assert!(replies[0].contains("Which day?"));
 }
 
+/// The rule to send the person's message is for the tasks that can take it. A question says so when
+/// its own task can not, or the model calls that tool too.
+#[test]
+fn a_question_says_that_its_task_takes_no_message_while_other_work_can() {
+    let mut definition = lookup_agent().agent.clone().unwrap().definition().clone();
+    let mut hotel = definition.tools[0].clone();
+    hotel.spec.name = "hotel".into();
+    (hotel.remote, hotel.remote_scope, hotel.local_agent) = (None, None, Some("hotel".into()));
+    definition.tools.push(hotel);
+    let specs: Vec<_> = definition.tools.iter().map(|tool| tool.spec.clone()).collect();
+    let speech = SpeechId(7);
+    let limits = |sent: &[&str]| {
+        let mut driver = delegating(&["flight", "car"]);
+        let agent: Option<Arc<dyn AgentFrame>> = Some(Arc::new(Frame(definition.clone())));
+        driver.activity.toolset = Arc::new(Toolset { specs: specs.clone(), host: None, agent });
+        driver.session.experts.open("room_out", ExpertTool::local("hotel", "hotel"));
+        record_running(&mut driver, "room");
+        for (id, asked) in [("flight_out", Some(flight_question())), ("room_out", None)] {
+            driver.session.experts.ask(id, "ask", "Which day?".into(), false, asked);
+        }
+        let questions = ["flight_out", "room_out"].map(|id| Question {
+            output_id: id.into(),
+            request_id: "ask".into(),
+            question: "Which day?".into(),
+            verbatim: false,
+        });
+        driver.session.experts.presenting(speech, questions.to_vec());
+        let human = Some(answer_message("Friday, and a small car"));
+        let mut reply = lookup_reply(PlanSpec { new_message: human, ..Default::default() });
+        reply.sent_to = Some(sent.iter().map(|id| (*id).to_owned()).collect());
+        driver.activity.tools.replies.insert(speech, reply);
+        let spec = PlanSpec { tools: specs.clone(), ..Default::default() };
+        let context = driver.session.chat_ctx.agent_chat_ctx();
+        let (facts, rule) = driver.task_status(speech, &spec, None, &context);
+        let facts = facts.unwrap();
+        let shown = facts.split(QUESTIONS).nth(1).unwrap();
+        let shown: Vec<serde_json::Value> = serde_json::from_str(shown).unwrap();
+        let limit = |q: &serde_json::Value| {
+            (q.get("has_last_message").cloned(), q.get("takes_messages").cloned())
+        };
+        (limit(&shown[0]), limit(&shown[1]), rule.unwrap())
+    };
+    let (none, local) = ((None, None), (None, Some(json!(false))));
+    assert_eq!(limits(&[]), (none.clone(), local.clone(), format!("{SEND} {OR_ASK}")));
+    let told = (Some(json!(true)), None);
+    assert_eq!(limits(&["flight_out"]), (told, local, format!("{SEND_OTHER} {ASK}")));
+    assert_eq!(limits(&["flight_out", "car_out"]), (none.clone(), none, ASK.to_owned()));
+}
+
 fn failed_calls(driver: &VoiceDriver) -> Vec<String> {
     let failed = driver.session.chat_ctx.items().filter_map(|item| match item {
         ChatItem::FunctionCallOutput(output) if output.is_error => Some(output.output.clone()),

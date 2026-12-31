@@ -9,12 +9,13 @@ use crate::agent::{Source, Visibility};
 use crate::agent_session::VoiceDriver;
 use crate::agent_session::effects::VoiceEffect;
 use crate::experts::Floor;
+use crate::generation::PlanSpec;
 use crate::trace::ToolStep;
 use lk_agents_abi::agent::run::RunInputRequirement;
 use lk_agents_abi::session::{
     InputCandidate, InputRequestRef, InputRequestState, SessionInputCommand,
 };
-use lk_agents_abi::{ChatMessage, Role};
+use lk_agents_abi::{ChatContext, ChatItem, ChatMessage, Role};
 use lk_agents_core::session::input;
 
 #[cfg(test)]
@@ -420,22 +421,23 @@ impl VoiceDriver {
     }
 
     /// What the end of this reply's request says of the read-backs that the person answered, as
-    /// long as the answer still lets the call run.
+    /// long as the answer still lets the call run. It quotes the answer as the request shows it,
+    /// so an answer that the application hid from this reply gets no note.
     pub(super) fn approval_notes(
         &self,
         speech: SpeechId,
-        context: &lk_agents_abi::ChatContext,
+        spec: &PlanSpec,
+        context: &ChatContext,
     ) -> Vec<String> {
         let Some(reply) = self.activity.tools.replies.get(&speech) else { return Vec::new() };
         let answered = self.reply_input_answers(speech, &reply.input_scope);
         lk_agents_core::approval::answered_notes(&context.items, |id| {
             answered.contains(id).then_some(())?;
-            self.session
-                .local_inputs
-                .answers
-                .values()
-                .find_map(|answers| answers.get(id))
-                .map(|said| said.raw_text_content().unwrap_or_default())
+            let mut answers = self.session.local_inputs.answers.values();
+            let said = &answers.find_map(|answers| answers.get(id))?.id;
+            let shown = context.items.iter().filter_map(ChatItem::as_message);
+            let shown = shown.chain(&spec.new_message).find(|message| message.id == *said)?;
+            Some(shown.raw_text_content().unwrap_or_default())
         })
     }
 
