@@ -1057,12 +1057,23 @@ async def test_reply_asked_for_before_the_session_starts_follows_the_text_rules(
     assert prompts[1] == _text_rules_prompt({"numbers": "spoken"})
 
 
-async def test_reply_asked_for_before_the_session_starts_can_go_without_text_rules(make_harness):
+async def test_reply_asked_for_before_the_session_starts_can_go_without_text_rules(
+    make_harness, monkeypatch
+):
     harness = make_harness(text_rules=False)
+    harness.session._connected = False
+    prompts: list[list[str | None]] = []
+    chat = harness.session._llm.chat
 
-    chat_ctx = harness.session._build_llm_chat_ctx(user_texts=None, instructions=None)
+    def _chat(*, chat_ctx: llm.ChatContext, **kwargs: Any) -> Any:
+        prompts.append([item.text_content for item in chat_ctx.items])
+        return chat(chat_ctx=chat_ctx, **kwargs)
 
-    assert chat_ctx.items == []
+    monkeypatch.setattr(harness.session._llm, "chat", _chat)
+    await harness.session.generate_reply(instructions="Greet the user.")
+    await _settle()
+
+    assert prompts == [["Greet the user."]]
 
 
 def test_split_utf8_respects_the_byte_limit():
