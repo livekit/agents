@@ -323,8 +323,8 @@ async def test_a_refused_language_leaves_every_option_as_it_was(
 async def test_a_retry_takes_the_language_set_since_the_first_attempt(
     ws_peer: WsPeer, fish: Fish
 ) -> None:
-    """The framework asks every TTS plugin for a new provider stream on each attempt, so a retry
-    takes the options of that moment."""
+    """Fish copies the language when each provider attempt opens, so a change made before a retry
+    opens applies to that retry."""
     provider, errors = fish
     provider.update_options(language="en")
     _fails_then_speaks(ws_peer, {"event": "error", "error": "Failed to decode message"})
