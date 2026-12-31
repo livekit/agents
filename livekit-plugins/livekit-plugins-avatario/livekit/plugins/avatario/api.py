@@ -113,7 +113,7 @@ class AvatarioAPI:
         if self._session is None:
             raise RuntimeError("Session not initialized. Use 'async with AvatarioAPI(...)'.")
         last_exc: Exception | None = None
-        for i in range(self._conn_options.max_retry):
+        for i in range(self._conn_options.max_retry + 1):
             try:
                 async with self._session.post(
                     f"{DEFAULT_API_URL}/start-session",
@@ -151,7 +151,7 @@ class AvatarioAPI:
                 last_exc = e
                 logger.exception("failed to call Avatario API")
 
-            if i < self._conn_options.max_retry - 1:
+            if i < self._conn_options.max_retry:
                 await asyncio.sleep(self._conn_options.retry_interval)
 
         if isinstance(last_exc, APIStatusError):
