@@ -1,5 +1,4 @@
 import asyncio
-import contextlib
 import io
 import logging
 import os
@@ -428,19 +427,17 @@ async def test_aborted_read_does_not_signal_end_of_input(monkeypatch: pytest.Mon
     it then reports as invalid data.
     """
     real_push, real_end_input = AudioStreamDecoder.push, AudioStreamDecoder.end_input
-    pushes: list[None] = []
     ends: list[None] = []
 
-    def slow_push(self: AudioStreamDecoder, chunk: bytes) -> None:
-        pushes.append(None)
-        time.sleep(0.005)  # hold the reader mid-file for the whole test
+    def push_and_cancel(self: AudioStreamDecoder, chunk: bytes) -> None:
         real_push(self, chunk)
+        task.cancel()  # abort the consumer before the reader reaches EOF
 
     def spy_end_input(self: AudioStreamDecoder) -> None:
         ends.append(None)
         real_end_input(self)
 
-    monkeypatch.setattr(AudioStreamDecoder, "push", slow_push)
+    monkeypatch.setattr(AudioStreamDecoder, "push", push_and_cancel)
     monkeypatch.setattr(AudioStreamDecoder, "end_input", spy_end_input)
 
     gen = audio_frames_from_file(TEST_AUDIO_FILEPATH)
@@ -450,11 +447,8 @@ async def test_aborted_read_does_not_signal_end_of_input(monkeypatch: pytest.Mon
             pass
 
     task = asyncio.create_task(drain())
-    await asyncio.sleep(0.005)  # one chunk in, many chunks from the end
-    task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError):
         await task
     await gen.aclose()  # what PlayHandle.stop() ultimately triggers
 
-    assert pushes, "the reader never ran, so the abort was never exercised"
     assert ends == []
