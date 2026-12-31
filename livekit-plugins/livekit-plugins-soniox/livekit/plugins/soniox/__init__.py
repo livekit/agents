@@ -17,6 +17,7 @@
 See https://docs.livekit.io/agents/integrations/stt/soniox/ for more information.
 """
 
+from . import realtime
 from .stt import (
     STT,
     ContextGeneralItem,
@@ -40,6 +41,7 @@ __all__ = [
     "TranslationConfig",
     "TTS",
     "SynthesizeStream",
+    "realtime",
     "__version__",
 ]
 
