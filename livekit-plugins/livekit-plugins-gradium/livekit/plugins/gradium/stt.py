@@ -45,6 +45,8 @@ from .models import LogLevel
 from .tts import _close_error
 
 STTEncoding = Literal["pcm_s16le"]
+# the setup's input_format for each supported encoding
+_INPUT_FORMATS: dict[str, str] = {"pcm_s16le": "pcm"}
 
 # Define bytes per frame for different encoding types
 bytes_per_frame = {
@@ -82,6 +84,12 @@ class _UsageMeter:
         due = self._processed_s - self._reported_s
         self._reported_s = self._processed_s
         return due
+
+
+def _check_buffer_size(buffer_size_seconds: float) -> None:
+    # written so that NaN is rejected too
+    if not buffer_size_seconds > 0:
+        raise ValueError(f"buffer_size_seconds must be positive, got {buffer_size_seconds}")
 
 
 def _api_error(msg_data: dict[str, Any]) -> APIStatusError:
@@ -203,6 +211,7 @@ class STT(stt.STT):
 
         if sample_rate != SUPPORTED_SAMPLE_RATE:
             raise ValueError(f"Only {SUPPORTED_SAMPLE_RATE}Hz sample rate is supported")
+        _check_buffer_size(buffer_size_seconds)
 
         if not api_key:
             raise ValueError(
@@ -238,6 +247,10 @@ class STT(stt.STT):
         )
 
         if is_given(encoding):
+            if encoding not in _INPUT_FORMATS:
+                raise ValueError(
+                    f"Unsupported encoding {encoding!r}, use one of {list(_INPUT_FORMATS)}"
+                )
             self._opts.encoding = encoding
 
         self._session = http_session
@@ -293,6 +306,7 @@ class STT(stt.STT):
         buffer_size_seconds: NotGivenOr[float] = NOT_GIVEN,
     ) -> None:
         if is_given(buffer_size_seconds):
+            _check_buffer_size(buffer_size_seconds)
             self._opts.buffer_size_seconds = buffer_size_seconds
 
         for stream in self._streams:
@@ -347,6 +361,7 @@ class SpeechStream(stt.SpeechStream):
         buffer_size_seconds: NotGivenOr[float] = NOT_GIVEN,
     ) -> None:
         if is_given(buffer_size_seconds):
+            _check_buffer_size(buffer_size_seconds)
             self._opts.buffer_size_seconds = buffer_size_seconds
 
         self._reconnect_event.set()
@@ -377,7 +392,10 @@ class SpeechStream(stt.SpeechStream):
         manual_flushes: set[int] = set()
 
         async def send_task(ws: aiohttp.ClientWebSocketResponse) -> None:
-            samples_per_buffer = 1920
+            # update_options reconnects, so each connection reads the current size
+            samples_per_buffer = max(
+                1, round(self._opts.sample_rate * self._opts.buffer_size_seconds)
+            )
 
             audio_bstream = utils.audio.AudioByteStream(
                 sample_rate=self._opts.sample_rate,
@@ -766,7 +784,7 @@ class SpeechStream(stt.SpeechStream):
         setup_msg: dict[str, Any] = {
             "type": "setup",
             "model_name": self._model_name,
-            "input_format": "pcm",
+            "input_format": _INPUT_FORMATS[self._opts.encoding],
         }
         json_config: dict[str, Any] = {"language": self._opts.language.language}
         if self._opts.temperature is not None:
