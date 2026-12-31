@@ -362,18 +362,13 @@ class BackgroundAudioPlayer:
             await self._audio_source.aclose()
 
             with contextlib.suppress(Exception):
-                # The cached publication SID may be stale if the SDK
-                # republished it during a full reconnect; resolve the current
-                # publication by track name before unpublishing.
-                current = self._find_publication_by_name(_TRACK_NAME)
-                if current is not None:
-                    await self._room.local_participant.unpublish_track(current.sid)
-
-    def _find_publication_by_name(self, name: str) -> rtc.LocalTrackPublication | None:
-        for pub in self._room.local_participant.track_publications.values():
-            if pub.name == name:
-                return pub
-        return None
+                # Unpublish only this player's own track: the SDK updates the
+                # LocalTrackPublication in place when it republishes during a
+                # reconnect, so its SID stays current. Looking the track up by
+                # name could unpublish another player's track of the same name.
+                pub = self.publication
+                if pub is not None and pub.sid in self._room.local_participant.track_publications:
+                    await self._room.local_participant.unpublish_track(pub.sid)
 
     def _agent_state_changed(self, ev: AgentStateChangedEvent) -> None:
         if not self._thinking_sound:
