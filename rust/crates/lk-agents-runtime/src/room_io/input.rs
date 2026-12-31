@@ -442,21 +442,24 @@ impl Reader for ParticipantVideoInput {
 
     fn open(
         self: &Arc<Self>,
-        _: &dyn RemoteParticipant,
+        participant: &dyn RemoteParticipant,
         publication: &Arc<dyn TrackPublication>,
         open: &Open,
     ) -> Result<()> {
         let stream = publication.open_video_stream()?;
         let (owner, generation) = (self.clone(), open.generation);
         let sid = open.sid.clone();
+        let participant = participant.identity().clone();
         let source = source_name(publication.source());
         self.pumps.spawn(self.spawner.as_ref(), "video track pump", async move {
-            log::debug!(target: lk_agents_abi::LOG_TARGET, track_sid = sid.0.as_str(), source; "start reading stream");
+            log::debug!(target: lk_agents_abi::LOG_TARGET, track_sid = sid.0.as_str(), source,
+                ("lk.pii.participant_identity") = participant.as_str(); "start reading stream");
             let readers = &owner.readers;
             let clock = owner.clock.as_ref();
             let admit = |frame| std::future::ready(Some(frame));
             pump(readers, clock, generation, stream, async { true }, || None, admit).await;
-            log::debug!(target: lk_agents_abi::LOG_TARGET, track_sid = sid.0.as_str(), source; "stream closed");
+            log::debug!(target: lk_agents_abi::LOG_TARGET, track_sid = sid.0.as_str(), source,
+                ("lk.pii.participant_identity") = participant.as_str(); "stream closed");
         });
         Ok(())
     }
@@ -675,9 +678,11 @@ impl Reader for ParticipantAudioInput {
         let replay = publication.audio_features()?.contains(&AudioTrackFeature::PreconnectBuffer)
             && self.readers.decide(|readers| readers.replay_pre_connect(owner, &open.sid));
         let (input, generation, sid) = (self.clone(), open.generation, open.sid.clone());
+        let participant = participant.identity().clone();
         let source = source_name(publication.source());
         self.pumps.spawn(self.spawner.as_ref(), "audio track pump", async move {
-            log::debug!(target: lk_agents_abi::LOG_TARGET, track_sid = sid.0.as_str(), source; "start reading stream");
+            log::debug!(target: lk_agents_abi::LOG_TARGET, track_sid = sid.0.as_str(), source,
+                ("lk.pii.participant_identity") = participant.as_str(); "start reading stream");
             let (sample_rate, num_channels) = (input.config.sample_rate, input.config.num_channels);
             let spans = Mutex::new(ProcessorSpans::default());
             let replay = input.replay(generation, &sid, replay.then_some(input_stream), &spans);
@@ -685,7 +690,8 @@ impl Reader for ParticipantAudioInput {
             let admit = |item| input.admit(&spans, item);
             pump(&input.readers, input.clock.as_ref(), generation, stream, replay, end, admit)
                 .await;
-            log::debug!(target: lk_agents_abi::LOG_TARGET, track_sid = sid.0.as_str(), source; "stream closed");
+            log::debug!(target: lk_agents_abi::LOG_TARGET, track_sid = sid.0.as_str(), source,
+                ("lk.pii.participant_identity") = participant.as_str(); "stream closed");
         });
         Ok(())
     }

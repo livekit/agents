@@ -570,6 +570,8 @@ impl VoiceDriver {
             let created_at = r.call.created_at;
             r.call = FunctionCall { created_at, ..call.clone() };
             r.executing = true;
+            log::debug!(target: lk_agents_abi::LOG_TARGET, function = call.name.as_str(),
+                call_id = call.call_id.as_str(), speech_id:% = speech; "executing tool");
         }
         let call_id = call.call_id.clone();
         let identity =

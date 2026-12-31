@@ -5,8 +5,9 @@ import logging
 
 import pytest
 
-from livekit.agents import Agent, RunContext, VoiceSession, _hosted_logs, stt
-from tests.fakes import FakeAudioInput, FakeLLM, FakeSTT, FakeVAD, tool_call, until
+from livekit.agents import Agent, RunContext, VoiceSession, _hosted_logs, llm, stt
+from livekit.agents.llm.realtime import InputTranscriptionCompleted
+from tests.fakes import FakeAudioInput, FakeLLM, FakeRealtime, FakeSTT, FakeVAD, tool_call, until
 from tests.host.test_stt_speech import EN, _Provider
 
 
@@ -91,6 +92,12 @@ async def test_preemptive_reply_and_tool_logs(
         )
 
     assert caplog.messages.count("using preemptive generation") == int(enabled)
+    assert [
+        vars(r)["source"] for r in caplog.records if r.getMessage() == "user turn committed"
+    ] == ["vad"]
+    if enabled:
+        reuse = next(r for r in caplog.records if r.getMessage() == "using preemptive generation")
+        assert vars(reuse)["preemptive_lead_time"] >= 0
     calls = [r for r in caplog.records if getattr(r, "call_id", None) == "c1"]
     assert [r.getMessage() for r in calls] == ["executing tool", "tool execution completed"]
     assert vars(calls[0])["function"] == "lookup"
@@ -118,3 +125,89 @@ async def test_close_cancels_a_tool_after_progress(caplog: pytest.LogCaptureFixt
     calls = [r for r in caplog.records if getattr(r, "call_id", None) == "pending"]
     assert [r.getMessage() for r in calls] == ["executing tool", "tool cancelled"]
     assert all("private progress" not in repr(vars(r)) for r in calls)
+
+
+@pytest.mark.parametrize("case", ["approval", "invalid", "error"])
+async def test_only_admitted_tools_log_execution(
+    caplog: pytest.LogCaptureFixture, case: str
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="livekit.agents")
+    agent = Agent(instructions="Help.")
+    calls: list[str] = []
+
+    @agent.tool(needs_approval=case == "approval")
+    async def lookup(ctx: RunContext, value: str) -> str:
+        """Look up a value."""
+        calls.append(value)
+        raise llm.ToolError("private detail")
+
+    args = {} if case == "invalid" else {"value": "test"}
+    model = FakeLLM([tool_call("lookup", call_id="request", **args), "Done."])
+    async with VoiceSession(llm=model, vad=None) as session:
+        await session.start(agent)
+        await session.generate_reply(user_input="Check.")
+        await session.wait_for_idle()
+
+    assert calls == (["test"] if case == "error" else [])
+    assert caplog.messages.count("executing tool") == int(case == "error")
+    assert "tool execution completed" not in caplog.messages
+    if case == "error":
+        (warning,) = [
+            r for r in caplog.records if r.getMessage() == "ToolError while executing tool"
+        ]
+        assert warning.levelno == logging.WARNING
+        assert vars(warning)["function"] == "lookup"
+        assert "private detail" not in repr(vars(_hosted_logs._redact(warning)))
+
+
+@pytest.mark.parametrize("timeout", [0.0, 0.1])
+async def test_manual_commit_with_interim_under_vad(
+    caplog: pytest.LogCaptureFixture, timeout: float
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="livekit.agents")
+    provider = _Provider()
+    session = VoiceSession(
+        llm=FakeLLM(["Done."]), stt=provider, vad=FakeVAD(), turn_handling={"turn_detection": "vad"}
+    )
+    session.input.audio = FakeAudioInput()
+    heard = asyncio.Event()
+    session.on("user_input_transcribed", lambda ev: heard.set())
+    async with session:
+        await session.start(Agent(instructions="Help."))
+        provider.reports.put_nowait(stt.SpeechStarted())
+        provider.reports.put_nowait(stt.Transcript("interim", EN))
+        await until(heard.is_set, "no interim")
+        assert (
+            await session._commit_user_turn(transcript_timeout=timeout, stt_flush_duration=0)
+            == "interim"
+        )
+        await session.wait_for_idle()
+
+    warnings = [
+        r for r in caplog.records if r.getMessage() == "final transcript not received after timeout"
+    ]
+    assert [vars(r)["transcript_timeout"] for r in warnings] == ([timeout] if timeout else [])
+    assert [
+        vars(r)["source"] for r in caplog.records if r.getMessage() == "user turn committed"
+    ] == ["manual"]
+
+
+async def test_realtime_transcript_revisions(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="livekit.agents")
+    model = FakeRealtime()
+    async with VoiceSession(llm=model, vad=None) as session:
+        await session.start(Agent(instructions="Help."))
+        for text in ["first", "first", "corrected"]:
+            model.sessions[0].emit(
+                "input_audio_transcription_completed",
+                InputTranscriptionCompleted(item_id="item1", transcript=text, is_final=True),
+            )
+        await until(
+            lambda: any(m.text_content == "corrected" for m in session.history.messages()),
+            "missing correction",
+        )
+    receipts = [vars(r) for r in caplog.records if r.getMessage() == "received user transcript"]
+    assert [(r["source"], r["item_id"], r["lk.pii.user_transcript"]) for r in receipts] == [
+        ("realtime", "item1", "first"),
+        ("realtime", "item1", "corrected"),
+    ]

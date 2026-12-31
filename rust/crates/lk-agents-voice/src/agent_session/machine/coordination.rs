@@ -6,7 +6,7 @@ use crate::agent_session::{
     AgentUpdate, Answer, HandoffRefused, HookCall, HookId, RequestId, VoiceDriver, VoiceHostEvent,
 };
 use crate::audio_recognition::InterruptionSignal;
-use crate::events::{SessionEvent, ToolEndStatus, ToolLifecycle};
+use crate::events::SessionEvent;
 use crate::trace::{CoreStep, InputStep, InterruptStep, RealtimeStep, Step, ToolStep, TurnStep};
 use lk_agents_abi::Ts;
 use lk_agents_abi::voice::events::UserState;
@@ -425,6 +425,7 @@ impl VoiceDriver {
             | SessionEvent::AgentFalseInterruption { .. }
             | SessionEvent::UserTurnCompleted(_)
             | SessionEvent::SpeechCreated { .. }
+            | SessionEvent::ToolExecutionUpdated(_)
             | SessionEvent::FunctionToolsExecuted(_)
             | SessionEvent::HistoryReloaded { .. }
             | SessionEvent::SpeechDone { .. }
@@ -435,22 +436,11 @@ impl VoiceDriver {
             | SessionEvent::RunSettled { .. }
             | SessionEvent::ContextCarried { .. }
             | SessionEvent::InputPresented { .. } => {}
-            SessionEvent::Close { reason, .. } => {
-                log::debug!(target: lk_agents_abi::LOG_TARGET, reason = reason.as_str(); "session closed");
+            SessionEvent::Close { reason, error } => {
+                log::debug!(target: lk_agents_abi::LOG_TARGET, reason = reason.as_str(),
+                    (crate::telemetry::log_keys::ERROR) = error.as_ref().map(|e| e.error.to_string()).as_deref();
+                    "session closed");
             }
-            SessionEvent::ToolExecutionUpdated(update) => match update {
-                ToolLifecycle::Started { call } => log::debug!(target: lk_agents_abi::LOG_TARGET,
-                    function = call.name.as_str(), call_id = call.call_id.as_str(); "executing tool"),
-                ToolLifecycle::Ended { call_id, status, .. } => {
-                    let message = match status {
-                        ToolEndStatus::Done => "tool execution completed",
-                        ToolEndStatus::Cancelled => "tool cancelled",
-                        ToolEndStatus::Error => "tool execution failed",
-                    };
-                    log::debug!(target: lk_agents_abi::LOG_TARGET, call_id = call_id.as_str(); "{message}");
-                }
-                ToolLifecycle::Updated { .. } | ToolLifecycle::Reply { .. } => {}
-            },
             SessionEvent::ConversationItemAdded { item, .. } => {
                 self.forward_chat_context(item);
                 if self.session.keyterms.is_some() {

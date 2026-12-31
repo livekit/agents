@@ -745,6 +745,7 @@ impl VoiceDriver {
         self.replace_expert_outputs(outputs);
 
         let Some(running) = self.activity.tools.ended.remove(output_id) else { return };
+        running.log_end(status);
         // a verbatim result is said from the queue instead
         if verbatim || !execution.output.reply_required {
             return;

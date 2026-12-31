@@ -299,6 +299,7 @@ fn a_corrected_turn_checks_and_replies_with_current_delegated_outputs() {
     driver.claim_user_turn(Ts::ZERO);
     let turn = EndOfTurnInfo {
         turn_id: TurnId(1),
+        manual: false,
         owner: TurnDetectionMode::Vad,
         stt_enabled: true,
         skip_reply: false,

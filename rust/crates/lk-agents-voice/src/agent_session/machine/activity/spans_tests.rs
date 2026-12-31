@@ -249,6 +249,7 @@ fn endpointing() -> Endpointing {
 fn info(turn: u64, transcript: &str) -> EndOfTurnInfo {
     EndOfTurnInfo {
         turn_id: TurnId(turn),
+        manual: false,
         owner: TurnDetectionMode::Vad,
         stt_enabled: true,
         skip_reply: false,
