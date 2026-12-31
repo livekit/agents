@@ -43,6 +43,14 @@ pub struct Ask {
     pub call_id: Option<String>,
 }
 
+/// A reply to one message of a task whose other work still runs, for that message's request.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TaskReply {
+    /// The A2A `messageId` it answers.
+    pub message_id: String,
+    pub text: String,
+}
+
 /// One line of dialogue kept only while the receiving task is open.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CallerLine {
@@ -65,6 +73,10 @@ pub struct TaskInternal {
     /// A turn answered the task `working` (its handler's `Working` outcome): no run holds it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answered: bool,
+    /// In the order they were made, kept after the task ends: a request reads its own late.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[host(skip)]
+    pub replies: Vec<TaskReply>,
     /// Private model context. Excluded from task listings and public history.
     #[host(skip)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

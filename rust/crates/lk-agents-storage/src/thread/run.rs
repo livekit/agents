@@ -5,6 +5,7 @@ use crate::thread::db::{Commit, Committed, EventWrite, Fenced, Resolution};
 use crate::thread::schema::*;
 use crate::{LeaseAfterCommit, PartitionAccess, StorageError, TaskPickup, TaskWrite, WhenHeld};
 use livekit_protocol::agent::chat_context::ChatItem;
+use lk_agents_abi::a2a::metadata::VERBATIM_KEY;
 use lk_agents_abi::storage::context::{AppStatement, ContextScope, ContextScopeWrite};
 use lk_agents_abi::storage::journal::{JournalEvent, RunEnded, RunStarted};
 use lk_agents_abi::usage::Usage;
@@ -113,6 +114,7 @@ pub fn run_commit(w: RunWrites<'_>) -> Result<Commit, StorageError> {
             }),
         ),
         read_task: w.answer_task,
+        changing: Vec::new(),
     })
 }
 
@@ -217,8 +219,6 @@ impl RunSummary {
 
 /// How many rows a lookup by id or `messageId` scans.
 pub const LOOKUP_LIMIT: i64 = 500;
-/// How many `input-required` rows `pending_ask` scans.
-pub const PENDING_ASK_LIMIT: i64 = 50;
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -270,6 +270,8 @@ pub struct CommitOptions {
     pub drained_id: Option<i64>,
     /// The task the turn answers, read back with the commit.
     pub answer_task: Option<String>,
+    /// Tasks with a picked-up change whose turn is still to end: this commit gives them no outcome.
+    pub changing: Vec<String>,
 }
 
 /// Everything a run reads and writes, committed together.
@@ -316,6 +318,10 @@ impl Run {
     }
     pub fn id(&self) -> &str {
         &self.run_id
+    }
+    /// The task an A2A endpoint's run serves; empty for a call or a standalone session.
+    pub fn task_id(&self) -> &str {
+        &self.task_id
     }
     pub fn closed(&self) -> bool {
         self.closed
@@ -394,6 +400,7 @@ impl Run {
             drained_id: opts.drained_id,
             answer_task: opts.answer_task,
         })?;
+        commit.changing = opts.changing;
         commit.context_scopes = self.context_scopes.clone();
         commit.scope_writes = self.scope_writes.clone();
         commit.app_writes = self.app_writes.clone();
@@ -640,6 +647,11 @@ impl Drop for Run {
     }
 }
 
+fn asks(row: &TaskRow) -> bool {
+    row.status == TaskState::InputRequired
+        && row.internal.as_ref().is_some_and(|internal| internal.ask.is_some())
+}
+
 /// The partition's task rows as this run writes them.
 pub struct Tasks {
     partition_key: Partition,
@@ -706,48 +718,36 @@ impl Tasks {
         }
     }
 
-    /// The requested pending question, or the newest one when no task was named.
-    pub async fn pending_ask(
-        &self,
-        task_id: Option<&str>,
-    ) -> Result<Option<TaskRow>, StorageError> {
-        if let Some(task_id) = task_id {
-            return Ok(self
-                .find(|row| row.task_id == task_id, self.partition_key.task(task_id))
-                .await?
-                .filter(|row| {
-                    row.status == TaskState::InputRequired
-                        && row.internal.as_ref().is_some_and(|internal| internal.ask.is_some())
-                }));
-        }
-
-        if let Some(rows) = self.snapshot() {
-            return Ok(rows
-                .iter()
-                .find(|r| {
-                    r.status == TaskState::InputRequired
-                        && r.internal.as_ref().is_some_and(|i| i.ask.is_some())
-                })
-                .cloned());
-        }
-        Ok(self
-            .partition_key
-            .tasks(Some(TaskState::InputRequired), PENDING_ASK_LIMIT)
-            .await?
-            .into_iter()
-            .find(|r| r.internal.as_ref().is_some_and(|i| i.ask.is_some())))
+    /// The task, when it waits on a question.
+    pub async fn pending_ask(&self, task_id: &str) -> Result<Option<TaskRow>, StorageError> {
+        let row = self.find(|row| row.task_id == task_id, self.partition_key.task(task_id)).await?;
+        Ok(row.filter(asks))
     }
 
-    /// Insert or update one row; what the patch leaves `None` keeps the existing row's value. A
-    /// stored row that is already terminal (a client canceled it mid-turn) stays as it is, as the
-    /// commit would leave it; rewriting this run's own terminal write is refused.
+    /// The task, or the one it was merged into, when that is open.
+    pub async fn continuation(&self, task_id: &str) -> Result<Option<TaskRow>, StorageError> {
+        let mut named =
+            self.find(|row| row.task_id == task_id, self.partition_key.task(task_id)).await?;
+        if let Some(owner) =
+            named.as_ref().and_then(|row| row.data.metadata.get(MERGED_INTO_KEY)?.as_str())
+        {
+            named = self.find(|row| row.task_id == owner, self.partition_key.task(owner)).await?;
+        }
+        Ok(named.filter(|row| {
+            matches!(row.status, TaskState::Submitted | TaskState::Working) || asks(row)
+        }))
+    }
+
+    /// Insert or update one row: what the patch leaves `None` keeps the existing row's value, but a
+    /// new outcome drops the exact wording of the one before it. A stored row that is already
+    /// terminal stays as it is, and rewriting this run's own terminal write is refused.
     pub async fn write(
         &mut self,
         task_id: &str,
         status: TaskState,
         patch: TaskPatch,
     ) -> Result<(), StorageError> {
-        let base = match self.writes.iter().find(|w| w.task_id == task_id) {
+        let mut base = match self.writes.iter().find(|w| w.task_id == task_id) {
             Some(w) => Some(w.clone()),
             None => {
                 match self.find(|r| r.task_id == task_id, self.partition_key.task(task_id)).await? {
@@ -756,6 +756,11 @@ impl Tasks {
                 }
             }
         };
+        if let Some(base) = &mut base
+            && (patch.status_message.is_some() || patch.artifacts.is_some())
+        {
+            base.data.metadata.remove(VERBATIM_KEY);
+        }
         let write = merge_write(task_id, base.as_ref(), status, patch)?;
         match self.writes.iter().position(|w| w.task_id == task_id) {
             Some(i) => self.writes[i] = write,

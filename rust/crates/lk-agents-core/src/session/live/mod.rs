@@ -25,6 +25,7 @@ pub(super) struct FrozenHuman {
     pub candidates: Vec<InputCandidate>,
     pub offered: Vec<InputCandidate>,
     pub history: Vec<ChatMessage>,
+    pub delegated: bool,
 }
 
 pub(super) enum TurnInput {
@@ -37,6 +38,8 @@ pub(super) enum TurnInput {
 pub(super) struct Turn {
     pub id: u64,
     pub origin: LiveTurnOrigin,
+    /// The kind of caller this turn serves; its detached bodies deliver under the same one.
+    pub delegated: bool,
     pub input: TurnInput,
 }
 
@@ -66,6 +69,7 @@ struct Body {
     execution: u64,
     frame_id: FrameId,
     origin: LiveTurnOrigin,
+    delegated: bool,
     call: FunctionCall,
     identity: ArgumentIdentity,
     state: BodyState,

@@ -9,8 +9,9 @@ use crate::{
     record::{Recording, RemoteStep},
 };
 
-// A task's result belongs to the call that started it: one body returns it, and the session
-// resolves that call once. A later call that forwarded a reply returns only its handoff.
+// The body of the call that started a task returns its result, and the session ends that call
+// once. A later call that sent the task a message returns only its handoff, though the history
+// holds the result on the newest such call.
 
 pub struct RemoteResultDeliveredOnce;
 

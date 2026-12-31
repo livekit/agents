@@ -16,6 +16,7 @@ fn human(id: &str, words: &str) -> FrozenHuman {
         candidates: Vec::new(),
         offered: Vec::new(),
         history: Vec::new(),
+        delegated: false,
     }
 }
 
@@ -43,7 +44,7 @@ fn body(live: &mut Live, invocation: &str, id: u64, canonical: &str) -> BodyKey 
 #[test]
 fn side_turns_finish_before_a_held_body_delivers_to_its_original_task() {
     let root = FrameId { value: "root".into() };
-    let mut live = Live::new(origin("booking"));
+    let mut live = Live::new(origin("booking"), true);
     let held = body(&mut live, "invocation_A", 1, "item_booking");
     assert!(live.detach(&held));
     let (turn_a, task_a, working) = live.commit_started().unwrap();
@@ -56,6 +57,7 @@ fn side_turns_finish_before_a_held_body_delivers_to_its_original_task() {
     for task in ["AST_question", "AST_independent"] {
         let turn = live.next(&root, false).unwrap();
         assert_eq!(turn.origin.task_ids, [task]);
+        assert!(!turn.delegated);
         let (id, _, working) = live.commit_started().unwrap();
         assert!(!working);
         assert!(live.committed(id));
@@ -76,6 +78,7 @@ fn side_turns_finish_before_a_held_body_delivers_to_its_original_task() {
     );
     let turn = live.next(&root, false).unwrap();
     assert_eq!(turn.origin.task_ids, ["AST_booking"]);
+    assert!(turn.delegated, "a delivery keeps the kind of caller that started it");
     let TurnInput::Delivery(keys) = turn.input else { panic!("body result delivery") };
     let outcomes = live.delivered_outputs(&keys);
     assert_eq!(outcomes.len(), 1);
@@ -91,7 +94,7 @@ fn side_turns_finish_before_a_held_body_delivers_to_its_original_task() {
 #[test]
 fn opaque_progress_cannot_detach_an_unowned_body_and_repeated_settlement_delivers_once() {
     let root = FrameId { value: "root".into() };
-    let mut live = Live::new(origin("A"));
+    let mut live = Live::new(origin("A"), true);
     assert!(!live.detach(&("opaque".into(), CallId(1))));
     let held = body(&mut live, "invocation", 1, "item_A");
     assert!(live.detach(&held));
@@ -110,7 +113,7 @@ fn opaque_progress_cannot_detach_an_unowned_body_and_repeated_settlement_deliver
 fn a_result_waits_for_its_own_frame_without_stealing_a_local_child_context() {
     let root = FrameId { value: "root".into() };
     let child = FrameId { value: "child".into() };
-    let mut live = Live::new(origin("A"));
+    let mut live = Live::new(origin("A"), true);
     let held = body(&mut live, "invocation", 1, "item_A");
     live.detach(&held);
     let (initial, _, _) = live.commit_started().unwrap();
@@ -128,7 +131,7 @@ fn a_result_waits_for_its_own_frame_without_stealing_a_local_child_context() {
 #[test]
 fn a_late_commit_cannot_release_a_newer_turn_or_change_its_human_words() {
     let root = FrameId { value: "root".into() };
-    let mut live = Live::new(origin("A"));
+    let mut live = Live::new(origin("A"), true);
     let (initial, _, _) = live.commit_started().unwrap();
     live.enqueue(origin("B"), human("human_B", "Friday, not Saturday.")).unwrap();
     live.committed(initial);
@@ -142,7 +145,7 @@ fn a_late_commit_cannot_release_a_newer_turn_or_change_its_human_words() {
 #[test]
 fn a_completed_child_delivers_its_bodies_before_replacing_its_accepted_output() {
     let root = FrameId { value: "root".into() };
-    let mut live = Live::new(origin("A"));
+    let mut live = Live::new(origin("A"), true);
     let held = body(&mut live, "invocation", 1, "item_A");
     live.detach(&held);
     let (initial, _, _) = live.commit_started().unwrap();
@@ -160,7 +163,7 @@ fn a_completed_child_delivers_its_bodies_before_replacing_its_accepted_output() 
 #[test]
 fn task_death_is_not_a_final_business_report() {
     let root = FrameId { value: "root".into() };
-    let mut live = Live::new(origin("A"));
+    let mut live = Live::new(origin("A"), true);
     let held = body(&mut live, "invocation", 1, "item_A");
     live.detach(&held);
     let (initial, _, _) = live.commit_started().unwrap();
@@ -175,7 +178,7 @@ fn task_death_is_not_a_final_business_report() {
 #[test]
 fn canceling_the_task_that_started_a_child_leaves_the_task_now_continuing_it_running() {
     let child = FrameId { value: "child".into() };
-    let mut live = Live::new(origin("A"));
+    let mut live = Live::new(origin("A"), true);
     let held_a = body(&mut live, "invocation_A", 1, "item_A");
     live.detach(&held_a);
     let (initial, _, _) = live.commit_started().unwrap();
@@ -199,7 +202,7 @@ fn canceling_the_task_that_started_a_child_leaves_the_task_now_continuing_it_run
 
 #[test]
 fn a_body_past_the_owned_limit_is_refused_as_retryable_pressure() {
-    let mut live = Live::new(origin("A"));
+    let mut live = Live::new(origin("A"), true);
     for id in 0..MAX_LIVE_BODIES as u64 {
         body(&mut live, "invocation", id, &format!("item_{id}"));
     }
@@ -227,7 +230,7 @@ fn a_body_past_the_owned_limit_is_refused_as_retryable_pressure() {
 
 #[test]
 fn a_closed_owner_joins_its_cancelled_bodies_without_queueing_a_delivery() {
-    let mut live = Live::new(origin("A"));
+    let mut live = Live::new(origin("A"), true);
     let held = body(&mut live, "invocation", 1, "item_A");
     assert!(live.detach(&held));
     let (initial, _, _) = live.commit_started().unwrap();

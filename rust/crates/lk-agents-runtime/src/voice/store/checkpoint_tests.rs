@@ -141,6 +141,63 @@ async fn an_abandoned_speech_cannot_make_an_old_checkpoint_release_a_new_run() {
     fixture.cleanup(&[]).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_last_speech_commits_once_after_an_overlapping_checkpoint_is_uncertain() {
+    use lk_agents_abi::{ChatItem, ChatMessage, Role};
+    use lk_agents_storage::backends::sqlite::SqliteStorage;
+    use lk_agents_storage::testing::{
+        Faults, TempDir, Wrapped, WriteFault, conversation, journal, lessee, tasks,
+    };
+    use lk_agents_storage::{Storage as _, StorageError, ThreadDbConnection};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = TempDir::new("overlapping_checkpoint_");
+    let sqlite = Arc::new(SqliteStorage::open(&dir.0, Default::default(), tasks()).await.unwrap());
+    let faults = Arc::<Faults>::default();
+    let connection_faults = faults.clone();
+    let wrap =
+        move |conn| Arc::new(connection_faults.over(Box::new(conn))) as Arc<dyn ThreadDbConnection>;
+    let storage = Arc::new(Wrapped { storage: sqlite.clone(), wrap });
+    let message =
+        |id, text| ChatItem::Message(ChatMessage::text(id, Role::Assistant, text, UNIX_EPOCH));
+    for fault in [WriteFault::LoseAckBefore, WriteFault::LoseAckAfter] {
+        let id = storage.create_thread(Default::default()).await.unwrap().thread_id;
+        let observer = sqlite.connect(&id).await.unwrap();
+        let store = VoiceStore::bound(storage.clone(), id.clone(), "desk".into(), None, Cx::NONE)
+            .await
+            .unwrap();
+        let mut history = store.acquire(1, VoiceHistory::default()).await.unwrap();
+        history.items.push(message("first", "Checking."));
+        let saved = store.checkpoint(1, 1, "desk".into(), history).await.unwrap();
+        let mut shared = store.acquire(2, saved.clone()).await.unwrap();
+        shared.items.push(message("second", "I found it."));
+
+        // Settling the first speech checkpoints the shared run. Block the read-back
+        // so both possible database outcomes look identical to the caller.
+        faults.fail_next_write("UPDATE partitions SET state =", fault);
+        faults.unreachable_after_commit_for(Duration::from_secs(60));
+        let error = store.finish(Some(1), 2, shared.clone()).await.unwrap_err();
+        assert!(matches!(error, StorageError::Uncertain(_)));
+        faults.unreachable_for(Duration::ZERO);
+        let next = store.checkpoint(2, 3, "desk".into(), shared.clone()).await;
+        assert_eq!(next.unwrap_err(), error);
+        let expected = if fault == WriteFault::LoseAckAfter { &shared } else { &saved };
+        assert_eq!(conversation(&observer, "desk").await.unwrap(), expected.items);
+        assert!(lessee(&observer, "desk").await.is_some());
+
+        shared.items.push(message("last", "It ships today."));
+        store.finish(Some(2), 4, shared.clone()).await.unwrap();
+        assert_eq!(conversation(&observer, "desk").await.unwrap(), shared.items);
+        let events = journal(&observer, "desk").await.unwrap();
+        assert_eq!(events.iter().filter(|e| e.r#type == "run_ended").count(), 1);
+        assert!(lessee(&observer, "desk").await.is_none());
+        observer.close().await;
+        store.aclose().await.unwrap();
+        storage.delete_thread(&id).await.unwrap();
+    }
+    storage.close().await;
+}
+
 #[tokio::test]
 async fn a_refused_final_commit_releases_the_partition_pinned_by_a_checkpoint() {
     use lk_agents_storage::Storage as _;

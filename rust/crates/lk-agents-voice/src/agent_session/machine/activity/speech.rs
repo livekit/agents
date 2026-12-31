@@ -1166,6 +1166,7 @@ impl VoiceDriver {
             self.answer(Some(request), answer);
         }
         self.activity.tools.dropped.retain(|(s, _), _| *s != speech);
+        self.release_held_outcomes(speech);
     }
 
     /// A reply the person cut whose words are out and whose tools still run is done now, and the
@@ -1175,10 +1176,8 @@ impl VoiceDriver {
     /// while a VoiceTask awaits the speech. With storage, only persistence waits: the turn keeps
     /// its hold on the partition and commits in turn order.
     pub(crate) fn release_to_running_tools(&mut self, now: Ts, speech: SpeechId) {
-        let running = self.activity.tools_in_flight.contains(&speech)
-            || self.activity.tools.live(speech).next().is_some();
         let in_tools = self.activity.cut_by_person.contains(&speech)
-            && running
+            && self.activity.has_running_tools(speech)
             && !self.activity.is_realtime_speech(speech)
             && self.activity.speech_scheduler.contains(speech)
             && !self.activity.voice_tasks.awaits(speech);

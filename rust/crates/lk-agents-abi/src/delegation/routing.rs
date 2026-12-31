@@ -8,6 +8,7 @@ use crate::session::{InputCandidate, InputRequestRef};
 #[serde(rename_all = "snake_case")]
 pub enum CallAction {
     New,
+    Skip,
     Continue,
     Respond,
     Unclear,
@@ -17,6 +18,8 @@ pub enum CallAction {
 pub struct CallCandidate {
     pub task: RemoteTaskRef,
     pub state: crate::a2a_protocol::TaskState,
+    /// The person has not heard the task's open question yet.
+    pub question_unheard: bool,
     /// Observed communication supplies the task's intent even while it is still working.
     pub messages: Vec<crate::a2a_protocol::Message>,
     /// Only occurrences offered to this frontend model turn may supply held responses.
@@ -38,7 +41,11 @@ pub struct CallRoutingRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub enum CallRoute {
     New,
+    /// The task already covers the call.
+    Skip(RemoteTaskRef),
     Continue(RemoteTaskRef),
+    /// The call's own words answer the task: a follow-up, but never new work once it ended.
+    Answer(RemoteTaskRef),
     Respond(InputRequestRef),
     Unclear,
 }
@@ -47,6 +54,8 @@ pub enum CallRoute {
 #[derive(Debug, Clone, PartialEq)]
 pub enum CallAdmission {
     New,
+    /// Send nothing: this task already covers the call.
+    Skip(RemoteTaskRef),
     Continue(RemoteTaskRef),
     Respond {
         request: InputRequestRef,

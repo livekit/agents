@@ -69,6 +69,8 @@ class RealtimeCapabilities:
     """Whether the server generates the reply by itself when its turn detection ends a user turn."""
     supports_overlapping_speech: bool = False
     """Whether the model and the caller may speak at once, the model deciding when to yield."""
+    supports_silent_tool_replies: bool = False
+    """Whether an automatic tool reply can be suppressed with `reply_required=False`."""
 
 
 class RealtimeModelError(BaseModel):

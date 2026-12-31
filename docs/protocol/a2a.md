@@ -130,7 +130,10 @@ from the proposed Message/Task distinction. Closing an observer does not cancel 
 
 A task stream starts with its durable Task record, then zero or more working status updates,
 answer artifact chunks and the outcome update. Existing `answer` artifact and metadata
-conventions remain. A task can finish the current exchange in `input-required` or `working`
+conventions remain. Streamed text is provisional until the outcome: an answer that differs
+from it replaces it, under the same `artifactId` with `append: false`. When a later turn's
+outcome has no answer (no output, a question or a failure), an empty text replaces what the
+turns streamed. A task can finish the current exchange in `input-required` or `working`
 without being terminal. Later input or completion events continue the same logical work.
 
 ```json
@@ -158,12 +161,19 @@ terminal task whose stream exists gets its `Task` rather than `UnsupportedOperat
 leaves the stream open, so after the answer a replay goes on with the answer's turn. A resent
 message is answered from its task and adds nothing to the stream, and of two answers to one
 question only the first to write keeps its events there; the other's are sent without an `id:`
-to its caller. An answer whose question the stream does not hold within five seconds, even
-when the stream does not exist yet, keeps nothing, and the stream is closed there. The caller needs read on the
-thread. An event the stream failed to
+to its caller. A message to a task that is already working or submitted keeps nothing either:
+its own events have no `id:`, and the request that last wrote the task's stream adds the
+outcome. So a subscriber reads the outcome, but a `live` follow-up's reply at most as streamed
+text that the outcome replaces.
+If that request's worker is lost, the stream lacks the outcome: read the answer with
+`GetTask`. An answer whose question the stream does not hold within five seconds, even when the
+stream does not exist yet, keeps nothing, and the stream is closed there; a question a `live`
+follow-up asks beside a running tool is one it may not hold. The caller needs read
+on the thread. An event the stream failed to
 keep is still sent, without an `id:`, and the stream is closed there, so a reader never resumes
-across a gap. A task can also end without its stream closing, when it is canceled or its worker
-is lost. Either way a subscription from a cursor ends with the task's stored status, without an
+across a gap. A task can also end without its stream closing, when it is canceled, its worker
+is lost, or its question closes outside its own turn. In each case a subscription from a cursor ends
+with the task's stored status, without an
 `id:` (one without a cursor to a task that had already ended, or whose stream is closed, has it in
 the `Task` it begins with); a
 task that ended while the stream was open is noticed within one long-poll, and ends it after five
@@ -189,24 +199,68 @@ replace that result or call the tool again. A structured application question ne
 fabricate a tool invocation. Question wording follows the
 [wording contract](../tools.md#wording-and-verbatim).
 
-- A reply with the waiting task's `taskId` selects that work, subject to validation.
+- A message with the `taskId` of a waiting or working task selects that work, subject to
+  validation.
 - Without a task ID, conversation routing may recognize and dispatch an answer to its
-  original waiting task. Unrelated input stays conversational. Neither case creates a
-  replacement task or automatically completes/merges the waiting work.
+  original waiting task. Unrelated input stays conversational and leaves the waiting task
+  waiting. An answer, once saved for a local question or delivered to a remote task,
+  completes a task that then waits on no open question, as
+  described below.
 - Multiple waiting tasks retain separate input-request identities and destinations.
 
-The previous per-message implementation completed a waiting task with `livekit/mergedInto`
-when an unaddressed reply created a replacement task. Remove that substitution in the new
-lifecycle; it is not the identity model for durable work. Legacy merged records remain
-readable. Batching requests is also distinct from merging business-task identities.
+Under every request policy, a message without `taskId` is new work with its own task, and the
+endpoint never picks a waiting task for it: only an explicit `taskId` continues one. What the
+conversation then does with the message decides which waiting tasks end: one, several or none.
+With a routing model, its result tells which questions the message answers. With
+`routing_model=None`, the agent's model sees the open remote questions and forwards the answer
+with the remote task's ID, and a waiting child agent takes the message itself. The agent's own
+`InputRequired` question then stays open until a message names its task. A tool approval needs a
+routing model, in a call too: without one its question is asked again after every answer, and its
+task waits until a client cancels it. A handler that saves no conversation has no question to close: its waiting task ends only when a client
+names it or cancels it. Batching requests is distinct from merging business-task identities.
+
+Under every policy, a waiting task's question is a copy of the one that its
+remote task, child agent or own tool asked: when no original is open any more, the waiting task
+completes,
+also when the turn that closed the last one then fails or is canceled. On `live`, a task whose tool
+still runs goes back to `working` instead, and ends with its last turn. `livekit/mergedInto` names
+the task whose turn closed the question: it answered it, forwarded the answer, asked it again or ended
+the child agent. A question closed outside the endpoint, as in a call, names none. A question that no message showed closes when the same call
+asks again. When a waiting task is canceled, the question of its own tool or child agent takes no
+answer any more: the next message that answers it approves nothing, and the agent has to ask again.
+A cancel that comes after the answer was saved is refused when that answer completed the task;
+otherwise the task is canceled and the approved tool can still run. The question of a remote task stays open,
+since the remote agent owns it. Under every policy, a desk's saved conversation offers a
+delegated message only the pending questions of the task it names. On `batch`,
+messages share a turn only when they name the same task, or when none names a task; a delegated
+message shares none with a direct one.
 
 Native noncompleted `RunResult` outcomes take precedence over application output. A final
 completed result becomes an artifact only when an actual task owns it; otherwise it becomes
 a Message. Task completion is the execution owner's decision, not an arbitrary nested tool's
 return. See [response routing](../text-session.md#responses-to-requests-for-input).
 
-A message with `taskId` on a terminal task is rejected; create new work in the same context,
-optionally using `referenceTaskIds`, rather than reopening it.
+Under the `queue`, `batch` and `live` request policies, a message to a working task is that
+task's next turn: the running turn's answer, question, failure or `working` is not the task's
+outcome, and both requests end with the next turn's outcome on the one task. Under `live`, a turn that ends
+while a tool of the task runs is not the outcome: its reply is a `working` status message. When
+that turn answered a follow-up, the reply is also sent on the follow-up's own stream before the
+outcome, and a resend gets both. A question or a failure of such a turn is the task's state and not a reply: a follow-up's
+request ends with it, unless the task moved on first.
+
+A cancel or a rejection does end the task: a message still waiting for its turn then does not
+run, and its request ends with that task. Once a `live` desk has picked the message up, only a
+client's cancel ends the task before that message's turn. When the running turn answers the named task under
+another one (`livekit/mergedInto`), the message continues that other task, and its request ends,
+once that task is answered, on the task it named, which refers there. `reject` accepts no message
+while a turn runs; when a named task ends between that check and the message's turn, the message
+does not run and its request ends under its own task. A message whose turn comes before the turn
+of the task it names takes that task's message along: one turn answers both on that task.
+
+A new message with `taskId` on a terminal task is rejected, while a resend gets the saved result;
+create new work in the same context, optionally using `referenceTaskIds`, rather than reopening
+it. While a message on `queue` waits for its turn, the server confirms its `submitted` task from
+time to time, which moves the status `timestamp`.
 
 ## Metadata keys
 
@@ -227,7 +281,7 @@ and must not be interpreted as instructions or authorization.
 | `livekit/reason` | `Task.metadata` and final `TaskStatusUpdateEvent.metadata` after cancellation | server | String cancellation reason supplied by the client. |
 | `livekit/reason` | failed task's `status.message.metadata` | server | String failure code from the errors table below. |
 | `livekit/interrupted` | `Task.metadata` and final canceled `TaskStatusUpdateEvent.metadata` | server | Boolean `true` when the handler reports an interrupted result. Absent on ordinary cancellation. |
-| `livekit/mergedInto` | `Task.metadata` and final completed `TaskStatusUpdateEvent.metadata` | legacy server records | Previous per-message/batch task correlation; read for compatibility, not a replacement for durable task identity. |
+| `livekit/mergedInto` | `Task.metadata` and final completed `TaskStatusUpdateEvent.metadata` | server | String ID of the task that has the answer: the one whose turn closed this task's question, or that took its message along. Not a replacement for durable task identity. |
 | `livekit/progress` | Working `status.message.metadata`, `Task.metadata` or `TaskStatusUpdateEvent.metadata` | server | Boolean `true` explicitly offers the text for conversational progress. `ctx.update()` sets it. |
 | `livekit/verbatim` | `Task.metadata` and final completed or input-required `TaskStatusUpdateEvent.metadata` | server | String prefix of the answer/question to deliver exactly as written; the frontend may phrase the remaining text. |
 
@@ -243,7 +297,7 @@ status there. A remote tool offers only explicitly flagged working text for pres
 other values do not set it.
 Third-party peers can use the namespaced flag without advertising a LiveKit extension.
 
-An example legacy merged-task record, retained for read compatibility:
+An example update of a task merged into another:
 
 ```json
 {
@@ -391,11 +445,17 @@ do not need to manufacture them. See [threads](../threads.md) and
 | `InvalidParamsError`        | a message with no `messageId`, params that are not an object; a body over the transport's payload budget; `SubscribeToTask` with a malformed `offset` or `Last-Event-ID` |
 | `TaskNotFoundError`         | an unknown task id; a `taskId` not in the message's thread; `tasks/*` with no `contextId` |
 | `TaskNotCancelableError`    | `tasks/cancel` on a terminal task |
-| `UnsupportedOperationError` | a message to a terminal task; a message to a thread whose turn runs, on an endpoint whose policy is `reject`; `SubscribeToTask` without durable streams, or for a task that kept no stream (use `GetTask`; for an open task, answered once its stream has not appeared within 5 seconds); `GetExtendedAgentCard` |
+| `UnsupportedOperationError` | a message to a terminal task (`data.taskState` holds its state, below); a message to a thread whose turn runs, on an endpoint whose policy is `reject`; `SubscribeToTask` without durable streams, or for a task that kept no stream (use `GetTask`; for an open task, answered once its stream has not appeared within 5 seconds); `GetExtendedAgentCard` |
 | `PushNotificationNotSupportedError` | any push notification config method |
 | `VersionNotSupportedError`  | an `A2A-Version` header other than `1.0` |
 | `InternalError`             | the endpoint's request budget is exhausted |
 | `MethodNotFoundError`, `InvalidRequestError`, `JSONParseError` | a malformed request; a batch request |
+
+The error `data` of `UnsupportedOperationError` is a LiveKit addition that tells its message refusals
+apart. `taskState` is the terminal A2A state of the task that the message named, such as
+`TASK_STATE_COMPLETED`. `runningTaskId` names the task that keeps a `reject` endpoint busy. A
+LiveKit client sends the words of a refused follow-up again, as new work, only when `taskState` is
+terminal. Any other refusal, with another `data` or none, is reported and nothing is sent again.
 
 Malformed requests, refused admission and failures before task creation return request/protocol
 errors. Do not manufacture a failed task for a Message-only exchange. An actual task can

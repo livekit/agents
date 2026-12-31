@@ -1107,17 +1107,6 @@ class BrokenToolset(llm.Toolset):
 
 
 @pytest.fixture
-async def session_store(thread_storage: Storage) -> AsyncIterator[tuple[ContextStore, Thread]]:
-    """A store bound to a thread of its own, which a session's storage resolves; and the thread."""
-    thread_id = (await thread_storage.threads.create_thread()).thread_id
-    activation = await _core._core_ContextStores(thread_storage.threads).bound(thread_id, "desk")
-    thread = Thread(thread_storage, thread_id, partition_key="desk")
-    store = ContextStore(activation=activation, thread=thread)
-    yield store, thread
-    store._close()
-
-
-@pytest.fixture
 def thread_logs(caplog: pytest.LogCaptureFixture) -> Iterator[Callable[[], dict[str, object]]]:
     """The `lk.thread_id` of each line logged so far, by its message's first line."""
     from livekit.agents.log import _GlobalLogFieldsFilter

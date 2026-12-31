@@ -66,20 +66,18 @@ async fn a_thread_is_created_read_listed_and_updated(backend: Backend) {
     created.sort();
     assert_eq!(listed, created, "two pages, no gap or duplicate");
 
-    // an empty value deletes its key only; an explicit zero TTL is kept, never read as "unset"
+    // An empty value deletes its key only. AgentDB requires a positive TTL on update.
     let update = UpdateRequest {
         thread_id: first.thread_id.clone(),
         attributes: attributes(&[("topic", ""), ("tier", "gold")]),
-        idle_ttl: ttl(0),
+        idle_ttl: ttl(7200),
     };
     let updated = s.update_thread(update).await.unwrap();
     assert_eq!(updated.attributes, attributes(&[("tier", "gold")]));
-    assert_eq!(updated.idle_ttl.map(|d| d.seconds), Some(0));
+    assert_eq!(updated.idle_ttl, ttl(7200));
     let reread = s.get_thread(&first.thread_id).await.unwrap();
-    assert_eq!(
-        (reread.attributes, reread.idle_ttl.map(|d| d.seconds)),
-        (attributes(&[("tier", "gold")]), Some(0))
-    );
+    assert_eq!(reread.attributes, updated.attributes);
+    assert_eq!(reread.idle_ttl, updated.idle_ttl);
 
     for t in [&first, &second] {
         s.delete_thread(&t.thread_id).await.unwrap();
@@ -104,8 +102,10 @@ async fn an_expired_thread_reads_as_not_found(backend: Backend) {
     let scope = crate::shortuuid("user-");
     let req = CreateRequest { scope: scope.clone(), idle_ttl: ttl(1), ..Default::default() };
     let t = s.create_thread(req).await.unwrap();
+    assert_eq!(t.idle_ttl, ttl(1));
     tokio::time::sleep(Duration::from_millis(2100)).await;
-    assert!(not_found(s.get_thread(&t.thread_id).await));
+    let result = s.get_thread(&t.thread_id).await;
+    assert!(matches!(result, Err(StorageError::NotFound(_))), "expired thread: {result:?}");
     assert!(pages(&**s, &scope, 0).await.is_empty());
     store.close().await;
 }
