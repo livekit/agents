@@ -179,8 +179,11 @@ def _dump_stack_traces_impl() -> None:
     dir: str = os.getenv("LK_DUMP_DIR", tempfile.gettempdir())
     Path(dir).mkdir(parents=True, exist_ok=True)
 
+    # utf-8, not the locale encoding: a source line or a name the locale encoding
+    # can't write (cp1252 on Windows) would otherwise drop that task's stack
     with tempfile.NamedTemporaryFile(
         mode="w",
+        encoding="utf-8",
         dir=dir,
         delete=False,
         prefix=f"livekit-agents-pid-{current_process().pid}-{time.time_ns()}-",
