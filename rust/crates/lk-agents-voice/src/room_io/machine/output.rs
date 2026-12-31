@@ -114,8 +114,10 @@ struct Ledger {
     /// A frame of this segment reached the source (`playback_started` reported); not while paused.
     started: bool,
     run_offset: Duration,
-    /// End of the last periodic report while the source plays continuously.
-    reported_until: Option<Ts>,
+    /// Source position at the end of all accepted frames, including re-fed audio.
+    captured: Duration,
+    /// Start of the next continuous stretch, independent of when progress is sampled.
+    next_start: Option<Ts>,
     /// When the source runs dry if nothing more is captured.
     dry_at: Option<Ts>,
     /// What this segment has played: the closed runs' durations. A cut source reports nothing, so
@@ -136,9 +138,11 @@ struct Run {
     duration: Duration,
 }
 
-enum RunBoundary {
-    Tick,
-    End,
+/// Queue boundary before a source read that can race the next capture.
+pub struct ProgressTick {
+    segment: Option<PlaybackSegment>,
+    captured: Duration,
+    dry_at: Option<Ts>,
 }
 
 impl Ledger {
@@ -146,7 +150,7 @@ impl Ledger {
         &mut self,
         playhead: Duration,
         ended_at: Ts,
-        boundary: RunBoundary,
+        resumes_at: Option<Duration>,
     ) -> Option<Run> {
         // A run cannot outlast the audio the source actually held, however late we noticed.
         let ended_at = match self.dry_at {
@@ -156,23 +160,13 @@ impl Ledger {
         let duration = playhead.saturating_sub(self.run_offset);
         self.played += duration;
         let run = (!duration.is_zero()).then(|| Run {
-            started_at: self.reported_until.unwrap_or_else(|| ended_at.saturating_sub(duration)),
+            started_at: self.next_start.unwrap_or_else(|| ended_at.saturating_sub(duration)),
             offset: self.run_offset.saturating_sub(self.refed),
             duration,
         });
-        match boundary {
-            RunBoundary::Tick => {
-                // A timer tick only observes playback. Scheduling jitter cannot split the audio.
-                if let Some(run) = &run {
-                    self.reported_until = Some(run.started_at.saturating_add(run.duration));
-                }
-            }
-            RunBoundary::End => {
-                self.reported_until = None;
-                self.dry_at = None;
-            }
-        };
-        self.run_offset = playhead.max(self.run_offset);
+        self.run_offset = resumes_at.unwrap_or(playhead).max(self.run_offset);
+        self.next_start = None;
+        self.dry_at = None;
         run
     }
 }
@@ -359,6 +353,13 @@ impl Playback {
     }
 
     pub fn captured(&mut self, frame: AudioFrame, queued: Duration) {
+        // The first capture can start long after submission. Prefer its queue clock
+        // while it still holds audio, but never move samples already reported.
+        if self.ledger.captured.is_zero() && self.ledger.played.is_zero() && !queued.is_zero() {
+            self.ledger.next_start = None;
+        }
+        self.ledger.captured += frame_duration(&frame);
+        self.ledger.dry_at = None;
         self.handed.push(frame);
         self.handed.prune(queued);
     }
@@ -370,9 +371,18 @@ impl Playback {
     pub fn submitted(&mut self, now: Ts) -> Option<PlaybackReport> {
         let first = !std::mem::replace(&mut self.ledger.started, true);
         if first {
+            self.ledger.next_start = Some(now);
             self.segment.map(|segment| PlaybackReport::Started { segment, at: now })
         } else {
             None
+        }
+    }
+
+    pub fn progress_tick(&self) -> ProgressTick {
+        ProgressTick {
+            segment: self.segment,
+            captured: self.ledger.captured,
+            dry_at: self.ledger.dry_at,
         }
     }
 
@@ -380,11 +390,33 @@ impl Playback {
         &mut self,
         info: PlaybackInfo,
         now: Ts,
-        periodic: bool,
+        tick: Option<ProgressTick>,
     ) -> Option<PlaybackReport> {
         let at = self.window_position(info);
-        let boundary = if periodic { RunBoundary::Tick } else { RunBoundary::End };
-        let run = self.ledger.report_run(at, now, boundary);
+        if tick.as_ref().is_some_and(|t| t.segment != self.segment || at < self.ledger.run_offset) {
+            return None;
+        }
+        let ledger = &mut self.ledger;
+        let dry = ledger.dry_at;
+        let start = ledger.next_start;
+        let run = ledger.report_run(at, now, None);
+        if let Some(tick) = tick {
+            // A timer tick cannot split continuous speech. Only a source position at
+            // the observed queue end confirms that the last sample played.
+            let drained = tick.dry_at.is_some_and(|end| now >= end) && at == tick.captured;
+            if !drained {
+                ledger.dry_at = dry;
+                ledger.next_start =
+                    run.as_ref().map(|r| r.started_at.saturating_add(r.duration)).or(start);
+            } else if ledger.captured > at
+                && let Some(end) = dry
+            {
+                // Capture completed while the source read was in flight. Its deadline
+                // belongs to the refill, even though the report closes the old queue.
+                ledger.dry_at = Some(end);
+                ledger.next_start = Some(end.saturating_sub(ledger.captured - at));
+            }
+        }
         self.report(run)
     }
 
@@ -401,8 +433,7 @@ impl Playback {
             ClearedAudio::Parked => before + discarded,
             ClearedAudio::Dropped => after,
         };
-        let run = self.ledger.report_run(before, now, RunBoundary::End);
-        self.ledger.run_offset = self.ledger.run_offset.max(resumes_at);
+        let run = self.ledger.report_run(before, now, Some(resumes_at));
         if audio == ClearedAudio::Parked {
             self.ledger.refed += discarded;
         }
@@ -427,7 +458,12 @@ impl Playback {
     }
 
     pub fn source_queued(&mut self, now: Ts, queued: Duration) {
-        self.ledger.dry_at = Some(now.saturating_add(queued));
+        let dry = now.saturating_add(queued);
+        self.ledger.dry_at = Some(dry);
+        if self.ledger.next_start.is_none() && self.ledger.captured > self.ledger.run_offset {
+            self.ledger.next_start =
+                Some(dry.saturating_sub(self.ledger.captured - self.ledger.run_offset));
+        }
     }
 
     /// One `wait_for_playout` window of `segment` drained. False when the segment is no longer
@@ -457,7 +493,7 @@ impl Playback {
             return Some(Vec::new());
         }
         let interrupted = self.phase == Phase::Cutting;
-        let run = self.ledger.report_run(self.ledger.window_base, now, RunBoundary::End);
+        let run = self.ledger.report_run(self.ledger.window_base, now, None);
         let mut reports = self.report(run).into_iter().collect::<Vec<_>>();
         let ledger = std::mem::take(&mut self.ledger);
         self.handed.clear();
@@ -553,7 +589,7 @@ impl Playback {
             .unwrap_or(self.ledger.played)
             .max(self.ledger.played);
         let at = self.ledger.run_offset + played.saturating_sub(self.ledger.played);
-        let run = self.ledger.report_run(at, now, RunBoundary::End);
+        let run = self.ledger.report_run(at, now, None);
         let mut reports = self.report(run).into_iter().collect::<Vec<_>>();
         self.ledger = Ledger::default();
         if captured && let Some(segment) = self.segment.take() {
@@ -736,24 +772,101 @@ mod tests {
     use super::*;
     use lk_agents_media::recorder::{PcmFrame, PcmRecordingEncoder, Recorder, SegmentPlacer};
 
-    #[test]
-    fn a_pause_after_a_tick_preserves_the_gap_even_without_new_audio() {
+    fn at(ms: u64) -> Ts {
+        Ts::ZERO.saturating_add(Duration::from_millis(ms))
+    }
+
+    fn info(ms: u64) -> PlaybackInfo {
+        PlaybackInfo { played: Duration::from_millis(ms), ..Default::default() }
+    }
+
+    fn start(delay: u64) -> (Playback, AudioFrame) {
         let mut playback = Playback::new(48_000, 1, 1000);
         let frame = AudioFrame::new(vec![0; 4800], 48_000, 1, 2400);
         playback.capture(Some(PlaybackSegment { attachment: 1, segment: 1 }), &frame);
-        playback.submitted(Ts::ZERO);
-        let at = |ms| Ts::ZERO.saturating_add(Duration::from_millis(ms));
-        let info = |ms| PlaybackInfo { played: Duration::from_millis(ms), ..Default::default() };
-        playback.progressed(info(20), at(20), true);
-        playback.pause();
-        playback.cleared(info(20), info(20), at(21), ClearedAudio::Parked);
-        playback.resume();
+        playback.submitted(at(0));
+        playback.captured(frame.clone(), Duration::from_millis(50));
+        playback.source_queued(at(delay), Duration::from_millis(50));
+        (playback, frame)
+    }
+
+    fn tick_start(playback: &mut Playback, played: u64, now: u64) -> Ts {
         let Some(PlaybackReport::Progressed { progress, .. }) =
-            playback.progressed(info(40), at(80), true)
+            playback.progressed(info(played), at(now), Some(playback.progress_tick()))
         else {
             panic!("missing playback progress");
         };
+        progress.started_at
+    }
+
+    #[test]
+    fn delayed_capture_and_late_ticks_do_not_move_the_first_samples() {
+        let (mut playback, _) = start(100);
+        assert_eq!(tick_start(&mut playback, 20, 122), at(100));
+        assert_eq!(tick_start(&mut playback, 40, 143), at(120));
+    }
+
+    #[test]
+    fn a_pause_after_a_tick_preserves_the_gap_even_without_new_audio() {
+        let (mut playback, frame) = start(0);
+        assert_eq!(tick_start(&mut playback, 20, 20), at(0));
+        playback.pause();
+        playback.cleared(
+            info(20),
+            PlaybackInfo {
+                played: Duration::from_millis(20),
+                discarded: Duration::from_millis(30),
+            },
+            at(21),
+            ClearedAudio::Parked,
+        );
+        playback.resume();
+        playback.submitted(at(60));
+        playback.captured(tail_of(&frame, Duration::from_millis(30)), Duration::from_millis(30));
+        playback.source_queued(at(65), Duration::from_millis(25));
+        let resumed = PlaybackInfo {
+            played: Duration::from_millis(40),
+            discarded: Duration::from_millis(30),
+        };
+        let Some(PlaybackReport::Progressed { progress, .. }) =
+            playback.progressed(resumed, at(83), Some(playback.progress_tick()))
+        else {
+            panic!("missing progress")
+        };
         assert_eq!(progress.started_at, at(60));
+    }
+
+    #[test]
+    fn a_refill_does_not_hide_a_drain_observed_before_capture_completed() {
+        for (played, resumed) in [(50, 63), (49, 50)] {
+            for refill_first in [false, true] {
+                let (mut playback, frame) = start(0);
+                playback.submitted(at(49));
+                let tick = playback.progress_tick();
+                let observation = info(played);
+                let refill = |p: &mut Playback| {
+                    let queued = Duration::from_millis(resumed + 50 - 63);
+                    p.captured(frame.clone(), queued);
+                    p.source_queued(at(63), queued);
+                };
+                if refill_first {
+                    refill(&mut playback);
+                }
+                let Some(PlaybackReport::Progressed { progress, .. }) =
+                    playback.progressed(observation, at(60), Some(tick))
+                else {
+                    panic!("missing pre-refill progress");
+                };
+                assert_eq!(progress.started_at, at(0));
+                if !refill_first {
+                    refill(&mut playback);
+                }
+                assert_eq!(
+                    tick_start(&mut playback, 50 + 80 - resumed, 80),
+                    at(if played == 50 { resumed } else { played })
+                );
+            }
+        }
     }
 
     #[test]
@@ -769,14 +882,14 @@ mod tests {
         let mut placer = SegmentPlacer::new();
         placer.capture_frame(0.0, &PcmFrame::from_audio_frame(&frame));
         let mut recorder = Recorder::new(PcmRecordingEncoder::default(), rate, 0.0);
-        // The second tick arrives 2 ms late. The queue drains at 60 ms and resumes at 70 ms.
+        // The first two observations return 2 and 3 ms late. The queue drains at 60 ms and resumes at 70 ms.
         for (played, now, periodic) in
-            [(20, 20, true), (40, 42, true), (60, 60, false), (80, 90, true)]
+            [(20, 22, true), (40, 43, true), (60, 60, false), (80, 90, true)]
         {
             let info = PlaybackInfo { played: Duration::from_millis(played), ..Default::default() };
             let at = Ts::ZERO.saturating_add(Duration::from_millis(now));
             let Some(PlaybackReport::Progressed { progress, .. }) =
-                playback.progressed(info, at, periodic)
+                playback.progressed(info, at, periodic.then(|| playback.progress_tick()))
             else {
                 panic!("missing playback progress");
             };

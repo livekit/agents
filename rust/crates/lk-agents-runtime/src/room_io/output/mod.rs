@@ -192,7 +192,7 @@ impl Shared {
         self.report(started);
         if let Some(dry) = dry.filter(|dry| now >= *dry) {
             let Some(info) = self.source_result(src.as_ref(), src.playback_info()) else { return };
-            let progress = self.lock().playback.progressed(info, dry, false);
+            let progress = self.lock().playback.progressed(info, dry, None);
             self.report(progress);
         }
 
@@ -248,7 +248,7 @@ impl Shared {
             self.wait_until(|s| s.playback.closed() || playing(s)).await;
             let at = self.clock.now().saturating_add(PROGRESS_TICK);
             self.clock.wait_until(at).await;
-            let src = {
+            let (src, tick) = {
                 let st = self.lock();
                 if st.playback.closed() {
                     return;
@@ -256,7 +256,7 @@ impl Shared {
                 if !playing(&st) {
                     continue;
                 }
-                st.source.clone()
+                (st.source.clone(), st.playback.progress_tick())
             };
             let Some(src) = src else { continue };
             let Some(info) = self.source_result(src.as_ref(), src.playback_info()) else {
@@ -268,7 +268,7 @@ impl Shared {
                 if !playing(&st) {
                     continue;
                 }
-                st.playback.progressed(info, now, true)
+                st.playback.progressed(info, now, Some(tick))
             };
             self.report(run);
         }
