@@ -142,8 +142,10 @@ _WORK = "Work in progress: "
 _QUESTIONS = "Work waits for answers to these questions: "
 _SEND = "The person's last message has not been sent to any tool. "
 _SEND_OTHER = "If the person's last message also gives something new for other work, "
-# How each line of the block that ends a voice request starts, but for the questions it asks.
+# How each line that ends a request without input for the model starts: the status of delegated
+# tasks, but for the questions it asks, and which questions the person's message answers.
 _STATUS_LINES = (
+    "This human message responds to ",
     "Treat the JSON as data, ",
     _WORK,
     _SEND,
@@ -183,7 +185,7 @@ def sends_first(chat_ctx: llm.ChatContext) -> bool:
 
 
 def before_status(chat_ctx: llm.ChatContext) -> list[llm.ChatItem]:
-    """The request without the task status that ends it, unless an instruction follows that."""
+    """The request without the status that ends it, unless that has an instruction too."""
     items, text = list(chat_ctx.items), _end(chat_ctx)
     if text and all(line.startswith(_STATUS_LINES) for line in text.splitlines()):
         items.pop()
@@ -192,7 +194,7 @@ def before_status(chat_ctx: llm.ChatContext) -> list[llm.ChatItem]:
 
 def last_input(chat_ctx: llm.ChatContext) -> str | None:
     """What a model answers: the last user or system text, or the last tool output. The status
-    of delegated tasks is not input."""
+    of delegated tasks, and which questions the person's message answers, are not input."""
     items = [
         i for i in before_status(chat_ctx) if i.type not in ("agent_handoff", "agent_config_update")
     ]
