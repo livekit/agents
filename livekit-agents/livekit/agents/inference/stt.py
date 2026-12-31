@@ -201,6 +201,7 @@ class XaiOptions(TypedDict, total=False):
     endpointing: int  # silence duration in ms before utterance-final (0-5000)
     format: bool  # enables Inverse Text Normalization (e.g. "one hundred dollars" -> "$100"); requires language
     interim_results: bool  # default True; set False to opt out of interim transcripts
+    keyterm: str | list[str]  # up to 100 terms, each up to 50 characters
 
 
 class InworldOptions(TypedDict, total=False):
@@ -308,7 +309,7 @@ def _keyterms_key_for_model(model: NotGivenOr[str]) -> str | None:
         return None
     if model.startswith("speechmatics/"):
         return "additional_vocab"
-    if model.startswith("deepgram/"):
+    if model.startswith(("deepgram/", "xai/")):
         return "keyterm"
     if model.startswith("assemblyai/"):
         return "keyterms_prompt"
@@ -327,6 +328,7 @@ _BOUNDED_KEYTERM_LIMITS: dict[str, tuple[int, int, int]] = {
     "google": (1000, 1, 200),
     "meta": (1000, 0, 200),
     "fishaudio": (100, 1, 32),
+    "xai": (100, 0, 50),
 }
 
 
@@ -357,7 +359,7 @@ def _keyterms_extra_for_model(
         additions = set(session_keyterms) - seen
         return {key: existing + [{"content": term} for term in additions]}
 
-    # deepgram's keyterm may be a bare string; wrap it so it isn't splat char-by-char
+    # a keyterm may be a bare string; wrap it so it isn't splat char-by-char
     existing = extra_kwargs.get(key, [])
     if isinstance(existing, str):
         existing = [existing]
@@ -1954,25 +1956,31 @@ class SpeechStream(stt.SpeechStream):
             self._guard_language_hint(extra)
         else:
             _drop_ineffective_language_hint(opts.model, opts.language, extra, warn=False)
+        # merge the framework session keyterms into the user's extra_kwargs keyterm key
+        extra = {
+            **extra,
+            **(
+                _keyterms_extra_for_model(
+                    opts.model,
+                    extra_kwargs=extra,
+                    session_keyterms=session_keyterms
+                    if session_keyterms is not None
+                    else self._stt._session_keyterms,
+                )
+                or {}
+            ),
+        }
+        keyterm_key = _keyterms_key_for_model(opts.model)
+        if keyterm_key is not None and not extra.get(keyterm_key, True):
+            # an empty list sets no keyterms; leaving it out keeps the session acceptable to a
+            # gateway that does not take this model's keyterm key yet
+            del extra[keyterm_key]
         params: dict[str, Any] = {
             "handoff_protocol": 2,
             "settings": {
                 "sample_rate": str(opts.sample_rate),
                 "encoding": opts.encoding,
-                # merge the framework session keyterms into the user's extra_kwargs keyterm key
-                "extra": {
-                    **extra,
-                    **(
-                        _keyterms_extra_for_model(
-                            opts.model,
-                            extra_kwargs=extra,
-                            session_keyterms=session_keyterms
-                            if session_keyterms is not None
-                            else self._stt._session_keyterms,
-                        )
-                        or {}
-                    ),
-                },
+                "extra": extra,
             },
         }
         if handoff_probe_id is not None:
