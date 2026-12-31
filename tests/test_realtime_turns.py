@@ -292,6 +292,31 @@ async def test_say_during_tool_keeps_agent_thinking() -> None:
         await reply.wait_for_playout()
 
 
+async def test_say_extra_reaches_the_realtime_message() -> None:
+    model = FakeRealtimeModel(capabilities=fake_capabilities())
+
+    async with AgentSession(llm=model) as session:
+        session.output.audio = FakeAudioOutput()
+        await session.start(Agent(instructions="test"))
+        added: list[llm.ChatMessage] = []
+        session.on(
+            "conversation_item_added",
+            lambda ev: added.append(ev.item) if ev.item.role == "assistant" else None,
+        )
+
+        handle = session.say("Please confirm your address.", extra={"prompt_id": "addr-1"})
+        for _ in range(500):
+            if model.active_session.say_futs:
+                break
+            await asyncio.sleep(0)
+        model.active_session.say_futs[0].set_result(
+            _generation("Please confirm your address.", audio=0.5, response_id="say")
+        )
+        await handle.wait_for_playout()
+
+    assert [m.extra for m in added] == [{"prompt_id": "addr-1"}]
+
+
 async def test_tool_without_a_reply_returns_the_agent_to_listening() -> None:
     model = FakeRealtimeModel(capabilities=fake_capabilities())
     tool_started = asyncio.Event()

@@ -629,6 +629,37 @@ async def test_interrupted_say_uses_speech_start_timestamp() -> None:
     assert messages[3].text_content == "This is John."
 
 
+async def test_say_extra_reaches_only_its_own_message() -> None:
+    class SayOnEnterAgent(MyAgent):
+        async def on_enter(self) -> None:
+            tag = {"prompt_id": "addr-1"}
+            self.session.say("Please confirm your address.", extra=tag)
+            tag["prompt_id"] = "changed"
+
+    actions = FakeActions()
+    actions.add_tts(1.0, input="Please confirm your address.")
+    actions.add_user_speech(2.0, 2.5, "It is ten Main Street.")
+    actions.add_llm("Thanks.")
+    actions.add_tts(1.0)
+
+    session = create_session(actions)
+    agent = SayOnEnterAgent()
+    added: list[ChatMessage] = []
+    session.on(
+        "conversation_item_added",
+        lambda ev: added.append(ev.item) if ev.item.type == "message" else None,
+    )
+
+    await asyncio.wait_for(run_session(session, agent), timeout=SESSION_TIMEOUT)
+
+    assistant = [m for m in added if m.role == "assistant"]
+    assert [m.text_content for m in assistant] == ["Please confirm your address.", "Thanks."]
+    assert assistant[0].extra == {"prompt_id": "addr-1"}
+    assert assistant[1].extra == {}
+    stored = [m for m in agent.chat_ctx.items if m.type == "message" and m.role == "assistant"]
+    assert stored[0].extra == {"prompt_id": "addr-1"}
+
+
 async def test_interruption_options() -> None:
     actions = FakeActions()
     actions.add_user_speech(0.5, 2.5, "Tell me a story.")
