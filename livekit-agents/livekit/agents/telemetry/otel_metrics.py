@@ -69,6 +69,9 @@ _tts_audio_duration = _meter.create_counter(
     "lk.agents.usage.tts_audio_duration",
     unit="s",
 )
+_stt_input_tokens = _meter.create_counter("lk.agents.usage.stt_input_tokens")
+_stt_input_audio_tokens = _meter.create_counter("lk.agents.usage.stt_input_audio_tokens")
+_stt_output_tokens = _meter.create_counter("lk.agents.usage.stt_output_tokens")
 _stt_audio_duration = _meter.create_counter(
     "lk.agents.usage.stt_audio_duration",
     unit="s",
@@ -291,6 +294,12 @@ def collect_usage(ev: AgentMetrics) -> None:
 
     elif isinstance(ev, STTMetrics):
         attrs = _model_attrs(ev.metadata)
+        if ev.input_tokens:
+            _stt_input_tokens.add(ev.input_tokens, attributes=attrs)
+        if ev.input_audio_tokens:
+            _stt_input_audio_tokens.add(ev.input_audio_tokens, attributes=attrs)
+        if ev.output_tokens:
+            _stt_output_tokens.add(ev.output_tokens, attributes=attrs)
         if ev.audio_duration:
             _stt_audio_duration.add(ev.audio_duration, attributes=attrs)
 
