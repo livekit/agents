@@ -185,11 +185,18 @@ async def fish(ws_peer: WsPeer) -> AsyncIterator[Fish]:
     ("text", "closes"),
     [
         ("Reference not found", False),
+        ("Reference Audio is not valid, please check your reference audio", False),
         ("reference_id must be 1..=128 chars of [A-Za-z0-9_-]", False),
         ("Invalid sample rate 12345 for format audio/pcm.", False),
         ("Invalid start event: unknown field", True),
     ],
-    ids=["missing voice", "malformed voice id", "invalid option", "invalid start event"],
+    ids=[
+        "missing voice",
+        "invalid reference audio",
+        "malformed voice id",
+        "invalid option",
+        "invalid start event",
+    ],
 )
 async def test_an_error_event_for_a_refused_request_fails_the_stream_without_a_retry(
     ws_peer: WsPeer, fish: Fish, text: str, closes: bool
@@ -207,6 +214,7 @@ async def test_an_error_event_for_a_refused_request_fails_the_stream_without_a_r
 
     assert str(raised.value) == REPORTED
     assert (raised.value.kind, raised.value.detail) == ("invalid_request", text)
+    assert raised.value.body == {"event": "error", "error": text}
     assert errors == [(REPORTED, "invalid_request", text, False)]
     assert len(ws_peer.connections) == 1
 
@@ -257,10 +265,19 @@ async def test_any_other_error_event_is_retried_on_a_new_socket(
     """
     provider, errors = fish
     _fails_then_speaks(ws_peer, {"event": "error", **failure}, closes=closes)
+    bodies: list[object] = []
+
+    @provider.on("error")
+    def _(event: tts.TTSError) -> None:
+        assert isinstance(event.error, APIError)
+        bodies.append(event.error.body)
 
     assert await _say(provider) == PCM
 
     assert errors == [(REPORTED, "server", detail, True)]
+    # only the declared fields: the concurrency limit is not one
+    declared = {name: value for name, value in failure.items() if name == "error"}
+    assert bodies == [{"event": "error", **declared}]
     assert len(ws_peer.connections) == 2
     # the retry says the whole text, once
     assert [(m["event"], m.get("text")) for m in _sent(ws_peer.connections[1])] == [
