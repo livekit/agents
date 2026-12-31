@@ -351,7 +351,8 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
         """Start the session on ``room`` (the job's room by default, an offline room without
         one) with ``agent`` driving.
 
-        ``record`` overrides the server's Cloud recording defaults for this session.
+        ``record`` sets what LiveKit Cloud receives of this session: a boolean sets every
+        signal, a dictionary only the keys it has; the others are on.
         Only the primary session of a recording-enabled job can record.
         That session captures audio locally from startup, even with ``record=False``.
         The final audio setting determines whether Cloud receives the entire call.

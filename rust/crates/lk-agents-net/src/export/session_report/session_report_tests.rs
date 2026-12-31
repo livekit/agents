@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
 use livekit_protocol::MetricsRecordingHeader;
-use lk_agents_abi::telemetry::report::{RecordingHeader, RecordingOptions, SessionReport, TextRun};
+use lk_agents_abi::telemetry::report::{RecordingHeader, RecordingOptions, SessionReport};
 use lk_agents_core::telemetry::report::RecordingUpload;
 use prost::Message;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use super::recording::{Multipart, TextRunHeader, encode_header, retry_delay};
+use super::recording::{Multipart, encode_header, retry_delay};
 use super::*;
 use crate::export::otlp::{CloudRecording, Limits, ProcessIdentity, SdkName, SessionIdentity};
 
@@ -94,7 +94,6 @@ fn recording(audio_path: Option<String>) -> RecordingUpload {
             simulated: true,
             redaction_enabled: true,
             session_summary: "{\"job_id\":\"AJ_1\"}".into(),
-            text_run: None,
         },
         chat_history: Some("{\"items\":[{\"type\":\"message\"}]}".into()),
         audio_path,
@@ -174,22 +173,6 @@ async fn the_upload_follows_the_ingest_contract() {
 }
 
 // Catches: a missing audio file failing the upload rather than sending the rest.
-// Catches an A2A header that loses its shared fields or its identity, or an unbounded channel.
-#[test]
-fn a_text_run_header_carries_its_identity_beside_the_shared_fields() {
-    let mut header = recording(None).header;
-    header.text_run = Some(TextRun {
-        thread_id: "AT_1".into(),
-        run_id: "run_1".into(),
-        channel: "é".repeat(200),
-    });
-    let bytes = encode_header(&header);
-    assert_eq!(MetricsRecordingHeader::decode(bytes.as_slice()).unwrap().duration, 9_500);
-    let run = TextRunHeader::decode(bytes.as_slice()).unwrap();
-    assert_eq!((run.thread_id.as_str(), run.run_id.as_str()), ("AT_1", "run_1"));
-    assert_eq!(run.channel, "é".repeat(128));
-}
-
 #[tokio::test]
 async fn a_missing_audio_file_uploads_the_rest() {
     let (url, mut rx) = peer(vec![]).await;
@@ -334,7 +317,6 @@ fn job_exporter(url: &str) -> Exporter {
     let identity = SessionIdentity {
         room_id: Some("RM_1".into()),
         job_id: Some("AJ_1".into()),
-        run_id: None,
         room_name: Some("room".into()),
         agent_name: None,
         thread_id: None,

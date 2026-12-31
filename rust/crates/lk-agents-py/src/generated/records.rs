@@ -1256,20 +1256,6 @@ pub mod a2a_door {
             return Err(super::not_a(obj, "DoorConfig"));
         }
         Ok(::lk_agents_abi::a2a::door::DoorConfig {
-            server_record: crate::py_values::attr_with(obj, "DoorConfig", "server_record", |v| {
-                if v.is_none() {
-                    Ok(None)
-                } else {
-                    (crate::generated::records::telemetry::recording_request_from_py(v)).map(Some)
-                }
-            })?,
-            record: crate::py_values::attr_with(obj, "DoorConfig", "record", |v| {
-                if v.is_none() {
-                    Ok(None)
-                } else {
-                    (crate::generated::records::telemetry::recording_request_from_py(v)).map(Some)
-                }
-            })?,
             partition_key: crate::py_values::attr_with(obj, "DoorConfig", "partition_key", |v| {
                 v.extract::<::std::string::String>()
             })?,
@@ -1289,29 +1275,9 @@ pub mod a2a_door {
         py: Python<'py>,
         value: ::lk_agents_abi::a2a::door::DoorConfig,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let ::lk_agents_abi::a2a::door::DoorConfig {
-            server_record,
-            record,
-            partition_key,
-            holder,
-            endpoint,
-            options,
-        } = value;
+        let ::lk_agents_abi::a2a::door::DoorConfig { partition_key, holder, endpoint, options } =
+            value;
         let kwargs = ::pyo3::types::PyDict::new(py);
-        kwargs.set_item(
-            "server_record",
-            match server_record {
-                None => py.None().into_bound(py),
-                Some(x) => crate::generated::records::telemetry::recording_request_to_py(py, x)?,
-            },
-        )?;
-        kwargs.set_item(
-            "record",
-            match record {
-                None => py.None().into_bound(py),
-                Some(x) => crate::generated::records::telemetry::recording_request_to_py(py, x)?,
-            },
-        )?;
         kwargs.set_item(
             "partition_key",
             ::pyo3::IntoPyObjectExt::into_bound_py_any(partition_key, py)?,
@@ -25457,7 +25423,6 @@ pub mod telemetry {
             sdk_version: crate::py_values::attr_with(obj, "SessionReport", "sdk_version", |v| {
                 v.extract::<::std::string::String>()
             })?,
-            text_run: ::std::default::Default::default(),
         })
     }
 
@@ -25484,7 +25449,6 @@ pub mod telemetry {
             audio_recording_path,
             audio_recording_started_at,
             sdk_version,
-            text_run: _,
         } = value;
         let kwargs = ::pyo3::types::PyDict::new(py);
         kwargs.set_item("job_id", ::pyo3::IntoPyObjectExt::into_bound_py_any(job_id, py)?)?;
@@ -31138,19 +31102,6 @@ pub mod voice_session {
             return Err(super::not_a(obj, "VoiceSessionArgs"));
         }
         Ok(::lk_agents_abi::voice::session::VoiceSessionArgs {
-            server_record: crate::py_values::attr_with(
-                obj,
-                "VoiceSessionArgs",
-                "server_record",
-                |v| {
-                    if v.is_none() {
-                        Ok(None)
-                    } else {
-                        (crate::generated::records::telemetry::recording_request_from_py(v))
-                            .map(Some)
-                    }
-                },
-            )?,
             record: crate::py_values::attr_with(obj, "VoiceSessionArgs", "record", |v| {
                 if v.is_none() {
                     Ok(None)

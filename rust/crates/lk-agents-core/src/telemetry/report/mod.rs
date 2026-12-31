@@ -17,7 +17,7 @@ use serde_json::Value as Json;
 pub use json::{console_json, options};
 pub use upload::{RecordingUpload, TRANSCRIPT_BYTES, TRANSCRIPT_ITEMS, upload};
 
-/// Merge successive overrides without filling in the server defaults.
+/// `base` with the settings `patch` names.
 pub fn overlay_recording(base: RecordingRequest, patch: RecordingRequest) -> RecordingRequest {
     RecordingRequest {
         audio: patch.audio.or(base.audio),
@@ -26,18 +26,6 @@ pub fn overlay_recording(base: RecordingRequest, patch: RecordingRequest) -> Rec
         transcript: patch.transcript.or(base.transcript),
         redaction: patch.redaction.or(base.redaction),
     }
-}
-
-/// A sparse session setting inherits each omitted key from the server.
-pub fn recording_options(
-    server: Option<RecordingRequest>,
-    session: Option<RecordingRequest>,
-) -> RecordingOptions {
-    let mut options = RecordingOptions::default();
-    for request in [server, session].into_iter().flatten() {
-        options = update_recording(options, request);
-    }
-    options
 }
 
 pub fn update_recording(

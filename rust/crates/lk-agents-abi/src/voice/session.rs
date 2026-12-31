@@ -341,8 +341,6 @@ pub struct VoiceActivityVideoSampler {
 #[derive(Clone)]
 pub struct VoiceSessionArgs {
     #[host(default = None)]
-    pub server_record: Option<crate::telemetry::report::RecordingRequest>,
-    #[host(default = None)]
     pub record: Option<crate::telemetry::report::RecordingRequest>,
     #[host(default = None)]
     pub instructions: Option<String>,

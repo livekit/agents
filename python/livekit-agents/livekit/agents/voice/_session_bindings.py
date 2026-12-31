@@ -485,7 +485,6 @@ class SessionHost:
             remote_session=RemoteSessionAccess(session),
             console=console,
             job=job,
-            server_record=job._record if job is not None else None,
             record=self.record,
             # the job ends once its primary session closes
             job_run=job._run if job is not None else None,

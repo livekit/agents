@@ -33,7 +33,7 @@ SpanContext = _HostSpanContext
 
 @dataclass(kw_only=True, slots=True)
 class RecordingRequest:
-    """Capture settings supplied by the server or an individual session."""
+    """The recording settings a voice session asks for; `None` leaves one as it is."""
 
     audio: bool | None = None
     traces: bool | None = None

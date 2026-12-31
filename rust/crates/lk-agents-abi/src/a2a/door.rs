@@ -11,11 +11,6 @@ use crate::worker::http::{EndpointExchange, EndpointRequest};
 #[crate::host(record(module = "a2a_door", emit, extract))]
 #[derive(Debug, Clone)]
 pub struct DoorConfig {
-    /// The server's recording settings, which `record` overrides for this endpoint.
-    #[host(default = None)]
-    pub server_record: Option<crate::telemetry::report::RecordingRequest>,
-    #[host(default = None)]
-    pub record: Option<crate::telemetry::report::RecordingRequest>,
     pub partition_key: String,
     pub holder: String,
     pub endpoint: EndpointDescriptor,

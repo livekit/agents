@@ -95,21 +95,10 @@ pub enum TurnEvent {
     },
 }
 
-/// The Cloud recording of one A2A session, which every run its handler starts adds to.
-pub trait SessionRecording: Send + Sync {
-    fn context(&self, root: crate::telemetry::Cx) -> crate::telemetry::Cx;
-    /// Adds what a run, or one turn of a live run, produced.
-    fn add(&self, result: &crate::agent::run::RunResult);
-}
-
 /// The handler's side of one turn:
 /// what it reports, in the order it awaited each report.
 #[crate::host(native(refused = "expected a native handler turn"))]
 pub trait HandlerPort: std::any::Any + Send + Sync {
-    fn recording(&self) -> Option<Arc<dyn SessionRecording>> {
-        None
-    }
-
     /// Model-only notes at business-part offsets in the current user message.
     /// Some(empty) is the current request without shared dialogue. None is history.
     fn caller_transcript(&self, _message_id: &str) -> Option<&[(usize, String)]> {

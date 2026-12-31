@@ -425,20 +425,16 @@ impl Runner {
             .transpose()
             .map_err(|error| Invalid(error.to_string()))?
             .flatten();
-        let recording = request.output.as_ref().and_then(|port| port.recording());
         // What the turn's runs record under: a live turn's own, on a session another started.
-        let mut cx = self.tracer.root().in_request(run);
-        if let Some(handle) = &recording {
-            cx = handle.context(cx);
-        }
+        let cx = self.tracer.root().in_request(run);
         let (updates, control) = if let Some(active) = active {
             let port =
                 (active.as_ref() as &dyn std::any::Any).downcast_ref::<CommandPort>().ok_or_else(
                     || Invalid("the live binding has a different native execution owner".into()),
                 )?;
-            live::attach(port, request, agents, self.clock.clone(), output, cx, recording)?
+            live::attach(port, request, agents, self.clock.clone(), output, cx)?
         } else {
-            start(self, spawner, agents, request, output, cx, recording)?
+            start(self, spawner, agents, request, output, cx)?
         };
         *current = Some(control);
         Ok(updates)
@@ -452,7 +448,6 @@ fn start(
     request: TextSessionRequest,
     output_target: Option<crate::agent_run::output::Target>,
     cx: crate::telemetry::Cx,
-    mut recording: Option<Arc<dyn SessionRecording>>,
 ) -> Result<(Updates, Control), Invalid> {
     let clock = runner.clock.clone();
     let ChatItem::Message(message) = request.message.clone() else {
@@ -542,7 +537,6 @@ fn start(
         sink.bind_commands(Arc::downgrade(&bound_commands))
             .map_err(|error| Invalid(error.to_string()))?;
     }
-
     let live_requests = live_origin
         .as_ref()
         .map(|origin| {
@@ -550,7 +544,6 @@ fn start(
                 origin.request_id.clone(),
                 live::LiveRequest {
                     cx: cx.clone(),
-                    recording: recording.take(),
                     output: output_target.clone(),
                     request: request.clone(),
                     agents: agents.clone(),
@@ -591,7 +584,6 @@ fn start(
         request,
         clock: clock.clone(),
         cx,
-        recording,
         spawner: spawner.clone(),
         events_tx,
         progress: progress.clone(),

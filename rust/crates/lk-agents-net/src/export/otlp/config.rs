@@ -50,8 +50,6 @@ impl ProcessIdentity {
 pub struct SessionIdentity {
     pub room_id: Option<String>,
     pub job_id: Option<String>,
-    /// The A2A session's ID; it has no job.
-    pub run_id: Option<String>,
     pub room_name: Option<String>,
     pub agent_name: Option<String>,
     /// The job's resolved conversation thread: `lk.thread_id` on the records that carry none.

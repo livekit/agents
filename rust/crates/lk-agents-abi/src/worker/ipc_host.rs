@@ -352,12 +352,19 @@ pub enum FrameworkShutdown {
 /// and avatars reach it.
 #[crate::host(native(refused = "expected a native JobRun"))]
 pub trait JobExecution: Any + Send + Sync {
+    /// Whether `update_recording` takes `options`, the reason when it does not.
+    fn check_recording(
+        &self,
+        _options: &crate::telemetry::report::RecordingOptions,
+    ) -> Result<(), String> {
+        Err("this job does not support recording updates".into())
+    }
     /// Apply a primary session's new recording settings before its final report.
     fn update_recording(
         &self,
-        _options: crate::telemetry::report::RecordingOptions,
+        options: crate::telemetry::report::RecordingOptions,
     ) -> Result<(), String> {
-        Err("this job does not support recording updates".into())
+        self.check_recording(&options)
     }
     /// The job's primary session closed with `reason`: the job ends.
     fn session_closed(&self, reason: String);
@@ -419,13 +426,7 @@ pub trait JobRun: Send + Sync + Sized + 'static {
     /// Opens the job's root span for the job the parent handed over, before its run starts;
     /// `thread` is the call's resolved thread, its `gen_ai.conversation.id`.
     #[host(call)]
-    fn start_trace(
-        &self,
-        job: StartJob,
-        thread: Option<String>,
-        early_logs: bool,
-        early_redaction: bool,
-    );
+    fn start_trace(&self, job: StartJob, thread: Option<String>);
     /// The application ends the job.
     #[host(call)]
     fn shutdown(&self, reason: String);

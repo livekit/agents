@@ -54,7 +54,6 @@ pub fn upload(
         simulated,
         redaction_enabled: options.redaction,
         session_summary: session_summary(report, agent, omitted),
-        text_run: report.text_run.clone(),
     };
     Some(RecordingUpload { header, chat_history, audio_path })
 }

@@ -13,7 +13,9 @@ from typing_extensions import TypedDict
 
 
 class RecordingOptions(TypedDict, total=False):
-    """Recording settings. Omitted keys inherit the server defaults."""
+    """Which recording features are active. At ``start()``, omitted keys are on; in
+    ``update_options()``, they stay as they are.
+    """
 
     audio: bool
     traces: bool

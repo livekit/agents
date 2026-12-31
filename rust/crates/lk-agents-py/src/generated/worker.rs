@@ -795,24 +795,18 @@ impl JobRun {
 
     /// Opens the job's root span for the job the parent handed over, before its run starts;
     /// `thread` is the call's resolved thread, its `gen_ai.conversation.id`.
-    #[pyo3(signature = (job, thread, early_logs, early_redaction))]
+    #[pyo3(signature = (job, thread))]
     fn start_trace(
         &self,
         py: Python<'_>,
         job: Bound<'_, PyAny>,
         thread: ::std::option::Option<::std::string::String>,
-        early_logs: bool,
-        early_redaction: bool,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let job = crate::generated::records::worker_ipc::start_job_from_py(job.as_any())?;
         crate::py_calls::detached(py, || {
             <JobRunImpl as ::lk_agents_abi::worker::ipc_host::JobRun>::start_trace(
-                &self.0,
-                job,
-                thread,
-                early_logs,
-                early_redaction,
+                &self.0, job, thread,
             )
         });
         Ok(())

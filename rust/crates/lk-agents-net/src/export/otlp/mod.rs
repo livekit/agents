@@ -91,14 +91,8 @@ impl Exporter {
     }
 
     /// Enables Cloud export. The first endpoint stays; a later one is ignored.
-    /// Returns false if the process already exports to a different project.
-    pub fn configure_cloud(&self, endpoint: CloudEndpoint) -> bool {
-        let mut state = self.shared.state.lock();
-        if let Some(current) = &state.cloud {
-            return current == &endpoint;
-        }
-        state.cloud = Some(endpoint);
-        true
+    pub fn configure_cloud(&self, endpoint: CloudEndpoint) {
+        self.shared.state.lock().cloud.get_or_insert(endpoint);
     }
 
     /// Replaces the application endpoint for subsequent records; `None` disables it. What the

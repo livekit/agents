@@ -67,9 +67,7 @@ pub async fn export(
     let ReportOutputs { exporter, cloud, clock } = outputs;
     let deadline = clock.now().saturating_add(limit);
     if let Some(exporter) = exporter {
-        for mut record in report::records(report, options) {
-            // An A2A session's report names no job.
-            record.job = Some(key.clone());
+        for record in report::records(report, options) {
             exporter.record(Record::Log(record));
         }
         if !exporter.flush(Some(key), deadline.saturating_duration_since(clock.now())).await {

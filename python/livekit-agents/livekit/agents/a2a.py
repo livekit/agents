@@ -25,12 +25,9 @@ from ._generated.a2a_remote import (
 )
 from ._generated.api_errors import APIStatusError
 from ._generated.public_a2a import *  # noqa: F403
-from ._generated.recording_options import RecordingOptions
 from ._generated.session_input import InputRequestRef
 from ._generated.storage_options import TurnOptions, TurnOptionsKwargs
-from ._generated.telemetry import RecordingRequest
 from ._generated.tool_report import ToolOutcomeInputRequired, ToolOutcomeUpdate, ToolReport
-from ._recording import recording_request
 from .job import _server_credentials
 from .llm.tool_context import (
     InputRequired,
@@ -333,9 +330,6 @@ class A2ASessionOptions(TurnOptionsKwargs, total=False):
     """This endpoint's storage when it is not the server's."""
     partition_key: str
     """Saved history and state within a thread; defaults to ``default``."""
-    record: bool | RecordingOptions | None
-    """What this endpoint's sessions upload to Cloud, over the server's ``record``. A dictionary
-    changes only the supplied keys. A2A never records audio."""
     version: str | None
     """The card's version; by default the deployment the worker registered under, else
     ``LIVEKIT_AGENT_VERSION`` for a local worker."""
@@ -366,7 +360,6 @@ class A2AEndpoint:
         endpoint: str,
         description: str,
         storage: Storage | None = None,
-        record: bool | RecordingOptions | None = None,
         version: str | None = None,
         partition_key: str = DEFAULT_PARTITION_KEY,
         **turn: Unpack[TurnOptionsKwargs],
@@ -385,16 +378,11 @@ class A2AEndpoint:
         self._native: _core._core_A2ADoor | None = None
         self._url: str | None = None
         self._config: ServerConfig | None = None
-        self._record = recording_request(record)
-        self._server_record: RecordingRequest | None = None
 
-    def bind(
-        self, *, storage: Storage, config: ServerConfig, record: RecordingRequest | None = None
-    ) -> None:
+    def bind(self, *, storage: Storage, config: ServerConfig) -> None:
         """Attach the endpoint to a server's storage and configuration."""
         self._storage = self._storage or storage
         self._config = config
-        self._server_record = record
 
     def _card_version(self) -> str:
         return self.version or (self._config.card_version if self._config is not None else "")
@@ -407,8 +395,6 @@ class A2AEndpoint:
             self._native = _core._core_A2ADoor(
                 self._storage._core,
                 DoorConfig(
-                    server_record=self._server_record,
-                    record=self._record,
                     partition_key=partition_key,
                     holder=self._storage.holder,
                     endpoint=EndpointDescriptor(

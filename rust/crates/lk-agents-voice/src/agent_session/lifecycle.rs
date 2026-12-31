@@ -1,7 +1,8 @@
 use crate::agent_session::options::{RECORDING_ALL_OFF, records_anything};
-use lk_agents_abi::telemetry::report::RecordingRequest;
+use lk_agents_abi::telemetry::report::{RecordingOptions, RecordingRequest};
 use lk_agents_abi::voice::session::{OpenRefused, SessionRefused};
 use lk_agents_abi::voice::session_effects::StartPlan;
+use lk_agents_core::telemetry::report::update_recording;
 
 #[derive(Clone, Copy)]
 pub enum SessionLifecycle {
@@ -75,12 +76,11 @@ impl SessionStartPlans {
     pub fn plan_session_start(
         job_enabled: bool,
         another_session_is_primary: bool,
-        server: Option<RecordingRequest>,
-        session: Option<RecordingRequest>,
+        request: RecordingRequest,
     ) -> StartPlan {
         let is_primary = !another_session_is_primary;
         let recording = if job_enabled && is_primary {
-            lk_agents_core::telemetry::report::recording_options(server, session)
+            update_recording(RecordingOptions::default(), request)
         } else {
             RECORDING_ALL_OFF
         };

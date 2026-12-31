@@ -26,7 +26,6 @@ from livekit import rtc
 from .. import _core, _hosted_logs, telemetry
 from .._generated import semconv
 from .._generated.cli import LogLevel, LogStyle
-from .._generated.telemetry import RecordingRequest
 from .._generated.worker_ipc import StartJob
 from ..http import client as http_client
 from ..job import (
@@ -59,7 +58,6 @@ class JobArgs:
     env: tuple[tuple[str, str], ...] = ()
     # The server's storage, where the call's thread resolves.
     storage: Storage | None = None
-    record: RecordingRequest | None = None
     partition_key: str = DEFAULT_PARTITION_KEY
 
 
@@ -137,9 +135,7 @@ class _JobProc:
         await self._job_ctx._prepare_store(self._args.partition_key)
         thread = self._job_ctx._thread
         # The root span must exist before the job task can run.
-        run.start_trace(
-            job, thread.id if thread is not None else None, *self._job_ctx._early_log_options()
-        )
+        run.start_trace(job, thread.id if thread is not None else None)
         job_task = self._tasks.spawn(self._run_job_task(), name="job_task")
         job_task.add_done_callback(lambda _: self._client.stop())
         return run
@@ -189,7 +185,6 @@ class _JobProc:
             room=self._room,
             run=self._run,
             server_env=self._server_env,
-            record=self._args.record,
         )
         self._job_ctx._simulation_end_fnc = self._args.simulation_end_fnc
         if _hosted_logs.logs_handed_off():

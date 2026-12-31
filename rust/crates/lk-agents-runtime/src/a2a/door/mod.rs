@@ -70,7 +70,6 @@ pub struct Door {
 }
 
 struct Inner {
-    recording: Option<Arc<super::recording::Target>>,
     server: Option<std::sync::Weak<dyn lk_agents_abi::worker::server_host::ServerConfiguration>>,
     /// The host's namespace, whose backend opens on first use.
     namespace: Arc<Namespace>,
@@ -110,30 +109,9 @@ impl A2ADoor for Door {
         if config.partition_key.is_empty() {
             return Err(StorageError::Invalid("an A2A door requires a partition_key".into()));
         }
-        let tasks = Arc::new(TaskSet::default());
-        let recording = server
-            .as_deref()
-            .and_then(|server| {
-                (server as &dyn Any).downcast_ref::<lk_agents_worker::server::host::Configuration>()
-            })
-            .and_then(|config| config.text_recording_target())
-            .map(|(cloud, version)| {
-                Arc::new(super::recording::Target {
-                    cloud,
-                    version,
-                    options: lk_agents_core::telemetry::report::recording_options(
-                        config.server_record,
-                        config.record,
-                    ),
-                    tasks: Arc::new(TaskSet::default()),
-                    clock: env.clock.clone(),
-                    spawner: spawner.clone(),
-                })
-            });
         Ok(Self {
             env: env.clone(),
             inner: Arc::new(Inner {
-                recording,
                 server: server.as_ref().map(Arc::downgrade),
                 owner: namespace.a2a_tasks(),
                 namespace,
@@ -148,7 +126,7 @@ impl A2ADoor for Door {
                 tracer: env.tracer.clone(),
             }),
             endpoint: config.endpoint,
-            tasks,
+            tasks: Arc::default(),
             spawner,
             admission: Admission::default(),
         })
@@ -172,9 +150,6 @@ impl A2ADoor for Door {
         let deadline = clock.now().saturating_add(lk_agents_abi::HOST_TEARDOWN_TIMEOUT);
         if !self.tasks.wait_empty(clock, Some(deadline)).await {
             log::error!(target: lk_agents_abi::LOG_TARGET, "A2A door cleanup missed its deadline; runtime retains accepted operations");
-        }
-        if let Some(target) = &self.inner.recording {
-            target.drain().await;
         }
     }
 }
@@ -853,7 +828,6 @@ impl Inner {
         ));
         let turn = Turn {
             server: self.server.clone(),
-            recording: self.recording.clone(),
             namespace: Some(self.namespace.clone()),
             endpoint: Some(self.endpoint_name.clone()),
             publisher: Some(publisher.clone()),

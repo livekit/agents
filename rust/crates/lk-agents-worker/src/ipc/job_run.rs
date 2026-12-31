@@ -55,8 +55,8 @@ struct State {
     tasks: Vec<OwnedTask>,
     /// Whether `init_recording` ran, and the redaction it resolved (the job's until then).
     recording_initialized: bool,
-    /// Redaction for buffered logs if the job ends before a session decides. None skips export.
-    early_logs: Option<bool>,
+    /// The dispatch asked for logs if the job ends before a session decides.
+    early_logs: bool,
     redaction: bool,
     /// What the session records, from `init_recording`.
     recording: Option<telemetry::RecordingOptions>,
@@ -143,12 +143,17 @@ struct ThreadReport {
 }
 
 impl JobExecution for JobRun {
-    fn update_recording(&self, mut options: telemetry::RecordingOptions) -> Result<(), String> {
-        let mut state = self.inner.state.lock();
-        options.redaction = state.redaction;
-        if options.redaction && options.audio && !options.transcript {
+    fn check_recording(&self, options: &telemetry::RecordingOptions) -> Result<(), String> {
+        if self.inner.state.lock().redaction && options.audio && !options.transcript {
             return Err("audio upload requires transcript upload when redaction is enabled".into());
         }
+        Ok(())
+    }
+
+    fn update_recording(&self, mut options: telemetry::RecordingOptions) -> Result<(), String> {
+        self.check_recording(&options)?;
+        let mut state = self.inner.state.lock();
+        options.redaction = state.redaction;
         let changed = state.recording.is_some_and(|previous| previous.logs != options.logs);
         let hosted = hosted_logs();
         if changed
@@ -420,7 +425,7 @@ impl Inner {
         if let (Some(exporter), Some(job)) = (telemetry::exporter(), self.job.get()) {
             let early = {
                 let state = self.state.lock();
-                state.early_logs
+                state.early_logs.then_some(state.redaction)
             };
             if let Some(redaction) = early.filter(|_| self.cloud.is_some() && !hosted_logs()) {
                 exporter.register_job(
@@ -771,16 +776,9 @@ impl lk_agents_abi::worker::ipc_host::JobRun for JobRun {
         self.inner.state.lock().shutdown_callbacks.push(callback);
     }
 
-    fn start_trace(
-        &self,
-        job: StartJob,
-        thread: Option<String>,
-        early_logs: bool,
-        early_redaction: bool,
-    ) {
+    fn start_trace(&self, job: StartJob, thread: Option<String>) {
         let inner = &self.inner;
-        inner.state.lock().early_logs = (job.info.job.enable_recording && early_logs)
-            .then_some(job.info.job.enable_redaction || early_redaction);
+        inner.state.lock().early_logs = job.info.job.enable_recording;
         {
             use lk_agents_abi::worker::job::{dispatch_channel, job_channel, job_thread};
             let dispatched = &job.info.job;
@@ -900,7 +898,7 @@ impl lk_agents_abi::worker::ipc_host::JobRun for JobRun {
         let get = |key: &str, default: bool| options.get(key).copied().unwrap_or(default);
         let mut st = self.inner.state.lock();
         // Even a refused option set must not fall back to exporting the early buffer.
-        st.early_logs = None;
+        st.early_logs = false;
         let redaction = st.redaction || get("redaction", false);
         if redaction && get("audio", true) && !get("transcript", true) {
             return Err(WorkerError::Invalid(

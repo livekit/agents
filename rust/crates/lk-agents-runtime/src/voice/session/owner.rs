@@ -8,7 +8,8 @@ use lk_agents_abi::telemetry::report::RecordingRequest;
 use lk_agents_abi::voice::events::CloseReason;
 use lk_agents_abi::voice::events::{HostWire, SessionErrorWire};
 use lk_agents_abi::voice::session::{
-    SessionOptions as _, SessionRefused, StartFailed, UnknownCloseReason, VoiceSession as _,
+    CommandRefused, SessionOptions as _, SessionRefused, StartFailed, UnknownCloseReason,
+    VoiceSession as _,
 };
 use lk_agents_abi::voice::session_effects::{DeliveredState, SessionEvents};
 use lk_agents_abi::voice::session_options::{
@@ -108,9 +109,16 @@ type Retention = lk_agents_net::export::session_report::EventRetention;
 /// The startup's outcome, once it ran.
 type Opened = Option<Result<(), StartFailed>>;
 
+/// The job a recording change is for, and the options it results in.
+type RecordingChange = (Arc<dyn JobExecution>, RecordingOptions);
+
+/// Where an `update_options(record=)` goes.
 enum RecordingControl {
+    /// Before the session joins its job: what it asked for so far.
     Pending(RecordingRequest),
+    /// The session joins its job, or a change is being applied: another is refused.
     Changing,
+    /// The job a primary session records for; `None` ignores changes.
     Ready(Option<Weak<dyn JobExecution>>),
 }
 
@@ -411,7 +419,7 @@ impl Inner {
     /// which records what the job records, serves the remote session protocol and ends the job as
     /// it closes; a later one records nothing and serves no remote session. The console's call
     /// serves it either way. The start time is set, the audio recorder opens on
-    /// `<recording_dir>/audio.ogg` when the session records audio, and the job's shutdown closes
+    /// `<recording_dir>/audio.ogg` when the job lets the session record, and the job's shutdown closes
     /// the session, in that order.
     fn join_job(
         self: &Arc<Self>,
@@ -427,26 +435,22 @@ impl Inner {
         else {
             unreachable!("only the startup owner joins the job")
         };
-        let plan = match &job {
-            Some(job) => {
-                let primary = job.claim_primary(host.session()?)?;
-                let enabled = job.enable_recording()?;
-                // Keep the entire call available if the session opts into upload later.
-                if enabled && primary {
-                    capture_audio = true;
-                    recording_job = args.job_run.as_ref().map(Arc::downgrade);
-                }
-                let plan = SessionStartPlans::plan_session_start(
-                    enabled,
-                    !primary,
-                    args.server_record,
-                    Some(overlay_recording(pending, args.record.unwrap_or_default())),
-                );
-                job.init_recording(recording_map(&plan.recording))?;
-                Some(plan)
+        let request = overlay_recording(pending, args.record.unwrap_or_default());
+        let planned = job.as_ref().map(|job| {
+            let primary = job.claim_primary(host.session()?)?;
+            let enabled = job.enable_recording()?;
+            // Keep the entire call available if the session opts into upload later.
+            if enabled && primary {
+                capture_audio = true;
+                recording_job = args.job_run.as_ref().map(Arc::downgrade);
             }
-            None => None,
-        };
+            let plan = SessionStartPlans::plan_session_start(enabled, !primary, request);
+            job.init_recording(recording_map(&plan.recording))?;
+            Ok::<_, HostError>(plan)
+        });
+        let plan = planned.transpose().inspect_err(|_| {
+            *self.recording_control.lock() = RecordingControl::Pending(pending);
+        })?;
         let recording = plan.as_ref().map_or(RECORDING_ALL_OFF, |plan| plan.recording);
         *self.recording_options.lock() = recording;
         *self.recording_control.lock() = RecordingControl::Ready(recording_job);
@@ -490,31 +494,41 @@ impl Inner {
         Ok(())
     }
 
+    /// The job and the options `request` makes of a running session's recording; `None` when no
+    /// job takes it. Changes nothing.
+    fn recording_change(
+        &self,
+        control: &RecordingControl,
+        request: RecordingRequest,
+    ) -> Result<Option<RecordingChange>, OptionsRefused> {
+        let refused = |reason: String| OptionsRefused::from(CommandRefused::Invalid(reason));
+        let job = match control {
+            RecordingControl::Pending(_) => None,
+            RecordingControl::Changing => {
+                return Err(refused("a recording change is in progress".into()));
+            }
+            RecordingControl::Ready(job) => job.as_ref().and_then(Weak::upgrade),
+        };
+        let Some(job) = job else { return Ok(None) };
+        let current = *self.recording_options.lock();
+        let options = update_recording(current, request);
+        if options.redaction != current.redaction {
+            return Err(refused("redaction is fixed at startup".into()));
+        }
+        job.check_recording(&options).map_err(refused)?;
+        Ok(Some((job, options)))
+    }
+
     fn change_recording(&self, request: RecordingRequest) -> Result<(), OptionsRefused> {
-        use lk_agents_abi::voice::session::CommandRefused;
         let (job, options) = {
             let mut control = self.recording_control.lock();
-            let job = match &mut *control {
-                RecordingControl::Pending(pending) => {
-                    *pending = overlay_recording(*pending, request);
-                    return Ok(());
-                }
-                RecordingControl::Changing => {
-                    return Err(CommandRefused::Invalid(
-                        "a recording change is in progress".into(),
-                    )
-                    .into());
-                }
-                RecordingControl::Ready(job) => job.as_ref().and_then(Weak::upgrade),
-            };
-            let Some(job) = job else { return Ok(()) };
-            let current = *self.recording_options.lock();
-            let options = update_recording(current, request);
-            if options.redaction != current.redaction {
-                return Err(CommandRefused::Invalid("redaction is fixed at startup".into()).into());
+            if let RecordingControl::Pending(pending) = &mut *control {
+                *pending = overlay_recording(*pending, request);
+                return Ok(());
             }
+            let Some(change) = self.recording_change(&control, request)? else { return Ok(()) };
             *control = RecordingControl::Changing;
-            (job, options)
+            change
         };
         // Hosted log redirection can call back into the session to read its report.
         let result = job.update_recording(options);
@@ -804,13 +818,18 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
             min_consecutive_speech_delay: min_consecutive_speech_delay.given(),
         };
         validate_session_update(&update)?;
+        let record = record.given();
+        // A refused recording change leaves the other settings as they were.
+        if let Some(request) = record {
+            self.0.recording_change(&self.0.recording_control.lock(), request)?;
+        }
         if let Some(session) = self.0.session.get() {
             session.update_turn_options(update)?;
         } else {
             self.0.options.update(update);
         }
         self.0.install(self.0.options.update_providers(providers(stt, tts, vad)))?;
-        if let Some(request) = record.given() {
+        if let Some(request) = record {
             self.0.change_recording(request)?;
         }
         Ok(())

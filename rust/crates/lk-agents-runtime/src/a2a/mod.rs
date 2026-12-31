@@ -3,7 +3,6 @@ mod conversation;
 pub mod door;
 pub mod handler;
 mod live;
-mod recording;
 
 use crate::persistence::snapshot::SessionRun as Run;
 use crate::telemetry;
@@ -187,7 +186,6 @@ fn end_run(run: &mut Run, end: RunEnd) {
 /// One text door's turns: its partition, its options, its host.
 #[derive(Clone)]
 pub struct Turn {
-    recording: Option<Arc<recording::Target>>,
     server: Option<std::sync::Weak<dyn lk_agents_abi::worker::server_host::ServerConfiguration>>,
     namespace: Option<Arc<lk_agents_storage::storage::Namespace>>,
     endpoint: Option<String>,
@@ -223,7 +221,6 @@ impl Turn {
     ) -> Self {
         Self {
             server: None,
-            recording: None,
             namespace: None,
             endpoint: None,
             thread,
@@ -669,21 +666,12 @@ impl Turn {
         let cx = cx.with_channel(channel.as_deref());
         let policy = handle.policy;
         let id = host_ctx.message.id().to_owned();
-        let recording = self.recording.as_ref().and_then(|target| {
-            recording::Recording::open(
-                target.clone(),
-                handle.endpoint.unwrap_or_default(),
-                &cx,
-                &host_ctx,
-            )
-        });
         call.handlers.insert(
             id.clone(),
             Handler::open_managed(
                 host,
                 cx,
                 host_ctx,
-                recording,
                 policy,
                 call.managed.clone(),
                 call.spawner.clone(),

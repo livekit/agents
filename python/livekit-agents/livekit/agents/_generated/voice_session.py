@@ -150,7 +150,6 @@ class VoiceSessionArgs:
     `VoiceSession(...)` and `start()` hand them over.
     """
 
-    server_record: RecordingRequest | None = None
     record: RecordingRequest | None = None
     instructions: str | None = None
     dynamic_instructions: _DynamicInstructions | None = None

@@ -415,7 +415,7 @@ impl JobProcess for JobThread {
             );
             if let Some(thread) = self.resolves {
                 use lk_agents_abi::worker::ipc_host::JobRun as _;
-                run.start_trace(job, Some(thread.to_owned()), true, false);
+                run.start_trace(job, Some(thread.to_owned()));
             }
             let run = Arc::new(run);
             let host: Arc<dyn JobProcess> = self.me.upgrade().expect("the thread holds its host");
@@ -649,7 +649,7 @@ async fn a_token_mode_job_waits_for_its_parent_and_a_cancelled_run_removes_its_t
         assigned_at: None,
         launched_at: 0.0,
     };
-    run.start_trace(StartJob { info, traceparent: None }, None, true, false);
+    run.start_trace(StartJob { info, traceparent: None }, None);
     let key = run.job().unwrap();
     let run = Arc::new(run);
     let running = tokio::spawn({
@@ -725,7 +725,7 @@ fn handed_over_job(
         assigned_at: None,
         launched_at: 0.0,
     };
-    run.start_trace(StartJob { info, traceparent: None }, resolved.map(str::to_owned), true, false);
+    run.start_trace(StartJob { info, traceparent: None }, resolved.map(str::to_owned));
     let (parent, child) = crate::ipc::ipc_channel::memory::<ToChild, ToParent>(&crate::test_rt());
     run.report_to(Arc::new(child));
     (run, parent)

@@ -97,7 +97,6 @@ pub struct SessionWrite {
 
 /// What the handler reports through.
 pub struct HandlerTurn {
-    recording: Option<Arc<super::recording::Recording>>,
     task_id: String,
     /// A turn that ended reads no more reports: a checkpoint then counts as a go-ahead and a
     /// session write as refused, through their dropped reply.
@@ -125,10 +124,6 @@ impl HandlerTurn {
 }
 
 impl HandlerPort for HandlerTurn {
-    fn recording(&self) -> Option<Arc<dyn lk_agents_abi::a2a::turn::SessionRecording>> {
-        Some(self.recording.clone()?)
-    }
-
     fn caller_transcript(&self, message_id: &str) -> Option<&[(usize, String)]> {
         (self.origin.request_id == message_id).then_some(&self.caller_transcript)
     }
@@ -338,7 +333,6 @@ impl Handler {
             host,
             cx,
             ctx,
-            None,
             lk_agents_abi::a2a::options::Policy::Queue,
             Arc::new(ManagedOwner::default()),
             spawner,
@@ -350,7 +344,6 @@ impl Handler {
         host: Arc<dyn TurnHost>,
         cx: crate::telemetry::Cx,
         ctx: lk_agents_abi::a2a::turn::TurnContext,
-        recording: Option<Arc<super::recording::Recording>>,
         policy: lk_agents_abi::a2a::options::Policy,
         managed: Arc<ManagedOwner>,
         spawner: Arc<dyn lk_agents_abi::Spawner>,
@@ -359,7 +352,6 @@ impl Handler {
         let (reports, unread) = outbox(REPORT_QUEUE);
         let outputs = Arc::new(lk_agents_net::task::TaskSet::default());
         let turn = Arc::new(HandlerTurn {
-            recording,
             task_id: ctx.task_id.clone(),
             reports,
             policy,
@@ -380,18 +372,11 @@ impl Handler {
         let admitted = turn.clone();
         // The handler's own scope: its channel can differ from the turn's first message's.
         let scope = crate::net::task::LogScope::of(&cx);
-        let cx = match &turn.recording {
-            Some(recording) => cx.with_job(Some(recording.key().clone())),
-            None => cx,
-        };
         let call = Box::pin(crate::net::task::in_log_scope(scope, async move {
             let result = host.handle(&cx, &ctx, turn, signal.clone()).await;
             // Unawaited exact outputs were still enqueued by this callback. Read them before
             // its final output, including admissions waiting for bounded report capacity.
             admitted.wait_output_admissions().await;
-            if let (Some(recording), Ok(output)) = (&admitted.recording, &result) {
-                recording.finish(&ctx, output);
-            }
             // Closing a cancelled handler polls it to completion but discards its output.
             if !signal.is_cancelled()
                 && let Ok(output) = &result

@@ -11,7 +11,7 @@ use crate::voice::events::CloseReason;
 
 pub mod records;
 
-/// Capture settings supplied by the server or an individual session.
+/// The recording settings a voice session asks for; `None` leaves one as it is.
 #[crate::host(record(module = "telemetry", extract, emit))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RecordingRequest {
@@ -186,17 +186,6 @@ pub struct SessionReport {
     #[host(default = None)]
     pub audio_recording_started_at: Option<f64>,
     pub sdk_version: String,
-    /// Set for an A2A session, whose job and room IDs are empty.
-    #[host(skip)]
-    pub text_run: Option<TextRun>,
-}
-
-/// What identifies an A2A session to Cloud.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TextRun {
-    pub thread_id: String,
-    pub run_id: String,
-    pub channel: String,
 }
 
 /// The job a session report is made for, and the SDK that made it.
@@ -232,7 +221,6 @@ pub struct RecordingHeader {
     pub redaction_enabled: bool,
     /// [`SessionSummary`] as JSON, at most [`SESSION_SUMMARY_BYTES`].
     pub session_summary: String,
-    pub text_run: Option<TextRun>,
 }
 
 /// The process's LiveKit Cloud identity: the agent and its deployment, `None` when self-hosted.
@@ -452,7 +440,8 @@ pub trait Tagger: Send + Sized + 'static {
 
 // Public data contracts. Python behavior remains in its adapters.
 
-/// Recording settings. Omitted keys inherit the server defaults.
+/// Which recording features are active. At ``start()``, omitted keys are on; in
+/// ``update_options()``, they stay as they are.
 #[crate::host(record(
     module = "recording_options",
     path = "livekit.agents.voice.agent_session",
