@@ -1,0 +1,28 @@
+rust/crates/lk-agents-worker/src/worker/worker_tests.rs
+  s_317cb676bd8a72::t_ef6937a9098285 315,351-352,354-355,381,403,428,447
+rust/crates/lk-agents-worker/src/worker/jobs_termination_tests.rs
+  s_317cb676bd8a72::t_ef6937a9098285 6-8,25,75-87
+  s_317cb676bd8a72::t_3e5ee0b7a08688 88-89
+rust/crates/lk-agents-worker/src/ipc/owner_tests.rs
+  s_317cb676bd8a72::t_bee97fd7584099 13,21-22,41,70-74,76,92,106,203-262
+rust/crates/lk-agents-worker/src/ipc/pool.rs
+  s_317cb676bd8a72::t_e8866657221470 163
+rust/crates/lk-agents-worker/src/worker/jobs.rs
+  s_317cb676bd8a72::t_8620ac0b22bdc6 667-668
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5cfea350445e293a0eb20ad0886d5729cc462dc1",
+  "prompts": {},
+  "sessions": {
+    "s_317cb676bd8a72": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a7a1-dcdf-7dd2-a365-f97958b756c9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
