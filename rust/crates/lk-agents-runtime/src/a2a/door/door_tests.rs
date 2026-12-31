@@ -159,7 +159,7 @@ async fn create_requires_write_before_allocating_a_thread(backend: Backend) {
 async fn live_streams_have_no_replay_cursor_and_subscriptions_are_unsupported(backend: Backend) {
     let store = backend.store(Default::default()).await;
     let door = door(&store, Arc::new(Host));
-    let response = door.dispatch(body("SendStreamingMessage", json!({"message": {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "hello"}]}})), principal(true), Some("1.0".into()), None, None, None, None).await;
+    let response = door.dispatch(body("SendStreamingMessage", json!({"message": {"messageId": shortuuid("msg_"), "role": "ROLE_USER", "parts": [{"text": "hello"}]}})), principal(true), Some("1.0".into()), None, None, None, None).await;
     let mut events = Vec::new();
     while let Some(frame) = response.next().await.unwrap() {
         assert!(!frame.sse.lines().any(|line| line.starts_with("id: ")));
@@ -266,7 +266,7 @@ async fn streaming_acceptance_precedes_the_partition_wait(backend: Backend) {
 async fn a_continuation_keeps_one_wire_identity(backend: Backend) {
     let store = backend.store(Default::default()).await;
     let door = door(&store, Arc::new(AskingHost));
-    let first = door.dispatch(body("SendMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})), principal(true), None, None, None, None, None).await;
+    let first = door.dispatch(body("SendMessage", json!({"message": {"messageId": shortuuid("msg_"), "role": "ROLE_USER", "parts": [{"text": "start"}]}})), principal(true), None, None, None, None, None).await;
     let envelope: JsonRpcResponse =
         serde_json::from_str(&first.next().await.unwrap().unwrap().json).unwrap();
     let a2a::SendMessageResponse::Task(task) =
@@ -331,7 +331,7 @@ async fn a_continuation_keeps_one_wire_identity(backend: Backend) {
 async fn a_slow_observer_detaches_without_canceling_the_task(backend: Backend) {
     let store = backend.store(Default::default()).await;
     let door = door(&store, Arc::new(BurstHost));
-    let response = door.dispatch(body("SendStreamingMessage", json!({"message": {"messageId": "burst", "role": "ROLE_USER", "parts": [{"text": "hello"}]}})), principal(true), None, None, None, None, None).await;
+    let response = door.dispatch(body("SendStreamingMessage", json!({"message": {"messageId": shortuuid("msg_"), "role": "ROLE_USER", "parts": [{"text": "hello"}]}})), principal(true), None, None, None, None, None).await;
     door.aclose().await;
     let mut task = None;
     let mut detached = false;
@@ -625,7 +625,7 @@ async fn a_streaming_method_answers_sse_and_echoes_the_extension(backend: Backen
         "POST",
         "/desk/v1",
         &headers,
-        message("SendStreamingMessage", "m1"),
+        message("SendStreamingMessage", &shortuuid("msg_")),
     )
     .await;
     assert_eq!(sse.status, 200);
@@ -646,8 +646,15 @@ async fn a_streaming_method_answers_sse_and_echoes_the_extension(backend: Backen
     );
 
     let plain = [("authorization", authorization.as_str())];
-    let json =
-        exchange(&door, serving(), "POST", "/desk/v1", &plain, message("SendMessage", "m2")).await;
+    let json = exchange(
+        &door,
+        serving(),
+        "POST",
+        "/desk/v1",
+        &plain,
+        message("SendMessage", &shortuuid("msg_")),
+    )
+    .await;
     assert_eq!(json.header("content-type"), Some("application/json"));
     assert_eq!(json.header("a2a-extensions"), None);
     assert_eq!(json.json()["result"]["task"]["status"]["state"], "TASK_STATE_COMPLETED");
@@ -710,7 +717,7 @@ async fn thread_authority_is_checked_on_every_request(backend: Backend) {
         json!({ "message": message })
     };
     let alice = scoped("user:alice");
-    let created = call(alice.clone(), "SendMessage", message("m1", None)).await;
+    let created = call(alice.clone(), "SendMessage", message(&shortuuid("msg_"), None)).await;
     let context = created.json()["result"]["task"]["contextId"].as_str().unwrap().to_owned();
     let info = store.storage.get_thread(&context).await.unwrap();
     assert_eq!(info.scope, "user:alice");

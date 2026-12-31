@@ -19,6 +19,7 @@ use lk_agents_net::owned::Background;
 
 mod connection;
 mod lifecycle;
+mod resolve;
 pub mod streams;
 
 use connection::Request;
@@ -175,6 +176,8 @@ impl SqliteStorage {
             .batch(vec![
                 Statement::ddl(REGISTRY_SCHEMA),
                 Statement::ddl(REGISTRY_SCOPE_INDEX),
+                Statement::ddl(resolve::KEYS),
+                Statement::ddl(resolve::FORGET_KEY),
                 Statement::ddl(REGISTRY_METADATA),
                 SetRegistryVersion {}.bind(),
             ])
