@@ -153,7 +153,7 @@ pub struct GetDtmfResult {
     pub user_input: String,
 }
 
-#[crate::host(record(module = "workflows", path = "livekit.agents.beta.workflows", dataclass))]
+#[crate::host(record(module = "workflows", path = "livekit.agents.workflows", dataclass))]
 pub struct WarmTransferResult {
     pub human_agent_identity: String,
 }

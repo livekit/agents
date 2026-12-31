@@ -11,7 +11,6 @@ from typing import Any, Literal, Self
 
 from livekit.agents._generated.expressive import ExpressiveOptions
 from livekit.agents.beta.guardrail import _Handler
-from livekit.agents.beta.workflows import _TransferHost
 from livekit.agents.job import JobContext
 from livekit.agents.llm import LLM, DecisionModel
 from livekit.agents.llm.tool_context import ToolChoice
@@ -23,6 +22,7 @@ from livekit.agents.voice.agent_session import _SessionNodes
 from livekit.agents.voice.avatar import AudioReceiver, AvatarSession, VideoGenerator
 from livekit.agents.voice.io import AudioInput, AudioOutput, TranscriptionOutput, VideoInput
 from livekit.agents.voice.room_io import RemoteParticipant, TrackPublication
+from livekit.agents.workflows import _TransferHost
 from livekit.rtc import Room, RpcInterceptor, RpcInvocationData, VideoFrame
 
 from .._core import JobRun, SessionRecorder, Storage, VoiceAgent, _core_ContextActivation
