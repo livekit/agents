@@ -1149,6 +1149,28 @@ async def test_reply_the_app_removed_stays_out_across_handoffs(start_call, given
     assert call.prompts[-1] == [*expected, "Hello?"]
 
 
+@pytest.mark.parametrize("had_it", ["this agent", "the agent before"])
+async def test_reply_left_out_of_a_handoff_does_not_come_back(start_call, had_it):
+    call = await start_call(_response(_QUESTION, _ANSWER), _response("Hello?", "Yes?"))
+    reply_id = await _reply_cut_short(call)
+    chat_ctx = call.session.current_agent.chat_ctx.copy()
+    if had_it == "this agent":
+        await call.session.current_agent.update_chat_ctx(chat_ctx)
+    else:
+        call.session.update_agent(agents.Agent(instructions="Billing.", chat_ctx=chat_ctx))
+        await _settle()
+
+    # the question stays, so only the missing reply tells that it was taken out
+    given = _replaced(chat_ctx, None)
+    call.session.update_agent(agents.Agent(instructions="Sales.", chat_ctx=given))
+    await _settle()
+    call.harness.done(reply_id, _HEARD, _UNHEARD, status="interrupted", by="client")
+    call.harness.committed("Hello?", approved_eager_id=None, turn_id="t1")
+    await _settle()
+
+    assert call.prompts[-1] == [_QUESTION, "Hello?"]
+
+
 async def test_conversation_the_app_sends_later_is_taken_as_it_is(start_call):
     call = await start_call(_response(_QUESTION, _ANSWER), _response("Hello?", "Yes?"))
     reply_id = await _reply_cut_short(call)

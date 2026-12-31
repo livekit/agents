@@ -410,18 +410,13 @@ class ConverseSession(llm.RealtimeSession[Literal["fishaudio_server_event_receiv
         chat_ctx: NotGivenOr[llm.ChatContext] = NOT_GIVEN,
         tools: NotGivenOr[list[llm.Tool]] = NOT_GIVEN,
     ) -> None:
-        last_agents_replies: list[tuple[_Reply, bool]] = []
         if is_given(chat_ctx):
-            last_agents_replies = [(reply, reply.removed) for reply in self._replies.values()]
+            for reply in self._replies.values():
+                reply.handed_over = True
             # an agent is starting on this session, and its context replaces the conversation:
             # turns the last agent's context never caught up with are not carried over
             self._unacked_items.clear()
         await super()._update_session(instructions=instructions, chat_ctx=chat_ctx, tools=tools)
-        for reply, removed in last_agents_replies:
-            reply.handed_over = True
-            # not in the context this agent was given is not yet taken out by the app: it can be
-            # a copy from before the framework recorded the reply
-            reply.removed = removed
 
     async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
         incoming = chat_ctx.copy(
