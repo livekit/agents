@@ -367,11 +367,6 @@ impl Experts {
         self.delegations.get_mut(output_id)?.running.take()
     }
 
-    /// The call delegated, settled or not.
-    pub(crate) fn delegates(&self, output_id: &str) -> bool {
-        self.delegations.contains_key(output_id)
-    }
-
     /// The call's delegation is open and unresolved.
     pub fn owns(&self, output_id: &str) -> bool {
         self.delegations.get(output_id).is_some_and(|d| !d.settled)

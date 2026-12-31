@@ -3,7 +3,7 @@
 import asyncio
 from typing import Any
 
-from livekit.agents import Agent, APIError, DelegationOptions, VoiceSession
+from livekit.agents import Agent, APIError, DelegationOptions, RunContext, VoiceSession
 from livekit.agents.a2a import RemoteAgent
 from livekit.agents.beta import BlockResponse, DecisionGuardrail, GuardrailDecisionEvent
 from livekit.agents.llm import ChatContext, Probability
@@ -163,6 +163,40 @@ async def test_a_guardrails_refusal_does_not_tell_the_result() -> None:
 
     assert "I can't help with that." in history and len(model.requests) == 3
     assert '1. "Table at seven."' in note_of(model.requests[-1])
+
+
+async def test_a_running_tools_progress_is_not_a_result() -> None:
+    more, booked = asyncio.Event(), asyncio.Event()
+    agent = Agent(instructions="Book a table.")
+
+    @agent.tool
+    async def book(ctx: RunContext) -> str:
+        """Book the table."""
+        await ctx.update("Checking the tables.")
+        await more.wait()
+        await ctx.update("Asking the kitchen.")
+        await booked.wait()
+        return "Table at seven."
+
+    model = FakeLLM(
+        [tool_call("book"), "Checking.", "Sorry.", "Asking.", "Sorry.", "Seven.", "Sorry."]
+    )
+    tts, output = FakeTTS(seconds=30), FakeAudioOutput()
+    async with VoiceSession(llm=model, tts=tts, vad=None) as session:
+        session.output.audio = output
+        await session.start(agent)
+        await cut_first_words(session, output)
+        await ask_again(session, tts)
+        first = note_of(model.requests[-1])
+        await cut_result(session, tts, output, more)
+        await ask_again(session, tts)
+        second = note_of(model.requests[-1])
+        await cut_result(session, tts, output, booked)
+        await ask_again(session, tts)
+
+    assert (first, second) == ("", "")
+    note = note_of(model.requests[-1])
+    assert '1. "Table at seven."' in note and "2." not in note
 
 
 async def test_a_backends_running_output_is_not_a_result(peer: Peer) -> None:

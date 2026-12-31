@@ -522,9 +522,10 @@ impl VoiceDriver {
                     verbatim: false,
                     more: None,
                 };
-                let pair = pair_for(&running, &id, progress.into(), wall, || {
+                let mut pair = pair_for(&running, &id, progress.into(), wall, || {
                     self.session.ids.mint("item")
                 });
+                pair.end = None;
                 self.record_trace(TraceToolStep::Updated {
                     call_id: call_id.clone(),
                     id: id.clone(),
@@ -594,10 +595,10 @@ impl VoiceDriver {
     /// Commit the pair to the record at once, so an earlier reply still sees it, deliver what it
     /// owes the person, and batch it for the deferred reply when it asks for one.
     pub(super) fn commit_pair(&mut self, running: &Running, id: String, pair: ToolExecution) {
-        let ToolExecution { call, output, delivery, .. } = pair;
+        let ToolExecution { call, output, delivery, end, .. } = pair;
         let reply_required = output.reply_required;
-        // a verbatim result is said as written, so no reply tells it
-        if !matches!(delivery, Some(Delivery::Say(_))) {
+        // progress is no result, and no reply tells a result said as written
+        if end.is_some() && !matches!(delivery, Some(Delivery::Say(_))) {
             self.must_hear(&output);
         }
         let source = Source::ToolUpdate { speech: running.speech, step: running.step };

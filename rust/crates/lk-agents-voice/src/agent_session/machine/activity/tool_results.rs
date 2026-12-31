@@ -191,17 +191,16 @@ impl VoiceDriver {
             }
         }
         for item in &items {
-            // a verbatim result is said as written, so no reply tells it
-            let said = |output: &lk_agents_abi::FunctionCallOutput| {
+            // a running call has no result yet, and no reply tells one said as written
+            let untold = |output: &lk_agents_abi::FunctionCallOutput| {
                 end.executions.iter().any(|execution| {
                     execution.call.call_id == output.call_id
-                        && matches!(execution.delivery, Some(Delivery::Say(_)))
+                        && (execution.end.is_none()
+                            || matches!(execution.delivery, Some(Delivery::Say(_))))
                 })
             };
-            // a backend's running output is not its result, which is written over it later
             if let ChatItem::FunctionCallOutput(output) = item
-                && !said(output)
-                && !self.session.experts.delegates(&output.id)
+                && !untold(output)
             {
                 self.must_hear(output);
             }
