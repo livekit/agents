@@ -461,6 +461,7 @@ class ChunkedStream(tts.ChunkedStream):
                 self._opts.get_http_url("/v1/tts"),
                 headers={
                     "Authorization": f"Bearer {self._opts.api_key}",
+                    "User-Agent": USER_AGENT,
                     "Content-Type": "application/msgpack",
                     "model": self._opts.model,
                 },

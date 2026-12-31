@@ -26,6 +26,7 @@ from yarl import URL
 
 from livekit.agents import APIConnectOptions, APIError, APIStatusError, llm
 from livekit.agents.utils.aio.channel import ChanEmpty
+from livekit.plugins.fishaudio import __version__
 from livekit.plugins.fishaudio.realtime import RealtimeModel, RealtimeSession
 
 pytestmark = pytest.mark.unit
@@ -47,9 +48,11 @@ class _RefusesKey:
 
     def __init__(self) -> None:
         self.connect_attempts = 0
+        self.headers: dict[str, str] = {}
 
-    async def ws_connect(self, url: str, **_kwargs: Any) -> Any:
+    async def ws_connect(self, url: str, **kwargs: Any) -> Any:
         self.connect_attempts += 1
+        self.headers = dict(kwargs["headers"])
         request_info = aiohttp.RequestInfo(URL(url), "GET", CIMultiDictProxy(CIMultiDict()))
         headers = CIMultiDictProxy(CIMultiDict({"x-fish-error-code": "feature_required"}))
         raise aiohttp.WSServerHandshakeError(
@@ -152,6 +155,18 @@ async def test_azure_settings_in_the_environment_are_ignored(
     assert url == "wss://api.fish.audio/v1/realtime?model=realtime-1-mini"
     assert headers["Authorization"] == "Bearer fake"
     assert "api-key" not in headers
+
+
+async def test_connection_names_the_plugin_in_the_user_agent() -> None:
+    http = _RefusesKey()
+    session = RealtimeModel(api_key="fake", http_session=http).session()  # type: ignore[arg-type]
+    with pytest.raises(APIStatusError):
+        await asyncio.wait_for(session._main_atask, timeout=1.0)
+    with contextlib.suppress(APIStatusError):
+        await session.aclose()
+
+    # what the handshake was sent with, not only what the session builds
+    assert http.headers["User-Agent"] == f"livekit-plugins-fishaudio/{__version__}"
 
 
 def test_turn_detection_the_caller_set_is_not_turned_off() -> None:
