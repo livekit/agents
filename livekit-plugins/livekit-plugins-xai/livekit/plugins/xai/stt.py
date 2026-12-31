@@ -308,8 +308,11 @@ class SpeechStream(stt.RecognizeStream):
         if is_given(enable_interim_results):
             self._opts.enable_interim_results = enable_interim_results
 
-        if is_given(sample_rate):
-            self._opts.sample_rate = sample_rate
+        if is_given(sample_rate) and sample_rate != self._opts.sample_rate:
+            # the base stream resamples input to the rate it was created with
+            logger.warning(
+                "sample_rate is fixed for an active stream, keeping %d Hz", self._opts.sample_rate
+            )
 
         if is_given(enable_diarization):
             self._opts.enable_diarization = enable_diarization
