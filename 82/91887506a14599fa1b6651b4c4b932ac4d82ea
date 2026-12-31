@@ -1,0 +1,19 @@
+tests/host/test_recording.py
+  s_7ee11d48542fbf::t_36565820efc0a0 227-232
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8291887506a14599fa1b6651b4c4b932ac4d82ea",
+  "prompts": {},
+  "sessions": {
+    "s_7ee11d48542fbf": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "05dc389a-f76e-4066-ad3d-e03bb7f0d32e",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
