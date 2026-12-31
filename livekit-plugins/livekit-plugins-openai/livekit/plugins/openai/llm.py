@@ -103,7 +103,7 @@ class LLM(llm.LLM):
     def __init__(
         self,
         *,
-        model: str | ChatModels = "gpt-4.1",
+        model: str | ChatModels = "gpt-5.4",
         api_key: NotGivenOr[str] = NOT_GIVEN,
         base_url: NotGivenOr[str] = NOT_GIVEN,
         client: openai.AsyncClient | None = None,
@@ -136,6 +136,10 @@ class LLM(llm.LLM):
 
         ``api_key`` must be set to your OpenAI API key, either using the argument or by setting the
         ``OPENAI_API_KEY`` environmental variable.
+
+        The default model is GPT-5.4. For known OpenAI models before GPT-5.6, the SDK
+        warns and ignores
+        ``prompt_cache_options``.
 
         ``prompt_cache_breakpoints`` sends each :class:`livekit.agents.llm.CacheBreakpoint` in the
         chat context as an OpenAI ``prompt_cache_breakpoint``. ``"auto"`` does so against

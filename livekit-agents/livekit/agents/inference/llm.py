@@ -134,9 +134,13 @@ def drop_unsupported_params(
     """Remove parameters that are not supported by the given model.
 
     Strips any provider prefix (e.g. ``openai/o3-pro`` -> ``o3-pro``) before
-    matching against known model prefixes.
+    matching against known model prefixes. Chat Completions passes a tool list
+    (possibly empty). Responses omits it and uses the nested reasoning object.
     """
     model_name = model.split("/")[-1] if "/" in model else model
+    if "prompt_cache_options" in params and _rejects_prompt_cache_options(model):
+        logger.warning("Ignoring prompt_cache_options because %s does not support them.", model)
+        params = {k: v for k, v in params.items() if k != "prompt_cache_options"}
     if tools and any(
         model_name.startswith(p) for p in _REASONING_EFFORT_TOOL_INCOMPATIBLE_PREFIXES
     ):
@@ -147,7 +151,7 @@ def drop_unsupported_params(
             if (
                 kept_at_none
                 and min_reasoning_effort(model_name) == "none"
-                and _reasoning_effort_is_none(params)
+                and _reasoning_effort_is_none(model_name, params, chat=tools is not None)
             ):
                 # These models accept their sampling params again at effort
                 # "none" (their lowest supported effort). Verified against the
@@ -165,7 +169,14 @@ def drop_unsupported_params(
     return params
 
 
-def _reasoning_effort_is_none(params: dict[str, Any]) -> bool:
+def _reasoning_effort_is_none(model: str, params: dict[str, Any], *, chat: bool) -> bool:
+    if chat and model == "gpt-5.4":
+        # GPT-5.4 defaults to no reasoning after tool filtering. The OpenAI
+        # client merges extra_body last, so its overrides still apply.
+        extra_body = params.get("extra_body") or {}
+        effort = extra_body.get("reasoning_effort", params.get("reasoning_effort", "none"))
+        return extra_body.get("model", model) in ("gpt-5.4", "openai/gpt-5.4") and effort == "none"
+
     # chat completions sends effort as params["reasoning_effort"]; the
     # responses LLMs send it as params["reasoning"], an openai Reasoning
     # object or a plain dict
@@ -199,8 +210,25 @@ _MIN_REASONING_EFFORT: dict[str, ReasoningEffort] = {
 }
 
 
-_GPT_VERSION = re.compile(r"^gpt-(\d+)(?:\.(\d+))?")
+_GPT_VERSION = re.compile(r"^(?:openai/)?gpt-(\d+)(?:\.(\d+))?(?:-|$)", re.I)
 _BREAKPOINT_FORMATS = ("openai", "openai.responses")
+
+
+def _openai_model_version(model: str) -> tuple[int, int] | None:
+    if re.match(r"^(?:openai/)?gpt-4o(?:-|$)", model, re.I):
+        return (4, 0)
+    match = _GPT_VERSION.match(model)
+    if not match:
+        return None
+    return int(match[1]), int(match[2] or 0)
+
+
+def _rejects_prompt_cache_options(model: str) -> bool:
+    version = _openai_model_version(model)
+    if version is not None:
+        return version < (5, 6)
+    # Unversioned aliases and other providers pass through.
+    return bool(re.match(r"^(?:openai/)?(?:gpt-oss-(?:20|120)b|o[134])(?:-|$)", model, re.I))
 
 
 def supports_prompt_cache_breakpoints(model: str) -> bool:
@@ -211,13 +239,8 @@ def supports_prompt_cache_breakpoints(model: str) -> bool:
     name is out: gpt-oss, the o-series, the chat-latest aliases, and models from
     other providers (``google/...``). Older models answer HTTP 400 to the field.
     """
-    provider, _, name = model.lower().rpartition("/")
-    if provider not in ("", "openai"):
-        return False
-    version = _GPT_VERSION.match(name)
-    if version is None:
-        return False
-    return (int(version.group(1)), int(version.group(2) or 0)) >= (5, 6)
+    version = _openai_model_version(model)
+    return version is not None and version >= (5, 6)
 
 
 def min_reasoning_effort(model: str) -> ReasoningEffort | None:

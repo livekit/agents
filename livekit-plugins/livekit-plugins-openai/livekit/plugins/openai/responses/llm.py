@@ -77,7 +77,7 @@ class LLM(llm.LLM):
     def __init__(
         self,
         *,
-        model: str | ResponsesModel = "gpt-4.1",
+        model: str | ResponsesModel = "gpt-5.4",
         api_key: NotGivenOr[str] = NOT_GIVEN,
         base_url: NotGivenOr[str] = NOT_GIVEN,
         client: openai.AsyncClient | None = None,
@@ -103,14 +103,15 @@ class LLM(llm.LLM):
         ``api_key`` must be set to your OpenAI API key, either using the argument or by setting the
         ``OPENAI_API_KEY`` environmental variable.
 
+        The default model is GPT-5.4. For known OpenAI models before GPT-5.6, the SDK
+        warns and ignores
+        ``prompt_cache_options``.
+
         ``prompt_cache_breakpoints`` sends each :class:`livekit.agents.llm.CacheBreakpoint` in the
         chat context as an OpenAI ``prompt_cache_breakpoint``. ``"auto"`` sends them only against
         api.openai.com and only for GPT-5.6 and later. ``True`` sends them anyway, for a custom host
         that accepts the field; ``False`` never sends them. Models before GPT-5.6 reject the field
         with HTTP 400, so ``True`` cannot add support to them.
-
-        ``prompt_cache_options`` is forwarded as given on every request; it is not gated like the
-        breakpoints, and models before GPT-5.6 reject it the same way.
 
         ``stream_idle_timeout`` bounds the silence between Responses events once a request is
         sent, over both WebSocket and HTTP; WebSocket pings don't count as events. ``None`` uses
