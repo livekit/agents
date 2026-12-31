@@ -16,7 +16,7 @@ import pytest
 from livekit.agents import AgentServer, _core
 from livekit.agents._generated.telemetry import RecordingRequest
 from livekit.agents.a2a import A2ASessionContext, A2ASessionOptions
-from livekit.agents.storage import SQLiteStorage, Storage
+from livekit.agents.storage import ContextStore, SQLiteStorage, Storage, Thread
 from livekit.protocol import agent
 
 from .a2a_door import PROJECT_ENV, serving
@@ -37,6 +37,17 @@ async def thread_storage(tmp_path: Path) -> AsyncIterator[Storage]:
     )
     yield storage
     await storage.aclose()
+
+
+@pytest.fixture
+async def session_store(thread_storage: Storage) -> AsyncIterator[tuple[ContextStore, Thread]]:
+    """A store bound to a thread of its own, which a session's storage resolves; and the thread."""
+    thread_id = (await thread_storage.threads.create_thread()).thread_id
+    activation = await _core._core_ContextStores(thread_storage.threads).bound(thread_id, "desk")
+    thread = Thread(thread_storage, thread_id, partition_key="desk")
+    store = ContextStore(activation=activation, thread=thread)
+    yield store, thread
+    store._close()
 
 
 @pytest.fixture

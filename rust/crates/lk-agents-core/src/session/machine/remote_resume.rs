@@ -343,7 +343,8 @@ impl Session {
         now: Ts,
         effects: &mut Vec<SessionEffect>,
     ) {
-        if let Err(error) = self.retain_settled_inputs(result, now) {
+        // The question belongs to the recovered call's turn, not to the message that waited.
+        if let Err(error) = self.retain_settled_inputs(result, None, now) {
             self.retain_human_context(human.message);
             self.finish(Err(TextSessionError::Storage(error)), effects);
             return;

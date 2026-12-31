@@ -244,7 +244,12 @@ fn task(
             item.parts.clone_from(&known.parts);
         }
         enrich(&mut item.context_id, Some(observed.context_id.clone()), &item.message_id)?;
-        enrich(&mut item.task_id, Some(observed.id.clone()), &item.message_id)?;
+        // the task that answers a merged one repeats the merged one's messages under its own id
+        let known = state.messages.get(&item.message_id).and_then(|known| known.task_id.clone());
+        if known.is_none() || item.task_id != known {
+            enrich(&mut item.task_id, Some(observed.id.clone()), &item.message_id)?;
+        }
+        item.task_id = known.or(item.task_id);
         message(&mut state.messages, item)?;
     }
     if let Some(mut item) = observed.status.message.clone() {

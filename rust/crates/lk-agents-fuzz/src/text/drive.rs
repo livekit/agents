@@ -41,6 +41,9 @@ mod live_inbox_tests;
 #[cfg(test)]
 #[path = "remote_tests.rs"]
 mod remote_tests;
+#[cfg(test)]
+#[path = "session_driver_tests.rs"]
+mod session_driver_tests;
 /// How long a client waits on its turn before giving up on it.
 const TURN_DEADLINE_MS: u64 = 600_000;
 

@@ -269,7 +269,7 @@ impl Resolver<'_> {
             &entries,
             &[
                 "new", "init", "call", "await", "getter", "setter", "function", "next", "name",
-                "pid", "attached", "future", "path",
+                "pid", "attached", "in_entry", "future", "path",
             ],
         )?;
         let kinds: Vec<MethodKind> = [
@@ -309,12 +309,17 @@ impl Resolver<'_> {
         if kind == MethodKind::Call && f.sig.receiver().is_none() {
             kind = MethodKind::StaticCall;
         }
-        let attached = match voc::find(&entries, "attached") {
+        let flag = |key: &str| match voc::find(&entries, key) {
             Some(flag) if flag.value.is_some() || !flag.nested.is_empty() => {
-                return Err(format!("{at}: attached is a bare flag"));
+                Err(format!("{at}: {key} is a bare flag"))
             }
-            value => value.is_some(),
+            value => Ok(value.is_some()),
         };
+        let in_entry = flag("in_entry")?;
+        if in_entry && kind != MethodKind::Call {
+            return Err(format!("{at}: only a synchronous call takes in_entry"));
+        }
+        let attached = flag("attached")?;
         if attached && kind != MethodKind::Getter {
             return Err(format!("{at}: only a getter that takes no lock runs attached"));
         }
@@ -551,6 +556,7 @@ impl Resolver<'_> {
             eager,
             refused,
             attached,
+            in_entry,
             pid: voc::boolean(&at, &entries, "pid")?,
             path,
             params,

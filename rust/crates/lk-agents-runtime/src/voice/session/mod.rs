@@ -163,6 +163,7 @@ struct Ready {
 }
 
 struct Running {
+    trace: telemetry::Cx,
     remote: Option<Arc<dyn SessionHosting>>,
     api: Tx,
     conversation: crate::session::CommandPort,
@@ -398,6 +399,7 @@ impl VoiceSession {
                 }),
             );
             admission.install(Running {
+                trace: cx,
                 api,
                 conversation,
                 keyterms,
@@ -734,7 +736,11 @@ impl VoiceSession {
         let clock = self.time.clock();
         let r = &self.resources;
         // Before start nothing reaches the loop (the command is refused and the leg released).
-        let adapters = self.running(|r| Ok((r.tts_adapter.clone(), r.stt_adapter.clone()))).ok();
+        let (adapters, trace) = self
+            .running(|r| {
+                Ok((Some((r.tts_adapter.clone(), r.stt_adapter.clone())), r.trace.clone()))
+            })
+            .unwrap_or((None, telemetry::Cx::NONE));
         let vad_now = match &vad {
             Maybe::Given(given) => given.clone(),
             Maybe::NotGiven => {
@@ -749,7 +755,7 @@ impl VoiceSession {
                     Some((adapter, _)) => tts_leg(t, adapter, clock.clone(), self.conn.tts),
                     None => t,
                 };
-                r.register_tts(nodes.tts(t))
+                r.register_tts(nodes.tts(t), &trace)
             }),
             stt: map(stt, |s| {
                 let s = match &adapters {

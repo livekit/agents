@@ -23,7 +23,8 @@ impl Run {
         )));
         let time = Timebase::of_clock(wall_clock.clone());
         let stamps = Stamps::new(time.clone());
-        let gate = (policy == Policy::TaskBridge).then(|| Arc::new(super::queue::Gate::new()));
+        let gate = matches!(policy, Policy::TaskBridge | Policy::TaskOrder)
+            .then(|| Arc::new(super::queue::Gate::new()));
         let tasks = Arc::new(Tasks {
             runtime: tokio::runtime::Handle::current(),
             stamps: stamps.clone(),
@@ -305,7 +306,7 @@ impl Run {
                 .keyterm_detection
                 .map(|_| fakes::FakeLlm::new(registry.clone()) as Arc<Llm>),
             delegation: setup.input_routing.then(|| lk_agents_abi::delegation::DelegationOptions {
-                routing_model: Some(fakes::FakeLlm::new(registry.clone()) as Arc<Llm>),
+                routing_model: Some(fakes::FakeLlm::routing(registry.clone()) as Arc<Llm>),
             }),
             session_id: Some("AS_fuzz".into()),
             id_seed: Some(0x5eed),

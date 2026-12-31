@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lk_agents_abi::a2a_protocol as a2a;
 use lk_agents_abi::delegation::remote::*;
 use lk_agents_abi::session::{InputRequestState, ToolCallRef};
 
@@ -145,40 +144,14 @@ pub fn compact(
 /// Messages a retained observation still refers to: request and response content, retained
 /// tasks' history, status and input occurrences, and messages addressed to a retained task.
 fn referenced_messages(state: &RemoteAgentState) -> BTreeSet<String> {
-    fn task(task: &a2a::Task, ids: &mut BTreeSet<String>) {
-        for message in task.history.iter().flatten().chain(task.status.message.iter()) {
-            ids.insert(message.message_id.clone());
-        }
-    }
-    let mut ids = BTreeSet::new();
-    for event in &state.events {
-        match &event.payload {
-            A2AJournalPayload::Request(A2ARequest::Send(send)) => {
-                ids.insert(send.message.message_id.clone());
-            }
-            A2AJournalPayload::Response(response) => match response.as_ref() {
-                A2AResponse::Send(a2a::SendMessageResponse::Message(message))
-                | A2AResponse::Stream(a2a::StreamResponse::Message(message)) => {
-                    ids.insert(message.message_id.clone());
-                }
-                A2AResponse::Send(a2a::SendMessageResponse::Task(observed))
-                | A2AResponse::Stream(a2a::StreamResponse::Task(observed))
-                | A2AResponse::Task(observed) => task(observed, &mut ids),
-                A2AResponse::Stream(a2a::StreamResponse::StatusUpdate(update)) => {
-                    ids.extend(update.status.message.iter().map(|m| m.message_id.clone()));
-                }
-                A2AResponse::List(list) => {
-                    for observed in &list.tasks {
-                        task(observed, &mut ids);
-                    }
-                }
-                A2AResponse::Stream(a2a::StreamResponse::ArtifactUpdate(_)) => {}
-            },
-            _ => {}
-        }
-    }
+    let mut ids: BTreeSet<String> = state
+        .events
+        .iter()
+        .flat_map(|event| super::messages(&event.payload))
+        .map(|message| message.message_id.clone())
+        .collect();
     for saved in state.tasks.values() {
-        task(&saved.task, &mut ids);
+        ids.extend(super::task_messages(&saved.task).map(|message| message.message_id.clone()));
         for input in saved.input_requests.values() {
             ids.extend(input.source_message_id.iter().cloned());
             ids.extend(input.response_message_id.iter().cloned());

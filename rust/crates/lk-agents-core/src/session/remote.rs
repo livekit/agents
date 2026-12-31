@@ -171,6 +171,9 @@ fn unresolved_calls(
     calls
 }
 
+/// What a call that names an ended task reads.
+pub const TASK_ENDED: &str = "the task has ended; start new work without task_id";
+
 /// A tool can address only work observed on its configured remote in this conversation.
 /// Selecting a task grants no permission to consume an input occurrence or a human response.
 pub fn known_task(remote: &RemoteAgentState, task_id: &str) -> Result<RemoteTaskRef, StorageError> {
@@ -186,9 +189,7 @@ pub fn known_task(remote: &RemoteAgentState, task_id: &str) -> Result<RemoteTask
 pub fn task(remote: &RemoteAgentState, task_id: &str) -> Result<RemoteTaskRef, StorageError> {
     let target = known_task(remote, task_id)?;
     if remote.tasks[task_id].task.status.state.is_terminal() {
-        return Err(StorageError::Invalid(
-            "the task has ended; start new work without task_id".into(),
-        ));
+        return Err(StorageError::Invalid(TASK_ENDED.into()));
     }
     Ok(target)
 }

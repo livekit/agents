@@ -14378,6 +14378,12 @@ pub mod realtime {
                 "supports_overlapping_speech",
                 |v| v.extract::<bool>(),
             )?,
+            supports_silent_tool_replies: crate::py_values::attr_with(
+                obj,
+                "RealtimeCapabilities",
+                "supports_silent_tool_replies",
+                |v| v.extract::<bool>(),
+            )?,
         })
     }
 
@@ -14400,6 +14406,7 @@ pub mod realtime {
             supports_say,
             auto_turn_reply_generation,
             supports_overlapping_speech,
+            supports_silent_tool_replies,
         } = value;
         let kwargs = ::pyo3::types::PyDict::new(py);
         kwargs.set_item(
@@ -14457,6 +14464,10 @@ pub mod realtime {
         kwargs.set_item(
             "supports_overlapping_speech",
             ::pyo3::IntoPyObjectExt::into_bound_py_any(supports_overlapping_speech, py)?,
+        )?;
+        kwargs.set_item(
+            "supports_silent_tool_replies",
+            ::pyo3::IntoPyObjectExt::into_bound_py_any(supports_silent_tool_replies, py)?,
         )?;
         crate::py_calls::call(
             REALTIME_CAPABILITIES
@@ -21719,7 +21730,12 @@ pub mod storage_class {
         py: Python<'py>,
         value: ::lk_agents_abi::storage::TaskInternal,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let ::lk_agents_abi::storage::TaskInternal { ask, answered, caller_transcript: _ } = value;
+        let ::lk_agents_abi::storage::TaskInternal {
+            ask,
+            answered,
+            replies: _,
+            caller_transcript: _,
+        } = value;
         let kwargs = ::pyo3::types::PyDict::new(py);
         kwargs.set_item(
             "ask",

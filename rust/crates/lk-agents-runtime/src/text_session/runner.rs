@@ -99,6 +99,8 @@ impl lk_agents_abi::session::SessionCommands for Runner {
         }
     }
 
+    fn call_forwarded(&self, _call_id: &str, _first_call_id: &str) {}
+
     fn remote_driver<'a>(
         &'a self,
         remote_id: &'a str,
@@ -563,6 +565,8 @@ fn start(
                     request: request.clone(),
                     agents: agents.clone(),
                     updates: updates.clone(),
+                    task_id: origin.execution_id.clone(),
+                    ended: None,
                 },
             )
         })

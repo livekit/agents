@@ -59,6 +59,8 @@ struct Models {
     opened: Mutex<usize>,
     closed: Mutex<usize>,
     requests: Mutex<Vec<(String, Vec<ChatItem>)>>,
+    /// Holds the answer made with the tool's result until it resolves.
+    result: Mutex<Option<signal::Cell<Option<()>>>>,
 }
 
 struct Model {
@@ -83,6 +85,17 @@ impl Llm for Model {
                 .requests
                 .lock()
                 .push((self.source.clone(), request.chat_ctx.items.clone()));
+            let answers = request.chat_ctx.items.iter().any(|item| match item {
+                ChatItem::FunctionCallOutput(output) => output.output == "Reservation R1",
+                _ => false,
+            });
+            let result = self.observations.result.lock().clone();
+            if let Some(result) = result
+                && answers
+                && self.source == "Reserve a room."
+            {
+                let _ = result.wait().await;
+            }
             let stream = self.base.chat(&cx, request).await?;
             *self.observations.opened.lock() += 1;
             Ok(Box::new(ModelStream { inner: stream, observations: self.observations.clone() })
@@ -519,25 +532,56 @@ async fn progress(receiver: &mut mpsc::Receiver<Result<DoorFrame, DoorError>>) -
 
 #[tokio::test(start_paused = true)]
 async fn a_live_a2a_owner_answers_an_independent_task_before_its_held_tool_finishes() {
-    live_story(false, false, 1).await;
+    live_story(Story::default()).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_opaque_side_reply_reaches_the_same_owner_before_original_result_delivery() {
-    live_story(true, false, 1).await;
+    live_story(Story { opaque_side: true, ..Story::default() }).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn explicit_task_cancellation_stops_only_its_held_body_after_an_independent_reply() {
-    live_story(false, true, 1).await;
+    live_story(Story { cancel_original: true, ..Story::default() }).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_held_tool_does_not_block_a_second_side_question_after_the_first_completes() {
-    live_story(false, false, 2).await;
+    live_story(Story { sides: 2, ..Story::default() }).await;
 }
 
-async fn live_story(opaque_side: bool, cancel_original: bool, sides: usize) {
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_whose_turn_ended_first_ends_with_its_tasks_one_outcome() {
+    live_story(Story { follow_up: Some(FollowUp::BesideTheTool), ..Story::default() }).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_whose_turn_a_follow_up_overtook_ends_with_the_follow_ups_answer() {
+    live_story(Story { follow_up: Some(FollowUp::BeforeTheResult), ..Story::default() }).await;
+}
+
+/// When the side question arrives as a follow-up to the booking's task.
+#[derive(Clone, Copy, PartialEq)]
+enum FollowUp {
+    BesideTheTool,
+    /// While the model writes the answer made with the tool's result.
+    BeforeTheResult,
+}
+
+struct Story {
+    opaque_side: bool,
+    cancel_original: bool,
+    sides: usize,
+    follow_up: Option<FollowUp>,
+}
+
+impl Default for Story {
+    fn default() -> Self {
+        Self { opaque_side: false, cancel_original: false, sides: 1, follow_up: None }
+    }
+}
+
+async fn live_story(Story { opaque_side, cancel_original, sides, follow_up }: Story) {
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new());
     let env = environment(clock.clone(), Vec::new());
     let database = Arc::new(Store::open(91, false, clock.clone()).await);
@@ -587,8 +631,25 @@ async fn live_story(opaque_side: bool, cancel_original: bool, sides: usize) {
     assert_eq!(started.task_id, original_task);
     drop(observer); // A real response observer can leave after durable admission and progress.
 
+    let overtakes = follow_up == Some(FollowUp::BeforeTheResult);
+    let release = if overtakes {
+        let (resume, held) = signal::once();
+        *models.result.lock() = Some(held);
+        release.resolve(());
+        let writing = async {
+            while models.requests.lock().len() < 3 {
+                clock.wait_until(clock.now().saturating_add(Duration::from_millis(50))).await;
+            }
+        };
+        boundary(&*clock, "the model writes the answer", writing).await;
+        resume
+    } else {
+        release
+    };
+
     let mut side_threads = Vec::new();
     let mut side_tasks = Vec::new();
+    let mut following = None;
     for n in 0..sides {
         let side_thread = database.thread().await.unwrap();
         let arrival = Turn::new(
@@ -604,9 +665,32 @@ async fn live_story(opaque_side: bool, cancel_original: bool, sides: usize) {
         let (side_done, side_result) = signal::once();
         let side_context = database.thread_id.clone();
         let message_id = format!("side-{n}");
-        let _side = callers.scoped(&*spawner, "independent check-in arrival", async move {
-            side_done.resolve(arrival.run(json!({"messageId":message_id, "contextId":side_context, "role":"ROLE_USER", "parts":[{"text":"When is check-in?"}]}), None).await);
+        let task_id = follow_up.map(|_| original_task.clone());
+        let arrived = callers.scoped(&*spawner, "independent check-in arrival", async move {
+            side_done.resolve(arrival.run(json!({"messageId":message_id, "taskId":task_id, "contextId":side_context, "role":"ROLE_USER", "parts":[{"text":"When is check-in?"}]}), None).await);
         });
+        if follow_up.is_some() {
+            let partition = first_thread.partition(PARTITION_KEY);
+            let replied = async {
+                while !overtakes
+                    && !partition.task(&original_task).await.unwrap().is_some_and(|task| {
+                        task.data.status_message.is_some_and(|reply| {
+                            reply.parts[0].as_text() == Some("Check-in is at 3pm.")
+                        })
+                    })
+                    || service.owners.lock().len() < 2
+                {
+                    let next = clock.now().saturating_add(Duration::from_millis(50));
+                    clock.wait_until(next).await;
+                }
+            };
+            boundary(&*clock, "the follow-up's own turn or its place in the queue", replied).await;
+            // its message is with the session once the owner took the command
+            clock.wait_until(clock.now().saturating_add(Duration::from_millis(50))).await;
+            assert!(side_result.get().is_none(), "its task is still open");
+            following = Some((side_result, arrived));
+            continue;
+        }
         let side = boundary(
             &*clock,
             "independent task completion while original service is held",
@@ -625,8 +709,9 @@ async fn live_story(opaque_side: bool, cancel_original: bool, sides: usize) {
         original_result.get().is_none(),
         "the acknowledgement did not complete the original task"
     );
-    assert!(
+    assert_eq!(
         service.effects.lock().is_empty(),
+        !overtakes,
         "the service is still held when the independent task completes"
     );
     assert_eq!(service.starts.lock().len(), 1);
@@ -661,6 +746,12 @@ async fn live_story(opaque_side: bool, cancel_original: bool, sides: usize) {
     .unwrap();
     boundary(&*clock, "original tool body cleanup", body_closed.wait()).await.unwrap();
     assert_eq!(original.task.task_id, original_task);
+    if let Some((following, _arrived)) = following {
+        let followed = boundary(&*clock, "the follow-up's settlement", following.wait()).await;
+        let followed = followed.unwrap().unwrap();
+        assert_eq!(followed.task.task_id, original_task);
+        assert_eq!(followed.output, original.output);
+    }
     if cancel_original {
         assert_eq!(original.task.status, TaskState::Canceled);
         assert!(original.output.is_none());
@@ -668,7 +759,8 @@ async fn live_story(opaque_side: bool, cancel_original: bool, sides: usize) {
         assert_eq!(&*service.cancellations.lock(), std::slice::from_ref(&started.call_id));
     } else {
         assert_eq!(original.task.status, TaskState::Completed);
-        assert_eq!(original.output, Some(json!("Booked reservation R1.")));
+        let answer = if overtakes { "Check-in is at 3pm." } else { "Booked reservation R1." };
+        assert_eq!(original.output, Some(json!(answer)));
         assert_eq!(&*service.effects.lock(), std::slice::from_ref(&started));
         assert!(service.cancellations.lock().is_empty(), "observer loss is not task cancellation");
     }
@@ -682,7 +774,7 @@ async fn live_story(opaque_side: bool, cancel_original: bool, sides: usize) {
             .unwrap();
     assert!(matches!(native, ChatItem::FunctionCallOutput(output)
         if output.output == if cancel_original {""} else {"Reservation R1"}));
-    if !cancel_original {
+    if !cancel_original && !overtakes {
         let requests = models.requests.lock();
         let (_, delivery) =
             requests.iter().rev().find(|(source, _)| source == "Reserve a room.").unwrap();

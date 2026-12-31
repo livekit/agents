@@ -5,6 +5,7 @@ pub const DEFAULT_INFERENCE_URL: &str = "https://agent-gateway.livekit.cloud/v1"
 pub const STAGING_INFERENCE_URL: &str = "https://agent-gateway.staging.livekit.cloud/v1";
 
 pub const HEADER_USER_AGENT: &str = "User-Agent";
+pub(crate) const HEADER_AGENT_ID: &str = "X-LiveKit-Agent-ID";
 pub use lk_agents_abi::inference::{
     HEADER_INFERENCE_PRIORITY, HEADER_INFERENCE_PROVIDER, HEADER_SESSION_ID,
 };
@@ -64,7 +65,7 @@ pub fn identity_headers(
         ("X-LiveKit-Room-ID", nonempty(job.room_sid)),
         ("X-LiveKit-Job-ID", nonempty(job.job_id)),
         ("X-LiveKit-Worker-Token", nonempty(job.worker_token)),
-        ("X-LiveKit-Agent-ID", nonempty(job.agent_sid)),
+        (HEADER_AGENT_ID, nonempty(job.agent_sid)),
     ] {
         if let Some(value) = value {
             headers.insert(name, value);

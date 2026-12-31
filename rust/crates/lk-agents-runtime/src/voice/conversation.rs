@@ -264,7 +264,7 @@ impl VoiceRuntime {
                 self.perform_voice(vec![effect]);
                 self.apply_conversation_command(command, scope, local);
             }
-            (Work::Writing { write, local, .. }, Advance::Written(saved)) => {
+            (Work::Writing { mut write, mut local, .. }, Advance::Written(saved)) => {
                 if let Err(error) = &saved
                     && self.driver.retry_conversation_checkpoint(error)
                 {
@@ -275,7 +275,24 @@ impl VoiceRuntime {
                     }
                     return;
                 }
-                let failed = saved.as_ref().err().cloned();
+                let mut failed = saved.as_ref().err().cloned();
+                if let Ok(saved) = &saved
+                    && let ConversationWrite::Admission { outcome: Ok(admission), .. } = &mut write
+                    && let Some(saved) = crate::persistence::session_state::conversation(saved)
+                {
+                    let withdrawn = input::take_withdrawn(admission, &saved);
+                    if !withdrawn.is_empty() {
+                        local.retain(|delivery| !withdrawn.contains(delivery.request()));
+                        // the live view keeps the answer when it changed during the write
+                        let staged = self.conversation_snapshot().and_then(|mut state| {
+                            input::withdraw(&mut state, &withdrawn);
+                            let sink = self.session_sink.as_ref();
+                            sink.expect("a snapshot has a binding").stage_voice(state)
+                        });
+                        failed = staged.err();
+                        self.publish_local_input_candidates();
+                    }
+                }
                 if saved.is_ok() {
                     for delivery in local {
                         self.handle(

@@ -329,7 +329,7 @@ async fn a_refused_request_is_resent_after_a_jittered_doubling_backoff_within_it
     let (start, ms) = (clock.now(), Duration::from_millis);
     let deadline = start.saturating_add(Duration::from_secs(40));
     let attempts = parking_lot::Mutex::new(Vec::new());
-    let refused = super::Retry::until(clock.clone(), deadline, &crate::telemetry::Cx::NONE)
+    let refused = super::Retry::until(clock.clone(), deadline, &crate::telemetry::Cx::NONE, 0)
         .send(|| async {
             attempts.lock().push(clock.now().saturating_duration_since(start));
             Err::<(), _>(StorageError::Unavailable(Unapplied::local("retry: snapshot too old")))

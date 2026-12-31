@@ -18,10 +18,6 @@ SEARCHING = "Searching flights to Lisbon."
 DEPART = "Which day do you fly out?"
 BREAKFAST = "Breakfast is included."
 CANCELLED = "The task is cancelled; it has stopped."
-CONTINUED = pytest.mark.choice(
-    "C1: without a task_id, automatic routing may continue or replace the running task; this "
-    "scenario expects continue"
-)
 
 
 async def flight_request(chat: Chat, flights: Backend) -> Task:
@@ -83,7 +79,6 @@ async def test_a_backends_question_is_answered_in_text(delegation: Delegation) -
 
 
 @pytest.mark.parametrize("frontend", ["queue", "batch", "live"])
-@CONTINUED
 async def test_t1_a_burst_of_details_reaches_the_running_task(
     delegation: Delegation, frontend: str
 ) -> None:
@@ -135,7 +130,6 @@ async def test_a_side_question_is_answered_while_the_backend_works(
         assert await flight.received() == [BOOK_FLIGHT]
 
 
-@CONTINUED
 async def test_c1_a_typed_change_reaches_the_running_task(delegation: Delegation) -> None:
     restaurant = delegation.backend("restaurant", inbox="live")
     async with delegation.chat() as chat:
@@ -256,7 +250,6 @@ async def test_t2_a_question_heard_on_the_call_is_answered_in_text(delegation: D
         assert list(flights.tasks.values()) == [flight]
 
 
-# TODO: needs a livekit-server with livekit/livekit#5160; red on a released server
 async def test_t2_a_question_read_in_text_is_answered_on_the_call(delegation: Delegation) -> None:
     flights = delegation.backend("flights")
     thread = await delegation.thread()
@@ -284,7 +277,6 @@ async def test_a_typed_requests_result_is_read_while_the_person_is_on_the_call(
             assert await chat.read() == FLIGHT_BOOKED
 
 
-# TODO: needs a livekit-server with livekit/livekit#5160; red on a released server
 async def test_r4_a_task_left_running_by_the_call_is_continued_in_text(
     delegation: Delegation,
 ) -> None:

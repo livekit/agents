@@ -110,7 +110,7 @@ impl AgentActivity {
         let scheduling = &activity.speech_scheduler;
         let winding_down = scheduling.speech_ids().any(|id| match scheduling.status(id) {
             None => true,
-            Some(Status::Working) => !activity.tools_in_flight.contains(&id),
+            Some(Status::Working) => !activity.has_running_tools(id),
             Some(Status::Preemptive | Status::WaitingForTools(_)) => false,
             Some(Status::Current | Status::Queued | Status::Discarded) => true,
         });

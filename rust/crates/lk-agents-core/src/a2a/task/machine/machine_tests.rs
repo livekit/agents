@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::a2a::{DebounceSpec, PolicySpec};
-use lk_agents_abi::storage::TaskInternal;
 use lk_agents_abi::storage::Unapplied;
+use lk_agents_abi::storage::{TaskInternal, TaskReply};
 
 fn machine(policy: Policy) -> TaskMachine {
     continuing(policy, None)
@@ -28,7 +28,7 @@ fn continuing(policy: Policy, target: Option<&str>) -> TaskMachine {
 }
 
 fn opened(closed: bool, picked_up: bool) -> Completion {
-    Completion::Opened { closed, picked_up, history_end: 0.0 }
+    Completion::Opened { closed, picked_up, history_end: 0.0, scopes: Vec::new() }
 }
 
 /// Drives `m`, its orphans just recovered, through a turn whose pending question is `pending` and
@@ -145,6 +145,27 @@ fn a_completed_answer_still_hands_over_the_callers_lines() {
     assert_eq!(answer.patch.caller_transcript, Some(lines));
 }
 
+/// A correction whose turn comes first takes the task's own message along, with its lines.
+#[test]
+fn a_message_taken_along_keeps_its_callers_lines() {
+    use crate::a2a::caller_history::{CallerHistory, HistorySharing};
+    use lk_agents_abi::{ChatMessage, Role, a2a::metadata::KIND_KEY};
+    let said = ChatMessage::text("u1", Role::User, "From Newark", std::time::UNIX_EPOCH);
+    let said = [lk_agents_abi::ChatItem::Message(said)];
+    let history = CallerHistory::from_chat_items(&said, None, &HistorySharing::default()).unwrap();
+    let mut sender = machine(Policy::Queue);
+    let mut first = sender.message.to_a2a();
+    first.parts.push(history.to_part().unwrap());
+    first.metadata = Some([(KIND_KEY.to_owned(), "delegation".into())].into());
+    sender.message = Message::from_a2a(&first, 0.0, None).unwrap();
+    let waiting = TaskRow { task_id: "waiting".into(), ..sender.submitted().row("partition_key") };
+    let mut m = continuing(Policy::Queue, Some("waiting"));
+    let settled = settlement(&mut m, Some(waiting), answered("Friday"));
+    let answer = settled.transitions.iter().find(|t| t.task_id == "waiting").unwrap();
+    let kept = answer.patch.caller_transcript.as_ref().unwrap();
+    assert_eq!(kept.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(), ["From Newark"]);
+}
+
 #[test]
 fn batch_preserves_the_callers_continuation_target() {
     let mut m = machine(Policy::Batch);
@@ -165,7 +186,7 @@ fn batch_preserves_the_callers_continuation_target() {
         Operation::ReadWorking
     ));
     let pending = step(&mut m, Completion::Tasks(Vec::new()));
-    assert_eq!(pending, Operation::ReadPending(Some("waiting".into())));
+    assert_eq!(pending, Operation::ReadPending("waiting".into()));
 }
 
 /// A2A_SEED=310 (worker_lost_only_when_it_died, Task): a turn that lost the database abandoned
@@ -176,15 +197,10 @@ fn storage_failure_in_the_turn_fails_the_receipt_before_releasing_the_lane() {
     let mut m = machine(Policy::Queue);
     m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
     m.pending = Some(4);
-    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(None));
-    let pickup = operation(at(
-        &mut m,
-        Duration::ZERO,
-        Err(StorageError::Unavailable(Unapplied::local("offline"))),
-    ));
-    assert!(matches!(&pickup, Operation::Pickup(t) if t == "receipt"), "{pickup:?}");
+    assert!(matches!(step(&mut m, Completion::Done), Operation::Handle(_)));
+    let offline = StorageError::Unavailable(Unapplied::local("offline"));
     assert!(matches!(
-        step(&mut m, Completion::Picked(Some(TaskState::Working))),
+        operation(at(&mut m, Duration::ZERO, Err(offline))),
         Operation::FailOrphans { reason: TaskReason::StorageUnavailable, failed }
             if failed.len() == 1 && failed[0].0 == "receipt"
     ));
@@ -212,10 +228,8 @@ fn a_refused_save_in_the_handler_fails_the_receipt() {
         let error =
             HostError { kind, class: class.into(), ..HostError::new("save_context refused") };
         let raised = StorageError::Refused(error);
-        let pickup = operation(at(&mut m, Duration::ZERO, Err(raised)));
-        assert!(matches!(&pickup, Operation::Pickup(t) if t == "receipt"), "{class}: {pickup:?}");
         assert!(matches!(
-            step(&mut m, Completion::Picked(Some(TaskState::Working))),
+            operation(at(&mut m, Duration::ZERO, Err(raised))),
             Operation::FailOrphans { reason: TaskReason::StorageUnavailable, failed }
                 if failed.len() == 1 && failed[0].0 == "receipt"
         ));
@@ -239,8 +253,8 @@ fn a_task_failure_the_database_could_not_store_answers_its_error() {
     m.pending = Some(4);
     step(&mut m, Completion::Done);
     let unavailable = || Err(StorageError::Unavailable(Unapplied::local("unreachable")));
-    let pickup = operation(at(&mut m, Duration::ZERO, unavailable()));
-    assert!(matches!(&pickup, Operation::Pickup(t) if t == "receipt"), "{pickup:?}");
+    let fail = operation(at(&mut m, Duration::ZERO, unavailable()));
+    assert!(matches!(fail, Operation::FailOrphans { .. }), "{fail:?}");
     let effects = at(&mut m, Duration::ZERO, unavailable());
     assert!(
         matches!(&effects[..], [A2aTaskEffect::Finished(Err(StorageError::Unavailable(_)))]),
@@ -249,9 +263,9 @@ fn a_task_failure_the_database_could_not_store_answers_its_error() {
 }
 
 /// A dead holder's `working` rows fail worker-lost, except the message's own task and a task a
-/// handler answered `Working`, which no run holds; a named task that already ended is not failed.
+/// handler answered `Working`, which no run holds.
 #[test]
-fn recovery_fails_exactly_the_orphans_and_never_an_ended_task() {
+fn recovery_fails_exactly_the_orphans() {
     let mut m = machine(Policy::Queue);
     m.phase = Phase::Run { path: Path::Main, step: RunStep::Open };
     m.pending = Some(1);
@@ -268,16 +282,39 @@ fn recovery_fails_exactly_the_orphans_and_never_an_ended_task() {
             if failed.iter().map(|f| f.0.as_str()).eq(["dead"])),
         "{fail:?}"
     );
-    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(None));
-    // the lease ran out: the receipt fails lease-timeout, unless a client already ended it
-    let mut m = machine(Policy::Queue);
+    assert!(matches!(step(&mut m, Completion::Done), Operation::Handle(_)));
+}
+
+#[test]
+fn a_follow_up_waits_again_while_its_task_is_open() {
+    let rejected = || Err(StorageError::Rejected { running_task_id: None });
+    let mut m = continuing(Policy::Queue, Some("first"));
     m.phase = Phase::Run { path: Path::Main, step: RunStep::Open };
     m.pending = Some(1);
-    let rejected = StorageError::Rejected { running_task_id: None };
-    assert!(matches!(operation(at(&mut m, Duration::ZERO, Err(rejected))), Operation::Pickup(_)));
-    assert!(
-        matches!(step(&mut m, Completion::Picked(None)), Operation::ReadTask(t) if t == "receipt")
-    );
+    for (target, then_fails) in [(TaskState::Working, false), (TaskState::Completed, true)] {
+        let read = operation(at(&mut m, Duration::ZERO, rejected()));
+        assert!(matches!(&read, Operation::ReadTask(t) if t == "first"), "{read:?}");
+        let next = step(&mut m, Completion::Task(Some(row(target))));
+        assert_eq!(matches!(next, Operation::FailOrphans { .. }), then_fails);
+    }
+}
+
+#[test]
+fn a_follow_up_pauses_before_it_opens_again_after_no_wait_or_a_failed_read() {
+    let unavailable = || Err(StorageError::Unavailable(Unapplied::local("down")));
+    for (wait, read) in [
+        (Duration::ZERO, Ok(Completion::Task(Some(row(TaskState::Working))))),
+        (Duration::from_secs(2), unavailable()),
+    ] {
+        let mut m = continuing(Policy::Queue, Some("first"));
+        m.wait_timeout = wait;
+        m.phase = Phase::Run { path: Path::Main, step: RunStep::Target };
+        m.pending = Some(1);
+        assert!(at(&mut m, Duration::ZERO, read).is_empty(), "{wait:?}");
+        assert_eq!(m.wake_at(), Some(PARTITION_POLL_PAUSE));
+        let open = operation(m.handle(A2aTaskEvent::Wake, PARTITION_POLL_PAUSE));
+        assert!(matches!(open, Operation::Open { confirm_every: Some(_), .. }), "{open:?}");
+    }
 }
 
 #[test]
@@ -321,9 +358,8 @@ fn every_typed_storage_error_on_the_partition_claim_has_its_outcome() {
     let mut m = machine(Policy::Queue);
     m.phase = Phase::Run { path: Path::Main, step: RunStep::Open };
     m.pending = Some(1);
-    assert!(matches!(operation(at(&mut m, Duration::ZERO, Err(rejected))), Operation::Pickup(_)));
     assert!(matches!(
-        step(&mut m, Completion::Picked(Some(TaskState::Submitted))),
+        operation(at(&mut m, Duration::ZERO, Err(rejected))),
         Operation::FailOrphans { reason: TaskReason::LeaseTimeout, .. }
     ));
     // anything else ends the request with its typed error
@@ -371,9 +407,8 @@ fn a_submitted_task_whose_waiter_died_is_failed_once_the_wait_ran_out() {
     }
     assert!(reopened, "the stale submitted task was watched forever");
     assert!(now >= Duration::from_secs(2), "not before the wait ran out");
-    assert!(matches!(step(&mut m, opened(false, false)), Operation::Pickup(_)));
     assert!(matches!(
-        step(&mut m, Completion::Picked(Some(TaskState::Submitted))),
+        step(&mut m, opened(false, false)),
         Operation::FailOrphans { reason: TaskReason::WorkerLost, .. }
     ));
     assert!(matches!(step(&mut m, Completion::Done), Operation::ReadWorking));
@@ -381,6 +416,27 @@ fn a_submitted_task_whose_waiter_died_is_failed_once_the_wait_ran_out() {
     assert!(matches!(step(&mut m, Completion::Done), Operation::ReadTask(_)));
     let effects = at(&mut m, now, Ok(Completion::Task(Some(row(TaskState::Failed)))));
     assert!(matches!(&effects[..], [A2aTaskEffect::Finished(Ok(Answer { task: Some(_), .. }))]));
+}
+
+/// A recovery spares a `working` task that a waiting message holds open: its watcher looks again
+/// after a pause, not at once.
+#[test]
+fn a_watcher_pauses_after_a_recovery_that_left_its_task_open() {
+    let mut m = machine(Policy::Queue);
+    m.handle(A2aTaskEvent::Start, Duration::ZERO);
+    let working = || Completion::Task(Some(row(TaskState::Working)));
+    assert!(matches!(step(&mut m, working()), Operation::ReadTask(_)));
+    for now in [Duration::ZERO, Duration::from_millis(100)] {
+        let open = operation(at(&mut m, now, Ok(working())));
+        assert!(matches!(open, Operation::Open { .. }), "{open:?}");
+        assert!(matches!(step(&mut m, opened(false, false)), Operation::ReadWorking));
+        assert!(matches!(step(&mut m, Completion::Tasks(Vec::new())), Operation::CloseRun));
+        assert!(matches!(step(&mut m, Completion::Done), Operation::ReadTask(_)));
+        assert!(at(&mut m, now, Ok(working())).is_empty(), "recovered again at once");
+        let wake = m.wake_at().expect("polling");
+        assert!(wake > now);
+        assert!(matches!(operation(m.handle(A2aTaskEvent::Wake, wake)), Operation::ReadTask(_)));
+    }
 }
 
 /// A2A_SEED=794 (worker_lost_only_when_it_died, Task): a resend's watcher, its own wait run out,
@@ -523,9 +579,7 @@ fn a_rejected_continuation_fails_its_own_task_and_leaves_the_question_pending() 
         let mut m = continuing(Policy::Queue, Some("waiting"));
         let commit = turn(&mut m, Some(question()), answered("Tuesday"));
         assert!(matches!(commit, Operation::Commit { answer_task: Some(t), .. } if t == "waiting"));
-        let pickup = operation(at(&mut m, Duration::ZERO, Err(error)));
-        assert!(matches!(&pickup, Operation::Pickup(t) if t == "receipt"), "{pickup:?}");
-        let fail = step(&mut m, Completion::Picked(Some(TaskState::Working)));
+        let fail = operation(at(&mut m, Duration::ZERO, Err(error)));
         assert!(
             matches!(&fail, Operation::FailOrphans { reason: TaskReason::StorageUnavailable, .. }),
             "{fail:?}"
@@ -556,7 +610,8 @@ fn a_refused_drain_commit_fails_the_rows_it_picked_up() {
             if failed.len() == 1 && failed[0].0 == "drained"),
         "{fail:?}"
     );
-    assert!(matches!(step(&mut m, Completion::Done), Operation::Pickup(t) if t == "receipt"));
+    assert!(matches!(step(&mut m, Completion::Done), Operation::FailOrphans { failed, .. }
+            if failed[0].0 == "receipt"));
 }
 
 /// A2A_SEED=1 8 9 (answer_is_an_outcome, Queue): a run closed with nothing of its own whose
@@ -569,10 +624,8 @@ fn a_refused_close_fails_the_task_storage_unavailable() {
     m.pending = Some(1);
     assert!(matches!(step(&mut m, opened(true, false)), Operation::CloseRun));
     let refused = StorageError::Unavailable(Unapplied::local("sqlite: disk I/O error"));
-    let pickup = operation(at(&mut m, Duration::ZERO, Err(refused)));
-    assert!(matches!(&pickup, Operation::Pickup(t) if t == "receipt"), "{pickup:?}");
     assert!(matches!(
-        step(&mut m, Completion::Picked(Some(TaskState::Submitted))),
+        operation(at(&mut m, Duration::ZERO, Err(refused))),
         Operation::FailOrphans { reason: TaskReason::StorageUnavailable, failed }
             if failed.len() == 1 && failed[0].0 == "receipt"
     ));
@@ -591,11 +644,9 @@ fn a_refused_commit_of_an_unwritten_receipt_answers_the_error() {
     m.pending = Some(1);
     assert!(matches!(step(&mut m, opened(true, false)), Operation::CloseRun));
     let refused = StorageError::Unavailable(Unapplied::local("sqlite: disk I/O error"));
-    let pickup = operation(at(&mut m, Duration::ZERO, Err(refused)));
-    assert!(matches!(&pickup, Operation::Pickup(t) if t == "receipt"), "{pickup:?}");
-    assert!(
-        matches!(step(&mut m, Completion::Picked(None)), Operation::ReadTask(t) if t == "receipt")
-    );
+    let fail = operation(at(&mut m, Duration::ZERO, Err(refused)));
+    assert!(matches!(fail, Operation::FailOrphans { .. }), "{fail:?}");
+    assert!(matches!(step(&mut m, Completion::Done), Operation::ReadTask(t) if t == "receipt"));
     let effects = at(&mut m, Duration::ZERO, Ok(Completion::Task(None)));
     assert!(
         matches!(&effects[..], [A2aTaskEffect::Finished(Err(StorageError::Unavailable(_)))]),
@@ -604,24 +655,76 @@ fn a_refused_commit_of_an_unwritten_receipt_answers_the_error() {
 }
 
 /// A2A_SEED=68 88 130 (one_question_pending, Partition): a reply naming a question that a turn ahead
-/// already merged found no pending question and asked its own beside the newer one still waiting.
-/// Task correlation uses the waiting row, while the owner still classifies the human input.
+/// already merged continues the task that answers it, and never asks beside a waiting question.
 #[test]
-fn a_reply_to_a_merged_question_answers_the_one_waiting_now() {
+fn a_reply_to_a_merged_question_continues_the_task_that_answers_it() {
     let mut m = continuing(Policy::Queue, Some("merged"));
-    m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
-    m.pending = Some(1);
-    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(Some("merged".into())));
-    assert_eq!(step(&mut m, Completion::Task(None)), Operation::ReadPending(None));
-    let Operation::Stage(staged) = step(&mut m, Completion::Task(Some(question()))) else {
-        panic!("the waiting question is settled before the handler")
+    let answer = turn(&mut m, Some(question()), answered("Saturday"));
+    assert!(matches!(answer, Operation::Commit { answer_task: Some(t), .. } if t == "waiting"));
+    let row = TaskRow { task_id: "waiting".into(), ..row(TaskState::Completed) };
+    let committed = Completion::Committed { task: Some(row), run_id: "receipt".into() };
+    // the request ends under the task it named, which says who answered
+    assert_eq!(step(&mut m, committed), Operation::ReadTask("receipt".into()));
+}
+
+/// An overtaken correction of a merged task waits for the owner's answer, then ends on the task it
+/// named: a caller sent to a working owner would find no answer there.
+#[test]
+fn an_overtaken_correction_of_a_merged_task_ends_on_the_task_it_named() {
+    let mut m = continuing(Policy::Queue, Some("merged"));
+    turn(&mut m, Some(question()), answered("Saturday"));
+    let owner = |status| {
+        let message_id = Some("asked".into());
+        TaskRow { task_id: "waiting".into(), message_id, ..row(status) }
     };
-    let waiting = staged.transitions.iter().find(|t| t.task_id == "waiting").expect("settled");
-    assert_eq!(waiting.status, TaskState::Completed);
-    assert!(staged.edits.is_empty(), "transport admission cannot rewrite a tool result");
-    let Operation::Handle(_) = step(&mut m, Completion::Done) else {
-        panic!("the handler receives the whole message")
-    };
+    let held = Some(owner(TaskState::Working));
+    let committed = Completion::Committed { task: held, run_id: "receipt".into() };
+    assert!(at(&mut m, Duration::ZERO, Ok(committed)).is_empty());
+    let read = operation(m.handle(A2aTaskEvent::Wake, Duration::from_secs(1)));
+    assert_eq!(read, Operation::ReadTask("waiting".into()));
+    let done = Completion::Task(Some(owner(TaskState::Completed)));
+    assert_eq!(step(&mut m, done), Operation::ReadTask("merged".into()));
+}
+
+/// A message without a task id is new work, and the waiting question is not read.
+#[test]
+fn an_unaddressed_message_leaves_the_waiting_task_waiting() {
+    for channel in [crate::a2a::A2A_CHANNEL, crate::a2a::DELEGATION_CHANNEL] {
+        let mut m = machine(Policy::Queue);
+        m.message.channel = channel.into();
+        m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
+        m.pending = Some(1);
+        let Operation::Handle(handle) = step(&mut m, Completion::Done) else {
+            panic!("the message opens its own handler")
+        };
+        assert_eq!(handle.task_id, "receipt", "{channel}");
+    }
+}
+
+/// A message whose named task ended while it waited runs nothing and answers no other question:
+/// its row points at that task.
+#[test]
+fn a_message_to_a_task_that_ended_meanwhile_does_not_run() {
+    use crate::a2a::{A2A_CHANNEL, DELEGATION_CHANNEL};
+    for (policy, channel) in [
+        (Policy::Queue, A2A_CHANNEL),
+        (Policy::Queue, DELEGATION_CHANNEL),
+        (Policy::Reject, A2A_CHANNEL),
+        (Policy::Live, A2A_CHANNEL),
+    ] {
+        let mut m = continuing(policy, Some("ended"));
+        m.message.channel = channel.into();
+        m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
+        m.pending = Some(1);
+        assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending("ended".into()));
+        let Operation::Stage(staged) = step(&mut m, Completion::Task(None)) else {
+            panic!("the message's row is settled without a handler")
+        };
+        let [row] = &staged.transitions[..] else { panic!("{staged:?}") };
+        assert_eq!((row.task_id.as_str(), row.status), ("receipt", TaskState::Completed));
+        assert_eq!(row.patch.metadata, Some(crate::a2a::merged_into("ended")));
+        assert!(matches!(step(&mut m, Completion::Done), Operation::Commit { .. }));
+    }
 }
 
 /// A2A_SEED=181 350 616 (commit_is_what_the_run_staged, Concurrent): overlapping concurrent turns
@@ -650,6 +753,50 @@ fn a_watched_task_that_asks_a_question_is_answered() {
         at(&mut m, Duration::ZERO, Ok(Completion::Task(Some(row(TaskState::InputRequired)))));
     let [A2aTaskEffect::Finished(Ok(answer))] = effects.as_slice() else { panic!("{effects:?}") };
     assert_eq!(answer.task.as_ref().map(|t| t.status), Some(TaskState::InputRequired));
+}
+
+/// A follow-up's stream carries the reply to its own message, once, also when the task ended first.
+#[test]
+fn a_follow_up_publishes_the_reply_to_its_message_once() {
+    let mut m = continuing(Policy::Live, Some("waiting"));
+    m.phase = Phase::Observe;
+    m.pending = Some(1);
+    let replied = |message: &str| {
+        let mut working = row(TaskState::Working);
+        let reply = TaskReply { message_id: message.into(), text: "Noted.".into() };
+        working.internal = Some(TaskInternal { replies: vec![reply], ..Default::default() });
+        working
+    };
+
+    assert_eq!(step(&mut m, Completion::Task(Some(replied("older")))), Operation::ReadInbox);
+    m.phase = Phase::Observe;
+    let ended = TaskRow { status: TaskState::Completed, ..replied("m") };
+    let published = step(&mut m, Completion::Task(Some(ended.clone())));
+    assert!(matches!(published, Operation::Reply { text, .. } if text == "Noted."));
+    assert!(matches!(step(&mut m, Completion::Done), Operation::ReadTask(_)));
+    let effects = at(&mut m, Duration::ZERO, Ok(Completion::Task(Some(ended))));
+    assert!(matches!(effects.as_slice(), [A2aTaskEffect::Finished(Ok(_))]), "{effects:?}");
+}
+
+/// A reply that the owner of a merged task stores is sent under the task the request named, also
+/// when the owner is answered first.
+#[test]
+fn a_reply_on_the_owner_of_a_merged_task_is_sent_under_the_named_task() {
+    let mut m = continuing(Policy::Live, Some("merged"));
+    m.phase = Phase::Observe;
+    m.pending = Some(1);
+    let reply = TaskReply { message_id: "m".into(), text: "Noted.".into() };
+    let owner = TaskRow {
+        task_id: "owner".into(),
+        message_id: Some("asked".into()),
+        internal: Some(TaskInternal { replies: vec![reply], ..Default::default() }),
+        ..row(TaskState::Completed)
+    };
+    let sent = step(&mut m, Completion::Task(Some(owner.clone())));
+    assert_eq!(sent, Operation::Reply { task_id: "merged".into(), text: "Noted.".into() });
+    step(&mut m, Completion::Done);
+    let next = step(&mut m, Completion::Task(Some(owner)));
+    assert_eq!(next, Operation::ReadTask("merged".into()));
 }
 
 /// A run that raises writes only its `run_ended`;
@@ -702,6 +849,41 @@ fn a_receipt_answered_working_is_answered() {
     let effects = at(&mut m, Duration::ZERO, Ok(Completion::Task(Some(row))));
     let [A2aTaskEffect::Finished(Ok(answer))] = effects.as_slice() else { panic!("{effects:?}") };
     assert_eq!(answer.task.as_ref().map(|t| t.status), Some(TaskState::Working));
+}
+
+/// An answer naming a task and the next request without one drain as two turns: the first
+/// continues the named task.
+#[test]
+fn an_answer_drains_apart_from_the_next_request() {
+    use lk_agents_abi::storage::thread::RoutedInbox;
+    for kind in [None, Some(crate::a2a::DELEGATION_CHANNEL)] {
+        let mut m = machine(Policy::Batch);
+        m.phase = Phase::Inbox;
+        m.pending = Some(1);
+        let row = |id: i64, target: Option<&str>| {
+            let mut message = m.message.to_a2a();
+            message.task_id = target.map(str::to_owned);
+            message.metadata = kind.map(|kind| {
+                [(lk_agents_abi::a2a::metadata::KIND_KEY.to_owned(), kind.into())].into()
+            });
+            let row = InboxRow {
+                id,
+                partition_key: "partition_key".into(),
+                task_id: format!("task-{id}"),
+                message_id: format!("message-{id}"),
+                message,
+                received_at_ms: 0,
+            };
+            RoutedInbox { row, endpoint: None }
+        };
+        let rows = vec![row(1, Some("asked")), row(2, None)];
+        assert!(matches!(step(&mut m, Completion::Inbox(rows)), Operation::Open { .. }));
+        let mut op = step(&mut m, opened(false, false));
+        while let Operation::Pickup(_) = op {
+            op = step(&mut m, Completion::Picked(Some(TaskState::Submitted)));
+        }
+        assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending("asked".into()));
+    }
 }
 
 #[test]

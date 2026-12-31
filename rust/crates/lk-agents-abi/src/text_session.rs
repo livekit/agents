@@ -130,6 +130,7 @@ pub struct LiveTurnReport {
     pub turn: u64,
     pub origin: LiveTurnOrigin,
     pub result: Box<Result<TextSessionTurn, TextSessionError>>,
+    /// The task has other open work, a running tool or a waiting message: this is no outcome.
     pub working: bool,
 }
 
