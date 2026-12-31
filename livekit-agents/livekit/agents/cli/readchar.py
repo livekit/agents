@@ -251,7 +251,16 @@ def _win_readkey() -> str:
         raise KeyboardInterrupt
 
     if ch in "\x00\xe0":
-        ch = "\x00" + _win_readchar()
+        import msvcrt
+
+        # "\xe0" is also "à" typed as text. The C runtime holds a special key's second half in
+        # its one-character pushback buffer, so ungetwch() fails only when one is pending.
+        try:
+            msvcrt.ungetwch(ch)  # type: ignore
+        except OSError:
+            ch = "\x00" + _win_readchar()
+        else:
+            _win_readchar()  # typed text: take it back out of the buffer
 
     # Handle UTF‑16 surrogate pairs (high surrogate from \uD800 to \uDFFF)
     # See https://docs.python.org/3/c-api/unicode.html#c.Py_UNICODE_IS_SURROGATE
