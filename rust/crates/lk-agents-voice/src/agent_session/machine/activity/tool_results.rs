@@ -7,6 +7,7 @@ use crate::tool_executor::{Delivery, Handling, StepEnd, ToolFollowUp, ToolsExecu
 use crate::trace::{CoreStep, ToolStep};
 use lk_agents_abi::{ChatItem, Ts};
 use lk_agents_core::agent_run::AgentRunContinuation;
+use lk_agents_core::delegation::remote::facts;
 use std::collections::BTreeMap;
 
 // AgentRun selects the tool outcome; voice only adds floor and interruption constraints.
@@ -111,6 +112,27 @@ impl VoiceDriver {
         self.finish_tool_results(handling, true);
     }
 
+    /// Lists a result the person must hear, which the receipt of a message to a running task is
+    /// not. A realtime server is sent no note on it, so a realtime session lists none.
+    pub(super) fn must_hear(&mut self, output: &lk_agents_abi::FunctionCallOutput) {
+        let receipt = matches!(output.output.as_str(), facts::FORWARDED | facts::TRACKED);
+        if !receipt && self.activity.realtime().is_none() {
+            self.activity.tools.unheard.add(output);
+        }
+    }
+
+    /// The planned step of `speech` ended with `text` heard; a discarded preemptive reply never
+    /// was one.
+    pub(super) fn step_heard(&mut self, speech: SpeechId, text: &str, cut: bool) {
+        let state = self.activity.speech_scheduler.speech(speech);
+        let unheard = &mut self.activity.tools.unheard;
+        if state.is_some_and(|s| s.scheduled()) {
+            unheard.reply_ended(speech, text, cut);
+        } else {
+            unheard.forget(speech);
+        }
+    }
+
     fn finish_tool_results(&mut self, handling: Handling, hosted: bool) {
         let Handling { speech, step, end, mut items, terminal_call, mut event } = handling;
         // Host tool-executed handlers may have awaited while the user cut this speech.
@@ -166,6 +188,21 @@ impl VoiceDriver {
                 // Recorded now: after every item the session stamped before it, so the
                 // history holds two replies' questions in the order they were put.
                 output.created_at = output.created_at.max(self.step.wall());
+            }
+        }
+        for item in &items {
+            // a running call has no result yet, and no reply tells one said as written
+            let untold = |output: &lk_agents_abi::FunctionCallOutput| {
+                end.executions.iter().any(|execution| {
+                    execution.call.call_id == output.call_id
+                        && (execution.end.is_none()
+                            || matches!(execution.delivery, Some(Delivery::Say(_))))
+                })
+            };
+            if let ChatItem::FunctionCallOutput(output) = item
+                && !untold(output)
+            {
+                self.must_hear(output);
             }
         }
         if let Some(rt) = self.activity.realtime_activity()

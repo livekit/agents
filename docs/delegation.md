@@ -904,6 +904,8 @@ announcement. Exact output retains the [delivery outcomes](#progress-and-exact-o
 `ctx.say()` and is not automatically replayed; an upstream receipt does not establish downstream
 hearing. Streamed text follows the same distinction between delivered and missing content.
 
+With a pipeline model, a result whose reply was cut stays unheard, and the next model requests have a note on what the person missed; see [when the fast brain runs](voice-session.md#when-the-fast-brain-runs).
+
 **Example:** The person hears "Your Friday table is confirmed" but interrupts before the
 reference number with "What's the address?". The frontend answers about the address and can
 include the still-needed reference. It does not rebook or restart the whole confirmation.

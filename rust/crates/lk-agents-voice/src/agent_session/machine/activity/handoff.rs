@@ -384,6 +384,14 @@ impl VoiceDriver {
         true
     }
 
+    /// The application chose the history `agent` works on.
+    pub(super) fn replace_history(&mut self, items: Vec<lk_agents_abi::ChatItem>, agent: &str) {
+        let was = self.session.chat_ctx.agent_chat_ctx().items;
+        self.activity.tools.unheard.history_replaced(&was, &items);
+        self.session.chat_ctx.update_agent_chat_ctx(items, agent);
+        self.local_history_observed(agent);
+    }
+
     /// Reconfigure the running session for a new agent; unchanged streams keep running.
     pub(crate) fn update_agent(&mut self, now: Ts, update: AgentUpdate) {
         let (stt_reopened, vad_reopened) = (update.stt.is_given(), update.vad.is_given());
@@ -426,10 +434,7 @@ impl VoiceDriver {
         let replaced_ctx = chat_ctx.is_some();
         let agent = self.activity.agent.clone();
         match chat_ctx {
-            Some(items) => {
-                self.session.chat_ctx.update_agent_chat_ctx(items, &agent);
-                self.local_history_observed(&agent);
-            }
+            Some(items) => self.replace_history(items, &agent),
             None => {
                 let from = self.session.chat_ctx.agent().to_owned();
                 let items = self.session.chat_ctx.hand_to(&agent, &tool_names);
