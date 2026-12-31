@@ -253,6 +253,7 @@ struct State {
     read_gate: Option<ReadGate>,
     authored_history: u64,
     rng: fastrand::Rng,
+    jitter: fastrand::Rng,
     /// Faults and latency start once the store is open.
     armed: bool,
     commit_answer_lost: bool,
@@ -319,6 +320,7 @@ impl FakeDatabase {
             read_gate: None,
             authored_history: 0,
             rng,
+            jitter: fastrand::Rng::with_seed(seed),
             armed: false,
             commit_answer_lost: false,
             down_until: Ts::ZERO,
@@ -583,6 +585,10 @@ impl Drop for Reading<'_> {
 
 #[async_trait::async_trait]
 impl ThreadDbConnection for FakeConnection {
+    fn retry_seed(&self) -> u64 {
+        self.db.state.lock().jitter.u64(..)
+    }
+
     async fn query(&self, statement: Statement) -> Result<Vec<Row>, StorageError> {
         let rows = self.query_once(statement).await;
         self.db.owe_resend(&rows);
