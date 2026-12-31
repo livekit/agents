@@ -236,7 +236,7 @@ async def test_a_request_queued_past_the_wait_timeout_fails_lease_timeout(
         await call.say("Book a flight to Porto", starts=flights)
 
         await delegation.skip(QUEUE_WAIT + 1)
-        await delegation.told(FRONTEND, "lease-timeout")
+        assert "lease-timeout" in await call.hear()
         assert list(flights.tasks.values()) == [flight]
         await flight.finish(FLIGHT_BOOKED)
         assert await call.hear() == FLIGHT_BOOKED
