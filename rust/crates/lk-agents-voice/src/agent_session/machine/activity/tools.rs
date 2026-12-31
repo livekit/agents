@@ -604,7 +604,9 @@ impl VoiceDriver {
         if let Some(delivery) = delivery {
             self.deliver_outcome(self.step.now, running.speech, delivery);
         }
-        if reply_required {
+        // AMD owns replies while it runs: an update that arrives then keeps its output on the
+        // record and owes no reply, before or after the run ends.
+        if reply_required && !self.activity.amd_attached() {
             let mut hosted = running.hosted.clone();
             hosted.invocation.operation = self.activity.tools.mint_operation();
             let output_id = running.output_id.clone();

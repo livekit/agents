@@ -237,7 +237,12 @@ impl VoiceDriver {
     /// `Command::Run`: `VoiceSession._run()`.
     pub(crate) fn on_run(&mut self, now: Ts, spec: RunSpec) {
         let closing = self.session.closing.is_some();
-        let run = match self.session.runs.open(&spec, closing) {
+        let opened = if spec.user_input.is_some() && self.activity.amd_attached() {
+            Err(RunRefusal::AmdAttached)
+        } else {
+            self.session.runs.open(&spec, closing)
+        };
+        let run = match opened {
             Ok(run) => run,
             Err(cause) => {
                 self.publish_event(SessionEvent::RunRefused { cause, host: spec.host });

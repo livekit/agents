@@ -292,7 +292,9 @@ impl VoiceDriver {
         plan.tools = offered.clone();
         plan.input_check = None;
         plan.record = None;
-        plan.turn_instructions = None;
+        if plan.turn_instructions_scope == crate::generation::TurnInstructionsScope::Once {
+            plan.turn_instructions = None;
+        }
         plan.on_enter = false;
         plan.running_tool_calls = Vec::new();
         let mut reply = ReplyRun::new(run, toolset.agent.clone(), plan, realtime, request);

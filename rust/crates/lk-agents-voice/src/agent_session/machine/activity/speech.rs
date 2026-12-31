@@ -32,12 +32,21 @@ struct EndOfSpeech {
 /// exists.
 pub(crate) const SAY_WITHOUT_TTS_REFUSED: &str = "trying to generate speech from text without a TTS model or a RealtimeSession that supports say(); add a TTS model to AgentSession to enable say()";
 
+/// `say()` while an AMD run is attached: AMD would hold the speech and play it after detection.
+pub(crate) const SAY_UNDER_AMD_REFUSED: &str = "say() is not supported while AMD is running";
+/// `generate_reply()` while an AMD run is attached.
+pub(crate) const GENERATE_REPLY_UNDER_AMD_REFUSED: &str =
+    "generate_reply() is not supported while AMD is running";
+
 pub(crate) struct SpeechSpec {
     pub(crate) input_check: Option<InputCheck>,
     pub(crate) guardrail: Option<Box<lk_agents_abi::voice::session_effects::GuardrailAction>>,
     pub(crate) voice_run: VoiceRunParticipation,
     pub(crate) new_message: Option<ChatMessage>,
     pub(crate) turn_instructions: Option<String>,
+    /// Whether `turn_instructions` stay for the reply's tool follow-ups, as AMD's stage
+    /// instructions do (spec §10.2).
+    pub(crate) turn_instructions_scope: crate::generation::TurnInstructionsScope,
     /// Questions to present with the task status when the request is planned.
     pub(crate) asks: Vec<Question>,
     pub(crate) source: ReplySource,
@@ -75,6 +84,7 @@ impl SpeechSpec {
             voice_run: kind.voice_run(),
             new_message: None,
             turn_instructions: None,
+            turn_instructions_scope: crate::generation::TurnInstructionsScope::Once,
             asks: Vec::new(),
             source,
             allow_interruptions,
@@ -114,6 +124,19 @@ impl VoiceDriver {
             && self.activity.handoff.draining()
         {
             return self.activity.handoff.held_speech.push(cmd);
+        }
+        // AMD owns replies while it runs; only its opening speaks before a prediction.
+        if self.activity.amd_attached() {
+            match cmd {
+                SpeechCommand::Say { call, .. } => {
+                    return self.fail_waiter(call, SpeechKind::Say, SAY_UNDER_AMD_REFUSED);
+                }
+                SpeechCommand::GenerateReply(request) => {
+                    let kind = SpeechKind::GenerateReply;
+                    return self.fail_waiter(request.call, kind, GENERATE_REPLY_UNDER_AMD_REFUSED);
+                }
+                _ => {}
+            }
         }
         match cmd {
             SpeechCommand::GenerateReply(request) => self.generate_reply(now, request),
@@ -315,8 +338,15 @@ impl VoiceDriver {
     }
 
     /// The reply to a decided user turn. A preemptive generation for another turn is discarded;
-    /// adopted, the user item enters the conversation as the turn is committed.
-    pub(crate) fn reply_to_turn(&mut self, now: Ts, info: &EndOfTurnInfo, edits: TurnEdits) {
+    /// adopted, the user item enters the conversation as the turn is committed. `gate` is what
+    /// AMD's decision for the turn adds to the reply's request. The reply, when one was admitted.
+    pub(crate) fn reply_to_turn(
+        &mut self,
+        now: Ts,
+        info: &EndOfTurnInfo,
+        edits: TurnEdits,
+        gate: Option<super::amd_gate::ReplyPayload>,
+    ) -> Option<SpeechId> {
         self.activity.last_turn = Some(info.turn_id);
         if let Some(action) = edits.guardrail.as_deref().filter(|a| a.block) {
             self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
@@ -331,18 +361,16 @@ impl VoiceDriver {
                 Source::UserTurn { turn: info.turn_id },
                 Visibility::Both,
             );
-            if let Some(text) = self.guardrail_replacement(action.say.clone()) {
-                self.on_speech(
-                    now,
-                    SpeechCommand::Say {
-                        text: SayText::Text(text),
-                        allow_interruptions: None,
-                        add_to_chat_ctx: true,
-                        call: None,
-                    },
-                );
+            // The replacement is the turn's reply: under AMD it is held as one, not refused.
+            let text = self.guardrail_replacement(action.say.clone())?;
+            if self.realtime_says() {
+                self.realtime_say(now, text, None, true, None);
+                return None;
             }
-            return;
+            let interruptible = self.session.config.effective.turn.interruption.enabled();
+            let spec = SpeechSpec::new(SpeechKind::Say, ReplySource::Text(text), interruptible);
+            let speech = self.start_speech(now, spec);
+            return self.activity.speech_scheduler.contains(speech).then_some(speech);
         }
         // A realtime session answers from the audio it heard: the STT's words are neither sent
         // nor kept; the server's own transcript fills the user item.
@@ -351,15 +379,21 @@ impl VoiceDriver {
             // Its speech is announced now, so the metrics name it.
             let speech = self.realtime_checked_turn(now, edits.guardrail.as_deref());
             self.emit_eou_metrics(info, speech);
-            return;
+            return speech;
         }
-        let questions = self.turn_questions(edits.chat_ctx.as_ref());
+        // A reply with AMD's stage instructions asks none: they stay queued for a later reply.
+        let staged = gate.as_ref().is_some_and(super::amd_gate::ReplyPayload::has_stage);
+        let questions =
+            if staged { Vec::new() } else { self.turn_questions(edits.chat_ctx.as_ref()) };
         // A preemptive generation for another turn, against a record since changed, or whose
-        // request the hook edited, answers a question this turn is not asking.
+        // request the hook edited, answers a question this turn is not asking. Nor does one when
+        // AMD's decision adds instructions or DTMF to the request.
         let edited = edits.guardrail.is_some()
+            || edits.input_check.is_some()
             || edits.instructions.is_some()
             || edits.chat_ctx.is_some()
-            || edits.user_text.is_some();
+            || edits.user_text.is_some()
+            || gate.as_ref().is_some_and(super::amd_gate::ReplyPayload::changes_request);
         if let Some(preemptive) = self.activity.preemptive.take()
             && (preemptive.turn != info.turn_id
                 || edited
@@ -370,9 +404,16 @@ impl VoiceDriver {
             self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
         }
         let adopted = self.adopt_preemptive_generation(now, &info.new_transcript);
-        let TurnEdits { instructions, chat_ctx, user_text, guardrail } = edits;
+        let TurnEdits { instructions, chat_ctx, user_text, guardrail, input_check } = edits;
         let user = self.user_turn_item(info, user_text.as_deref());
         if let Some(preemptive) = adopted {
+            // It fixed its interruptibility when it started. An AMD run forces that on while
+            // attached, so it takes the value a new reply would have now.
+            let interruptible = self.session.config.effective.turn.interruption.enabled();
+            let s = &self.activity.speech_scheduler;
+            if s.speech(preemptive).is_some_and(|h| h.allow_interruptions() != interruptible) {
+                self.set_allow_interruptions(preemptive, interruptible);
+            }
             if let Some(state) = self.activity.speech_scheduler.speech_mut(preemptive) {
                 state.set_user_metrics(user.metrics.clone());
             }
@@ -383,77 +424,29 @@ impl VoiceDriver {
             );
             self.set_agent_state(self.step.now, AgentState::Thinking);
             self.emit_eou_metrics(info, Some(preemptive));
-            return;
+            return Some(preemptive);
         }
-        self.start_speech(
-            now,
-            SpeechSpec {
-                asks: questions,
-                new_message: Some(user),
-                chat_ctx,
-                guardrail,
-                turn: Some(info.turn_id),
-                instructions_override: instructions,
-                end_of_turn: Some(info.clone()),
-                ..SpeechSpec::new(
-                    SpeechKind::TurnReply,
-                    ReplySource::Llm,
-                    self.session.config.effective.turn.interruption.enabled(),
-                )
-            },
-        );
-    }
-
-    /// Emitted once the reply speech exists so it carries its id; never for a turn with no reply.
-    /// `metadata` names the detector (model, or mode with `model_name="unknown"`).
-    pub(crate) fn emit_eou_metrics(&mut self, info: &EndOfTurnInfo, speech: Option<SpeechId>) {
-        let detection = self.session.config.effective.turn.detection();
-        let metadata = match (self.activity.audio_recognition.eot_provider(), detection) {
-            (Some(eot), _) => Some(eot.metadata()),
-            (None, Some(mode)) => Some(mode_metadata(mode.as_str())),
-            (None, None) => None,
+        let spec = SpeechSpec {
+            asks: questions,
+            new_message: Some(user),
+            chat_ctx,
+            guardrail,
+            input_check,
+            turn: Some(info.turn_id),
+            instructions_override: instructions,
+            end_of_turn: Some(info.clone()),
+            ..SpeechSpec::new(
+                SpeechKind::TurnReply,
+                ReplySource::Llm,
+                self.session.config.effective.turn.interruption.enabled(),
+            )
         };
-        let secs = |d: Option<std::time::Duration>| d.map(|d| d.as_secs_f64());
-        let record = lk_agents_abi::metrics::base::EouMetrics {
-            timestamp: self.step.wall_secs(),
-            end_of_utterance_delay: secs(info.metrics.end_of_turn_delay),
-            transcription_delay: secs(info.metrics.transcription_delay),
-            on_user_turn_completed_delay: secs(info.metrics.on_user_turn_completed_delay),
-            speech_id: speech.map(|s| s.to_string()),
-            metadata,
+        let spec = match gate {
+            Some(payload) => payload.onto(spec),
+            None => spec,
         };
-        self.publish_event(SessionEvent::MetricsCollected {
-            metrics: Box::new(lk_agents_abi::metrics::base::AgentMetrics::Eou(record)),
-            speech,
-            counted: false,
-        });
-    }
-
-    /// Stamped when the turn is committed, ahead of `on_user_turn_completed`; its onset stays in
-    /// the metrics.
-    pub(crate) fn user_turn_item(
-        &mut self,
-        info: &EndOfTurnInfo,
-        text: Option<&str>,
-    ) -> ChatMessage {
-        let text = text.unwrap_or(&info.new_transcript);
-        let id = self.user_input_item_id(info.turn_id);
-        let created_at = info.stamped_at.unwrap_or_else(|| self.step.wall());
-        let mut user = ChatMessage::text(id, Role::User, text, created_at);
-        user.transcript_confidence = Some(info.transcript_confidence);
-        // The reply's `e2e_latency` is measured from here.
-        let m = &info.metrics;
-        let secs = |d: Option<std::time::Duration>| d.map(|d| d.as_secs_f64());
-        user.metrics = lk_agents_abi::MetricsReport {
-            started_speaking_at: m.started_speaking_at.map(|at| self.step.wall_secs_at(at)),
-            stopped_speaking_at: m.stopped_speaking_at.map(|at| self.step.wall_secs_at(at)),
-            transcription_delay: secs(m.transcription_delay),
-            end_of_turn_delay: secs(m.end_of_turn_delay),
-            on_user_turn_completed_delay: secs(m.on_user_turn_completed_delay),
-            stt_metadata: self.stt_identity().map(|id| id.metrics_metadata()),
-            ..Default::default()
-        };
-        user
+        let speech = self.start_speech(now, spec);
+        self.activity.speech_scheduler.contains(speech).then_some(speech)
     }
 
     /// The single admission point for every speech.
@@ -484,6 +477,7 @@ impl VoiceDriver {
             new_message: spec.new_message.clone(),
             instructions: spec.instructions_override.clone(),
             turn_instructions: spec.turn_instructions.clone(),
+            turn_instructions_scope: spec.turn_instructions_scope,
             // Snapshotted for this request: handoffs replace the list, replies overlap.
             tools: turn_toolset.specs.clone(),
             on_enter: spec.on_enter,
@@ -851,6 +845,7 @@ impl VoiceDriver {
             }
         }
         self.agent_turn_speaking(speech, wall);
+        self.observe_speech(speech, crate::amd::SpeechObservation::PlayoutAdvanced);
         // The labels arm the AEC warmup at the session's first `speaking` edge with audio output.
         self.set_agent_state(now, AgentState::Speaking);
         let eff = self.activity.audio_recognition.on_start_of_agent_speech(now, now);
@@ -1020,6 +1015,7 @@ impl VoiceDriver {
             self.commit_presenting(item, source, Visibility::Both, presents);
         } else if let Some(state) = self.activity.speech_scheduler.speech_mut(speech) {
             state.item_added(&item);
+            self.observe_reply_item(speech, &item);
         }
     }
 
@@ -1137,6 +1133,12 @@ impl VoiceDriver {
             let (outcome, error) = (view.outcome(), view.error().cloned());
             self.agent_turn_done(speech, outcome, error.clone());
             self.publish_event(SessionEvent::SpeechDone { speech, outcome });
+            let interrupted = outcome == crate::events::SpeechOutcome::Interrupted;
+            let failed = outcome == crate::events::SpeechOutcome::Failed;
+            self.observe_speech(
+                speech,
+                crate::amd::SpeechObservation::Done { interrupted, failed },
+            );
             self.run_speech_ended(speech, error);
         }
         self.tool_reply_done(speech);
@@ -1207,13 +1209,6 @@ impl VoiceDriver {
             self.set_deadline(Timer::AecWarmup, at);
         }
         old
-    }
-}
-
-fn mode_metadata(mode: &str) -> lk_agents_abi::metrics::base::Metadata {
-    lk_agents_abi::metrics::base::Metadata {
-        model_name: Some("unknown".to_owned()),
-        model_provider: Some(mode.to_owned()),
     }
 }
 

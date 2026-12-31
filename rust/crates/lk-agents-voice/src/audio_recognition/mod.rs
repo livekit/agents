@@ -22,6 +22,8 @@ pub(super) struct TurnEdits {
     pub(super) instructions: Option<String>,
     pub(super) chat_ctx: Option<ChatContext>,
     pub(super) user_text: Option<String>,
+    /// The reply checks the user's words itself: a correction outdated the hook's verdict.
+    pub(super) input_check: Option<crate::generation::InputCheck>,
 }
 
 pub(super) struct PendingCommit {
