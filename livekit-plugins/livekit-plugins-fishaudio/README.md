@@ -81,6 +81,23 @@ No `stt`, `tts`, `vad` or turn detector is needed. Fish Audio decides what inter
 
 The agent speaks English unless you pass `language`, one of `en`, `zh`, `ja`, `es`, `pt`, `fr`, `de` or `ko`. Tell the `llm` in its instructions to reply in that language, and pick a `voice` that speaks it. The user is transcribed in whatever language they speak.
 
+### Echo cancellation
+
+On speakerphones and some phone lines the agent's voice comes back in the user's audio, and the agent interrupts or answers itself. Browsers cancel this echo, phone networks often don't. `enable_echo_cancellation` removes it before the model hears it:
+
+```python
+await session.start(agent=MyAgent(), room=ctx.room)
+fishaudio.enable_echo_cancellation(session)
+await session.generate_reply(instructions="Greet the user.")
+```
+
+Call it before the agent speaks. If the agent greets the user in `on_enter`, call it there, with `self.session`. It works with any model.
+
+- A line without echo is left alone, once the agent has spoken for two to three seconds. Until then, and on a line that echoes, a user who talks over the agent can lose words, unless they are much louder than the echo.
+- An echo is found when it is up to 1.5 seconds late.
+- Only the agent's voice is removed, not background noise or other people.
+- Noise cancellation on the room input runs first and alters the echo, which makes it harder to remove.
+
 ### Realtime API
 
 `fishaudio.realtime.RealtimeModel` runs a conversation on Fish Audio's Realtime API, a speech-to-speech model that listens, thinks and speaks by itself:

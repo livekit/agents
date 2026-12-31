@@ -9,6 +9,7 @@ Environment variables used:
 from livekit.agents import Plugin
 
 from . import realtime
+from .echo_cancellation import enable_echo_cancellation
 from .log import logger
 from .models import (
     ConverseLanguages,
@@ -38,6 +39,7 @@ __all__ = [
     "MP3Bitrate",
     "OpusBitrate",
     "ConverseLanguages",
+    "enable_echo_cancellation",
     "realtime",
     "RealtimeModels",
     "RealtimeClock",
