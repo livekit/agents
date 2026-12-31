@@ -83,6 +83,8 @@ struct HistoryDiagnostic {
 struct Active {
     thread: Thread,
     run: Run,
+    /// A failed checkpoint closes the session. Queued saves share that failure.
+    checkpoint_error: Option<StorageError>,
     speeches: BTreeSet<u64>,
     controls: usize,
     /// Control-only writes keep application operations outside their checkpoint. A speech
@@ -434,6 +436,7 @@ impl VoiceStore {
         };
         *self.lease.lock() = run.lease().cloned();
         state.active = Some(Active {
+            checkpoint_error: None,
             thread,
             run,
             speeches: speech.into_iter().collect(),
@@ -612,10 +615,11 @@ impl VoiceStore {
         agent: String,
         history: &VoiceHistory,
     ) -> Result<VoiceHistory, StorageError> {
-        let stored = state
-            .active
-            .as_ref()
-            .expect("the caller holds the active run")
+        let active = state.active.as_ref().expect("the caller holds the active run");
+        if let Some(error) = &active.checkpoint_error {
+            return Err(error.clone());
+        }
+        let stored = active
             .run
             .history()
             .iter()
@@ -631,13 +635,10 @@ impl VoiceStore {
             expected.as_ref(),
         )?;
         let rows: Vec<StoredItem> = history.iter().map(encode_chat_item).collect();
-        let routing = state
-            .active
-            .as_mut()
-            .expect("the caller holds the active run")
-            .run
-            .checkpoint(routing, rows.clone())
-            .await?;
+        let active = state.active.as_mut().expect("the caller holds the active run");
+        let routing = active.run.checkpoint(routing, rows.clone()).await.inspect_err(|error| {
+            active.checkpoint_error = Some(error.clone());
+        })?;
         state.wrote(&rows)?;
         state.version = state.active.as_ref().expect("checkpoint kept its run").run.version();
         self.activation.checkpointed_session(expected, routing)?;
