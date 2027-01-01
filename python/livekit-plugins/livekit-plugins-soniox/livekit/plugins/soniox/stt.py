@@ -24,6 +24,7 @@ from livekit.agents import (
     APIConnectOptions,
     APIStatusError,
     LanguageCode,
+    TokenUsage,
     stt,
 )
 from livekit.agents.types import (
@@ -251,7 +252,7 @@ class STT(stt.STT):
                 aligned_transcript="chunk",
                 offline_recognize=False,
                 diarization=params.enable_speaker_diarization,
-                # usage is the total_audio_proc_ms Soniox reports with each response
+                # Soniox reports cumulative audio and incremental final tokens.
                 reports_usage=True,
             )
         )
@@ -392,8 +393,12 @@ class SpeechStream(stt.WebSocketStream[_Response, _Config | _Keepalive]):
         translating = self._params.translation is not None
         final, final_original = self._final, self._final_original
         non_final, non_final_original = _TokenAccumulator(), _TokenAccumulator()
+        output_tokens = 0
         for token in message.get("tokens", []):
             is_end = token["text"] in (END_TOKEN, FINALIZED_TOKEN)
+            # Count both source and translation once, when Soniox finalizes each token.
+            if token["is_final"] and not is_end:
+                output_tokens += 1
             if translating and not is_end and token.get("translation_status") != "translation":
                 # an original-language token: the source text only
                 (final_original if token["is_final"] else non_final_original).update(token)
@@ -424,13 +429,14 @@ class SpeechStream(stt.WebSocketStream[_Response, _Config | _Keepalive]):
         if message.get("finished", False):
             self._endpoint()
         # processed audio for every response: gating on endpoints drops what never reached one
-        processed = message.get("total_audio_proc_ms", 0.0)
-        if processed > self._reported_ms:
+        processed = max(self._reported_ms, message.get("total_audio_proc_ms", 0.0))
+        if processed > self._reported_ms or output_tokens:
             self.send(
                 stt.SpeechEvent(
                     type=stt.SpeechEventType.RECOGNITION_USAGE,
                     recognition_usage=stt.RecognitionUsage(
-                        audio_duration=(processed - self._reported_ms) / 1000
+                        audio_duration=(processed - self._reported_ms) / 1000,
+                        tokens=TokenUsage(output_tokens=output_tokens),
                     ),
                 )
             )
