@@ -553,6 +553,7 @@ class SynthesizeStream(tts.SynthesizeStream):
 
             current_segment: str | None = None
             current_utt: str | None = None
+            heard = False  # whether audio of the current utterance has been passed on
             silence = b"\0" * (self._opts.sample_rate // 100 * 2 * NUM_CHANNELS)  # 10 ms
 
             def _play_silences() -> None:
@@ -593,6 +594,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                         # audio of an utterance we did not start (a stale pooled socket)
                         continue
                     output_emitter.push(msg.data)
+                    heard = True
                     continue
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
@@ -616,9 +618,14 @@ class SynthesizeStream(tts.SynthesizeStream):
                     )
                     if not ours:
                         raise err  # untagged: the session itself failed, drop the socket
-                    # the server ends only the failed utterance and keeps the session;
-                    # _run decides whether the socket can go back to the pool
-                    raise _UtteranceError(err)
+                    # the server ends only the failed utterance and keeps the session
+                    if not heard:
+                        # _run decides whether the socket can go back to the pool
+                        raise _UtteranceError(err)
+                    # broken off in the middle: a retry would say it twice, and failing here would
+                    # take the sentences behind it along
+                    logger.warning("Vartaloop broke off a sentence: %s", err)
+                    ev_type = "end"
 
                 if not ours:
                     # an event of an utterance that is not ours (left over on a pooled socket)
@@ -636,6 +643,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                 elif ev_type == "end":
                     pending.popleft()
                     current_utt = None
+                    heard = False
                     if sender_done.is_set() and not pending:
                         output_emitter.end_input()
                         return
