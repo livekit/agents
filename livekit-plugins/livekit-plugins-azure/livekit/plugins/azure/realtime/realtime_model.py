@@ -993,9 +993,6 @@ class RealtimeSession(
         metadata = response.metadata if response else None
         client_event_id = metadata.get("client_event_id") if isinstance(metadata, dict) else None
 
-        # never leave a previous generation open, e.g. when its response.done is still in flight
-        self._close_current_generation()
-
         if client_event_id and self._requests is not None:
             # confirmed: the request doesn't need to be sent again after a reconnection
             self._requests.unconfirmed.pop(client_event_id, None)
@@ -1006,15 +1003,21 @@ class RealtimeSession(
         if client_event_id and (
             client_event_id in self._discarded_event_ids or (fut is not None and fut.done())
         ):
-            # its generate_reply timed out or was cancelled, nobody is waiting for it anymore
+            # its generate_reply timed out or was cancelled, nobody is waiting for it anymore.
+            # A response that is still streaming stays current, and the response_id match drops
+            # this one's later events (same ordering as the OpenAI realtime session, #9136).
             self._discarded_event_ids.discard(client_event_id)
             self._send(ClientEventResponseCancel(response_id=response_id))
-            self._current_generation = _DiscardedGeneration(response_id=response_id)
+            if self._current_generation is None:
+                self._current_generation = _DiscardedGeneration(response_id=response_id)
             logger.warning(
                 "discarding an Azure Voice Live response created after its generate_reply "
                 "timed out or was cancelled"
             )
             return
+
+        # never leave a previous generation open, e.g. when its response.done is still in flight
+        self._close_current_generation()
 
         generation = _ResponseGeneration(
             response_id=response_id,
