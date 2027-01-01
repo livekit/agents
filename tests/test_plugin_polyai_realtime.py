@@ -351,6 +351,39 @@ async def test_voice_set_on_the_model_reaches_new_sessions(real_session_sent: li
     assert first["audio"]["output"]["voice"] == "cartesia-voice-id"
 
 
+async def test_tool_choice_none_on_the_model_hides_tools_in_new_sessions(
+    real_session_sent: list[Any],
+) -> None:
+    model = RealtimeModel(api_key=KEY)
+    model.update_options(tool_choice="none")
+    session = model.session()
+
+    await session.update_tools([_tool("look_up_order")])
+    assert [t.id for t in session.tools.flatten()] == ["look_up_order"]
+    assert _tool_names(real_session_sent) == [[]]
+
+    session.emit("session_reconnected", llm.RealtimeSessionReconnectedEvent())
+    assert _tool_names(real_session_sent) == [[], []]
+
+    session.update_options(tool_choice="auto")
+    assert _tool_names(real_session_sent) == [[], [], ["look_up_order"]]
+
+
+async def test_restoring_none_keeps_tools_hidden_when_the_model_says_none(
+    real_session_sent: list[Any],
+) -> None:
+    """AgentActivity overrides the choice for a reply, then restores None: the model's choice."""
+    model = RealtimeModel(api_key=KEY)
+    model.update_options(tool_choice="none")
+    session = model.session()
+    await session.update_tools([_tool("look_up_order")])
+
+    session.update_options(tool_choice="auto")
+    session.update_options(tool_choice=None)
+
+    assert _tool_names(real_session_sent) == [[], ["look_up_order"], []]
+
+
 @pytest.mark.usefixtures("capture_send")
 async def test_per_reply_tools_stay_hidden_with_tool_choice_none() -> None:
     """AgentActivity's sequence for generate_reply(tools=[...], tool_choice="none") with
