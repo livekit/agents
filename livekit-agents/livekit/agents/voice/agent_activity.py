@@ -890,6 +890,7 @@ class AgentActivity(RecognitionHooks):
                 if is_given(max_endpointing_delay)
                 else self.endpointing_opts["max_delay"],
                 alpha=self.endpointing_opts["alpha"],
+                patience=self.endpointing_opts["patience"],
             )
 
         if utils.is_given(tool_choice):

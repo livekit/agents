@@ -1,3 +1,5 @@
+import math
+
 from ..log import logger
 from ..types import NOT_GIVEN, NotGivenOr
 from ..utils import is_given
@@ -5,6 +7,7 @@ from ..utils.exp_filter import ExpFilter
 from .turn import EndpointingOptions
 
 _AGENT_SPEECH_LEADING_SILENCE_GRACE_PERIOD = 0.25  # seconds
+_MEAN_PAUSE_DURATION = 1.0  # seconds
 
 
 class BaseEndpointing:
@@ -33,6 +36,16 @@ class BaseEndpointing:
     def overlapping(self) -> bool:
         return self._overlapping
 
+    def delay_for(self, probability: float, threshold: float) -> float:
+        """Return the endpointing delay in seconds for a turn detector prediction.
+
+        Args:
+            probability: End-of-turn probability from the turn detector.
+            threshold: Probability below which the turn detector considers the end of
+                turn unlikely.
+        """
+        return self.max_delay if probability < threshold else self.min_delay
+
     def on_start_of_speech(self, started_at: float, overlapping: bool = False) -> None:
         self._overlapping = overlapping
 
@@ -44,6 +57,52 @@ class BaseEndpointing:
 
     def on_end_of_agent_speech(self, ended_at: float) -> None:
         pass
+
+
+class GradedEndpointing(BaseEndpointing):
+    def __init__(self, min_delay: float, max_delay: float, patience: float = 1.1):
+        """
+        Shorten the endpointing delay gradually as the end-of-turn probability rises.
+
+        The delay is the point where waiting longer costs as much as cutting the user off,
+        following section 4.2 of Raux and Eskenazi, "A Finite-State Turn-Taking Model for
+        Spoken Dialog Systems" (NAACL 2009). The cost of waiting grows with the silence so
+        far. The risk of a cutoff falls with it, because fewer mid-turn pauses last that long.
+
+        Args:
+            min_delay: Minimum delay in seconds.
+            max_delay: Maximum delay in seconds.
+            patience: Cost of a cutoff relative to the cost of waiting. The higher the value,
+                the longer the agent waits. Defaults to 1.1.
+        """
+        if patience <= 0:
+            raise ValueError("patience must be greater than 0")
+
+        super().__init__(min_delay=min_delay, max_delay=max_delay)
+        self._patience = patience
+
+    def delay_for(self, probability: float, threshold: float) -> float:
+        # odds that the user is still speaking, relative to the odds at the threshold,
+        # so that one patience value works across models and languages
+        odds = _hold_odds(probability) / _hold_odds(threshold)
+        delay = _MEAN_PAUSE_DURATION * _lambert_w(self._patience * odds / _MEAN_PAUSE_DURATION)
+        return max(self.min_delay, min(delay, self.max_delay))
+
+
+def _hold_odds(probability: float) -> float:
+    probability = min(max(probability, 1e-6), 1 - 1e-6)
+    return (1 - probability) / probability
+
+
+def _lambert_w(z: float) -> float:
+    """Solve ``x * exp(x) = z`` for ``z >= 0`` with Newton's method."""
+    x = math.log1p(z)
+    for _ in range(20):
+        step = (x - z * math.exp(-x)) / (x + 1)
+        x -= step
+        if abs(step) < 1e-9:
+            break
+    return x
 
 
 class DynamicEndpointing(BaseEndpointing):
@@ -277,6 +336,12 @@ def create_endpointing(options: EndpointingOptions) -> BaseEndpointing:
                 min_delay=options["min_delay"],
                 max_delay=options["max_delay"],
                 alpha=options["alpha"],
+            )
+        case "graded":
+            return GradedEndpointing(
+                min_delay=options["min_delay"],
+                max_delay=options["max_delay"],
+                patience=options["patience"],
             )
         case _:
             return BaseEndpointing(

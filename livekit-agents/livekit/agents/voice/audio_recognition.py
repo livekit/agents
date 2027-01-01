@@ -1826,13 +1826,11 @@ class AudioRecognition:
                             except Exception:
                                 logger.exception("error predicting end of turn")
 
-                        if (
-                            end_of_turn_probability is not None
-                            and unlikely_threshold is not None
-                            and end_of_turn_probability < unlikely_threshold
-                        ):
-                            negative_eot = True
-                            endpointing_delay = self._endpointing.max_delay
+                        if end_of_turn_probability is not None and unlikely_threshold is not None:
+                            negative_eot = end_of_turn_probability < unlikely_threshold
+                            endpointing_delay = self._endpointing.delay_for(
+                                end_of_turn_probability, unlikely_threshold
+                            )
 
                         eou_span_attributes: dict[str, Any] = {
                             trace_types.ATTR_CHAT_CTX: json.dumps(

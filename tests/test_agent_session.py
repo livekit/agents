@@ -2958,6 +2958,22 @@ async def test_runtime_endpointing_opts_survive_handoff() -> None:
         await session.aclose()
 
 
+async def test_rejected_patience_update_keeps_the_previous_options() -> None:
+    session = AgentSession(vad=FakeVAD(fake_user_speeches=[]))
+    try:
+        session.update_options(endpointing_opts={"mode": "graded", "patience": 2.0})
+        with pytest.raises(ValueError, match="patience must be greater than 0"):
+            session.update_options(endpointing_opts={"min_delay": 0.4, "patience": 0.0})
+
+        # a fresh activity (as built on agent handoff) re-resolves from overrides
+        activity = AgentActivity(Agent(instructions="test"), session)
+        assert activity.endpointing_opts["mode"] == "graded"
+        assert activity.endpointing_opts["patience"] == 2.0
+        assert activity.endpointing_opts["min_delay"] == 0.3
+    finally:
+        await session.aclose()
+
+
 async def test_session_close_during_a_handoff_runs_on_exit_once() -> None:
     exit_started = asyncio.Event()
     release_exit = asyncio.Event()
