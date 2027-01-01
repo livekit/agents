@@ -1157,6 +1157,58 @@ async def test_on_enter_marker_does_not_follow_a_handoff_back() -> None:
     assert user_turn == {"keep", "end_call"}
 
 
+@pytest.mark.parametrize("history", ["copied", "copied_after_playout", "own"])
+async def test_handoff_keeps_the_reply_spoken_with_it(history: str) -> None:
+    """A tool copies the chat context before the reply spoken in the same step has played
+    out; the next agent must still get that reply, once, if its context was copied."""
+
+    class _Orders(Agent):
+        def __init__(self, chat_ctx: ChatContext | None) -> None:
+            super().__init__(instructions="you take orders", chat_ctx=chat_ctx)
+
+    orders: list[_Orders] = []
+
+    class _Triage(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="you route the caller")
+
+        @function_tool
+        async def transfer_to_orders(self, context: RunContext) -> Agent:
+            """Transfers the caller to the orders agent."""
+            if history == "copied_after_playout":
+                await context.wait_for_playout()
+            chat_ctx = None if history == "own" else self.chat_ctx.copy(exclude_instructions=True)
+            orders.append(_Orders(chat_ctx))
+            return orders[-1]
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "I want to place an order")
+    actions.add_llm(
+        "I'm passing you to our orders team.",
+        tool_calls=[FunctionToolCall(name="transfer_to_orders", arguments="{}", call_id="1")],
+    )
+    actions.add_tts(2.0)
+
+    session = create_session(actions)
+    triage = _Triage()
+    await asyncio.wait_for(run_session(session, triage), timeout=SESSION_TIMEOUT)
+
+    def texts(agent: Agent) -> list[tuple[str, str]]:
+        return [
+            (item.role, item.text_content or "")
+            for item in agent.chat_ctx.items
+            if item.type == "message" and item.role in ("user", "assistant")
+        ]
+
+    spoken = ("assistant", "I'm passing you to our orders team.")
+    assert texts(triage) == [("user", "I want to place an order"), spoken]
+    assert len(orders) == 1
+    if history == "own":
+        assert texts(orders[0]) == []
+    else:
+        assert texts(orders[0]) == [("user", "I want to place an order"), spoken]
+
+
 async def test_on_enter_hides_tools_in_nested_tool_reply() -> None:
     """The tool reply of an on_enter reply also hides the flagged tools."""
 

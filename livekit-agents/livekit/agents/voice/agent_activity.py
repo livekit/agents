@@ -85,6 +85,7 @@ from .generation import (
     _UNHEARD_RESULTS_NOTE_ID,
     ToolExecutionOutput,
     _AudioOutput,
+    _carry_spoken_reply,
     _ForwardOutput,
     _inject_running_tool_calls,
     _interrupted_tool_output,
@@ -4732,6 +4733,8 @@ class AgentActivity(RecognitionHooks):
         def _tool_execution_completed_cb(out: ToolExecutionOutput) -> None:
             speech_handle._item_added([out.fnc_call_out])
 
+        # what a tool that copies the context can see, for the reply spoken with a handoff
+        ids_before_tools = {item.id for item in self._agent._chat_ctx.items}
         # start to execute tools (only after play())
         exe_task, tool_output = perform_tool_executions(
             session=self._session,
@@ -4873,6 +4876,7 @@ class AgentActivity(RecognitionHooks):
             interrupted=reply_interrupted,
             duplex=False,
         )
+        spoken_msg: llm.ChatMessage | None = None
         if forwarded_text:
             # forwarded_text carries the raw LLM output including any expressive markup
             # (the transcript forwarder strips it only for the room transcript), so the
@@ -4893,6 +4897,7 @@ class AgentActivity(RecognitionHooks):
             self._session._conversation_item_added(msg)
             speech_handle._item_added([msg])
             current_span.set_attribute(trace_types.ATTR_RESPONSE_TEXT, forwarded_text)
+            spoken_msg = msg
 
         if (
             sentence_block is not None
@@ -5014,6 +5019,13 @@ class AgentActivity(RecognitionHooks):
 
             draining = self.scheduling_paused
             if fnc_executed_ev._handoff_required and new_agent_task and not ignore_task_switch:
+                if spoken_msg is not None:
+                    _carry_spoken_reply(
+                        self._agent._chat_ctx,
+                        new_agent_task._chat_ctx,
+                        [spoken_msg],
+                        known_ids=ids_before_tools,
+                    )
                 self._session.update_agent(new_agent_task)
                 draining = True
 
@@ -5759,6 +5771,8 @@ class AgentActivity(RecognitionHooks):
                 sent_call_ids.add(out.fnc_call.call_id)
                 send_tasks.append(asyncio.create_task(_send_tool_output(out)))
 
+        # what a tool that copies the context can see, for the reply spoken with a handoff
+        ids_before_tools = {item.id for item in self._agent._chat_ctx.items}
         exe_task, tool_output = perform_tool_executions(
             session=self._session,
             speech_handle=speech_handle,
@@ -5845,6 +5859,7 @@ class AgentActivity(RecognitionHooks):
 
         # create assistant message per generated message
         trace_text_parts: list[str] = []
+        spoken_msgs: list[llm.ChatMessage] = []
         any_skipped = messages_left_out
         any_cut = False
         for entry in message_outputs:
@@ -5877,6 +5892,7 @@ class AgentActivity(RecognitionHooks):
             self._agent._chat_ctx._upsert_item(chat_msg)
             speech_handle._item_added([chat_msg])
             self._session._conversation_item_added(chat_msg)
+            spoken_msgs.append(chat_msg)
 
         if trace_text_parts:
             current_span.set_attribute(trace_types.ATTR_RESPONSE_TEXT, "\n".join(trace_text_parts))
@@ -6033,6 +6049,12 @@ class AgentActivity(RecognitionHooks):
 
             draining = self.scheduling_paused
             if fnc_executed_ev._handoff_required and new_agent_task and not ignore_task_switch:
+                _carry_spoken_reply(
+                    self._agent._chat_ctx,
+                    new_agent_task._chat_ctx,
+                    spoken_msgs,
+                    known_ids=ids_before_tools,
+                )
                 self._session.update_agent(new_agent_task)
                 draining = True
 

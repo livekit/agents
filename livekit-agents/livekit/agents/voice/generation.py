@@ -4,7 +4,7 @@ import asyncio
 import functools
 import json
 import time
-from collections.abc import AsyncIterable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
@@ -1414,6 +1414,55 @@ def _remove_by_id(chat_ctx: ChatContext, item_id: str) -> None:
     # loop in case there are items with the same id (shouldn't happen!)
     while (msg := chat_ctx.get_by_id(item_id)) is not None:
         chat_ctx.items.remove(msg)
+
+
+def _carry_spoken_reply(
+    old_ctx: ChatContext,
+    new_ctx: ChatContext,
+    spoken: Sequence[llm.ChatMessage],
+    *,
+    known_ids: Container[str],
+) -> None:
+    """Add the reply spoken alongside a handoff to the next agent's chat context.
+
+    Tools start right after play(), and the spoken reply joins the old agent's context only
+    once its playout ends. A tool that hands off with ``chat_ctx=self.chat_ctx.copy()``
+    therefore copies a context without the reply spoken in the same step, and the next
+    agent says it again. The reply is added only when ``new_ctx`` was copied from
+    ``old_ctx``: it holds the last user or assistant message before the reply that was
+    already in ``old_ctx`` when the tools started (``known_ids``). Messages that joined
+    ``old_ctx`` later but sort before the reply, such as a user transcript a realtime model
+    sends only after its reply, are carried with it.
+    """
+
+    def _is_spoken(item: llm.ChatItem) -> bool:
+        # copy() can drop instructions, tool calls, handoffs and empty messages, but never
+        # a user or assistant message that has content
+        return item.type == "message" and item.role in ("user", "assistant") and bool(item.content)
+
+    for msg in spoken:
+        if new_ctx.get_by_id(msg.id) is not None:
+            continue  # the tool copied the context after playout
+
+        idx = old_ctx.index_by_id(msg.id)
+        if idx is None:
+            continue
+
+        anchor_idx = next(
+            (
+                i
+                for i in range(idx - 1, -1, -1)
+                if old_ctx.items[i].id in known_ids and _is_spoken(old_ctx.items[i])
+            ),
+            None,
+        )
+        if anchor_idx is None or new_ctx.get_by_id(old_ctx.items[anchor_idx].id) is None:
+            continue
+
+        for item in old_ctx.items[anchor_idx + 1 : idx]:
+            if _is_spoken(item) and new_ctx.get_by_id(item.id) is None:
+                new_ctx.insert(item)
+        new_ctx.insert(msg)
 
 
 # follows a reply that left results unheard, so the next reply tells the user what they missed
