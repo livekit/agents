@@ -384,8 +384,8 @@ def _migrate_turn_handling(
 
     # interruption — only include keys that were explicitly provided
     interruption: InterruptionOptions = {}
-    if allow_interruptions is False:
-        interruption["enabled"] = False
+    if is_given(allow_interruptions):
+        interruption["enabled"] = allow_interruptions
     if is_given(discard_audio_if_uninterruptible):
         interruption["discard_audio_if_uninterruptible"] = discard_audio_if_uninterruptible
     if is_given(min_interruption_duration):
