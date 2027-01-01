@@ -8,6 +8,7 @@ from livekit.agents.inference.llm import ReasoningEffort
 from livekit.agents.llm import ToolChoice
 from livekit.agents.types import (
     NOT_GIVEN,
+    APIConnectOptions,
     NotGivenOr,
 )
 from livekit.agents.utils import is_given
@@ -34,6 +35,7 @@ class LLM(OpenAILLM):
         max_completion_tokens: NotGivenOr[int] = NOT_GIVEN,
         reasoning_effort: NotGivenOr[ReasoningEffort] = NOT_GIVEN,
         service_tier: NotGivenOr[str] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ):
         """
         Create a new instance of Groq LLM.
@@ -49,6 +51,7 @@ class LLM(OpenAILLM):
                 reasoning_effort = "none"
 
         super().__init__(
+            conn_options=conn_options,
             model=model,
             api_key=_get_api_key(api_key),
             base_url=base_url,

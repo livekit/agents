@@ -206,11 +206,18 @@ silent for longer than 10 seconds:
 llm = openai.responses.LLM(model="gpt-5.1", conn_options=APIConnectOptions(read_timeout=90))
 ```
 
-`inference.LLM` and the OpenAI plugin's `LLM` and `responses.LLM` take `conn_options`.
+`inference.LLM` and all chat LLM plugins accept `conn_options` at construction,
+including the OpenAI `with_*` factories, Responses models and LangGraph's `LLMAdapter`.
 A request runs under the options of the call
 (`chat(conn_options=)`), else a voice session's `llm_conn_options`, else the LLM's own, else the
 defaults. A `TextSession`, an `Agent.run()` and an agent tool's child have no options of their
 own, so each LLM keeps its own there.
+
+The framework applies retries and the total deadline to every chat operation.
+Bedrock exposes connect and read timeouts. LangGraph nodes manage their own
+network connections. Mistral applies separate phase limits with its built-in client.
+If you supply a Mistral SDK client, its four phase limits must be equal, finite
+and expressible in whole milliseconds.
 
 For a Python plugin, pass the model's options to `super().__init__(conn_options=conn_options)`.
 In `chat()`, declare `conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN` and forward it

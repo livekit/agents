@@ -20,13 +20,34 @@ from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 from typing_extensions import TypedDict
 
-from livekit.agents import Agent, APIConnectOptions, llm
+from livekit.agents import Agent, APIConnectionError, APIConnectOptions, llm
 from livekit.agents.llm import ChatContext
 from livekit.plugins.langchain import LLMAdapter
 
 
 class MessagesState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
+
+
+async def test_model_options_disable_retries_for_a_failed_graph() -> None:
+    class Graph:
+        attempts = 0
+
+        async def astream(self, *args: object, **kwargs: object) -> AsyncIterator[str]:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise APIConnectionError("busy")
+            yield "hello"
+
+    graph = Graph()
+    async with LLMAdapter(
+        graph,  # type: ignore[arg-type]
+        stream_mode="custom",
+        conn_options=APIConnectOptions(max_retry=0),
+    ) as model:
+        with pytest.raises(APIConnectionError):
+            await model.chat(chat_ctx=ChatContext.empty()).collect()
+        assert graph.attempts == 1
 
 
 @pytest.mark.parametrize("use_generator", [False, True])

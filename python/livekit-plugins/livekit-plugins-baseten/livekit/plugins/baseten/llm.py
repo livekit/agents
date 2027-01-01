@@ -10,7 +10,6 @@ from livekit.agents.inference.llm import ReasoningEffort
 from livekit.agents.llm import ChatContext, ToolChoice
 from livekit.agents.llm.utils import convert_mid_conversation_instructions
 from livekit.agents.types import (
-    DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
     APIConnectOptions,
     NotGivenOr,
@@ -62,6 +61,7 @@ class LLM(llm.LLM):
         reasoning_effort: NotGivenOr[ReasoningEffort] = NOT_GIVEN,
         base_url: NotGivenOr[str] = "https://inference.baseten.co/v1",
         inline_mid_conversation_instructions: NotGivenOr[bool] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ):
         """
         Create a new instance of Baseten LLM.
@@ -92,8 +92,9 @@ class LLM(llm.LLM):
             inline_mid_conversation_instructions = _supports_inline_instructions(model)
         self._inline_mid_conversation_instructions = inline_mid_conversation_instructions
 
-        super().__init__()
+        super().__init__(conn_options=conn_options)
         self._client = OpenAILLM(
+            conn_options=conn_options,
             model=model,
             api_key=api_key,
             base_url=base_url,
@@ -138,7 +139,7 @@ class LLM(llm.LLM):
         *,
         chat_ctx: ChatContext,
         tools: list[llm.Tool] | None = None,
-        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
         tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
         response_format: NotGivenOr[Any] = NOT_GIVEN,

@@ -41,7 +41,6 @@ from livekit.agents import llm
 from livekit.agents.inference.llm import LLMStream
 from livekit.agents.llm import ToolChoice, utils as llm_utils
 from livekit.agents.types import (
-    DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
     APIConnectOptions,
     NotGiven,
@@ -157,6 +156,7 @@ class AIPlatformLLM(llm.LLM):
         strict_tool_schema: bool = True,
         client: openai.AsyncClient | None = None,
         timeout: httpx.Timeout | None = None,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
         """Create a new AIPlatformLLM.
 
@@ -185,7 +185,7 @@ class AIPlatformLLM(llm.LLM):
                 auth/base-url construction is bypassed and the caller is
                 responsible for those concerns.
         """
-        super().__init__()
+        super().__init__(conn_options=conn_options)
 
         self._opts = _AIPlatformOptions(
             model=model,
@@ -260,7 +260,7 @@ class AIPlatformLLM(llm.LLM):
         *,
         chat_ctx: llm.ChatContext,
         tools: list[llm.Tool] | None = None,
-        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
         tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
         response_format: NotGivenOr[

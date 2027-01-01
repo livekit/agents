@@ -9,6 +9,7 @@ from openai.types import Reasoning
 from livekit.agents.llm import ToolChoice
 from livekit.agents.types import (
     NOT_GIVEN,
+    APIConnectOptions,
     NotGivenOr,
 )
 from livekit.agents.utils import is_given
@@ -60,6 +61,7 @@ class LLM(openai.responses.LLM):
         timeout: httpx.Timeout | None = None,
         reasoning: NotGivenOr[Reasoning] = NOT_GIVEN,
         max_output_tokens: NotGivenOr[int] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
         """
         Create a new instance of Perplexity Responses LLM.
@@ -78,6 +80,7 @@ class LLM(openai.responses.LLM):
         client = _create_client(api_key=api_key, base_url=resolved_base_url, timeout=timeout)
 
         super().__init__(
+            conn_options=conn_options,
             model=model,
             base_url=resolved_base_url,
             api_key=api_key,

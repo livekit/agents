@@ -23,7 +23,6 @@ from livekit.agents import inference, llm
 from livekit.agents.inference.llm import LLMStream as LLMStream, ProviderEndpoint, ReasoningEffort
 from livekit.agents.llm import ChatContext, ToolChoice, utils as llm_utils
 from livekit.agents.types import (
-    DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
     APIConnectOptions,
     NotGivenOr,
@@ -189,6 +188,7 @@ class LLM(inference.LLM):
         top_p: NotGivenOr[float] = NOT_GIVEN,
         verbosity: NotGivenOr[Verbosity] = NOT_GIVEN,
         max_completion_tokens: NotGivenOr[int] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> llm.LLM:
         """
         This automatically infers the following arguments from their corresponding environment variables if they are not provided:
@@ -232,7 +232,7 @@ class LLM(inference.LLM):
             verbosity=verbosity,
             max_completion_tokens=max_completion_tokens,
         )
-        return _AzureLLM(client, model, options)
+        return _AzureLLM(client, model, options, conn_options=conn_options)
 
     @staticmethod
     def with_cerebras(
@@ -248,6 +248,7 @@ class LLM(inference.LLM):
         safety_identifier: NotGivenOr[str] = NOT_GIVEN,
         prompt_cache_key: NotGivenOr[str] = NOT_GIVEN,
         top_p: NotGivenOr[float] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> LLM:
         """
         Create a new instance of Cerebras LLM.
@@ -263,6 +264,7 @@ class LLM(inference.LLM):
             )
 
         return LLM(
+            conn_options=conn_options,
             model=model,
             api_key=api_key,
             base_url=base_url,
@@ -292,6 +294,7 @@ class LLM(inference.LLM):
         safety_identifier: NotGivenOr[str] = NOT_GIVEN,
         prompt_cache_key: NotGivenOr[str] = NOT_GIVEN,
         top_p: NotGivenOr[float] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> LLM:
         """
         Create a new instance of SambaNova LLM (OpenAI-compatible).
@@ -307,6 +310,7 @@ class LLM(inference.LLM):
             )
 
         return LLM(
+            conn_options=conn_options,
             model=model,
             api_key=api_key,
             base_url=base_url,
@@ -336,6 +340,7 @@ class LLM(inference.LLM):
         safety_identifier: NotGivenOr[str] = NOT_GIVEN,
         prompt_cache_key: NotGivenOr[str] = NOT_GIVEN,
         top_p: NotGivenOr[float] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> LLM:
         """
         Create a new instance of Fireworks LLM.
@@ -351,6 +356,7 @@ class LLM(inference.LLM):
             )
 
         return LLM(
+            conn_options=conn_options,
             model=model,
             api_key=api_key,
             base_url=base_url,
@@ -379,6 +385,7 @@ class LLM(inference.LLM):
         safety_identifier: NotGivenOr[str] = NOT_GIVEN,
         prompt_cache_key: NotGivenOr[str] = NOT_GIVEN,
         top_p: NotGivenOr[float] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> LLM:
         """
         Create a new instance of XAI LLM.
@@ -393,6 +400,7 @@ class LLM(inference.LLM):
             )
 
         return LLM(
+            conn_options=conn_options,
             model=model,
             api_key=api_key,
             base_url=base_url,
@@ -427,6 +435,7 @@ class LLM(inference.LLM):
         safety_identifier: NotGivenOr[str] = NOT_GIVEN,
         prompt_cache_key: NotGivenOr[str] = NOT_GIVEN,
         top_p: NotGivenOr[float] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> LLM:
         """
         Create a new instance of OpenRouter LLM.
@@ -461,6 +470,7 @@ class LLM(inference.LLM):
             ]
 
         return LLM(
+            conn_options=conn_options,
             model=model,
             api_key=api_key,
             base_url=base_url,
@@ -491,6 +501,7 @@ class LLM(inference.LLM):
         safety_identifier: NotGivenOr[str] = NOT_GIVEN,
         prompt_cache_key: NotGivenOr[str] = NOT_GIVEN,
         top_p: NotGivenOr[float] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> LLM:
         """
         Create a new instance of DeepSeek LLM.
@@ -506,6 +517,7 @@ class LLM(inference.LLM):
             )
 
         return LLM(
+            conn_options=conn_options,
             model=model,
             api_key=api_key,
             base_url=base_url,
@@ -534,6 +546,7 @@ class LLM(inference.LLM):
         safety_identifier: NotGivenOr[str] = NOT_GIVEN,
         prompt_cache_key: NotGivenOr[str] = NOT_GIVEN,
         top_p: NotGivenOr[float] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> LLM:
         """
         Create a new instance of CometAPI LLM.
@@ -555,6 +568,7 @@ class LLM(inference.LLM):
             )
 
         return LLM(
+            conn_options=conn_options,
             model=model,
             api_key=api_key,
             base_url=base_url,
@@ -583,6 +597,7 @@ class LLM(inference.LLM):
         safety_identifier: NotGivenOr[str] = NOT_GIVEN,
         prompt_cache_key: NotGivenOr[str] = NOT_GIVEN,
         top_p: NotGivenOr[float] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> LLM:
         """
         Create a new instance of OctoAI LLM.
@@ -598,6 +613,7 @@ class LLM(inference.LLM):
             )
 
         return LLM(
+            conn_options=conn_options,
             model=model,
             api_key=api_key,
             base_url=base_url,
@@ -624,12 +640,14 @@ class LLM(inference.LLM):
         safety_identifier: NotGivenOr[str] = NOT_GIVEN,
         prompt_cache_key: NotGivenOr[str] = NOT_GIVEN,
         top_p: NotGivenOr[float] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> LLM:
         """
         Create a new instance of Ollama LLM.
         """
 
         return LLM(
+            conn_options=conn_options,
             model=model,
             api_key="ollama",
             base_url=base_url,
@@ -657,6 +675,7 @@ class LLM(inference.LLM):
         safety_identifier: NotGivenOr[str] = NOT_GIVEN,
         prompt_cache_key: NotGivenOr[str] = NOT_GIVEN,
         top_p: NotGivenOr[float] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> LLM:
         """
         Create a new instance of OVHcloud AI Endpoints LLM.
@@ -672,6 +691,7 @@ class LLM(inference.LLM):
             )
 
         return LLM(
+            conn_options=conn_options,
             model=model,
             api_key=api_key,
             base_url=base_url,
@@ -700,6 +720,7 @@ class LLM(inference.LLM):
         safety_identifier: NotGivenOr[str] = NOT_GIVEN,
         prompt_cache_key: NotGivenOr[str] = NOT_GIVEN,
         top_p: NotGivenOr[float] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> LLM:
         """
         Create a new instance of PerplexityAI LLM.
@@ -715,6 +736,7 @@ class LLM(inference.LLM):
             )
 
         return LLM(
+            conn_options=conn_options,
             model=model,
             api_key=api_key,
             base_url=base_url,
@@ -743,6 +765,7 @@ class LLM(inference.LLM):
         safety_identifier: NotGivenOr[str] = NOT_GIVEN,
         prompt_cache_key: NotGivenOr[str] = NOT_GIVEN,
         top_p: NotGivenOr[float] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> LLM:
         """
         Create a new instance of TogetherAI LLM.
@@ -758,6 +781,7 @@ class LLM(inference.LLM):
             )
 
         return LLM(
+            conn_options=conn_options,
             model=model,
             api_key=api_key,
             base_url=base_url,
@@ -786,6 +810,7 @@ class LLM(inference.LLM):
         safety_identifier: NotGivenOr[str] = NOT_GIVEN,
         prompt_cache_key: NotGivenOr[str] = NOT_GIVEN,
         top_p: NotGivenOr[float] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> LLM:
         """
         Create a new instance of Telnyx LLM.
@@ -801,6 +826,7 @@ class LLM(inference.LLM):
             )
 
         return LLM(
+            conn_options=conn_options,
             model=model,
             api_key=api_key,
             base_url=base_url,
@@ -829,6 +855,7 @@ class LLM(inference.LLM):
         safety_identifier: NotGivenOr[str] = NOT_GIVEN,
         prompt_cache_key: NotGivenOr[str] = NOT_GIVEN,
         top_p: NotGivenOr[float] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> LLM:
         """
         Create a new instance of Nebius LLM.
@@ -844,6 +871,7 @@ class LLM(inference.LLM):
             )
 
         return LLM(
+            conn_options=conn_options,
             model=model,
             api_key=api_key,
             base_url=base_url,
@@ -864,6 +892,7 @@ class LLM(inference.LLM):
         agent_id: str,
         base_url: str = "https://api.letta.com/v1/chat/completions",
         api_key: str | None = None,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> LLM:
         """
         Create a new Letta-backed LLM instance connected to the specified Letta agent.
@@ -891,6 +920,7 @@ class LLM(inference.LLM):
             )
 
         return LLM(
+            conn_options=conn_options,
             model=agent_id,
             api_key=api_key,
             base_url=base_url,
@@ -914,9 +944,14 @@ class _AzureLLM(llm.LLM):
     Azure AD tokens it keeps."""
 
     def __init__(
-        self, client: openai.AsyncAzureOpenAI, model: str, options: dict[str, Any]
+        self,
+        client: openai.AsyncAzureOpenAI,
+        model: str,
+        options: dict[str, Any],
+        *,
+        conn_options: NotGivenOr[APIConnectOptions],
     ) -> None:
-        super().__init__()
+        super().__init__(conn_options=conn_options)
         self._client = client
         self._model_name = model
         self._options = options
@@ -938,7 +973,7 @@ class _AzureLLM(llm.LLM):
         *,
         chat_ctx: ChatContext,
         tools: list[llm.Tool] | None = None,
-        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
         tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
         response_format: NotGivenOr[Any] = NOT_GIVEN,

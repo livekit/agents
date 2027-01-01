@@ -90,6 +90,17 @@ async def bedrock(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[BedrockPeer]
         yield peer
 
 
+async def test_bedrock_uses_the_model_retry_budget_unless_overridden(bedrock: BedrockPeer) -> None:
+    bedrock.error = ("InternalServerException", 500)
+    async with aws.LLM(conn_options=APIConnectOptions(max_retry=1, retry_interval=0)) as model:
+        with pytest.raises(APIError):
+            await model.chat(chat_ctx=hello()).collect()
+        assert len(bedrock.requests) == 2
+        with pytest.raises(APIError):
+            await model.chat(chat_ctx=hello(), conn_options=OPTIONS).collect()
+        assert len(bedrock.requests) == 3
+
+
 async def reply(
     model: str,
     chat_ctx: llm.ChatContext | None = None,

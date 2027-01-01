@@ -298,47 +298,38 @@ async def test_fragmented_sse_is_reassembled_and_bad_json_is_a_framework_error(
     assert len(gemini.requests) == 1, "a partial answer is never repeated"
 
 
-@pytest.mark.parametrize(
-    "stalled",
-    [
-        False,
-        pytest.param(
-            True,
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason="https://github.com/livekit/agents/issues/5972 reproduces: read_timeout does not stop a stalled Gemini stream",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize(("stalled", "override"), [(False, False), (True, False), (True, True)])
 async def test_read_timeout_bounds_silence_not_the_whole_stream(
-    gemini: GeminiPeer, stalled: bool
+    gemini: GeminiPeer, stalled: bool, override: bool
 ) -> None:
     """Steady chunks outlive the silence budget; a stalled stream times out. Custom headers stay.
 
     https://github.com/livekit/agents/issues/5972 https://github.com/livekit/agents/issues/7987
     """
+    read_timeout = 0.3
     if stalled:
-        gemini.payloads, gemini.delays = [answer("0"), answer("1")], [0, 0.2]
+        gemini.payloads, gemini.delays = [answer("0"), answer("1")], [0, 2 * read_timeout]
     else:
-        gemini.payloads, gemini.delays = [answer(str(i)) for i in range(5)], [0.03] * 5
+        gemini.payloads = [answer(str(i)) for i in range(5)]
+        gemini.delays = [read_timeout / 4] * 5
     provider = LLM(
         api_key="test",
         http_options=types.HttpOptions(base_url=gemini.url, headers={"X-Regression": "kept"}),
+        conn_options=APIConnectOptions(max_retry=0, connect_timeout=1, read_timeout=read_timeout),
     )
-    options = APIConnectOptions(max_retry=0, connect_timeout=1, read_timeout=0.1)
 
-    async with provider, provider.chat(chat_ctx=llm.ChatContext.empty(), conn_options=options) as s:
-        if stalled:
-            timed_out = False
-            try:
-                await s.collect()
-            except APITimeoutError:
-                timed_out = True
-            assert timed_out, "read_timeout must stop a stalled Gemini response"
+    async with provider:
+        ctx = llm.ChatContext.empty()
+        if override:
+            assert (await provider.chat(chat_ctx=ctx, conn_options=OPTIONS).collect()).text == "01"
+        elif stalled:
+            async with provider.chat(chat_ctx=ctx) as stream:
+                first = await anext(stream)
+                assert first.delta and first.delta.content == "0"
+                with pytest.raises(APITimeoutError):
+                    await anext(stream)
         else:
-            assert (await s.collect()).text == "01234"
+            assert (await provider.chat(chat_ctx=ctx).collect()).text == "01234"
 
     headers = gemini.requests[0].headers
     assert headers["X-Regression"] == "kept"

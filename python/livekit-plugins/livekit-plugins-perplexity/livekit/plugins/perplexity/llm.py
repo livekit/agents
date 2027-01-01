@@ -19,6 +19,7 @@ import os
 from livekit.agents.llm import ToolChoice
 from livekit.agents.types import (
     NOT_GIVEN,
+    APIConnectOptions,
     NotGivenOr,
 )
 from livekit.agents.utils import is_given
@@ -43,6 +44,7 @@ class LLM(OpenAILLM):
         parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
         tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
         top_p: NotGivenOr[float] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ):
         """
         Create a new instance of Perplexity LLM.
@@ -58,6 +60,7 @@ class LLM(OpenAILLM):
             )
 
         super().__init__(
+            conn_options=conn_options,
             model=model,
             api_key=api_key,
             base_url=base_url,
