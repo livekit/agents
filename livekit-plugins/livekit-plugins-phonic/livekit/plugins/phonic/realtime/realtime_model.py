@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import json
 import os
 import time
@@ -37,6 +38,7 @@ from phonic.types import (
     AudioChunkPayload,
     AudioChunkResponsePayload,
     ConfigOptionsInputFormat,
+    ConfigOptionsModel,
     ConfigOptionsOutputFormat,
     ConfigPayload,
     GenerateReplyPayload,
@@ -178,6 +180,34 @@ def to_phonic_tool_definitions(
     ]
 
 
+# Old names of Phonic models. Phonic still accepts them, but documents only the new names.
+_RENAMED_MODELS: dict[str, str] = {
+    "phonic_v0_5": "phonic-0.5",
+    "phonic_v1": "phonic-1",
+    "phonic_v1_1": "phonic-1.1",
+}
+
+
+@functools.cache
+def _warn_phonic_model_deprecated() -> None:
+    logger.warning(
+        "the `phonic_model` parameter is deprecated; use `model` instead. When both are set, "
+        "`model` is used"
+    )
+
+
+def _resolve_model(
+    model: NotGivenOr[ConfigOptionsModel], phonic_model: NotGivenOr[PhonicModel]
+) -> NotGivenOr[ConfigOptionsModel]:
+    """Fold the deprecated ``phonic_model`` into ``model`` and map old model names to the new ones.
+
+    Any other name is passed through, so new Phonic models work without a plugin release."""
+    if is_given(phonic_model):
+        _warn_phonic_model_deprecated()
+    requested = model if is_given(model) else phonic_model
+    return _RENAMED_MODELS.get(requested, requested) if is_given(requested) else NOT_GIVEN
+
+
 @dataclass
 class _RealtimeOptions:
     api_key: str
@@ -199,7 +229,7 @@ class _RealtimeOptions:
     no_input_end_conversation_sec: NotGivenOr[float]
     websocket_timeout_sec: NotGivenOr[int]
     intelligence_level: NotGivenOr[IntelligenceLevel]
-    phonic_model: NotGivenOr[PhonicModel]
+    model: NotGivenOr[ConfigOptionsModel]
     is_welcome_message_interruptible: NotGivenOr[bool]
     vad_prebuffer_duration_ms: NotGivenOr[int]
     vad_min_speech_duration_ms: NotGivenOr[int]
@@ -279,6 +309,7 @@ class RealtimeModel(llm.RealtimeModel):
         no_input_end_conversation_sec: NotGivenOr[float] = NOT_GIVEN,
         websocket_timeout_sec: NotGivenOr[int] = NOT_GIVEN,
         intelligence_level: NotGivenOr[IntelligenceLevel] = NOT_GIVEN,
+        model: NotGivenOr[ConfigOptionsModel] = NOT_GIVEN,
         phonic_model: NotGivenOr[PhonicModel] = NOT_GIVEN,
         is_welcome_message_interruptible: NotGivenOr[bool] = NOT_GIVEN,
         vad_prebuffer_duration_ms: NotGivenOr[int] = NOT_GIVEN,
@@ -337,8 +368,9 @@ class RealtimeModel(llm.RealtimeModel):
             no_input_end_conversation_sec: Seconds of silence before ending the conversation.
             websocket_timeout_sec: Seconds of inactivity before the Phonic websocket is closed.
             intelligence_level: Model intelligence level, ``"standard"`` or ``"high"``.
-            phonic_model: Phonic model version to use, one of ``"phonic_v0_5"``,
-                ``"phonic_v1"`` or ``"phonic_v1_1"``.
+            model: Phonic model to use, e.g. ``"phonic-0.5"``, ``"phonic-1"`` or ``"phonic-1.1"``.
+                Defaults to the Phonic agent's model, or to Phonic's default model without one.
+            phonic_model: Deprecated. Use ``model`` instead. Ignored when ``model`` is also set.
             is_welcome_message_interruptible: When False, the welcome message cannot be
                 interrupted by the user.
             vad_prebuffer_duration_ms: Voice-activity-detection prebuffer duration, in milliseconds.
@@ -445,7 +477,7 @@ class RealtimeModel(llm.RealtimeModel):
             no_input_end_conversation_sec=no_input_end_conversation_sec,
             websocket_timeout_sec=websocket_timeout_sec,
             intelligence_level=intelligence_level,
-            phonic_model=phonic_model,
+            model=_resolve_model(model, phonic_model),
             is_welcome_message_interruptible=is_welcome_message_interruptible,
             vad_prebuffer_duration_ms=vad_prebuffer_duration_ms,
             vad_min_speech_duration_ms=vad_min_speech_duration_ms,
@@ -500,7 +532,7 @@ class RealtimeModel(llm.RealtimeModel):
 
     @property
     def model(self) -> str:
-        return "phonic"
+        return self._opts.model if is_given(self._opts.model) else "phonic"
 
     @property
     def provider(self) -> str:
@@ -533,6 +565,7 @@ class RealtimeModel(llm.RealtimeModel):
         no_input_end_conversation_sec: NotGivenOr[float] = NOT_GIVEN,
         websocket_timeout_sec: NotGivenOr[int] = NOT_GIVEN,
         intelligence_level: NotGivenOr[IntelligenceLevel] = NOT_GIVEN,
+        model: NotGivenOr[ConfigOptionsModel] = NOT_GIVEN,
         phonic_model: NotGivenOr[PhonicModel] = NOT_GIVEN,
         is_welcome_message_interruptible: NotGivenOr[bool] = NOT_GIVEN,
         vad_prebuffer_duration_ms: NotGivenOr[int] = NOT_GIVEN,
@@ -560,6 +593,7 @@ class RealtimeModel(llm.RealtimeModel):
         default is rotated into ``additional_languages`` (and the new default removed) so the
         language set stays intact — the API rejects a default that also appears there."""
         _check_tool_configs(configs_for_tools)
+        model = _resolve_model(model, phonic_model)
         for sess in self._sessions:
             sess.update_options(
                 phonic_agent=phonic_agent,
@@ -580,7 +614,7 @@ class RealtimeModel(llm.RealtimeModel):
                 no_input_end_conversation_sec=no_input_end_conversation_sec,
                 websocket_timeout_sec=websocket_timeout_sec,
                 intelligence_level=intelligence_level,
-                phonic_model=phonic_model,
+                model=model,
                 is_welcome_message_interruptible=is_welcome_message_interruptible,
                 vad_prebuffer_duration_ms=vad_prebuffer_duration_ms,
                 vad_min_speech_duration_ms=vad_min_speech_duration_ms,
@@ -962,7 +996,7 @@ class RealtimeSession(llm.RealtimeSession):
             "no_input_end_conversation_sec": self._opts.no_input_end_conversation_sec,
             "websocket_timeout_sec": self._opts.websocket_timeout_sec,
             "intelligence_level": self._opts.intelligence_level,
-            "phonic_model": self._opts.phonic_model,
+            "model": self._opts.model,
             "is_welcome_message_interruptible": self._opts.is_welcome_message_interruptible,
             "vad_prebuffer_duration_ms": self._opts.vad_prebuffer_duration_ms,
             "vad_min_speech_duration_ms": self._opts.vad_min_speech_duration_ms,
@@ -1010,6 +1044,7 @@ class RealtimeSession(llm.RealtimeSession):
         no_input_end_conversation_sec: NotGivenOr[float] = NOT_GIVEN,
         websocket_timeout_sec: NotGivenOr[int] = NOT_GIVEN,
         intelligence_level: NotGivenOr[IntelligenceLevel] = NOT_GIVEN,
+        model: NotGivenOr[ConfigOptionsModel] = NOT_GIVEN,
         phonic_model: NotGivenOr[PhonicModel] = NOT_GIVEN,
         is_welcome_message_interruptible: NotGivenOr[bool] = NOT_GIVEN,
         vad_prebuffer_duration_ms: NotGivenOr[int] = NOT_GIVEN,
@@ -1052,7 +1087,7 @@ class RealtimeSession(llm.RealtimeSession):
                 ("no_input_end_conversation_sec", no_input_end_conversation_sec),
                 ("websocket_timeout_sec", websocket_timeout_sec),
                 ("intelligence_level", intelligence_level),
-                ("phonic_model", phonic_model),
+                ("model", _resolve_model(model, phonic_model)),
                 ("is_welcome_message_interruptible", is_welcome_message_interruptible),
                 ("vad_prebuffer_duration_ms", vad_prebuffer_duration_ms),
                 ("vad_min_speech_duration_ms", vad_min_speech_duration_ms),

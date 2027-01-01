@@ -7,7 +7,11 @@ from phonic.types import AudioChunkResponsePayload, GenerateReplyPayload
 
 from livekit import rtc
 from livekit.plugins.phonic.realtime import RealtimeModel
-from livekit.plugins.phonic.realtime.realtime_model import _decode_mulaw, _encode_mulaw
+from livekit.plugins.phonic.realtime.realtime_model import (
+    _decode_mulaw,
+    _encode_mulaw,
+    _warn_phonic_model_deprecated,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -30,6 +34,62 @@ async def test_external_id_is_omitted_when_not_given() -> None:
         assert "external_id" not in options
     finally:
         await session.aclose()
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, None),
+        ({"model": "phonic-1"}, "phonic-1"),
+        ({"phonic_model": "phonic_v0_5"}, "phonic-0.5"),
+        ({"phonic_model": "phonic_v1"}, "phonic-1"),
+        ({"phonic_model": "phonic_v1_1"}, "phonic-1.1"),
+        ({"model": "phonic_v1"}, "phonic-1"),
+        ({"model": "phonic-latest"}, "phonic-latest"),
+        ({"model": "some-future-model"}, "some-future-model"),
+        ({"model": "phonic-1.1", "phonic_model": "phonic_v1"}, "phonic-1.1"),
+    ],
+)
+async def test_model_is_sent_as_model(options: dict, expected: str | None) -> None:
+    model = RealtimeModel(api_key="test", **options)
+    session = model.session()
+    try:
+        config = session._build_config_options(system_prompt="", tools_payload=[])
+        assert config.get("model") == expected
+        assert model.model == (expected or "phonic")
+        assert "phonic_model" not in config
+    finally:
+        await session.aclose()
+
+
+@pytest.mark.parametrize("option", ["model", "phonic_model"])
+async def test_updated_model_is_sent_as_model_in_reset(option: str) -> None:
+    model = RealtimeModel(api_key="test", model="phonic-1")
+    session = model.session()
+    try:
+        session._socket = AsyncMock()
+        session._config_sent = True
+        session._ready_to_start.set()
+        model.update_options(**{option: "phonic_v1_1"})
+        assert session._options_reset_task is not None
+        await session._options_reset_task
+
+        config = session._socket.send_reset.call_args.args[0].config
+        assert config.model == "phonic-1.1"
+        assert model.model == "phonic-1.1"
+        assert config.phonic_model is None
+    finally:
+        session._socket = None
+        await session.aclose()
+
+
+def test_phonic_model_warns_once(caplog: pytest.LogCaptureFixture) -> None:
+    _warn_phonic_model_deprecated.cache_clear()
+    RealtimeModel(api_key="test", model="phonic-1")
+    assert "phonic_model" not in caplog.text
+    model = RealtimeModel(api_key="test", phonic_model="phonic_v1")
+    model.update_options(phonic_model="phonic_v1_1")
+    assert caplog.text.count("`phonic_model` parameter is deprecated") == 1
 
 
 async def test_session_reconnects_on_abnormal_disconnect() -> None:
