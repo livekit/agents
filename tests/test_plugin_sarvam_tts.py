@@ -94,8 +94,10 @@ def test_v3_keeps_v1_websocket_endpoint_and_speaker() -> None:
 
 
 def test_v4_rejects_v3_speaker_names() -> None:
-    with pytest.raises(ValueError, match="not compatible"):
+    with pytest.raises(ValueError, match="not compatible") as exc:
         _make_tts(model="bulbul:v4-flash", speaker="shubh")
+    # the plugin has no v4-flash list to offer, so the error says where to find one
+    assert sarvam_tts.SARVAM_TTS_VOICES_URL in str(exc.value)
 
     tts = _make_tts(model="bulbul:v4-flash", speaker="ritu_hi_medical")
     assert tts._opts.speaker == "ritu_hi_medical"
@@ -196,6 +198,22 @@ def test_v4_flash_is_the_only_accepted_v4_wire_name() -> None:
     # `_opts.model` is the value sent as the REST body's "model" field
     assert tts._opts.model == "bulbul:v4-flash"
     assert "model=bulbul:v4-flash&" in sarvam_tts._websocket_url(tts._opts)
+
+
+@pytest.mark.parametrize("speaker", ["ashis_or_customer", "a_voice_added_after_this_release"])
+def test_v4_leaves_speaker_validation_to_the_api(speaker: str) -> None:
+    """Sarvam adds v4-flash voices between plugin releases, so none may be refused here."""
+    tts = _make_tts(model="bulbul:v4-flash", speaker=speaker)
+    assert tts._opts.speaker == speaker
+
+    switched = _make_tts(model="bulbul:v3")
+    switched.update_options(model="bulbul:v4-flash", speaker=speaker)
+    assert (switched._opts.model, switched._opts.speaker) == ("bulbul:v4-flash", speaker)
+
+    # bulbul:v3 keeps its own list, so a v4-flash voice cannot be carried over to it
+    with pytest.raises(ValueError, match="incompatible"):
+        switched.update_options(model="bulbul:v3")
+    assert switched._opts.model == "bulbul:v4-flash"
 
 
 def test_model_types_stay_importable_from_tts() -> None:
@@ -534,6 +552,18 @@ async def test_error_frame_keeps_provider_text_in_redactable_fields(
     assert record.__dict__["lk.pii.raw_message"] == resp
     # the exception the framework logs with %s carries none of it
     assert speech not in str(exc.value)
+
+
+@pytest.mark.parametrize(("code", "hinted"), [(400, True), (422, True), (429, False), (503, False)])
+async def test_rejected_options_error_points_to_the_log(code: int, hinted: bool) -> None:
+    """The reason stays in the log, so the exception has to say where to look for it."""
+    with pytest.raises(APIStatusError) as exc:
+        await _error_stream()._handle_error_message(
+            {"type": "error", "data": {"code": code, "message": "Speaker 'x' is not recognized."}}
+        )
+
+    assert ("speaker" in str(exc.value)) is hinted
+    assert ("log record" in str(exc.value)) is hinted
 
 
 async def test_error_frame_forwards_request_id() -> None:

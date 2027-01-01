@@ -61,6 +61,7 @@ USER_AGENT = f"Livekit/{livekit_version} Python/{platform.python_version()}"
 
 SARVAM_TTS_BASE_URL = "https://api.sarvam.ai/text-to-speech"
 SARVAM_TTS_WS_URL = "wss://api.sarvam.ai/text-to-speech/ws"
+SARVAM_TTS_VOICES_URL = "https://docs.sarvam.ai/api/api-guides-tutorials/text-to-speech/voices"
 
 # Sarvam TTS WebSocket connections idle out after 60 seconds. We defend against
 # this on two layers:
@@ -171,8 +172,22 @@ class ConnectionState(enum.Enum):
     FAILED = "failed"
 
 
+def _speaker_choices(model: str) -> str:
+    """The speakers to offer in an error: the model's own list, or where to find it."""
+    speakers = MODEL_SPEAKER_COMPATIBILITY.get(model, {}).get("all")
+    return ", ".join(speakers) if speakers else SARVAM_TTS_VOICES_URL
+
+
 def validate_model_speaker_compatibility(model: str, speaker: str) -> bool:
-    """Validate that the speaker is compatible with the model version."""
+    """Validate that the speaker is compatible with the model version.
+
+    bulbul:v4-flash has no speaker list here: the API validates its voices, so new ones
+    work without a plugin release. It shares no voice with bulbul:v3, so a bulbul:v3
+    voice is still caught before any request is made.
+    """
+    if model == "bulbul:v4-flash":
+        return speaker.lower() not in MODEL_SPEAKER_COMPATIBILITY["bulbul:v3"]["all"]
+
     if model not in MODEL_SPEAKER_COMPATIBILITY:
         logger.warning(
             "skipped compatibility check for an unknown Sarvam model", extra={"model": model}
@@ -406,7 +421,8 @@ class TTS(tts.TTS):
     Args:
         target_language_code: BCP-47 language code for supported Indian languages
         model: Sarvam TTS model to use (bulbul:v3 or bulbul:v4-flash)
-        speaker: Voice to use for synthesis
+        speaker: Voice to use for synthesis. bulbul:v4-flash voices are validated by the
+            API, so an unknown one fails on the first request rather than here
         speech_sample_rate: Audio sample rate in Hz
         num_channels: Number of audio channels (Sarvam outputs mono)
         pitch: Voice pitch adjustment (-0.5 to 0.5, default 0.0). bulbul:v4-flash only;
@@ -511,10 +527,9 @@ class TTS(tts.TTS):
 
         # Validate model-speaker compatibility
         if not validate_model_speaker_compatibility(model, speaker):
-            compatible_speakers = MODEL_SPEAKER_COMPATIBILITY.get(model, {}).get("all", [])
             raise ValueError(
                 f"Speaker '{speaker}' is not compatible with model '{model}'. "
-                f"Please choose a compatible speaker from: {', '.join(compatible_speakers)}"
+                f"Please choose a compatible speaker from: {_speaker_choices(model)}"
             )
 
         # Initialize word tokenizer for streaming
@@ -805,10 +820,9 @@ class TTS(tts.TTS):
         if opts.speaker is not None and not validate_model_speaker_compatibility(
             opts.model, opts.speaker
         ):
-            compatible_speakers = MODEL_SPEAKER_COMPATIBILITY.get(opts.model, {}).get("all", [])
             raise ValueError(
                 f"Speaker '{opts.speaker}' incompatible with {opts.model}. "
-                f"Compatible speakers: {', '.join(compatible_speakers)}"
+                f"Compatible speakers: {_speaker_choices(opts.model)}"
             )
         _validate_param(opts.model, "pace", opts.pace)
         _validate_param(opts.model, "loudness", opts.loudness)
@@ -1337,8 +1351,14 @@ class SynthesizeStream(tts.SynthesizeStream):
         # message and body, and the framework logs that with %s when it retries,
         # where no collector can redact it. status_code and request_id carry the
         # non-PII identifiers a caller needs to correlate against Sarvam's logs.
+        message = f"TTS API error from Sarvam (status {error_code})"
+        if error_code in (400, 422):
+            message += (
+                "; a TTS option such as the speaker was likely rejected, "
+                'see the "TTS API error" log record for the reason'
+            )
         raise APIStatusError(
-            message=f"TTS API error from Sarvam (status {error_code})",
+            message=message,
             status_code=error_code,
             request_id=error_data.get("request_id") if isinstance(error_data, dict) else None,
         )
