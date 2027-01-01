@@ -26,7 +26,6 @@ You'll need an API key from Gladia. It can be set as an environment variable: `G
 ## Example Usage
 
 ```python
-from livekit.stt import STT
 from livekit.plugins.gladia.stt import STT as GladiaSTT
 
 # Basic initialization
@@ -42,12 +41,12 @@ stt = GladiaSTT(
     sample_rate=16000,                          # Audio sample rate in Hz
     bit_depth=16,                               # Audio bit depth
     channels=1,                                 # Number of audio channels
-    region="eu-west"                            # Specify Region to use for the Gladia API
+    region="eu-west",                           # Specify Region to use for the Gladia API
     encoding="wav/pcm",                         # Audio encoding format
     translation_enabled=True,
     translation_target_languages=["en"],
     translation_model="base",
-    translation_match_original_utterances=True
+    translation_match_original_utterances=True,
     translation_context_adaptation= False,      # Enable context-aware translation
     translation_context= None,                  # Context input to guide translation
     translation_informal=False,                 # Use informal tone in translation
