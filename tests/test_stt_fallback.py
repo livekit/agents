@@ -522,6 +522,100 @@ async def test_stt_stream_recovery_failure_doesnt_block_main() -> None:
     await fallback.aclose()
 
 
+async def test_fallback_stream_closes_recovering_streams_on_return() -> None:
+    """Normal return from _run() must cancel forward_input_task and close recovery probes."""
+    fallback = FallbackAdapterTester(
+        [_RecoveringFailSTT(), FakeSTT(fake_transcript="hello world")],
+        max_retry_per_stt=0,
+    )
+    try:
+        async with fallback.stream() as stream:
+            stream.end_input()
+            async for _ in stream:
+                pass
+            recovering = list(stream._recovering_streams)
+            assert all(s._task.done() for s in recovering)
+    finally:
+        await fallback.aclose()
+
+
+async def test_fallback_stream_closes_recovering_probe_once_during_shutdown() -> None:
+    """Closing the fallback stream while a recovery probe is already in cleanup
+    must await the in-flight close instead of cancelling the producer a second time."""
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    cleanup_completed = 0
+    cleanup_cancellations = 0
+
+    class _SlowCloseProbeStream(RecognizeStream):
+        async def _run(self) -> None:
+            try:
+                self._event_ch.send_nowait(
+                    SpeechEvent(
+                        type=SpeechEventType.FINAL_TRANSCRIPT,
+                        alternatives=[SpeechData(text="recovered", language="en")],
+                    )
+                )
+                await asyncio.Event().wait()
+            finally:
+                nonlocal cleanup_completed, cleanup_cancellations
+                cleanup_started.set()
+                try:
+                    await release_cleanup.wait()
+                except asyncio.CancelledError:
+                    cleanup_cancellations += 1
+                    raise
+                cleanup_completed += 1
+
+    class _SlowCloseProbeSTT(STT):
+        def __init__(self) -> None:
+            super().__init__(capabilities=STTCapabilities(streaming=True, interim_results=True))
+
+        async def _recognize_impl(
+            self,
+            buffer,
+            *,
+            language=None,
+            conn_options=DEFAULT_API_CONNECT_OPTIONS,
+        ):
+            raise NotImplementedError
+
+        def stream(self, *, language=None, conn_options=DEFAULT_API_CONNECT_OPTIONS):
+            return _SlowCloseProbeStream(stt=self, conn_options=conn_options)
+
+    primary = _SlowCloseProbeSTT()
+    fallback = FallbackAdapterTester(
+        [primary, FakeSTT(fake_transcript="hello world")],
+        max_retry_per_stt=0,
+    )
+    fallback._status[0].available = False
+    try:
+        async with fallback.stream() as stream:
+            # Wait until _recover_stt_task receives the final transcript and
+            # enters the probe producer's finally cleanup.
+            await asyncio.wait_for(cleanup_started.wait(), timeout=2.0)
+            assert len(stream._recovering_streams) == 1
+            stream.end_input()
+
+            # Start closing the fallback stream while probe cleanup is paused.
+            async def _drain() -> None:
+                async for _ in stream:
+                    pass
+
+            drain_task = asyncio.create_task(_drain())
+            await asyncio.sleep(0.05)
+            release_cleanup.set()
+            await asyncio.wait_for(drain_task, timeout=2.0)
+            recovery_task = fallback._status[0].recovering_stream_task
+            assert recovery_task is not None
+            await asyncio.wait_for(recovery_task, timeout=2.0)
+
+        assert cleanup_cancellations == 0
+        assert cleanup_completed == 1
+    finally:
+        await fallback.aclose()
+
+
 @pytest.mark.parametrize("supports_flush", [(True, True), (True, False), (False, True)])
 async def test_manual_flush_requires_support_from_every_fallback(supports_flush) -> None:
     instances = [FakeSTT(), FakeSTT()]
