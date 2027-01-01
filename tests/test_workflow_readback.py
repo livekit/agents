@@ -7,6 +7,7 @@ import pytest
 
 from livekit.agents import beta
 from livekit.agents.llm.chat_context import Instructions
+from livekit.agents.llm.tool_context import ToolError
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 
 pytestmark = pytest.mark.unit
@@ -176,3 +177,85 @@ async def test_dob_is_read_part_by_part_once_a_confirmation_is_refused() -> None
 
     assert first is not None and second is not None
     assert first != second
+
+
+def _text_ctx() -> Any:
+    return SimpleNamespace(
+        speech_handle=SimpleNamespace(input_details=SimpleNamespace(modality="text"))
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "address",
+    [
+        "o'brien@example.ie",
+        "sean.o'neill@company.co.uk",
+        "_ops@example.com",
+        "a.b_c-d+e%f@my-mail.co.uk",
+        "alice@example.com",
+    ],
+)
+async def test_email_accepts_rfc_local_part_symbols(address: str) -> None:
+    task = beta.workflows.GetEmailTask(require_confirmation=False)
+
+    assert await task._update_email_impl(address, _text_ctx()) is None
+
+    assert task.done()
+    assert task._AgentTask__fut.result().email_address == address
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ctx_factory", [_audio_ctx, _text_ctx])
+async def test_email_typographic_apostrophe_is_rejected_not_rewritten(ctx_factory: Any) -> None:
+    task = beta.workflows.GetEmailTask(require_confirmation=False)
+
+    with pytest.raises(ToolError):
+        await task._update_email_impl("o\u2019brien@example.ie", ctx_factory())
+
+    assert not task.done()
+
+
+@pytest.mark.asyncio
+async def test_email_spelling_speaks_apostrophe_as_a_word() -> None:
+    task = beta.workflows.GetEmailTask(verify_spelling=True)
+
+    result = await task._update_email_impl("o'brien@x.io", _audio_ctx())
+
+    assert result is not None
+    assert "o apostrophe b r i e n at x dot i o" in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "address",
+    [
+        "",
+        "alice",
+        "alice@",
+        "@example.com",
+        "alice@example",
+        "alice@example.c",
+        "alice@-ex.com",
+        "alice@ex-.com",
+        "alice@exa_mple.com",
+        "alice@@example.com",
+        "alice@exam@ple.com",
+        "ali ce@example.com",
+        ".alice@example.com",
+        "-alice@example.com",
+        'alice"@example.com',
+        "alice@example..com",
+        "_ops..team@example.com",
+        "o'brien.@example.ie",
+        "a..b@example.com",
+        "a.@example.com",
+    ],
+)
+async def test_email_rejects_invalid(address: str) -> None:
+    task = beta.workflows.GetEmailTask(require_confirmation=False)
+
+    with pytest.raises(ToolError):
+        await task._update_email_impl(address, _text_ctx())
+
+    assert not task.done()
