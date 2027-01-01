@@ -72,6 +72,7 @@ images = [
     "pillow>=13.0.0; python_version >= '3.11'",
 ]
 aircaps = ["livekit-plugins-aircaps>=1.9.8"]
+alkove = ["livekit-plugins-alkove>=1.9.8"]
 anam = ["livekit-plugins-anam>=1.9.8"]
 anthropic = ["livekit-plugins-anthropic>=1.9.8"]
 assemblyai = ["livekit-plugins-assemblyai>=1.9.8"]

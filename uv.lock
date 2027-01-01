@@ -38,6 +38,7 @@ members = [
     "livekit-example-voice-agents",
     "livekit-example-warm-transfer",
     "livekit-plugins-aircaps",
+    "livekit-plugins-alkove",
     "livekit-plugins-anam",
     "livekit-plugins-anthropic",
     "livekit-plugins-assemblyai",
@@ -449,6 +450,22 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/61/62/06741b579156360248d1ec624842ad0edf697050bbaf7c3e46394e106ad1/aiosignal-1.4.0.tar.gz", hash = "sha256:f47eecd9468083c2029cc99945502cb7708b082c232f9aca65da147157b251c7", size = 25007, upload-time = "2025-07-03T22:54:43.528Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/fb/76/641ae371508676492379f16e2fa48f4e2c11741bd63c48be4b12a6b09cba/aiosignal-1.4.0-py3-none-any.whl", hash = "sha256:053243f8b92b990551949e63930a839ff0cf0b0ebbe0597b0f3fb19e1a0fe82e", size = 7490, upload-time = "2025-07-03T22:54:42.156Z" },
+]
+
+[[package]]
+name = "alkove"
+version = "0.6.4"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/34/cc/127da956e9191cb4ed19bb713ea30e2c8bac840682bcf15ebfe0a0e206b4/alkove-0.6.4.tar.gz", hash = "sha256:164f159d386df13375f6f861a0bf97100d5cd413c84bcb687ef4e860c0d76831", size = 333786, upload-time = "2026-12-20T10:43:31.456Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f1/01/0fbf422028d226465f180b5d4b5e74fe6c19751610df85d49880d8957a7e/alkove-0.6.4-cp39-abi3-macosx_10_12_x86_64.whl", hash = "sha256:3808a4f26b6a7bf7f755b154313d220d7ba95116789a0ca49368fa3f69d2eedf", size = 882777, upload-time = "2026-12-20T10:43:22.908Z" },
+    { url = "https://files.pythonhosted.org/packages/18/fa/8cf9095ea0a382148287c11e8dba65b48c491d2ef9952e3183cff1924cd2/alkove-0.6.4-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:e8ea2f9704329ab04553e90261707f6910bb2134b41240028f13e949fe44c0a7", size = 801086, upload-time = "2026-12-20T10:43:24.971Z" },
+    { url = "https://files.pythonhosted.org/packages/01/99/b61b4f2fb3c87b678dd92e258e0dd481aec56d8fde7d72283a05f0ee445f/alkove-0.6.4-cp39-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:616258189df7b170c426e88981588adc9cb3f0e129e12f186b86c0319e55e9b2", size = 828886, upload-time = "2026-12-20T10:43:26.945Z" },
+    { url = "https://files.pythonhosted.org/packages/87/1a/2f56c5900a34cd9c73745ed64f4e027432de3090f699d6ee238cd698c6b2/alkove-0.6.4-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:8e65511d6a7ac71a11ac0df15e027c35e768d1d99119aa052bb6a95bd351e8e4", size = 921078, upload-time = "2026-12-20T10:43:28.316Z" },
+    { url = "https://files.pythonhosted.org/packages/b8/e9/63ef71974455bd4d043d7f83646d2ab00f317193fc3cdf5f06adea3bfa71/alkove-0.6.4-cp39-abi3-win_amd64.whl", hash = "sha256:0078261813ca84676647b6d4d1bddf801bdc35236ddd795e0806319302529fb6", size = 873828, upload-time = "2026-12-20T10:43:29.891Z" },
 ]
 
 [[package]]
@@ -2512,6 +2529,9 @@ dependencies = [
 aircaps = [
     { name = "livekit-plugins-aircaps" },
 ]
+alkove = [
+    { name = "livekit-plugins-alkove" },
+]
 anam = [
     { name = "livekit-plugins-anam" },
 ]
@@ -2810,6 +2830,7 @@ requires-dist = [
     { name = "livekit-blingfire", specifier = "~=1.1,<2" },
     { name = "livekit-local-inference", specifier = ">=0.3.0,<0.4" },
     { name = "livekit-plugins-aircaps", marker = "extra == 'aircaps'", editable = "livekit-plugins/livekit-plugins-aircaps" },
+    { name = "livekit-plugins-alkove", marker = "extra == 'alkove'", editable = "livekit-plugins/livekit-plugins-alkove" },
     { name = "livekit-plugins-anam", marker = "extra == 'anam'", editable = "livekit-plugins/livekit-plugins-anam" },
     { name = "livekit-plugins-anthropic", marker = "extra == 'anthropic'", editable = "livekit-plugins/livekit-plugins-anthropic" },
     { name = "livekit-plugins-assemblyai", marker = "extra == 'assemblyai'", editable = "livekit-plugins/livekit-plugins-assemblyai" },
@@ -2923,7 +2944,7 @@ requires-dist = [
     { name = "typing-extensions", specifier = ">=4.12" },
     { name = "watchfiles", specifier = ">=1.0" },
 ]
-provides-extras = ["aircaps", "anam", "anthropic", "assemblyai", "asyncai", "atmee", "avatario", "avatartalk", "aws", "azure", "baseten", "bey", "bithuman", "bland", "boson-ai", "boson-avatar", "breezeblue", "cambai", "cartesia", "cerebras", "clova", "codecs", "deepgram", "did", "elevenlabs", "fal", "finesse", "fireworksai", "fishaudio", "fonadalabs", "gladia", "gnani", "google", "gradium", "groq", "hamming", "hume", "images", "inworld", "kalpa", "keyframe", "langchain", "lemonslice", "liveavatar", "lmnt", "lokutor", "mcp", "meta", "microsoft-ai", "minimax", "mistralai", "murf", "nabrah", "neuphonic", "nltk", "nvidia", "openai", "palabra", "perplexity", "phonic", "plivo", "polyai", "protoface", "resemble", "reson8", "respeecher", "rime", "rtzr", "runway", "sarvam", "silero", "silma", "simli", "simplismart", "smallestai", "soniox", "spatialreal-ai", "spatius", "speechify", "speechmatics", "spitch", "stepfun", "synthesia", "tavus", "thunderphone", "turn-detector", "typecast", "typesafe", "ultravox", "upliftai", "vakyam", "vlmrun", "xai", "zoom-ai"]
+provides-extras = ["aircaps", "alkove", "anam", "anthropic", "assemblyai", "asyncai", "atmee", "avatario", "avatartalk", "aws", "azure", "baseten", "bey", "bithuman", "bland", "boson-ai", "boson-avatar", "breezeblue", "cambai", "cartesia", "cerebras", "clova", "codecs", "deepgram", "did", "elevenlabs", "fal", "finesse", "fireworksai", "fishaudio", "fonadalabs", "gladia", "gnani", "google", "gradium", "groq", "hamming", "hume", "images", "inworld", "kalpa", "keyframe", "langchain", "lemonslice", "liveavatar", "lmnt", "lokutor", "mcp", "meta", "microsoft-ai", "minimax", "mistralai", "murf", "nabrah", "neuphonic", "nltk", "nvidia", "openai", "palabra", "perplexity", "phonic", "plivo", "polyai", "protoface", "resemble", "reson8", "respeecher", "rime", "rtzr", "runway", "sarvam", "silero", "silma", "simli", "simplismart", "smallestai", "soniox", "spatialreal-ai", "spatius", "speechify", "speechmatics", "spitch", "stepfun", "synthesia", "tavus", "thunderphone", "turn-detector", "typecast", "typesafe", "ultravox", "upliftai", "vakyam", "vlmrun", "xai", "zoom-ai"]
 
 [[package]]
 name = "livekit-api"
@@ -3339,6 +3360,22 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [{ name = "livekit-agents", editable = "livekit-agents" }]
+
+[[package]]
+name = "livekit-plugins-alkove"
+source = { editable = "livekit-plugins/livekit-plugins-alkove" }
+dependencies = [
+    { name = "alkove" },
+    { name = "livekit-agents" },
+    { name = "numpy" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "alkove", specifier = ">=0.6.1,<0.7" },
+    { name = "livekit-agents", editable = "livekit-agents" },
+    { name = "numpy", specifier = ">=1.26" },
+]
 
 [[package]]
 name = "livekit-plugins-anam"
