@@ -234,6 +234,7 @@ class RealtimeSession(_openai.RealtimeSession):
     def __init__(
         self, realtime_model: RealtimeModel, *, turn_detection_disabled: bool = False
     ) -> None:
+        self._polyai_tools_hidden = realtime_model._opts.tool_choice == "none"
         super().__init__(realtime_model, turn_detection_disabled=turn_detection_disabled)
         self.on("session_reconnected", self._polyai_on_reconnected)
 
@@ -277,6 +278,10 @@ class RealtimeSession(_openai.RealtimeSession):
             super().update_options(**kwargs)
 
     def _polyai_apply_tool_choice(self, tool_choice: llm.ToolChoice | None) -> None:
+        if tool_choice is None:
+            # AgentActivity restores None after overriding the choice for a reply: that means
+            # the model's configured choice, not "auto"
+            tool_choice = self._realtime_model._opts.tool_choice
         if tool_choice == "none":
             if not self._polyai_tools_hidden:
                 self._polyai_tools_hidden = True
