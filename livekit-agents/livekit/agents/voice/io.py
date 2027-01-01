@@ -4,6 +4,7 @@ import asyncio
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -376,12 +377,16 @@ class _AudioSinkProxy(AudioOutput):
         # how far the current sink said it played, None while it has reported nothing
         self._sink_played: float | None = None
         self._sink_started_at: float | None = None
+        self._segment_playback_position: float = 0.0
+        # whether the current sink received frames for the open capture, and how many
+        # pending proxy segments it owns (flushed or open)
+        self._sink_capturing = False
+        self._sink_pending_segments = 0
 
         self.set_next_in_chain(next_in_chain)
 
     @property
-    def next_in_chain(self) -> AudioOutput:
-        assert self._next_in_chain is not None
+    def next_in_chain(self) -> AudioOutput | None:
         return self._next_in_chain
 
     def on_attached(self) -> None:
@@ -392,68 +397,98 @@ class _AudioSinkProxy(AudioOutput):
         self._attached = False
         super().on_detached()
 
-    def set_next_in_chain(self, new: AudioOutput) -> None:
+    def set_next_in_chain(self, new: AudioOutput | None) -> None:
         """Replace the downstream sink, transferring playback listeners
-        and on_attached/on_detached state.
+        and on_attached/on_detached state. Pass ``None`` to detach the
+        current sink while keeping the proxy parked for a later swap.
         """
         if new is self._next_in_chain:
             return
 
         old = self._next_in_chain
+        old_capturing = self._sink_capturing
+        old_pending = self._sink_pending_segments
         played = 0.0
+        prev_offset_base = self._offset_base
+        flushed_to_finish = 0
+        flushed_finish_pos = 0.0
+
         if old is not None:
             # a clear can finish a segment that is not over, and that call is the proxy's
             old.off("playback_finished", self._dispatch_playback_finished)
             old.off("playback_started", self._forward_next_playback_started)
-            if self._pending_playback_count > 0:
+            if old_capturing:
                 # a sink ends a segment when it is flushed, and nothing flushes this one
                 # once it is detached, so a clear alone leaves it open and holding audio
-                if self._capturing:
-                    old.flush()
+                old.flush()
+            if old_pending > 0:
                 old.clear_buffer()
             # progress only observes, so the clear is still the sink's last word
             old.off("playback_progressed", self._forward_next_playback_progressed)
 
-            # where the old sink got to: what it reported, else what it was given capped by how
-            # long it has been playing; a sink that never said playback started played nothing
-            if self._sink_played is not None:
-                played = self._sink_played
-            elif self._sink_started_at is not None:
-                played = max(
-                    0.0,
-                    min(
-                        self._pushed_duration - self._offset_base,
-                        time.time() - self._sink_started_at,
-                    ),
-                )
-                # it cannot be asked once detached, so the assumed run is placed for it, unless
-                # the recorder has the whole segment to place
-                if self._pending_playback_count > 0 and (self._capturing or self._offset_base):
-                    self._report_run(played)
+            if old_pending > 0:
+                # where the old sink got to: what it reported, else what it was given capped by how
+                # long it has been playing; a sink that never said playback started played nothing
+                if self._sink_played is not None:
+                    played = self._sink_played
+                elif self._sink_started_at is not None:
+                    played = max(
+                        0.0,
+                        min(
+                            self._pushed_duration - self._offset_base,
+                            time.time() - self._sink_started_at,
+                        ),
+                    )
+                    # it cannot be asked once detached, so the assumed run is placed for it, unless
+                    # the recorder has the whole segment to place
+                    if self._pending_playback_count > 0 and (self._capturing or self._offset_base):
+                        self._report_run(played)
 
+                if played > 0:
+                    self._segment_playback_position = prev_offset_base + played
+
+                # already-flushed segments owned by the old sink will never be reported by the
+                # new one; finish them as interrupted so wait_for_playout() doesn't hang.
+                # An open segment is left to finish on flush() (or continue on the new sink).
+                open_owned = 1 if (self._capturing and old_capturing) else 0
+                max_flushed = (
+                    max(0, self._pending_playback_count - 1)
+                    if self._capturing
+                    else self._pending_playback_count
+                )
+                flushed_to_finish = min(old_pending - open_owned, max_flushed)
+                if open_owned == 0 and flushed_to_finish > 0:
+                    flushed_finish_pos = self._segment_playback_position
+                    self._segment_playback_position = 0.0
+
+            self._sink_capturing = False
+            self._sink_pending_segments = 0
+            self._sink_played = None
+            self._sink_started_at = None
             if self._capturing:
                 # the new sink counts from its own zero, this far into the segment
                 self._offset_base = self._pushed_duration
-                self._sink_played = None
-                self._sink_started_at = None
 
             if self._attached:
                 old.on_detached()
 
         self._next_in_chain = new
 
-        new.on("playback_finished", self._dispatch_playback_finished)
-        new.on("playback_started", self._forward_next_playback_started)
-        new.on("playback_progressed", self._forward_next_playback_progressed)
-        if self._attached:
-            new.on_attached()
+        if new is not None:
+            if old is None and self._capturing:
+                self._offset_base = self._pushed_duration
+                self._sink_played = None
+                self._sink_started_at = None
+            new.on("playback_finished", self._dispatch_playback_finished)
+            new.on("playback_started", self._forward_next_playback_started)
+            new.on("playback_progressed", self._forward_next_playback_progressed)
+            if self._attached:
+                new.on_attached()
 
-        # a segment already flushed to the old sink will never be reported by the
-        # new one; finish it as interrupted so wait_for_playout() doesn't hang
-        if old is not None and self._pending_playback_count > 0 and not self._capturing:
-            self.on_playback_finished(
-                playback_position=self._offset_base + played, interrupted=True
-            )
+        if flushed_to_finish > 0:
+            for idx in range(flushed_to_finish):
+                pos = flushed_finish_pos if idx == flushed_to_finish - 1 else 0.0
+                self.on_playback_finished(playback_position=pos, interrupted=True)
 
     def _report_run(self, duration: float) -> None:
         """Report a run the current sink played but never reported itself.
@@ -466,6 +501,11 @@ class _AudioSinkProxy(AudioOutput):
         self.on_playback_progressed(
             started_at=self._sink_started_at, offset=self._offset_base, duration=duration
         )
+
+    def _dispatch_playback_finished(self, ev: PlaybackFinishedEvent) -> None:
+        if self._pending_playback_count > 0 and self._sink_pending_segments > 0:
+            self._sink_pending_segments -= 1
+        super()._dispatch_playback_finished(ev)
 
     def _forward_next_playback_started(self, ev: PlaybackStartedEvent) -> None:
         self._sink_started_at = ev.created_at
@@ -484,11 +524,11 @@ class _AudioSinkProxy(AudioOutput):
 
     @property
     def sample_rate(self) -> int | None:
-        return self.next_in_chain.sample_rate
+        return self._next_in_chain.sample_rate if self._next_in_chain is not None else None
 
     @property
     def can_pause(self) -> bool:
-        return self.next_in_chain.can_pause
+        return self._next_in_chain.can_pause if self._next_in_chain is not None else False
 
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         if not self._capturing:
@@ -497,19 +537,49 @@ class _AudioSinkProxy(AudioOutput):
             self._offset_base = 0.0
             self._sink_played = None
             self._sink_started_at = None
+            self._segment_playback_position = 0.0
 
         await super().capture_frame(frame)
         # counted before the handover, so a swap during it keeps the frame on the old sink
         self._pushed_duration += frame.duration
-        await self.next_in_chain.capture_frame(frame)
+        sink = self._next_in_chain
+        if sink is None:
+            return
+        if not self._sink_capturing:
+            self._sink_capturing = True
+            if self._pending_playback_count > self._sink_pending_segments:
+                self._sink_pending_segments += 1
+        await sink.capture_frame(frame)
 
     def flush(self) -> None:
+        was_capturing = self._capturing
+        sink_was_capturing = self._sink_capturing
         super().flush()
-        self.next_in_chain.flush()
         self._capturing = False
+        self._sink_capturing = False
+
+        if sink_was_capturing and self._next_in_chain is not None:
+            self._next_in_chain.flush()
+        elif self._pending_playback_count > self._sink_pending_segments:
+            pos = self._segment_playback_position
+            self._segment_playback_position = 0.0
+            self.on_playback_finished(playback_position=pos, interrupted=True)
+        elif (
+            not was_capturing
+            and self._next_in_chain is not None
+            and self._sink_pending_segments == 0
+        ):
+            self._next_in_chain.flush()
 
     def clear_buffer(self) -> None:
-        self.next_in_chain.clear_buffer()
+        if self._next_in_chain is not None and self._sink_pending_segments > 0:
+            self._next_in_chain.clear_buffer()
+        elif self._pending_playback_count > self._sink_pending_segments:
+            pos = self._segment_playback_position
+            self._segment_playback_position = 0.0
+            self.on_playback_finished(playback_position=pos, interrupted=True)
+        elif self._next_in_chain is not None:
+            self._next_in_chain.clear_buffer()
 
 
 class TextOutput(ABC):
@@ -691,6 +761,7 @@ class AgentOutput:
     ) -> None:
         self._video_sink: VideoOutput | None = None
         self._audio_sink: AudioOutput | None = None
+        self._parked_audio_sink: AudioOutput | None = None
         self._transcription_sink: TextOutput | None = None
         self._video_changed = video_changed
         self._audio_changed = audio_changed
@@ -790,37 +861,114 @@ class AgentOutput:
 
     @audio.setter
     def audio(self, sink: AudioOutput | None) -> None:
+        self._parked_audio_sink = None
         if sink is self._audio_sink:
             return
 
-        if self._audio_sink:
-            self._audio_sink.on_detached()
-
-        self._audio_sink = sink
-        self._audio_changed()
-
-        if self._audio_sink:
-            if self._audio_enabled:
-                self._audio_sink.on_attached()
-            else:
+        prev_audio = self._audio_sink
+        prev_tail = _audio_tail(prev_audio) if sink is not None else None
+        try:
+            if self._audio_sink:
                 self._audio_sink.on_detached()
+
+            self._audio_sink = sink
+            self._audio_changed()
+
+            if self._audio_sink:
+                if self._audio_enabled:
+                    self._audio_sink.on_attached()
+                else:
+                    self._audio_sink.on_detached()
+        finally:
+            if (
+                sink is not None
+                and self._audio_sink is sink
+                and (hook := _audio_output_bind_hook.get()) is not None
+            ):
+                hook(self, prev_audio, prev_tail, sink)
+
+    def _detach_audio_tail(self, *, expected_tail: AudioOutput | None = None) -> bool:
+        """Detach the tail sink under a :class:`_AudioSinkProxy` while parking the outer
+        wrapper chain so a subsequent :meth:`replace_audio_tail` call reattaches it.
+
+        Leaves ``self.audio`` as ``None`` when parked. Returns ``False`` if no matching
+        wrapper chain with a proxy is currently installed.
+        """
+        head = self._audio_sink
+        if head is None:
+            return False
+
+        proxy = _find_audio_sink_proxy(head)
+        if proxy is None:
+            return False
+        if expected_tail is not None and proxy.next_in_chain is not expected_tail:
+            return False
+
+        proxy.set_next_in_chain(None)
+        try:
+            head.on_detached()
+        finally:
+            self._audio_sink = None
+            self._parked_audio_sink = head
+        self._audio_changed()
+        return True
 
     def replace_audio_tail(self, sink: AudioOutput) -> None:
         """Switch the tail sink at the bottom of the chain, keeping wrappers attached.
 
         Walks the chain looking for a :class:`_AudioSinkProxy` and swaps its
         downstream — leaving wrappers like :class:`TranscriptSynchronizer` and
-        :class:`RecorderAudioOutput` in place. Falls back to ``self.audio = sink``
-        when no proxy is present (no wrappers, or the chain hasn't been set up yet).
+        :class:`RecorderAudioOutput` in place. Also reattaches a parked wrapper chain
+        whose previous tail was detached (e.g. across an avatar close and replacement
+        avatar start). Falls back to ``self.audio = sink`` when no proxy is present
+        (no wrappers, or the chain hasn't been set up yet).
 
         Use ``self.audio = sink`` instead to replace the entire chain.
         """
-        cur = self._audio_sink
-        while cur is not None:
-            if isinstance(cur, _AudioSinkProxy):
-                cur.set_next_in_chain(sink)
+        if self._audio_sink is None and self._parked_audio_sink is not None:
+            parked = self._parked_audio_sink
+            proxy = _find_audio_sink_proxy(parked)
+            if proxy is not None and not _audio_chain_contains(sink, proxy):
+                self._parked_audio_sink = None
+                try:
+                    proxy.set_next_in_chain(sink)
+                    self._audio_sink = parked
+                    self._audio_changed()
+
+                    if self._audio_enabled:
+                        self._audio_sink.on_attached()
+                    else:
+                        self._audio_sink.on_detached()
+                except BaseException:
+                    if self._audio_sink is None:
+                        if proxy.next_in_chain is not None:
+                            proxy.set_next_in_chain(None)
+                        self._parked_audio_sink = parked
+                    raise
+                finally:
+                    if (
+                        self._audio_sink is parked
+                        and proxy.next_in_chain is sink
+                        and (hook := _audio_output_bind_hook.get()) is not None
+                    ):
+                        hook(self, None, None, sink)
                 return
-            cur = cur.next_in_chain
+
+        proxy = _find_audio_sink_proxy(self._audio_sink)
+        if proxy is not None:
+            if proxy.next_in_chain is sink:
+                return
+            prev_audio = self._audio_sink
+            prev_tail = proxy.next_in_chain
+            try:
+                proxy.set_next_in_chain(sink)
+            finally:
+                if (
+                    proxy.next_in_chain is sink
+                    and (hook := _audio_output_bind_hook.get()) is not None
+                ):
+                    hook(self, prev_audio, prev_tail, sink)
+            return
         self.audio = sink
 
     @property
@@ -843,3 +991,44 @@ class AgentOutput:
                 self._transcription_sink.on_attached()
             else:
                 self._transcription_sink.on_detached()
+
+
+def _audio_tail(output: AudioOutput | None) -> AudioOutput | None:
+    seen: set[int] = set()
+    while isinstance(output, AudioOutput) and id(output) not in seen:
+        seen.add(id(output))
+        next_sink = output.next_in_chain
+        if not isinstance(next_sink, AudioOutput):
+            break
+        output = next_sink
+    return output
+
+
+def _find_audio_sink_proxy(output: AudioOutput | None) -> _AudioSinkProxy | None:
+    seen: set[int] = set()
+    cur = output
+    while isinstance(cur, AudioOutput) and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, _AudioSinkProxy):
+            return cur
+        cur = cur.next_in_chain
+    return None
+
+
+def _audio_chain_contains(output: AudioOutput | None, target: AudioOutput) -> bool:
+    seen: set[int] = set()
+    cur = output
+    while isinstance(cur, AudioOutput) and id(cur) not in seen:
+        seen.add(id(cur))
+        if cur is target:
+            return True
+        cur = cur.next_in_chain
+    return False
+
+
+_AudioOutputBindHook = Callable[
+    [AgentOutput, AudioOutput | None, AudioOutput | None, AudioOutput], None
+]
+_audio_output_bind_hook: ContextVar[_AudioOutputBindHook | None] = ContextVar(
+    "_audio_output_bind_hook", default=None
+)
