@@ -91,6 +91,7 @@ class GetDOBTask(AgentTask[GetDOBResult]):
         self._require_explicit_ask = require_explicit_ask
         self._current_dob: date | None = None
         self._current_time: time | None = None
+        self._dob_needs_confirmation = False
         self._spell_read_back = False
 
         super().__init__(
@@ -124,6 +125,8 @@ class GetDOBTask(AgentTask[GetDOBResult]):
 
         if include_time:
             self._tools.append(self._build_update_time_tool())
+            if require_confirmation is not True:
+                self._tools.append(self._build_skip_time_tool())
 
     async def on_enter(self) -> None:
         prompt = "Ask the user to provide their date of birth."
@@ -173,8 +176,22 @@ class GetDOBTask(AgentTask[GetDOBResult]):
             )
 
         self._current_dob = dob
+        needs_confirmation = self._confirmation_required(ctx)
+        self._dob_needs_confirmation = needs_confirmation
 
-        if not self._confirmation_required(ctx):
+        if not needs_confirmation:
+            if self._include_time and self._current_time is None:
+                if not any(t.id == "skip_time" for t in self.tools):
+                    current_tools = [*self.tools, self._build_skip_time_tool()]
+                    await self.update_tools(current_tools)
+                formatted_date = dob.strftime("%B %d, %Y")
+                return (
+                    f"The date of birth has been updated to {formatted_date}.\n"
+                    "Ask the user for their time of birth if they know it. "
+                    "If they provide it, call `update_time`. "
+                    "If they don't know it or decline to share it, call `skip_time`."
+                )
+
             if not self.done():
                 self.complete(
                     GetDOBResult(
@@ -185,7 +202,7 @@ class GetDOBTask(AgentTask[GetDOBResult]):
             return None
 
         confirm_tool = self._build_confirm_tool(dob=dob)
-        current_tools = [t for t in self.tools if t.id != "confirm_dob"]
+        current_tools = [t for t in self.tools if t.id not in {"confirm_dob", "skip_time"}]
         current_tools.append(confirm_tool)
         await self.update_tools(current_tools)
 
@@ -236,6 +253,7 @@ class GetDOBTask(AgentTask[GetDOBResult]):
                 return None
 
             if self._confirmation_required(ctx):
+                self._dob_needs_confirmation = True
                 confirm_tool = self._build_confirm_tool(dob=self._current_dob)
                 current_tools = [t for t in self.tools if t.id != "confirm_dob"]
                 current_tools.append(confirm_tool)
@@ -261,6 +279,30 @@ class GetDOBTask(AgentTask[GetDOBResult]):
             return response
 
         return update_time
+
+    def _build_skip_time_tool(self) -> llm.FunctionTool:
+        # Registered up front when include_time=True and confirmation is not forced on,
+        # so realtime providers (which freeze the initial tool list) and single-turn
+        # pipeline follow-ups can call it. Guard against missing date or required confirmation.
+        @function_tool()
+        async def skip_time(ctx: RunContext) -> str | None:
+            """Finish capturing the date of birth when the user does not know or declines to share their time of birth."""
+            if self._current_dob is None:
+                return "No date of birth was provided yet, ask the user to provide it."
+
+            if self._dob_needs_confirmation:
+                return "Please confirm the date of birth before completing."
+
+            if not self.done():
+                self.complete(
+                    GetDOBResult(
+                        date_of_birth=self._current_dob,
+                        time_of_birth=self._current_time,
+                    )
+                )
+            return None
+
+        return skip_time
 
     def _build_confirm_tool(self, *, dob: date | None) -> llm.FunctionTool:
         # confirm tool is only injected after update_dob/update_time is called,
