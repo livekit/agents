@@ -798,7 +798,20 @@ def _prepare_function_arguments(
                 },
             )
 
-    bound = signature.bind(**{**raw_fields, **context_dict})
+    call_arguments = {**raw_fields, **context_dict}
+    positional_args: list[Any] = []
+    for param_name, param in signature.parameters.items():
+        if param.kind is not inspect.Parameter.POSITIONAL_ONLY:
+            break
+        if param_name in call_arguments:
+            positional_args.append(call_arguments.pop(param_name))
+        elif param.default is not inspect.Parameter.empty:
+            # An omitted context can precede another positional-only argument.
+            positional_args.append(param.default)
+        else:
+            break
+
+    bound = signature.bind(*positional_args, **call_arguments)
     bound.apply_defaults()
     return bound.args, bound.kwargs
 
