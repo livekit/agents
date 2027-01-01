@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from itertools import cycle
-from typing import Annotated
+from typing import Annotated, Any
 
 import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, AIMessageChunk
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import StreamWriter
@@ -391,3 +391,299 @@ async def test_graph_without_checkpointer_still_receives_prior_replies():
     await collect_chunks(adapter.chat(chat_ctx=chat_ctx))
 
     assert seen == [["first", "reply 1", "second"]]
+
+
+# --- Subgraph builders & fake graphs ---
+
+
+def build_subgraph_graph(*, nested: bool = False):
+    """Graph with root node and compiled subgraph(s) emitting both LLM tokens and custom payloads."""
+
+    def make_node(label: str):
+        fake_llm = GenericFakeChatModel(messages=cycle([AIMessage(content=f"{label} token")]))
+
+        def node(state: CustomState, writer: StreamWriter):
+            writer(f"{label.lower()} custom")
+            response = fake_llm.invoke(state["messages"])
+            return {"messages": [response], "custom_output": label}
+
+        return node
+
+    if nested:
+        inner = StateGraph(CustomState)
+        inner.add_node("inner_node", make_node("Inner"))
+        inner.add_edge(START, "inner_node")
+        inner.add_edge("inner_node", END)
+
+        sub = StateGraph(CustomState)
+        sub.add_node("outer_node", make_node("Outer"))
+        sub.add_node("inner", inner.compile())
+        sub.add_edge(START, "outer_node")
+        sub.add_edge("outer_node", "inner")
+        sub.add_edge("inner", END)
+    else:
+        sub = StateGraph(CustomState)
+        sub.add_node("sub_node", make_node("Sub"))
+        sub.add_edge(START, "sub_node")
+        sub.add_edge("sub_node", END)
+
+    root = StateGraph(CustomState)
+    root.add_node("root_node", make_node("Root"))
+    root.add_node("sub", sub.compile())
+    root.add_edge(START, "root_node")
+    root.add_edge("root_node", "sub")
+    root.add_edge("sub", END)
+    return root.compile()
+
+
+def build_custom_subgraph_graph():
+    """Graph with root and subgraph nodes emitting varied and ignored custom payloads."""
+
+    def root_node(state: CustomState, writer: StreamWriter):
+        writer("root str")
+        writer({"content": "root dict"})
+        writer(AIMessageChunk(content="root msg chunk"))
+        writer(("ignored", "root_tuple"))
+        writer({"status": "ignored", "other": "content"})
+        return {"custom_output": "root"}
+
+    def sub_node(state: CustomState, writer: StreamWriter):
+        writer("sub str")
+        writer({"content": "sub dict"})
+        writer(AIMessageChunk(content="sub msg chunk"))
+        writer(("ignored", "sub_tuple"))
+        writer({"status": "ignored", "other": "content"})
+        return {"custom_output": "sub"}
+
+    sub = StateGraph(CustomState)
+    sub.add_node("sub_node", sub_node)
+    sub.add_edge(START, "sub_node")
+    sub.add_edge("sub_node", END)
+
+    root = StateGraph(CustomState)
+    root.add_node("root_node", root_node)
+    root.add_node("sub", sub.compile())
+    root.add_edge(START, "root_node")
+    root.add_edge("root_node", "sub")
+    root.add_edge("sub", END)
+    return root.compile()
+
+
+class _LegacyGraph:
+    """Fake graph whose astream rejects subgraphs/context kwargs with TypeError."""
+
+    def __init__(self, items: list[Any]) -> None:
+        self._items = items
+        self.calls: list[dict[str, Any]] = []
+
+    async def astream(
+        self,
+        state: dict[str, Any],
+        config: Any = None,
+        *,
+        stream_mode: Any = "messages",
+    ):
+        self.calls.append({"stream_mode": stream_mode})
+        for item in self._items:
+            yield item
+
+
+# --- Tests: subgraphs ---
+
+
+@pytest.mark.asyncio
+async def test_subgraphs_messages_mode():
+    """Test subgraphs=True with stream_mode='messages' emits root and subgraph tokens."""
+    graph = build_subgraph_graph()
+    adapter = LLMAdapter(graph, subgraphs=True, stream_mode="messages")
+
+    chat_ctx = ChatContext()
+    chat_ctx.add_message(role="user", content="Hi")
+    chunks = await collect_chunks(adapter.chat(chat_ctx=chat_ctx))
+
+    combined = "".join(chunks)
+    assert "Root token" in combined
+    assert "Sub token" in combined
+    assert "root custom" not in combined
+    assert "sub custom" not in combined
+
+
+@pytest.mark.asyncio
+async def test_subgraphs_custom_mode_payloads_and_ignored_values():
+    """Test subgraphs=True with stream_mode='custom' handles valid payloads and ignores non-content values."""
+    graph = build_custom_subgraph_graph()
+    adapter = LLMAdapter(graph, subgraphs=True, stream_mode="custom")
+
+    chat_ctx = ChatContext()
+    chat_ctx.add_message(role="user", content="Hi")
+    chunks = await collect_chunks(adapter.chat(chat_ctx=chat_ctx))
+
+    assert chunks == [
+        "root str",
+        "root dict",
+        "root msg chunk",
+        "sub str",
+        "sub dict",
+        "sub msg chunk",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_mode", [["messages", "custom"], ["custom", "messages"]])
+async def test_subgraphs_multi_mode(stream_mode: list[str]):
+    """Test subgraphs=True with multi-mode lists emits tokens and custom payloads from root and subgraph."""
+    graph = build_subgraph_graph()
+    adapter = LLMAdapter(graph, subgraphs=True, stream_mode=stream_mode)  # type: ignore[arg-type]
+
+    chat_ctx = ChatContext()
+    chat_ctx.add_message(role="user", content="Hi")
+    chunks = await collect_chunks(adapter.chat(chat_ctx=chat_ctx))
+
+    combined = "".join(chunks)
+    assert "Root token" in combined
+    assert "Sub token" in combined
+    assert "root custom" in chunks
+    assert "sub custom" in chunks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_mode", ["messages", "custom", ["messages", "custom"]])
+async def test_nested_subgraphs_emit_all_levels(stream_mode: str | list[str]):
+    """Test subgraphs=True with nested subgraphs (outer -> inner) emits across all nesting depths."""
+    graph = build_subgraph_graph(nested=True)
+    adapter = LLMAdapter(graph, subgraphs=True, stream_mode=stream_mode)  # type: ignore[arg-type]
+
+    chat_ctx = ChatContext()
+    chat_ctx.add_message(role="user", content="Hi")
+    chunks = await collect_chunks(adapter.chat(chat_ctx=chat_ctx))
+
+    combined = "".join(chunks)
+    if stream_mode == "messages" or "messages" in stream_mode:
+        assert "Root token" in combined
+        assert "Outer token" in combined
+        assert "Inner token" in combined
+    else:
+        assert "Root token" not in combined
+        assert "Outer token" not in combined
+        assert "Inner token" not in combined
+
+    if stream_mode == "custom" or "custom" in stream_mode:
+        assert "root custom" in chunks
+        assert "outer custom" in chunks
+        assert "inner custom" in chunks
+    else:
+        assert "root custom" not in chunks
+        assert "outer custom" not in chunks
+        assert "inner custom" not in chunks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stream_mode", "expected_present", "expected_absent"),
+    [
+        (["custom"], ["root custom", "sub custom"], ["Root token", "Sub token"]),
+        (["messages"], ["Root token", "Sub token"], ["root custom", "sub custom"]),
+    ],
+)
+async def test_subgraphs_single_element_list_modes(
+    stream_mode: list[str],
+    expected_present: list[str],
+    expected_absent: list[str],
+):
+    """Test subgraphs=True with single-element list modes unwraps (ns, mode, data) and isolates modes."""
+    graph = build_subgraph_graph()
+    adapter = LLMAdapter(graph, subgraphs=True, stream_mode=stream_mode)  # type: ignore[arg-type]
+
+    chat_ctx = ChatContext()
+    chat_ctx.add_message(role="user", content="Hi")
+    chunks = await collect_chunks(adapter.chat(chat_ctx=chat_ctx))
+
+    combined = "".join(chunks)
+    for expected in expected_present:
+        assert expected in combined
+    for absent in expected_absent:
+        assert absent not in combined
+
+
+@pytest.mark.asyncio
+async def test_subgraphs_empty_stream_mode_disables_streaming():
+    """Test subgraphs=True with stream_mode=[] yields empty output."""
+    graph = build_subgraph_graph()
+    adapter = LLMAdapter(graph, subgraphs=True, stream_mode=[])
+
+    chat_ctx = ChatContext()
+    chat_ctx.add_message(role="user", content="Hi")
+    chunks = await collect_chunks(adapter.chat(chat_ctx=chat_ctx))
+
+    assert chunks == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stream_mode", "items", "expected"),
+    [
+        (
+            "messages",
+            [(AIMessageChunk(content="fallback msg"), {"langgraph_node": "chat"})],
+            ["fallback msg"],
+        ),
+        (
+            "custom",
+            ["fallback custom", ("a", "b"), {"content": "fallback dict"}],
+            ["fallback custom", "fallback dict"],
+        ),
+        (
+            ["messages", "custom"],
+            [
+                ("messages", (AIMessageChunk(content="fallback multi msg"), {})),
+                ("custom", "fallback multi custom"),
+                ("custom", ("a", "b")),
+            ],
+            ["fallback multi msg", "fallback multi custom"],
+        ),
+    ],
+)
+async def test_subgraphs_typeerror_fallback_preserves_payloads(
+    stream_mode: str | list[str],
+    items: list[Any],
+    expected: list[str],
+):
+    """Test TypeError fallback when astream rejects subgraphs/context kwargs does not strip payloads."""
+    graph = _LegacyGraph(items)
+    adapter = LLMAdapter(graph, subgraphs=True, stream_mode=stream_mode)  # type: ignore[arg-type]
+
+    chat_ctx = ChatContext()
+    chat_ctx.add_message(role="user", content="Hi")
+    chunks = await collect_chunks(adapter.chat(chat_ctx=chat_ctx))
+
+    assert chunks == expected
+    assert graph.calls == [{"stream_mode": stream_mode}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stream_mode", "expected_present", "expected_absent"),
+    [
+        ("messages", ["Root token"], ["root custom", "sub custom"]),
+        ("custom", ["root custom"], ["sub custom", "Root token"]),
+        (["messages", "custom"], ["Root token", "root custom"], ["sub custom"]),
+    ],
+)
+async def test_subgraphs_false_regression_with_compiled_subgraph(
+    stream_mode: str | list[str],
+    expected_present: list[str],
+    expected_absent: list[str],
+):
+    """Test subgraphs=False preserves non-subgraph streaming behavior on a graph with a subgraph."""
+    graph = build_subgraph_graph()
+    adapter = LLMAdapter(graph, subgraphs=False, stream_mode=stream_mode)  # type: ignore[arg-type]
+
+    chat_ctx = ChatContext()
+    chat_ctx.add_message(role="user", content="Hi")
+    chunks = await collect_chunks(adapter.chat(chat_ctx=chat_ctx))
+
+    combined = "".join(chunks)
+    for expected in expected_present:
+        assert expected in combined
+    for absent in expected_absent:
+        assert absent not in combined
