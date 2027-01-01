@@ -1814,7 +1814,10 @@ class AgentServer(utils.EventEmitter[EventTypes]):
 
         proc = self._proc_pool.get_by_job_id(msg.job_id)
         if proc is not None:
-            task = self._loop.create_task(proc.aclose(), name="agent_job_termination")
+            task = self._loop.create_task(
+                proc.aclose(cause=ipc.proto.ShutdownCause.TERMINATED),
+                name="agent_job_termination",
+            )
             self._job_lifecycle_tasks.add(task)
             task.add_done_callback(self._job_lifecycle_tasks.discard)
 

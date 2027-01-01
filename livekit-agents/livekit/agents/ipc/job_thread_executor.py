@@ -220,7 +220,7 @@ class ThreadJobExecutor:
         else:
             self._initialize_fut.set_result(None)
 
-    async def aclose(self) -> None:
+    async def aclose(self, *, cause: proto.ShutdownCause = proto.ShutdownCause.UNKNOWN) -> None:
         """
         attempt to gracefully close the job. warn if it takes too long to close
         (in the threaded executor, the job can't be "killed")
@@ -230,7 +230,7 @@ class ThreadJobExecutor:
 
         self._closing = True
         with contextlib.suppress(utils.aio.duplex_unix.DuplexClosed):
-            await channel.asend_message(self._pch, proto.ShutdownRequest())
+            await channel.asend_message(self._pch, proto.ShutdownRequest(cause=cause))
 
         try:
             await asyncio.wait_for(self._shutdown_ack_fut, timeout=self._opts.close_timeout)

@@ -1031,6 +1031,146 @@ async def test_thread_job_loop_is_closed_after_the_runner_exits():
     assert _job_loops[0].is_closed()
 
 
+def test_shutdown_request_cause_round_trip() -> None:
+    import io
+
+    for cause in ipc.proto.ShutdownCause:
+        msg = ipc.proto.ShutdownRequest(reason="test", cause=cause)
+        buf = io.BytesIO()
+        msg.write(buf)
+        buf.seek(0)
+        decoded = ipc.proto.ShutdownRequest()
+        decoded.read(buf)
+        assert decoded.reason == "test"
+        assert decoded.cause == cause
+
+
+@pytest.mark.parametrize(
+    ("cause", "entrypoint_started", "expected_failed"),
+    [
+        (ipc.proto.ShutdownCause.WORKER_SHUTDOWN, False, True),
+        (ipc.proto.ShutdownCause.TERMINATED, False, False),
+        (ipc.proto.ShutdownCause.WORKER_SHUTDOWN, True, False),
+        (ipc.proto.ShutdownCause.UNKNOWN, False, False),
+    ],
+)
+async def test_shutdown_before_entrypoint_sets_failed_only_for_worker_shutdown(
+    cause: ipc.proto.ShutdownCause,
+    entrypoint_started: bool,
+    expected_failed: bool,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from livekit.agents.ipc.job_proc_lazy_main import _JobProc
+
+    async def _noop_entry(_: JobContext) -> None:
+        return None
+
+    job_proc = _JobProc(
+        initialize_process_fnc=lambda _: None,
+        job_entrypoint_fnc=_noop_entry,
+        session_end_fnc=None,
+        session_end_timeout=1.0,
+        executor_type=job.JobExecutorType.THREAD,
+    )
+    job_proc._client = AsyncMock()
+    job_proc._client.send = AsyncMock()
+    # simulate a launched job waiting before (or after) the entrypoint has started
+    job_proc._job_task = asyncio.create_task(asyncio.sleep(10))
+    job_proc._entrypoint_started_mono = 1.0 if entrypoint_started else 0.0
+
+    cch = utils.aio.Chan[ipc.channel.Message]()
+    entry_task = asyncio.create_task(job_proc.entrypoint(cch))
+    await asyncio.sleep(0)
+
+    cch.send_nowait(ipc.proto.ShutdownRequest(reason="shutdown", cause=cause))
+    await asyncio.wait_for(job_proc._shutdown_fut, timeout=1.0)
+
+    assert job_proc.failed is expected_failed
+
+    cch.close()
+    job_proc._exit_proc_flag.set()
+    await entry_task
+
+
+async def test_worker_shutdown_during_initial_token_renewal_skips_entrypoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from livekit.agents.ipc import job_proc_lazy_main
+
+    entrypoint_calls = 0
+
+    async def _entry(_: JobContext) -> None:
+        nonlocal entrypoint_calls
+        entrypoint_calls += 1
+
+    renew_started = asyncio.Event()
+    allow_renew = asyncio.Event()
+
+    async def _renew(*_claims: object) -> float:
+        renew_started.set()
+        await allow_renew.wait()
+        return 60.0
+
+    job_proc = job_proc_lazy_main._JobProc(
+        initialize_process_fnc=lambda _: None,
+        job_entrypoint_fnc=_entry,
+        session_end_fnc=None,
+        session_end_timeout=1.0,
+        executor_type=job.JobExecutorType.THREAD,
+    )
+    job_proc._client = AsyncMock()
+    job_proc._client.send = AsyncMock()
+
+    job_ctx = MagicMock()
+    job_ctx.is_fake_job.return_value = False
+    job_ctx._pending_tasks = []
+    job_ctx._hosted_output = None
+    job_ctx._on_setup = MagicMock()
+    job_ctx._on_cleanup = AsyncMock()
+    job_proc._job_ctx = job_ctx
+
+    job_proc._job_token_client = MagicMock()
+    job_proc._job_token_client.renew = AsyncMock(side_effect=_renew)
+    job_proc._job_token_client.keep_current = AsyncMock()
+    job_proc._job_token_client.close = MagicMock()
+    job_proc._inf_client = MagicMock()
+    job_proc._inf_client.close = MagicMock()
+
+    monkeypatch.setattr(job_proc_lazy_main, "token_mode_token", lambda: "token")
+
+    cch = utils.aio.Chan[ipc.channel.Message]()
+    entry_task = asyncio.create_task(job_proc.entrypoint(cch))
+    await asyncio.sleep(0)
+
+    job_proc._job_task = asyncio.create_task(job_proc._run_job_task())
+    await asyncio.wait_for(renew_started.wait(), timeout=1.0)
+
+    cch.send_nowait(
+        ipc.proto.ShutdownRequest(
+            reason="shutdown",
+            cause=ipc.proto.ShutdownCause.WORKER_SHUTDOWN,
+        )
+    )
+    await asyncio.wait_for(job_proc._shutdown_fut, timeout=1.0)
+    assert job_proc.failed is True
+
+    allow_renew.set()
+    await asyncio.wait_for(job_proc._job_task, timeout=1.0)
+
+    assert job_proc.failed is True
+    assert entrypoint_calls == 0
+    assert job_proc._job_tokens_task is None
+    assert job_ctx._on_setup.call_count == 0
+    assert job_ctx._on_cleanup.await_count == 1
+
+    cch.close()
+    job_proc._exit_proc_flag.set()
+    await entry_task
+
+
 def test_log_queue_preserves_exception_text_and_later_records() -> None:
     class BrokenError(Exception):
         def __str__(self) -> str:
