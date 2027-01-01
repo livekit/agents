@@ -48,6 +48,8 @@ from .models import GladiaModels
 from .version import __version__
 
 BASE_URL = "https://api.gladia.io/v2/live"
+# The region sent to BASE_URL when none is set, as before `region` became optional.
+DEFAULT_REGION: Literal["us-west", "eu-west"] = "eu-west"
 
 
 @dataclass
@@ -84,7 +86,7 @@ class STTOptions:
     channels: int
     endpointing: float
     maximum_duration_without_endpointing: float
-    region: Literal["us-west", "eu-west"]
+    region: Literal["us-west", "eu-west"] | None
     encoding: Literal["wav/pcm", "wav/alaw", "wav/ulaw"]
     translation_config: TranslationConfiguration = dataclasses.field(
         default_factory=TranslationConfiguration
@@ -94,6 +96,21 @@ class STTOptions:
     pre_processing: PreProcessingConfiguration = dataclasses.field(
         default_factory=PreProcessingConfiguration
     )
+
+
+def _live_session_url(base_url: str, region: str | None) -> str:
+    """The URL that initializes a live session.
+
+    A region set by the user is always sent. Without one, the default base URL keeps the
+    historical "eu-west", while a `base_url` set by the user gets no `region` parameter: a
+    regional address (eu.api.gladia.io, us.api.gladia.io) serves its own region and refuses
+    another one.
+    """
+    if region is None and base_url.rstrip("/") == BASE_URL:
+        region = DEFAULT_REGION
+    if region is None:
+        return base_url
+    return f"{base_url}?{urlencode({'region': region})}"
 
 
 def _build_streaming_config(opts: STTOptions) -> dict[str, Any]:
@@ -172,7 +189,7 @@ class STT(stt.STT):
         endpointing: float = 0.05,
         maximum_duration_without_endpointing: float = 5,
         channels: int = 1,
-        region: Literal["us-west", "eu-west"] = "eu-west",
+        region: Literal["us-west", "eu-west"] | None = None,
         encoding: Literal["wav/pcm", "wav/alaw", "wav/ulaw"] = "wav/pcm",
         api_key: str | None = None,
         http_session: aiohttp.ClientSession | None = None,
@@ -205,7 +222,10 @@ class STT(stt.STT):
             endpointing: Endpointing is the duration of silence in seconds which will cause an utterance to be considered as finished. Defaults to 0.05.
             maximum_duration_without_endpointing: If endpointing is not detected after this duration in seconds, current utterance will be considered as finished. Defaults to 5.
             channels: The number of audio channels. Defaults to 1.
-            region: The region to use for the Gladia API. Defaults to "eu-west".
+            region: The region to use for the Gladia API, sent as the `region` query parameter.
+                Defaults to None: "eu-west" is sent to the default base URL, and nothing to a
+                `base_url` you set, whose address then decides the region (for example
+                "https://us.api.gladia.io/v2/live").
             encoding: The encoding of the audio. Defaults to "wav/pcm".
             api_key: Your Gladia API key. If not provided, will look for GLADIA_API_KEY
                         environment variable.
@@ -420,7 +440,7 @@ class STT(stt.STT):
     async def _init_live_session(self, config: dict, conn_options: APIConnectOptions) -> dict:
         """Initialize a live transcription session with Gladia."""
         try:
-            url = f"{self._base_url}?{urlencode({'region': config['region']})}"
+            url = _live_session_url(self._base_url, config["region"])
             config = {k: v for k, v in config.items() if k != "region"}
             async with self._ensure_session().post(
                 url=url,
@@ -860,9 +880,7 @@ class SpeechStream(stt.SpeechStream):
         """Initialize a live session with Gladia."""
         streaming_config = _build_streaming_config(self._opts)
         try:
-            from urllib.parse import urlencode
-
-            url = f"{self._base_url}?{urlencode({'region': streaming_config['region']})}"
+            url = _live_session_url(self._base_url, streaming_config["region"])
             streaming_config = {k: v for k, v in streaming_config.items() if k != "region"}
             async with self._session.post(
                 url=url,
