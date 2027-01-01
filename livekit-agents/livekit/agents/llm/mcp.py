@@ -138,6 +138,22 @@ class MCPServer(ABC):
         self._cache_dirty = True
 
     async def initialize(self) -> None:
+        closing_ev = self._closing_ev
+        # The last waiter cancelled a pending handshake. Let its transport
+        # unwind before joining or starting a connection, since _run_client
+        # clears shared state on exit. A retry may itself be cancelled.
+        while (
+            self._client_task
+            and not self._client_task.done()
+            and self._ready_fut
+            and not self._ready_fut.done()
+            and self._ready_waiters == 0
+        ):
+            await asyncio.wait({self._client_task})
+
+        if closing_ev.is_set():
+            raise asyncio.CancelledError
+
         if self._client_task and self._ready_fut and not self._client_task.done():
             logger.warning("MCPServer is already initializing")
         else:
@@ -190,7 +206,6 @@ class MCPServer(ABC):
         finally:
             self._client = None
             self._raw_tools = None
-            self._closing_ev.clear()
 
     async def _list_raw_tools(self) -> list[mcp.types.Tool]:
         if self._client is None:
@@ -332,13 +347,16 @@ class MCPServer(ABC):
         return result
 
     async def aclose(self) -> None:
-        self._closing_ev.set()
+        closing_ev = self._closing_ev
+        closing_ev.set()
         try:
             if self._client_task:
                 await self._client_task
-                self._client_task = None
         finally:
-            self._closing_ev.clear()
+            if self._closing_ev is closing_ev:
+                self._client_task = None
+                # Queued retries must still see the shutdown after aclose returns.
+                self._closing_ev = asyncio.Event()
 
     @abstractmethod
     def client_streams(self) -> AbstractAsyncContextManager[TransportStreams]: ...

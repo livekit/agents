@@ -308,6 +308,82 @@ async def test_a_caller_giving_up_leaves_the_connect_to_the_one_still_waiting(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_initialize_during_abandoned_connection_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    shutdown: bool,
+) -> None:
+    """Retry an abandoned handshake unless shutdown supersedes the retries."""
+    import asyncio
+    import contextlib
+    from collections.abc import AsyncIterator
+
+    from livekit.agents.llm import mcp as mcp_module
+
+    connecting, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    attempts = 0
+
+    class _Session:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _Session:
+            return self
+
+        async def __aexit__(self, *exc: Any) -> None:
+            if attempts == 1:
+                closing.set()
+                await release.wait()
+
+        async def initialize(self) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                connecting.set()
+                await asyncio.Event().wait()
+
+    class _Server(MCPServer):
+        @contextlib.asynccontextmanager
+        async def client_streams(self) -> AsyncIterator[Any]:
+            yield (None, None)
+
+    monkeypatch.setattr(mcp_module, "ClientSession", _Session)
+    server = _Server(client_session_timeout_seconds=5)
+    first = asyncio.create_task(server.initialize())
+    await asyncio.wait_for(connecting.wait(), timeout=5)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    await asyncio.wait_for(closing.wait(), timeout=5)
+
+    retries = [asyncio.create_task(server.initialize()) for _ in range(2)]
+    await asyncio.sleep(0)  # both retries arrive before the first session has exited
+    close_task = None
+    if shutdown:
+        close_task = asyncio.create_task(server.aclose())
+        await asyncio.sleep(0)  # start shutdown while the retries are queued
+    attempts_before_release = attempts
+    release.set()
+    try:
+        if close_task:
+            await asyncio.wait_for(close_task, timeout=5)
+            results = await asyncio.wait_for(
+                asyncio.gather(*retries, return_exceptions=True), timeout=5
+            )
+            assert all(isinstance(result, asyncio.CancelledError) for result in results)
+            assert attempts == 1
+            assert not server.initialized
+            await asyncio.wait_for(server.initialize(), timeout=5)
+        else:
+            await asyncio.wait_for(asyncio.gather(*retries), timeout=5)
+        assert attempts_before_release == 1
+        assert attempts == 2
+        assert server.initialized
+    finally:
+        await server.aclose()
+
+
+@pytest.mark.asyncio
 async def test_a_cancelled_call_propagates() -> None:
     """Cancelling a tool call raises CancelledError.
 
