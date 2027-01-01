@@ -86,6 +86,20 @@ class _TTSOptions:
         return f"{self.base_url.replace('http', 'ws', 1)}{path}"
 
 
+def _check_speed(
+    opts: _TTSOptions,
+    model: NotGivenOr[str] = NOT_GIVEN,
+    speed: NotGivenOr[TTSVoiceSpeed | float] = NOT_GIVEN,
+) -> None:
+    value = speed if is_given(speed) else opts.speed
+    if value is None or not _is_sonic_3(model if is_given(model) else opts.model):
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("speed must be a number for sonic-3")
+    if not 0.6 <= value <= 2.0:
+        logger.warning("speed must be between 0.6 and 2.0 for sonic-3")
+
+
 class TTS(tts.TTS):
     def __init__(
         self,
@@ -170,7 +184,8 @@ class TTS(tts.TTS):
             pronunciation_dict_id=pronunciation_dict_id,
         )
 
-        if speed or emotion or volume or pronunciation_dict_id:
+        _check_speed(self._opts)
+        if speed is not None or emotion or volume is not None or pronunciation_dict_id:
             self._check_generation_config()
 
         self._session = http_session
@@ -277,6 +292,8 @@ class TTS(tts.TTS):
             add_phoneme_timestamps (bool, optional): Whether to add phoneme-level timestamps to the output.
             use_normalized_timestamps (bool, optional): Whether to use normalized timestamps.
         """
+        if is_given(model) or is_given(speed):
+            _check_speed(self._opts, model, speed)
         if is_given(model):
             self._opts.model = model
         if is_given(language):
@@ -303,7 +320,7 @@ class TTS(tts.TTS):
             # _to_cartesia_options starts shaping the body for the new one.
             self._pool.invalidate()
 
-        if speed or emotion or volume or pronunciation_dict_id:
+        if is_given(speed) or emotion or is_given(volume) or pronunciation_dict_id:
             self._check_generation_config()
 
     def synthesize(
@@ -327,14 +344,6 @@ class TTS(tts.TTS):
 
     def _check_generation_config(self) -> None:
         if _is_sonic_3(self._opts.model):
-            if self._opts.speed:
-                # an int such as 1 is a valid speed too; bool is an int subclass, so exclude it
-                if isinstance(self._opts.speed, bool) or not isinstance(
-                    self._opts.speed, (int, float)
-                ):
-                    raise ValueError("speed must be a number for sonic-3")
-                if not 0.6 <= self._opts.speed <= 2.0:
-                    logger.warning("speed must be between 0.6 and 2.0 for sonic-3")
             if self._opts.volume is not None and not 0.5 <= self._opts.volume <= 2.0:
                 logger.warning("volume must be between 0.5 and 2.0 for sonic-3")
         elif (
