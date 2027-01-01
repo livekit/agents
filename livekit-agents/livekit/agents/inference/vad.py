@@ -45,6 +45,7 @@ class _VADOptions:
     max_buffered_speech: float
     activation_threshold: float
     deactivation_threshold: float
+    smoothing: float
 
 
 class VAD(vad.VAD):
@@ -54,6 +55,10 @@ class VAD(vad.VAD):
     pybind11 ``.so`` constructor); each stream allocates its own per-instance
     LSTM/context state. Each stream uses a dedicated one-worker executor by default.
     When an executor is provided, the caller remains responsible for shutting it down.
+
+    ``smoothing`` is the share of the previous probability kept when a new one arrives,
+    from 0 (off, the default) up to but not including 1. ``0.35`` applies the same
+    smoothing as ``livekit-plugins-silero``.
     """
 
     def __init__(
@@ -66,6 +71,7 @@ class VAD(vad.VAD):
         max_buffered_speech: float = 60.0,
         activation_threshold: float = 0.5,
         deactivation_threshold: NotGivenOr[float] = NOT_GIVEN,
+        smoothing: float = 0.0,
         executor: Executor | None = None,
     ) -> None:
         super().__init__(capabilities=vad.VADCapabilities(update_interval=0.032))
@@ -73,6 +79,8 @@ class VAD(vad.VAD):
             raise ValueError(f"Unknown VAD model: {model!r}. Supported: 'silero'.")
         if is_given(deactivation_threshold) and deactivation_threshold <= 0:
             raise ValueError("deactivation_threshold must be greater than 0")
+        if not 0 <= smoothing < 1:
+            raise ValueError("smoothing must be in [0, 1)")
         self._model = model
         self._executor = executor
         self._opts = _VADOptions(
@@ -84,6 +92,7 @@ class VAD(vad.VAD):
             deactivation_threshold=deactivation_threshold
             if is_given(deactivation_threshold)
             else max(activation_threshold - 0.15, 0.01),
+            smoothing=smoothing,
         )
         self._streams: weakref.WeakSet[_VADStream] = weakref.WeakSet()
 
@@ -238,14 +247,18 @@ class _VADStream(vad.VADStream):
 
         extra_inference_time = 0.0
 
+        smoothing = self._opts.smoothing
+        exp_filter = utils.ExpFilter(alpha=smoothing) if smoothing > 0 else None
+
         def _reset_state() -> None:
             nonlocal pub_speaking, pub_speech_duration, pub_silence_duration
             nonlocal pub_current_sample, pub_timestamp
             nonlocal speech_threshold_duration, silence_threshold_duration
             nonlocal input_frames, inference_frames, resampler
-            nonlocal input_copy_remaining_fract, extra_inference_time
+            nonlocal input_copy_remaining_fract, extra_inference_time, exp_filter
 
             self._native_vad.reset()
+            exp_filter = utils.ExpFilter(alpha=smoothing) if smoothing > 0 else None
 
             self._speech_buffer_index = 0
             self._speech_buffer_max_reached = False
@@ -346,6 +359,8 @@ class _VADStream(vad.VADStream):
                 p = await asyncio.get_running_loop().run_in_executor(
                     self._executor, self._native_vad.predict, inference_window
                 )
+                if exp_filter is not None:
+                    p = exp_filter.apply(exp=1.0, sample=p)
 
                 window_duration = VAD_WINDOW_SAMPLES / _MODEL_SAMPLE_RATE
 
