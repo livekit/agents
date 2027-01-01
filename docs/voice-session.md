@@ -905,8 +905,9 @@ Enqueueing alone does not invoke the model or start competing speech. The sessio
 presentation with speech, interruption and VoiceTask scheduling. Progress, questions and
 results use presentation-only replies with business tools withheld. A result is written on the
 task's newest call when it arrives and told in the deferred reply that local tool results get,
-which may be empty when an earlier reply already told it. For a realtime model that reply's
-instructions also carry the text of each result, local or a backend's, since its server may not
+which may be empty when an earlier reply already told it. When the agent spoke after the result,
+that reply's instructions also carry the text of each result, local or a backend's, since a model
+can miss one that is further up. For a realtime model they always do, since its server may not
 hold it.
 Presentations do not resume an unresolved parent tool loop or mark its work complete. Normal
 human turns and held-response wake-ups retain their ordinary planning tools.

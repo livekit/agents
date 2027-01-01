@@ -801,18 +801,31 @@ impl VoiceDriver {
     fn schedule_tool_reply(&mut self, now: Ts, batch: Batch, at_tail: bool, mut text: String) {
         let update_ids = batch.update_ids();
         let presents = batch.0.iter().all(|pending| pending.progress);
-        // A realtime server may not hold a result, or may keep the output its call first had.
-        if self.activity.realtime().is_some() {
+        let record = &self.session.chat_ctx;
+        // A realtime server may not hold a result, or may keep the output its call first had. Any
+        // model can miss a result that is above later replies, and answer from those instead.
+        let realtime = self.activity.realtime().is_some();
+        if realtime || !at_tail {
             let results: Vec<_> = batch
                 .0
                 .iter()
                 .filter_map(|pending| match pending.items.as_slice() {
                     // The server never saw the call of an answer the session sent itself.
                     [ChatItem::FunctionCall(call), ChatItem::FunctionCallOutput(o)] => {
-                        Some(json!({
-                            "tool": o.name, "arguments": call.arguments, "call_id": o.call_id,
-                            "is_error": o.is_error, "output": o.output,
-                        }))
+                        // the application can have edited the result since
+                        let o = match record.entry(&o.id).map(|entry| &entry.item) {
+                            Some(ChatItem::FunctionCallOutput(now)) => now,
+                            _ => o,
+                        };
+                        let mut result = json!({
+                            "tool": o.name, "call_id": o.call_id, "is_error": o.is_error,
+                            "output": o.output,
+                        });
+                        // A model that holds the call can take its request for what was done.
+                        if realtime {
+                            result["arguments"] = call.arguments.as_str().into();
+                        }
+                        Some(result)
                     }
                     _ => None,
                 })
@@ -820,7 +833,6 @@ impl VoiceDriver {
             text = format!("{text}\n{JSON_IS_DATA}{}", json!(results));
         }
         // What the active agent's context lacks, as after a hand-off, is added for this request.
-        let record = &self.session.chat_ctx;
         let held = |item: &ChatItem| {
             record
                 .entry(item.id())

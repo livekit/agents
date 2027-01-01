@@ -190,7 +190,32 @@ fn a_result_is_maybe_covered_once_the_agent_spoke_after_it() {
         driver.release_user_turn(Ts::ZERO);
         let requests = replies(&mut driver);
         assert!(matches!(requests.as_slice(), [r] if r.contains(wording)), "{requests:?}");
+        // the model can miss a result above later replies, so the instructions repeat it
+        assert_eq!(requests[0].matches("Table at seven.").count(), 1 + usize::from(spoke));
+        // but not the request, which the model can take for what was done
+        assert!(!requests[0].contains(r#"\"arguments\""#), "{requests:?}");
     }
+}
+
+/// The instructions repeat a result as the application edited it, never as it arrived.
+#[test]
+fn a_maybe_covered_result_is_repeated_as_the_application_edited_it() {
+    let mut driver = delegating(&["a"]);
+    driver.claim_user_turn(Ts::ZERO);
+    finish(&mut driver, "a", value("Table at seven.", false));
+    say(&mut driver, "after", "One moment.");
+    let mut items = driver.session.chat_ctx.agent_chat_ctx().items;
+    for item in &mut items {
+        if let ChatItem::FunctionCallOutput(output) = item {
+            output.output = "Table at [hidden].".into();
+        }
+    }
+    let agent = driver.activity.agent.clone();
+    driver.replace_history(items, &agent);
+    driver.release_user_turn(Ts::ZERO);
+    let requests = replies(&mut driver);
+    let [request] = requests.as_slice() else { panic!("one reply: {requests:?}") };
+    assert!(request.matches("Table at [hidden].").count() == 2 && !request.contains("seven"));
 }
 
 /// A result that comes before its call's first output is told once that output is recorded.
@@ -571,6 +596,7 @@ fn a_realtime_replys_instructions_carry_each_result() {
     driver.release_user_turn(Ts::ZERO);
     let asked = asked_of_server(&mut driver);
     assert!(asked.contains("Table at seven.") && asked.contains("Rain at noon."), "{asked}");
+    assert!(asked.contains(r#"\"arguments\""#), "the server may not hold the calls: {asked}");
 }
 
 /// A realtime reply carries a local result that comes after a hand-off.
