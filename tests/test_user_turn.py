@@ -36,6 +36,7 @@ from livekit.agents.voice import SpeechHandle
 from livekit.agents.voice.transcription.synchronizer import _SyncedAudioOutput
 
 from .fake_io import FakeAudioInput
+from .fake_realtime import FakeRealtimeModel
 from .fake_session import FakeActions, create_session, run_session
 from .fake_turn_stt import TurnScriptedSTT
 from .trace_schema import assert_trace_well_formed
@@ -143,6 +144,62 @@ async def test_manual_commit_returns_its_reply_before_playout(
         release_reply.set()
 
     assert await handle is handle
+
+
+async def test_manual_commit_returns_the_reply_after_a_callback_handoff(
+    running_session: tuple[AgentSession, Agent], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session, agent = running_session
+    assert session._activity is not None
+    recognition = session._activity._audio_recognition
+    assert recognition is not None
+    successor = Agent(instructions="billing")
+
+    async def transfer(*args: object, **kwargs: object) -> None:
+        session.update_agent(successor)
+
+    monkeypatch.setattr(agent, "on_user_turn_completed", transfer)
+    await recognition._on_stt_event(_final_transcript(_TRANSCRIPT))
+    result = await asyncio.wait_for(session.commit_user_turn(return_handle=True), 2.0)
+    assert result.transcript == _TRANSCRIPT
+    assert result.speech_handle is not None
+    assert session.current_agent is successor
+    await result.speech_handle
+    assert _user_transcripts(successor) == [_TRANSCRIPT]
+
+
+async def test_manual_commit_persists_when_successor_construction_is_rejected(
+    running_session: tuple[AgentSession, Agent], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session, agent = running_session
+    assert session._activity is not None
+    recognition = session._activity._audio_recognition
+    assert recognition is not None
+    invalid = Agent(
+        instructions="invalid successor",
+        llm=FakeRealtimeModel(),
+        turn_handling={"turn_detection": "realtime_llm", "interruption": {"enabled": False}},
+    )
+    updates: list[asyncio.Task[None]] = []
+
+    async def transfer(*args: object, **kwargs: object) -> None:
+        session.update_agent(invalid)
+        assert session._update_activity_atask is not None
+        updates.append(session._update_activity_atask)
+
+    monkeypatch.setattr(agent, "on_user_turn_completed", transfer)
+    await recognition._on_stt_event(_final_transcript(_TRANSCRIPT))
+    commit = session.commit_user_turn(return_handle=True)
+    try:
+        assert await asyncio.wait_for(commit, 2.0) == (_TRANSCRIPT, None)
+        assert _user_transcripts(agent) == [_TRANSCRIPT]
+        assert session.current_agent is agent
+        assert [m.text_content for m in session.history.messages() if m.role == "user"] == [
+            _TRANSCRIPT
+        ]
+    finally:
+        with pytest.raises(ValueError, match="allow_interruptions"):
+            await updates[0]
 
 
 async def test_manual_commit_can_wait_for_history_without_generating_a_reply(

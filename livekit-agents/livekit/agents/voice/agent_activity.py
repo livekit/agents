@@ -251,6 +251,15 @@ class _PreemptiveGeneration:
 
 
 @dataclass
+class _PreparedUserTurn:
+    """A pipeline turn whose ``on_user_turn_completed`` callback has already run."""
+
+    info: _EndOfTurnInfo
+    user_message: llm.ChatMessage
+    context_additions: llm.ChatContext
+
+
+@dataclass
 class _PausedSpeechInfo:
     handle: SpeechHandle
     agent_state: AgentState
@@ -428,6 +437,7 @@ class AgentActivity(RecognitionHooks):
 
         self._scheduling_atask: asyncio.Task[None] | None = None
         self._user_turn_completed_atask: asyncio.Task[None] | None = None
+        self._handoff_user_turns: list[_EndOfTurnInfo | _PreparedUserTurn] = []
         self._speech_tasks: list[asyncio.Task[Any]] = []
 
         self._preemptive_generation: _PreemptiveGeneration | None = None
@@ -1146,6 +1156,9 @@ class AgentActivity(RecognitionHooks):
                     _traceable_on_enter(), name="AgentTask_on_enter"
                 )
                 _set_activity_task_info(task, inline_task=True)
+                # Give on_enter its first turn to install context and tools. It may itself
+                # wait for user input, so do not await its completion before scheduling.
+                self._schedule_handoff_user_turns()
             finally:
                 start_span.end()
 
@@ -1470,6 +1483,68 @@ class AgentActivity(RecognitionHooks):
             if self.stt.capabilities.chat_context and forward_chat_ctx:
                 self._session.on("conversation_item_added", self.stt._push_conversation_item)
 
+    def _queue_handoff_user_turn(self, user_turn: _EndOfTurnInfo | _PreparedUserTurn) -> None:
+        """Keep an accepted pipeline turn until this activity's scheduler is running."""
+        info = user_turn.info if isinstance(user_turn, _PreparedUserTurn) else user_turn
+        if info.completion is not None:
+            info.completion.handoff_done = asyncio.Event()
+        self._handoff_user_turns.append(user_turn)
+
+    def _take_handoff_user_turns(self, source_activity: AgentActivity) -> None:
+        """Move queued turns from the activity being replaced to this activity."""
+        if source_activity._handoff_user_turns:
+            self._handoff_user_turns.extend(source_activity._handoff_user_turns)
+            source_activity._handoff_user_turns.clear()
+
+    def _pop_handoff_user_turns(self) -> list[_EndOfTurnInfo | _PreparedUserTurn]:
+        turns, self._handoff_user_turns = self._handoff_user_turns, []
+        # A later utterance can finish while the first turn is still in the callback.
+        if len(turns) > 1:
+            turns.sort(
+                key=lambda t: t.info.sequence if isinstance(t, _PreparedUserTurn) else t.sequence
+            )
+        return turns
+
+    def _persist_handoff_user_turns(self) -> None:
+        """Append unconsumed handoff turns using the session-close history semantics."""
+        for user_turn in self._pop_handoff_user_turns():
+            if isinstance(user_turn, _PreparedUserTurn):
+                # Its metrics were initialized from ``info`` before the source
+                # callback ran; preserve that finalized message verbatim.
+                info = user_turn.info
+                user_message = user_turn.user_message
+            else:
+                info = user_turn
+                user_message = llm.ChatMessage(
+                    role="user",
+                    content=[info.new_transcript],
+                    transcript_confidence=info.transcript_confidence,
+                )
+                user_message.metrics = self._init_metrics_from_end_of_turn(info)
+
+            self._agent._chat_ctx.items.append(user_message)
+            self._session._conversation_item_added(user_message)
+            if info.completion is not None and info.completion.handoff_done is not None:
+                info.completion.handoff_done.set()
+
+    def _schedule_handoff_user_turns(self) -> None:
+        if not self._handoff_user_turns:
+            return
+        if not isinstance(self.llm, llm.LLM):
+            # A realtime session owns its own audio commits. Never replay local text as audio.
+            self._persist_handoff_user_turns()
+            return
+
+        for turn in self._pop_handoff_user_turns():
+            info = turn.info if isinstance(turn, _PreparedUserTurn) else turn
+            # A prepared turn already notified the source's turn hooks.
+            hooks = None if isinstance(turn, _PreparedUserTurn) else self._session._turn_hooks
+            if hooks is not None:
+                hooks = hooks.on_user_turn_committed(
+                    info.new_transcript, info.metrics.end_of_turn_delay
+                )
+            self._schedule_user_turn(turn, hooks)
+
     @tracer.start_as_current_span("drain_agent_activity")
     async def drain(
         self, *, new_activity: AgentActivity | None = None
@@ -1635,6 +1710,7 @@ class AgentActivity(RecognitionHooks):
             )
             try:
                 await self._start_session(reuse_resources=reuse_resources)
+                self._schedule_handoff_user_turns()
             finally:
                 span.end()
 
@@ -1787,6 +1863,7 @@ class AgentActivity(RecognitionHooks):
             self._closed = True
             self._scheduling_resumed.set()
             self._cancel_preemptive_generation()
+            self._persist_handoff_user_turns()
             await self._session._keyterm_detector.aclose()
 
             # on_exit_task should be awaited in `drain`
@@ -2343,6 +2420,9 @@ class AgentActivity(RecognitionHooks):
                 await asyncio.shield(
                     asyncio.gather(completion.user_turn_completed_task, return_exceptions=True)
                 )
+            # Every further handoff replaces the event before the previous task finishes.
+            while (done := completion.handoff_done) is not None and not done.is_set():
+                await done.wait()
             if reply_task is not None:
                 await asyncio.shield(asyncio.gather(reply_task, return_exceptions=True))
             if reply_error is not None:
@@ -3301,6 +3381,11 @@ class AgentActivity(RecognitionHooks):
             if (guardrail := self._session._guardrail) is not None:
                 for eager in guardrail._take_turn().values():
                     eager.task.cancel()
+            if isinstance(self.llm, llm.LLM) and self._session._forward_handoff_user_turn(
+                self, info
+            ):
+                return True
+
             logger.warning(
                 "skipping user input, speech scheduling is paused",
                 extra={"lk.pii.user_input": info.new_transcript},
@@ -3317,7 +3402,6 @@ class AgentActivity(RecognitionHooks):
                 self._agent._chat_ctx.items.append(user_message)
                 self._session._conversation_item_added(user_message)
 
-            # TODO(theomonnom): should we "forward" this new turn to the next agent/activity?
             return True
 
         turn_hooks = self._session._turn_hooks
@@ -3373,16 +3457,29 @@ class AgentActivity(RecognitionHooks):
             # AudioRecognition clears its turn timestamps after this hook returns.
             self._session._unanswered_user_metrics = {"stopped_speaking_at": last_speaking_time}
 
-        old_task = self._user_turn_completed_atask
         # the user turn ends after on_user_turn_completed (see _end_user_turn_span)
         info.user_turn_span_adopted = info.user_turn_span is not None
         # taken now, so the next turn starts empty however this one ends
         eager_evaluations = (
             guardrail._take_turn() if (guardrail := self._session._guardrail) is not None else {}
         )
+        self._schedule_user_turn(info, turn_hooks, eager_evaluations, self._preemptive_generation)
+        return True
+
+    def _schedule_user_turn(
+        self,
+        turn: _EndOfTurnInfo | _PreparedUserTurn,
+        turn_hooks: TurnHooks | None,
+        eager_evaluations: dict[int, _EagerEvaluation] | None = None,
+        turn_preemptive: _PreemptiveGeneration | None = None,
+    ) -> None:
         self._user_turn_completed_atask = self._create_speech_task(
             self._user_turn_completed_task(
-                old_task, info, turn_hooks, eager_evaluations, self._preemptive_generation
+                self._user_turn_completed_atask,
+                turn,
+                turn_hooks,
+                eager_evaluations,
+                turn_preemptive,
             ),
             name="AgentActivity._user_turn_completed_task",
         )
@@ -3390,24 +3487,32 @@ class AgentActivity(RecognitionHooks):
             self._user_turn_completed_atask.add_done_callback(
                 lambda _: turn_hooks.on_user_turn_completed()
             )
+        info = turn.info if isinstance(turn, _PreparedUserTurn) else turn
         if info.completion is not None:
             info.completion.user_turn_completed_task = self._user_turn_completed_atask
-        return True
+            if (done := info.completion.handoff_done) is not None:
+                self._user_turn_completed_atask.add_done_callback(lambda _: done.set())
 
     @utils.log_exceptions(logger=logger)
     async def _user_turn_completed_task(
         self,
         old_task: asyncio.Task[None] | None,
-        info: _EndOfTurnInfo,
+        turn: _EndOfTurnInfo | _PreparedUserTurn,
         turn_hooks: TurnHooks | None = None,
         eager_evaluations: dict[int, _EagerEvaluation] | None = None,
         turn_preemptive: _PreemptiveGeneration | None = None,
     ) -> None:
+        info = turn.info if isinstance(turn, _PreparedUserTurn) else turn
         if eager_evaluations is None:
             eager_evaluations = {}
         try:
             await self._user_turn_completed_impl(
-                old_task, info, turn_hooks, eager_evaluations, turn_preemptive
+                old_task,
+                info,
+                turn_hooks,
+                eager_evaluations,
+                turn_preemptive,
+                prepared=turn if isinstance(turn, _PreparedUserTurn) else None,
             )
         finally:
             # eager evaluations the checks didn't reuse, or the turn returned before them
@@ -3426,6 +3531,22 @@ class AgentActivity(RecognitionHooks):
                 exc_info=True,
             )
 
+    def _forward_prepared_user_turn(
+        self,
+        info: _EndOfTurnInfo,
+        user_message: llm.ChatMessage,
+        agent_ctx: llm.ChatContext,
+        turn_ctx: llm.ChatContext,
+    ) -> bool:
+        # Never transfer the outgoing agent's instructions or private history.
+        original_ids = {item.id for item in agent_ctx.items}
+        additions = llm.ChatContext(
+            [item for item in turn_ctx.items if item.id not in original_ids]
+        )
+        return self._session._forward_handoff_user_turn(
+            self, _PreparedUserTurn(info, user_message, additions)
+        )
+
     async def _user_turn_completed_impl(
         self,
         old_task: asyncio.Task[None] | None,
@@ -3433,6 +3554,8 @@ class AgentActivity(RecognitionHooks):
         turn_hooks: TurnHooks | None = None,
         eager_evaluations: dict[int, _EagerEvaluation] | None = None,
         turn_preemptive: _PreemptiveGeneration | None = None,
+        *,
+        prepared: _PreparedUserTurn | None = None,
     ) -> None:
         if old_task is not None:
             # Let user hooks finish without cancellation. The tradeoff is a delayed realtime
@@ -3453,15 +3576,18 @@ class AgentActivity(RecognitionHooks):
         # interrupt all background speeches and wait for them to finish to update the chat context
         await asyncio.gather(*self._interrupt_background_speeches(force=False))
 
-        user_message = llm.ChatMessage(
-            role="user",
-            content=[info.new_transcript],
-            transcript_confidence=info.transcript_confidence,
-        )
-
-        metrics_report: llm.MetricsReport = self._init_metrics_from_end_of_turn(info)
-
-        if user_message is not None:
+        if prepared is not None:
+            # ChatContext inserts by creation time. Commit after the new agent's setup
+            # while keeping the message ID and the original speech timings in its metrics.
+            user_message = prepared.user_message.model_copy(update={"created_at": time.time()})
+            metrics_report = user_message.metrics
+        else:
+            user_message = llm.ChatMessage(
+                role="user",
+                content=[info.new_transcript],
+                transcript_confidence=info.transcript_confidence,
+            )
+            metrics_report = self._init_metrics_from_end_of_turn(info)
             user_message.metrics = metrics_report
 
         if isinstance(self.llm, llm.RealtimeModel):
@@ -3493,7 +3619,12 @@ class AgentActivity(RecognitionHooks):
                 # (realtime models add their own transcript, the STT copy would duplicate it)
                 if (
                     info.new_transcript != ""
-                    and not self._session.options.interruption["discard_audio_if_uninterruptible"]
+                    and (
+                        prepared is not None
+                        or not self._session.options.interruption[
+                            "discard_audio_if_uninterruptible"
+                        ]
+                    )
                     and not isinstance(self.llm, llm.RealtimeModel)
                 ):
                     self._agent._chat_ctx.items.append(user_message)
@@ -3507,6 +3638,10 @@ class AgentActivity(RecognitionHooks):
                 self._rt_session.interrupt()
 
         if self._scheduling_paused or self._new_turns_blocked:
+            if isinstance(self.llm, llm.LLM) and self._session._forward_handoff_user_turn(
+                self, prepared or info
+            ):
+                return
             logger.warning(
                 "skipping on_user_turn_completed, speech scheduling is paused",
                 extra={"lk.pii.user_input": info.new_transcript},
@@ -3519,41 +3654,62 @@ class AgentActivity(RecognitionHooks):
         # create a temporary mutable chat context to pass to on_user_turn_completed
         # the user can edit it for the current generation, but changes will not be kept inside the
         # Agent.chat_ctx
-        temp_mutable_chat_ctx = self._agent.chat_ctx.copy()
-        start_time = time.perf_counter()
-        # user code that gates the reply; without a span a slow hook is an unexplained gap
-        with tracer.start_as_current_span(
-            "on_user_turn_completed",
-            context=(
-                trace.set_span_in_context(info.user_turn_span)
-                if info.user_turn_span_adopted and info.user_turn_span is not None
-                else self._session._root_span_context
-            ),
-            attributes={trace_types.ATTR_AGENT_LABEL: self._agent.label},
-        ) as hook_span:
-            try:
-                await self._agent.on_user_turn_completed(
-                    temp_mutable_chat_ctx, new_message=user_message
-                )
-            except StopResponse:
-                hook_span.add_event("stop_response")
-                if turn_preemptive is not None and self._preemptive_generation is turn_preemptive:
-                    # A newer turn may already have a retry in _refused_preemptive_info.
-                    self._preemptive_generation = None
-                    turn_preemptive.speech_handle._cancel()
-                return
-            except Exception as e:
-                # the message may quote the transcript: honour the session's redaction too
-                trace_utils.record_exception(
-                    hook_span,
-                    e,
-                    redacted=self._session._redaction_enabled or trace_utils.redaction_enabled(),
-                )
-                logger.exception("error occurred during on_user_turn_completed")
-                return
+        agent_ctx = self._agent.chat_ctx
+        temp_mutable_chat_ctx = agent_ctx.copy()
+        if prepared is not None:
+            # The callback already ran. Only its additions belong in the new agent's context.
+            existing_ids = {item.id for item in agent_ctx.items}
+            temp_mutable_chat_ctx.items.extend(
+                item for item in prepared.context_additions.items if item.id not in existing_ids
+            )
+            on_user_turn_completed_delay = metrics_report["on_user_turn_completed_delay"]
+        else:
+            start_time = time.perf_counter()
+            # user code that gates the reply; without a span a slow hook is an unexplained gap
+            with tracer.start_as_current_span(
+                "on_user_turn_completed",
+                context=(
+                    trace.set_span_in_context(info.user_turn_span)
+                    if info.user_turn_span_adopted and info.user_turn_span is not None
+                    else self._session._root_span_context
+                ),
+                attributes={trace_types.ATTR_AGENT_LABEL: self._agent.label},
+            ) as hook_span:
+                try:
+                    await self._agent.on_user_turn_completed(
+                        temp_mutable_chat_ctx, new_message=user_message
+                    )
+                except StopResponse:
+                    hook_span.add_event("stop_response")
+                    if (
+                        turn_preemptive is not None
+                        and self._preemptive_generation is turn_preemptive
+                    ):
+                        # A newer turn may already have a retry in _refused_preemptive_info.
+                        self._preemptive_generation = None
+                        turn_preemptive.speech_handle._cancel()
+                    return
+                except Exception as e:
+                    # the message may quote the transcript: honour the session's redaction too
+                    trace_utils.record_exception(
+                        hook_span,
+                        e,
+                        redacted=self._session._redaction_enabled
+                        or trace_utils.redaction_enabled(),
+                    )
+                    logger.exception("error occurred during on_user_turn_completed")
+                    return
 
-        on_user_turn_completed_delay = time.perf_counter() - start_time
-        metrics_report["on_user_turn_completed_delay"] = on_user_turn_completed_delay
+            on_user_turn_completed_delay = time.perf_counter() - start_time
+            user_message.metrics["on_user_turn_completed_delay"] = on_user_turn_completed_delay
+
+        if isinstance(self.llm, llm.LLM) and (self._scheduling_paused or self._new_turns_blocked):
+            # update_agent() may have been called from on_user_turn_completed. Run the
+            # guardrail against the recipient's context and tools when it takes the turn.
+            if self._forward_prepared_user_turn(
+                info, user_message, agent_ctx, temp_mutable_chat_ctx
+            ):
+                return
 
         if (
             turn_hooks is not None
@@ -3602,7 +3758,9 @@ class AgentActivity(RecognitionHooks):
                 if verdict.say:
                     self._say_guardrail_replacement(verdict.say)
                 return
-            if isinstance(verdict, SteerResponse):
+            if isinstance(verdict, SteerResponse) and not (
+                self._scheduling_paused or self._new_turns_blocked
+            ):
                 steer_tool_choice = verdict._llm_tool_choice
                 steer_tool_calls = verdict._tool_call_arguments() or None
                 if verdict.tool_choice is not None:
@@ -3637,6 +3795,11 @@ class AgentActivity(RecognitionHooks):
             return  # skip response if no llm is set
 
         if self._scheduling_paused or self._new_turns_blocked:
+            # A handoff may also have started while awaiting a turn hook or guardrail.
+            if isinstance(self.llm, llm.LLM) and self._forward_prepared_user_turn(
+                info, user_message, agent_ctx, temp_mutable_chat_ctx
+            ):
+                return
             logger.warning(
                 "skipping reply to user input, speech scheduling is paused",
                 extra={"lk.pii.user_input": info.new_transcript},
