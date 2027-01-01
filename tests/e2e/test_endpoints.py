@@ -190,9 +190,16 @@ async def endpoint(
 
 
 @pytest.fixture
-async def http() -> AsyncIterator[aiohttp.ClientSession]:
+async def client() -> AsyncIterator[aiohttp.ClientSession]:
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(REQUEST_SECONDS)) as session:
         yield session
+
+
+@pytest.fixture
+def http(client: aiohttp.ClientSession, endpoint: Endpoint) -> aiohttp.ClientSession:
+    """Identify the project to Cloud without granting access to private routes."""
+    client.headers["Authorization"] = f"Bearer {endpoint.room_token}"
+    return client
 
 
 # -- HTTP
@@ -357,6 +364,7 @@ async def test_a_vanished_websocket_client_is_an_abnormal_disconnect(endpoint: E
     )
     writer.write(
         f"GET {parts.path}/ws HTTP/1.1\r\nHost: {parts.netloc}\r\nUpgrade: websocket\r\n"
+        f"Authorization: Bearer {endpoint.room_token}\r\n"
         "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
         "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat\r\n\r\n".encode()
     )
@@ -413,34 +421,34 @@ async def test_stopping_mid_stream_is_never_a_clean_body(
 
 
 async def test_a_private_route_refuses_a_caller_without_the_call_grant(
-    endpoint: Endpoint, http: aiohttp.ClientSession
+    endpoint: Endpoint, client: aiohttp.ClientSession
 ) -> None:
     """No token is 401 and a token without the endpoint call grant is 403, on HTTP and WS."""
     room = {"Authorization": f"Bearer {endpoint.room_token}"}
 
-    async with http.get(f"{endpoint.base}/private") as anonymous:
+    async with client.get(f"{endpoint.base}/private") as anonymous:
         pass
-    async with http.get(f"{endpoint.base}/private", headers=room) as ungranted:
+    async with client.get(f"{endpoint.base}/private", headers=room) as ungranted:
         pass
     with pytest.raises(aiohttp.WSServerHandshakeError) as refused:
-        await http.ws_connect(f"{endpoint.base}/private-ws")
+        await client.ws_connect(f"{endpoint.base}/private-ws")
     with pytest.raises(aiohttp.WSServerHandshakeError) as denied:
-        await http.ws_connect(f"{endpoint.base}/private-ws", headers=room)
+        await client.ws_connect(f"{endpoint.base}/private-ws", headers=room)
 
     assert anonymous.status == refused.value.status == 401
     assert ungranted.status == denied.value.status == 403
 
 
 async def test_a_private_route_receives_the_callers_bearer_token(
-    endpoint: Endpoint, http: aiohttp.ClientSession
+    endpoint: Endpoint, client: aiohttp.ClientSession
 ) -> None:
     """The node admits a granted bearer token and forwards it to the app unchanged."""
     bearer = {"Authorization": f"Bearer {endpoint.token}"}
     forwarded = {"authorized": True, "authorization": f"Bearer {endpoint.token}", "query": ""}
 
-    async with http.get(f"{endpoint.base}/private", headers=bearer) as response:
+    async with client.get(f"{endpoint.base}/private", headers=bearer) as response:
         over_http = await response.json()
-    async with http.ws_connect(f"{endpoint.base}/private-ws", headers=bearer) as ws:
+    async with client.ws_connect(f"{endpoint.base}/private-ws", headers=bearer) as ws:
         over_ws = await ws.receive_json()
         await ws.send_str("hello")
         assert await ws.receive_str() == "hello"
@@ -449,14 +457,14 @@ async def test_a_private_route_receives_the_callers_bearer_token(
 
 
 async def test_a_private_route_receives_a_token_in_the_query(
-    endpoint: Endpoint, http: aiohttp.ClientSession
+    endpoint: Endpoint, client: aiohttp.ClientSession
 ) -> None:
     """A browser's token rides in the query (it cannot set upgrade headers) and is admitted."""
     query = f"access_token={endpoint.token}"
 
-    async with http.get(f"{endpoint.base}/private?{query}&x=1") as response:
+    async with client.get(f"{endpoint.base}/private?{query}&x=1") as response:
         over_http = await response.json()
-    async with http.ws_connect(f"{endpoint.base}/private-ws?{query}") as ws:
+    async with client.ws_connect(f"{endpoint.base}/private-ws?{query}") as ws:
         over_ws = await ws.receive_json()
         await ws.send_str("hello")
         assert await ws.receive_str() == "hello"

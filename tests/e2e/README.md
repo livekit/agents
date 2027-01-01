@@ -171,7 +171,8 @@ uv run --no-sync pytest tests/e2e/test_text.py --e2e -k text_session_storage
 - Live journeys: `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` naming a project with
   AgentDB. A missing variable fails the selected test, except a Cloud case whose row above says
   it skips, such as the delegation cloud scenario. Run the full endpoint suite against Cloud with
-  `uv run --no-sync pytest tests/e2e/test_endpoints.py --e2e`. To use a local development node
+  `uv run --no-sync pytest tests/e2e/test_endpoints.py --e2e`. Public route tests identify the
+  project with a token that has no endpoint call grant. To use a local development node
   instead, point all three variables at that node and set `LIVEKIT_WORKER_INSECURE=1` for its
   self-signed WebTransport identity.
 - Room journeys: `livekit-server` on `PATH`; `sfu.py` runs its own on free ports with private
