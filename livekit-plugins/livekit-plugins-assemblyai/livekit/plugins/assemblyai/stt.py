@@ -122,6 +122,17 @@ _DEPRECATED_MODELS = (
 # AssemblyAI accepts at most 10 codes across all models (including Universal-3.6 Pro).
 _MAX_LANGUAGE_CODES = 10
 
+# Labels AssemblyAI uses when speaker diarization has not yet attributed a turn or word.
+# "PENDING" replaced "UNKNOWN" in June 2026; both are treated as unattributed.
+_UNASSIGNED_SPEAKER_LABELS = frozenset({"PENDING", "UNKNOWN"})
+
+
+def _normalize_speaker_label(label: str | None) -> str | None:
+    """Return the speaker label, or None when absent or an unassigned placeholder."""
+    if not label or label in _UNASSIGNED_SPEAKER_LABELS:
+        return None
+    return label
+
 
 def _normalize_language_codes(language_codes: str | list[str], model: str = "") -> list[str]:
     """Normalize code(s) to bare ISO 639-1 and dedup preserving order.
@@ -1060,9 +1071,8 @@ class SpeechStream(stt.SpeechStream):
         language = LanguageCode(data.get("language_code", "en"))
         language_confidence = data.get("language_confidence")
 
-        # Extract speaker label for diarization (returns "A", "B", ... or "UNKNOWN")
-        speaker_label = data.get("speaker_label")
-        speaker_id = speaker_label if speaker_label and speaker_label != "UNKNOWN" else None
+        # Extract speaker label for diarization (returns "A", "B", ... or an unassigned placeholder)
+        speaker_id = _normalize_speaker_label(data.get("speaker_label"))
 
         # Surface the server's per-turn scores on SpeechData.metadata, reachable
         # from the SpeechEvent stream (e.g. in an `stt_node` override) without
@@ -1103,6 +1113,7 @@ class SpeechStream(stt.SpeechStream):
                 end_time=word.get("end", 0) / 1000 + self.start_time_offset,
                 start_time_offset=self.start_time_offset,
                 confidence=word.get("confidence", 0),
+                speaker_id=_normalize_speaker_label(word.get("speaker")) or speaker_id,
             )
             for word in words
         ]

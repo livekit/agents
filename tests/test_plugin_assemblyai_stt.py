@@ -2262,3 +2262,68 @@ async def test_standard_close_code_keeps_retry_policy(monkeypatch):
     assert exc_info.value.close_code == 1011
     assert exc_info.value.body == "internal error"
     assert exc_info.value.retryable
+
+
+@pytest.mark.parametrize("placeholder", ["PENDING", "UNKNOWN", "", None])
+async def test_unassigned_speaker_labels_normalize_to_none(placeholder):
+    """Both PENDING and UNKNOWN are unassigned speaker placeholders and must not leak as speaker_id."""
+    stream = _make_stream_for_unit_test()
+    stream._process_stream_event(
+        {
+            "type": "Turn",
+            "end_of_turn": True,
+            "turn_is_formatted": True,
+            "transcript": "hello",
+            "speaker_label": placeholder,
+            "words": [
+                {
+                    "text": "hello",
+                    "start": 0,
+                    "end": 200,
+                    "confidence": 0.9,
+                    "speaker": placeholder,
+                }
+            ],
+        }
+    )
+
+    ev = stream._event_ch.recv_nowait()
+    assert ev.type == SpeechEventType.FINAL_TRANSCRIPT
+    assert ev.alternatives[0].speaker_id is None
+    assert ev.alternatives[0].words[0].speaker_id is None
+
+
+async def test_speaker_label_propagates_to_words_and_preserves_per_word_speaker():
+    """Word-level speakers override the turn label; omitted or unassigned word labels fall back to it."""
+    stream = _make_stream_for_unit_test()
+    stream._process_stream_event(
+        {
+            "type": "Turn",
+            "end_of_turn": False,
+            "transcript": "hi there friend",
+            "utterance": "hi there friend",
+            "speaker_label": "A",
+            "words": [
+                {"text": "hi", "start": 0, "end": 100, "confidence": 0.9, "speaker": "A"},
+                {"text": "there", "start": 100, "end": 200, "confidence": 0.9, "speaker": "B"},
+                {
+                    "text": "friend",
+                    "start": 200,
+                    "end": 300,
+                    "confidence": 0.9,
+                    "speaker": "PENDING",
+                },
+                {"text": "!", "start": 300, "end": 350, "confidence": 0.9},
+            ],
+        }
+    )
+
+    interim = stream._event_ch.recv_nowait()
+    assert interim.type == SpeechEventType.INTERIM_TRANSCRIPT
+    assert interim.alternatives[0].speaker_id == "A"
+    assert [w.speaker_id for w in interim.alternatives[0].words] == ["A", "B", "A", "A"]
+
+    preflight = stream._event_ch.recv_nowait()
+    assert preflight.type == SpeechEventType.PREFLIGHT_TRANSCRIPT
+    assert preflight.alternatives[0].speaker_id == "A"
+    assert [w.speaker_id for w in preflight.alternatives[0].words] == ["A", "B", "A", "A"]
