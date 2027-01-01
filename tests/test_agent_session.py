@@ -2993,6 +2993,43 @@ async def test_session_close_during_a_handoff_runs_on_exit_once() -> None:
     assert exits == 1
 
 
+@pytest.mark.parametrize("speech_start", [2.1, 2.2, 2.3])
+async def test_user_turn_open_during_a_handoff_reaches_the_next_agent(speech_start: float) -> None:
+    """The final transcript arrives before the handoff, the end of the turn after it."""
+    line = "my account number is four four one nine"
+
+    class FrontDesk(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="front desk")
+
+        async def on_exit(self) -> None:
+            await asyncio.sleep(1.5)
+
+        @function_tool
+        async def transfer(self) -> Agent:
+            return Agent(instructions="billing")
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 1.5, "i have a question about my bill")
+    actions.add_llm(
+        "", tool_calls=[FunctionToolCall(name="transfer", arguments="{}", call_id="call_1")]
+    )
+    actions.add_user_speech(speech_start, speech_start + 1.0, line)
+    actions.add_llm("thanks, i see your account", input=line)
+    actions.add_tts(1.0)
+
+    session = create_session(actions)
+    items: list = []
+    session.on("conversation_item_added", lambda ev: items.append(ev.item))
+    await asyncio.wait_for(run_session(session, FrontDesk()), timeout=SESSION_TIMEOUT)
+
+    after_handoff = items[[item.type for item in items].index("agent_handoff", 1) + 1 :]
+    assert [(item.role, item.text_content) for item in after_handoff] == [
+        ("user", line),
+        ("assistant", "thanks, i see your account"),
+    ]
+
+
 class FlushMultiSegmentAgent(Agent):
     """Agent whose llm_node flushes the reply into two segments via FlushSentinel."""
 

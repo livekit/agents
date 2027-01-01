@@ -59,6 +59,7 @@ from .audio_recognition import (
     AudioRecognition,
     RecognitionHooks,
     _EndOfTurnInfo,
+    _OpenUserTurn,
     _PreemptiveGenerationInfo,
     _PreflightStaleInfo,
     _STTPipeline,
@@ -215,6 +216,8 @@ class _ReusableResources:
     # the delegations still running on rt_session, whose spans move with it
     delegation_spans: dict[str | None, trace.Span] = field(default_factory=dict)
     turn_detector_stream: _StreamingTurnDetectorStream | None = None
+    # what the user said in a turn that was still open at the handoff
+    open_user_turn: _OpenUserTurn | None = None
 
     async def cleanup(self) -> None:
         tasks = []
@@ -1164,6 +1167,9 @@ class AgentActivity(RecognitionHooks):
                 and self.stt is new_activity.stt
             ):
                 resources.stt_pipeline = await self._audio_recognition._detach_stt()
+                # a realtime model holds the user's audio itself, the text alone can't move
+                if isinstance(self.llm, llm.LLM) and isinstance(new_activity.llm, llm.LLM):
+                    resources.open_user_turn = self._audio_recognition._detach_open_user_turn()
 
             # reuse the stream during a handoff whenever we can
             if (
@@ -1454,10 +1460,13 @@ class AgentActivity(RecognitionHooks):
             stt_pipeline=stt_pipeline,
             turn_detector_stream=turn_detector_stream,
         )
+        if reuse_resources and reuse_resources.open_user_turn is not None:
+            self._audio_recognition._adopt_open_user_turn(reuse_resources.open_user_turn)
         if reuse_resources:
             # ownership transferred to the new AudioRecognition
             reuse_resources.stt_pipeline = None
             reuse_resources.turn_detector_stream = None
+            reuse_resources.open_user_turn = None
 
         if isinstance(self.stt, stt.STT):
             # bind the session's keyterm detector to this activity's STT (detection uses its

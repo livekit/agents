@@ -92,6 +92,19 @@ class _EndOfTurnInfo:
 
 
 @dataclass
+class _OpenUserTurn:
+    """Final transcripts of a turn that had not ended when the agent changed."""
+
+    transcript: str
+    transcript_confidence: list[float]
+    last_final_transcript_time: float | None
+    last_speaking_time: float | None
+    speech_start_time: float | None
+    stt_turn_ended: bool
+    last_language: LanguageCode | None
+
+
+@dataclass
 class _HeldUserTurn:
     """A committed ``user_turn`` kept open until the realtime model transcribes it."""
 
@@ -1046,6 +1059,47 @@ class AudioRecognition:
             self._stt_consumer_atask = None
 
         return pipeline
+
+    def _detach_open_user_turn(self) -> _OpenUserTurn | None:
+        """Take the transcripts of a turn that is still open, for handoff to another AudioRecognition.
+
+        They came from the STT pipeline, so detach them only together with it, after ``_detach_stt``.
+        """
+        if not self._audio_transcript or self._turn_detection_mode in ("manual", "realtime_llm"):
+            return None
+
+        turn = _OpenUserTurn(
+            transcript=self._audio_transcript,
+            transcript_confidence=self._final_transcript_confidence,
+            last_final_transcript_time=self._last_final_transcript_time,
+            last_speaking_time=self._last_speaking_time,
+            speech_start_time=self._speech_start_time,
+            stt_turn_ended=self._stt_turn_ended,
+            last_language=self._last_language,
+        )
+        # an end-of-turn task still running here finds no transcript and commits nothing
+        self._audio_transcript = ""
+        self._final_transcript_confidence = []
+        return turn
+
+    def _adopt_open_user_turn(self, turn: _OpenUserTurn) -> None:
+        """Continue a turn detached from the previous AudioRecognition."""
+        if self._turn_detection_mode in ("manual", "realtime_llm"):
+            return
+
+        self._audio_transcript = turn.transcript
+        self._final_transcript_confidence = turn.transcript_confidence
+        self._last_final_transcript_time = turn.last_final_transcript_time
+        self._last_speaking_time = turn.last_speaking_time
+        self._speech_start_time = turn.speech_start_time
+        self._stt_turn_ended = turn.stt_turn_ended
+        # a turn detector is skipped while the language is unknown
+        self._last_language = turn.last_language
+
+        # the end of speech may have passed before the handoff, so nothing else would end the
+        # turn. If the user is still speaking, the next VAD start of speech cancels this.
+        if self._vad_base_turn_detection or self._stt_turn_ended:
+            self._run_eou_detection(self._hooks.retrieve_chat_ctx().copy(), trigger="stt")
 
     def _update_interruption_detection(
         self, interruption_detection: inference.InterruptionDetector | None
