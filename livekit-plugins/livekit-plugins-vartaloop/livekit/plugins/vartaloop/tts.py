@@ -65,7 +65,7 @@ SAMPLE_RATE = 24000
 SAMPLE_RATES = (8000, 16000, 24000)
 EXPRESSIONS: tuple[str, ...] = get_args(TTSExpressions)
 # Voice ids of the expressive models: they take direction as tags in the text and refuse `style`.
-_EXPRESSIVE_PREFIXES = ("hx_", "x_")
+_EXPRESSIVE_PREFIXES = ("hx6_", "hx_", "x_")
 
 
 def _has_speech(text: str) -> bool:
@@ -124,7 +124,7 @@ def _check_options(o: _TTSOptions) -> None:
         raise ValueError(f"expression must be one of {', '.join(EXPRESSIONS)}")
     if o.expression != "neutral" and o.voice.startswith(_EXPRESSIVE_PREFIXES):
         logger.warning(
-            "expression is not supported on expressive voices (hx_, x_), it will play neutral"
+            "expression is not supported on expressive voices (hx6_, hx_, x_), it will play neutral"
         )
 
 

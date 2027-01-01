@@ -9,6 +9,8 @@ TTSVoices = Literal[
     "arjun",
     "kiara",
     "kevin",
+    "hx6_bela",
+    "hx6_sahil",
 ]
 """A few of the voice ids. ``GET /v1/voices`` on the API lists every voice of the key with its
 language, gender and the expressions it carries; any id from that list is accepted."""

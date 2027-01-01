@@ -121,7 +121,7 @@ def test_an_expressive_voice_never_gets_style(caplog: pytest.LogCaptureFixture):
     from livekit.plugins.vartaloop import TTS
     from livekit.plugins.vartaloop.tts import _request_body
 
-    for voice in ("hx_bela", "x_becca"):
+    for voice in ("hx6_bela", "hx_bela", "x_becca"):
         caplog.clear()
         tts = TTS(api_key=SECRET_API_KEY, voice=voice, expression="whisper")
         assert "style" not in _request_body(tts._opts, text="Ek raaz.", request_id="r")
