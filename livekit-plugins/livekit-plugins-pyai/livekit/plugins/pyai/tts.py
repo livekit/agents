@@ -155,6 +155,9 @@ class PyAIChunkedStream(ChunkedStream):
                         raise APIError("PyAI Speak returned no audio for a segment")
                     break
                 except APIError as exc:
+                    # Let ChunkedStream end a cancelled request without resending it.
+                    if isinstance(exc, APIStatusError) and exc.status_code == 499:
+                        raise
                     # Before the first byte LiveKit can safely retry the entire input.
                     # Afterwards keep the same emitter and retry only an unplayed segment.
                     if not started:

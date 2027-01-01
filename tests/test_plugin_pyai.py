@@ -196,6 +196,26 @@ async def test_speak_splits_long_text_and_joins_audio_in_order(retry_second):
     assert audio.data.tobytes() == b"".join(chunks)
 
 
+@pytest.mark.virtual_time
+async def test_speak_cancellation_stops_later_segments_without_retry():
+    http = MagicMock()
+    first = MagicMock()
+    response = first.__aenter__.return_value
+    response.status = 200
+    response.content = MagicMock()
+    response.content.iter_chunked.return_value.__aiter__.return_value = [b"\x01\x00" * 2400]
+    cancelled = MagicMock()
+    cancelled.__aenter__.return_value.status = 499
+    http.post.side_effect = [first, cancelled, cancelled]
+    provider = pyai.TTS(api_key="test-token", voice="stock_emma_en_gb", http_session=http)
+    async with provider.synthesize(
+        "Hello. " * 285 + "Goodbye.", conn_options=APIConnectOptions(max_retry=1)
+    ) as stream:
+        async for _ in stream:
+            pass
+    assert http.post.call_count == 2
+
+
 async def test_speak_does_not_replay_a_partially_delivered_segment():
     async def interrupted_audio():
         yield b"\x01\x00" * 4800
