@@ -80,6 +80,8 @@ class AvatarSession(BaseAvatarSession):
         self._avatar_participant_name = avatar_participant_name or _AVATAR_AGENT_NAME
         self._tasks: set[asyncio.Task[Any]] = set()
         self._main_atask: asyncio.Task | None = None
+        self._stop_atask: asyncio.Task[None] | None = None
+        self._audio_buffer: QueueAudioOutput | None = None
         self._audio_resampler: rtc.AudioResampler | None = None
         self._session_data = None
         self._msg_ch = utils.aio.Chan[dict]()
@@ -177,14 +179,8 @@ class AvatarSession(BaseAvatarSession):
         self._ws_url = session_start_data["data"]["ws_url"]
         logger.info("LiveAvatar streaming session started")
 
-        @self._agent_session.on("agent_state_changed")
-        def on_agent_state_changed(ev: Any) -> None:
-            if ev.new_state == "idle":
-                self.send_event({"type": "agent.stop_listening", "event_id": str(uuid.uuid4())})
-
-        @self._agent_session.on("close")
-        def on_agent_session_close(ev: Any) -> None:
-            self._msg_ch.close()
+        self._agent_session.on("agent_state_changed", self._on_agent_state_changed)
+        self._agent_session.on("close", self._on_agent_session_close)
 
         self._audio_buffer = QueueAudioOutput(sample_rate=SAMPLE_RATE, wait_playback_start=True)
         await self._audio_buffer.start()
@@ -193,10 +189,83 @@ class AvatarSession(BaseAvatarSession):
         agent_session.output.replace_audio_tail(self._audio_buffer)
         self._main_atask = asyncio.create_task(self._main_task(), name="AvatarSession._main_task")
 
+    async def aclose(self) -> None:
+        if self._agent_session is not None:
+            self._agent_session.off("agent_state_changed", self._on_agent_state_changed)
+            self._agent_session.off("close", self._on_agent_session_close)
+
+        if self._audio_buffer is not None:
+            self._audio_buffer.off("clear_buffer", self._on_clear_buffer)  # type: ignore[arg-type]
+
+        self._msg_ch.close()
+
+        if self._main_atask is not None:
+            main_atask, self._main_atask = self._main_atask, None
+            await utils.aio.cancel_and_wait(main_atask)
+
+        if self._tasks:
+            await utils.aio.cancel_and_wait(*self._tasks)
+
+        if self._audio_playing and self._audio_buffer is not None:
+            self._audio_playing = False
+            self._avatar_speaking = False
+            self._audio_buffer.notify_playback_finished(
+                playback_position=self._playback_position,
+                interrupted=True,
+            )
+            self._playback_position = 0.0
+
+        await self._stop_streaming_session()
+
+        if self._audio_buffer is not None:
+            await self._audio_buffer.aclose()
+
+        await super().aclose()
+
+    def _on_agent_state_changed(self, ev: Any) -> None:
+        if ev.new_state == "idle":
+            self.send_event({"type": "agent.stop_listening", "event_id": str(uuid.uuid4())})
+
+    def _on_agent_session_close(self, ev: Any) -> None:
+        self._msg_ch.close()
+
+    def _ensure_stop_streaming_session_task(self) -> asyncio.Task[None] | None:
+        if self._stop_atask is not None:
+            return self._stop_atask
+
+        session_id, session_token = self._session_id, self._session_token
+        self._session_id = None
+        self._session_token = None
+        if not session_id or not session_token:
+            return None
+
+        async def _stop() -> None:
+            try:
+                data = await self._api.stop_streaming_session(session_id, session_token)
+                if data["code"] <= 200:
+                    logger.info("stopped a LiveAvatar session", extra={"session_id": session_id})
+            except Exception:
+                logger.warning("failed to stop LiveAvatar session", exc_info=True)
+
+        self._stop_atask = asyncio.create_task(
+            _stop(), name="AvatarSession._stop_streaming_session"
+        )
+        return self._stop_atask
+
+    async def _stop_streaming_session(self, *, shield: bool = False) -> None:
+        stop_task = self._ensure_stop_streaming_session_task()
+        if stop_task is None:
+            return
+
+        if shield:
+            await asyncio.shield(stop_task)
+        else:
+            await stop_task
+
     def _on_clear_buffer(self) -> None:
         @utils.log_exceptions(logger=logger)
         async def _handle_clear_buffer(audio_playing: bool) -> None:
-            if audio_playing:
+            if audio_playing and self._audio_buffer is not None:
                 self._audio_buffer.notify_playback_finished(
                     playback_position=self._playback_position,
                     interrupted=True,
@@ -270,6 +339,7 @@ class AvatarSession(BaseAvatarSession):
                 chunk_duration = 0.0
                 is_first_chunk = True
 
+            assert self._audio_buffer is not None
             async for audio_frame in self._audio_buffer:
                 if self._chunk_interrupted.is_set():
                     self._chunk_interrupted.clear()
@@ -358,20 +428,10 @@ class AvatarSession(BaseAvatarSession):
         finally:
             await utils.aio.cancel_and_wait(*io_tasks)
             await utils.aio.cancel_and_wait(*self._tasks)
-            try:
-                if self._session_id and self._session_token:
-                    data = await self._api.stop_streaming_session(
-                        self._session_id, self._session_token
-                    )
-                    if data["code"] <= 200:
-                        logger.info(
-                            "stopped a LiveAvatar session", extra={"session_id": self._session_id}
-                        )
-            except Exception:
-                logger.warning("failed to stop LiveAvatar session", exc_info=True)
-
-            await self._audio_buffer.aclose()
             await ws_conn.close()
+            if self._audio_buffer is not None:
+                await self._audio_buffer.aclose()
+            await self._stop_streaming_session(shield=True)
 
     def _handle_server_event(self, event: dict) -> None:
         event_type = event.get("type")
@@ -425,7 +485,7 @@ class AvatarSession(BaseAvatarSession):
         if not self._avatar_speaking and not self._audio_playing:
             return
         self._avatar_speaking = False
-        if not self._avatar_interrupted:
+        if not self._avatar_interrupted and self._audio_buffer is not None:
             self._audio_buffer.notify_playback_finished(
                 playback_position=self._playback_position,
                 interrupted=False,
@@ -440,4 +500,5 @@ class AvatarSession(BaseAvatarSession):
             # only a new turn clears the latch; a redundant start would otherwise let
             # a second notify_playback_finished through
             self._avatar_interrupted = False
-            self._audio_buffer.notify_playback_started()
+            if self._audio_buffer is not None:
+                self._audio_buffer.notify_playback_started()
