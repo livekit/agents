@@ -952,3 +952,21 @@ def test_developer_preamble_becomes_the_system_prompt(fmt: str):
     assert len(messages) == 1
     assert messages[0]["role"] == "user"
     assert "You are a helpful assistant." not in str(messages[0])
+
+
+def test_google_sends_text_reply_thought_signature_back() -> None:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content="hi", extra={"google": {"thought_signature": "c2ln"}})
+    chat_ctx.add_message(
+        role="assistant", content="hello", extra={"google": {"thought_signature": "c2ln"}}
+    )
+
+    turns, _ = chat_ctx.to_provider_format(format="google", thought_signatures={})
+    assert turns[:2] == [
+        {"role": "user", "parts": [{"text": "hi"}]},
+        {"role": "model", "parts": [{"text": "hello", "thought_signature": "c2ln"}]},
+    ]
+
+    # callers that don't handle signatures, such as the realtime API, get none
+    turns, _ = chat_ctx.to_provider_format(format="google")
+    assert turns[1] == {"role": "model", "parts": [{"text": "hello"}]}
