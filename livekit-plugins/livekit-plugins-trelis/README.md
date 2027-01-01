@@ -43,7 +43,7 @@ multispeaker_stt = trelis.STT(
 
 - Always-warm 480 ms causal streaming across 20 core languages (46 hosted including Irish `ga`) via `streaming-transcription`.
 - Native turn-lifecycle mapping (`turn.start` to `START_OF_SPEECH`, `turn.update` to `INTERIM_TRANSCRIPT`, `turn.eager_end` to `PREFLIGHT_TRANSCRIPT`, `turn.end` to `FINAL_TRANSCRIPT` + `END_OF_SPEECH`).
-- Live multi-speaker diarization with `streaming-multispeaker-transcription`.
+- Live multi-speaker diarization with `streaming-multispeaker-transcription`. Its server starts on demand, so the first connection can take longer than the default 10 seconds. To wait for it, set a longer `timeout` in `stt_conn_options`.
 - Strict Zero Data Retention (synchronous and streaming traffic runs in memory with zero training).
 
 ## Streaming TTS

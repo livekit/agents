@@ -339,6 +339,25 @@ async def test_stt_stalled_upload_times_out(
         release.set()
 
 
+async def test_stt_multispeaker_honors_a_short_connection_timeout(
+    monkeypatch: pytest.MonkeyPatch, http_session: aiohttp.ClientSession
+) -> None:
+    # A fallback adapter relies on this to move on to its next provider.
+    async def never_connects(*args: Any, **kwargs: Any) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(http_session, "ws_connect", never_connects)
+    stt = STT(
+        api_key="test",
+        model="streaming-multispeaker-transcription",
+        http_session=http_session,
+    )
+    stream = stt.stream(conn_options=APIConnectOptions(max_retry=0, timeout=0.1))
+    with pytest.raises(APITimeoutError):
+        await asyncio.wait_for(anext(stream), timeout=5)
+    await stream.aclose()
+
+
 # --- Voice Agent (cascaded) offline tests ---
 
 

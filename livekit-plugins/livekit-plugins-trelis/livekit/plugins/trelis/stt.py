@@ -42,7 +42,6 @@ from livekit.agents.utils import AudioBuffer, is_given
 
 DEFAULT_MODEL = "streaming-transcription"
 RECOGNIZE_TIMEOUT_S = 60.0
-MULTISPEAKER_OPEN_TIMEOUT_S = 120.0  # Its server starts on demand.
 MULTISPEAKER_STREAMING_MODELS = frozenset(
     {
         "streaming-multispeaker-transcription",
@@ -302,13 +301,10 @@ class RecognizeStream(lk_stt.RecognizeStream):
     async def _run_ws(self, session: aiohttp.ClientSession) -> None:
         url = self._trelis_stt._build_ws_url(language=self._language)
         headers = {"Authorization": f"Bearer {self._trelis_stt.api_key}"}
-        timeout = self._conn_options.timeout
-        if self._trelis_stt._is_multispeaker():
-            timeout = max(timeout, MULTISPEAKER_OPEN_TIMEOUT_S)
         try:
             ws = await asyncio.wait_for(
                 session.ws_connect(url, headers=headers, autoping=False),
-                timeout=timeout,
+                timeout=self._conn_options.timeout,
             )
         except aiohttp.WSServerHandshakeError as exc:
             status_code = exc.status
