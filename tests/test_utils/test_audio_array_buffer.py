@@ -95,6 +95,13 @@ class TestStereoDownmix:
         buf.push_frame(_frame([50, 60]))
         _assert_eq(buf, [200, 300, 50, 60])
 
+    @pytest.mark.parametrize("channels", [(1, 2), (2, 1)])
+    def test_channel_change_while_resampling(self, channels: tuple[int, int]) -> None:
+        buf = AudioArrayBuffer(buffer_size=3000, sample_rate=16000)
+        for ch in channels:
+            frame = rtc.AudioFrame.create(8000, ch, 400)
+            assert abs(buf.push_frame(frame) - 800) <= 10
+
 
 class TestShift:
     @pytest.mark.parametrize(
