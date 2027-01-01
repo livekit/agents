@@ -1763,6 +1763,51 @@ async def test_pauses_that_are_played_do_not_add_up_to_a_delay(
     assert player.heard == [[200 + 472 * n, 300 + 472 * n] for n in range(6)]
 
 
+@pytest.mark.parametrize("by", ["new turn", "caller", "application"])
+async def test_known_limit_cut_right_after_a_long_pause_takes_the_last_sound(
+    make_harness: MakeHarness, make_player: MakePlayer, by: str
+) -> None:
+    harness = make_harness({"Stop.": "Okay."})
+    player = make_player(harness)
+    stopped: list[int] = []
+
+    def _stop(_: object) -> None:
+        stopped.append(round(harness.clock.elapsed * 1000))
+        player.clear()
+
+    harness.session.on("input_speech_started", _stop)
+    reply_id = await _start_reply(harness)
+
+    # without the silence put back, the last sound was over at 700 ms
+    pause = [(100, _silence(100))] * 5
+    await _send_audio(harness, (0, _sound(100)), *pause, (100, _sound(100)))
+    await harness.clock.advance(0.15)
+    assert player.heard == [[200, 300], [800, 900]]
+
+    if by == "new turn":
+        harness.done(reply_id, _ANSWER)
+        harness.committed("Stop.", approved_eager_id=None, turn_id="t1")
+        await harness.written()
+        assert stopped == [750]
+        assert _reply_text(harness.frames()) == "Okay."
+    elif by == "caller":
+        # Fish Audio counts on its own delay, and by that the caller has heard all of it
+        await harness.cut(reply_id, heard=_ANSWER, unheard="")
+        assert stopped == [770]
+    else:
+        # the framework clears its output when it interrupts
+        harness.session.interrupt()
+        player.clear()
+        await harness.written()
+        assert harness.frames() == [{"type": "reply.cancel", "reply_id": reply_id}]
+        harness.done(reply_id, _ANSWER)
+    await harness.clock.advance(3)
+
+    assert player.heard == [[200, 300]]
+    # the next request to the LLM has every word all the same
+    assert _ANSWER in _words(harness.session.chat_ctx)
+
+
 # ---------------------------------------------------------------------------
 # the caller's audio
 # ---------------------------------------------------------------------------
@@ -3998,3 +4043,47 @@ async def test_reply_stopped_before_its_receipt_does_not_go_on(
     replies = [f["text"] for f in _of(_received(ws_peer), "reply.text") if f["text"]]
     assert replies == [_ANSWER, "Okay."]
     assert _words(brain.requests[-1])[1:] == [_QUESTION, _HEARD, "Stop."]
+
+
+@pytest.mark.parametrize("by", ["nothing", "new turn", "interrupt", "close"])
+async def test_known_limit_reply_cut_before_its_last_sound_is_recorded_whole(
+    ws_peer: WsPeer, call: Callable[..., Any], by: str
+) -> None:
+    session: VoiceSession = await call({_QUESTION: _ANSWER, "Stop.": "Okay."})
+    output = session.output.audio
+    assert isinstance(output, FakeAudioOutput)
+    finished: list[PlaybackFinishedEvent] = []
+    output.on("playback_finished", finished.append)
+    await ws_peer.send(_event("turn.committed", turn_id="t0", text=_QUESTION))
+    reply_id = await _written_reply(ws_peer)
+
+    # two pauses of 500 ms, all at once: the last sound is played from 1.4 to 1.5 seconds. Without
+    # the silence put back, it was over at 1.1
+    pause = [_silence(100)] * 5
+    sounds = [_sound(100), *pause, _sound(100), *pause, _sound(100)]
+    await ws_peer.send(
+        _event("reply.started", reply_id=reply_id),
+        *[_event("audio", data=data) for data in sounds],
+        _event("reply.done", reply_id=reply_id, status="completed", heard_text=_ANSWER),
+    )
+    await until(lambda: output.frames, "the reply is being played")
+    await asyncio.sleep(1.22)
+    if by == "new turn":
+        await ws_peer.send(_event("turn.committed", turn_id="t1", text="Stop."))
+        await _speak(ws_peer, await _written_reply(ws_peer, 2), "Okay.")
+        await until(lambda: len(_assistant_said(session)) == 2, "the caller is answered")
+    elif by == "interrupt":
+        await session.interrupt()
+    elif by == "close":
+        await session.aclose()
+    await until(lambda: finished and _assistant_said(session), "the reply is in the history")
+
+    cut = by != "nothing"
+    assert finished[0].interrupted is cut
+    if cut:
+        assert 1.1 < finished[0].playback_position < 1.4
+    else:
+        assert finished[0].playback_position == pytest.approx(1.5)
+    # the words are what Fish Audio says was heard; only the mark tells of the cut. This output
+    # has no transcript of its own to correct them with
+    assert _assistant_said(session)[0] == (_ANSWER, cut)
