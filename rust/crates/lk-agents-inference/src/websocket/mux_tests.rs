@@ -48,6 +48,69 @@ fn stream(
     (protocol, input, run)
 }
 
+// A silent peer never wakes the reader when the provider closes its pool.
+#[tokio::test]
+async fn closing_the_pool_fails_live_streams_but_invalidation_lets_them_finish() {
+    let clock = Arc::new(VirtualClock::new());
+    let provider = Provider::default();
+    let mux = mux(&clock, &provider, quiet(), pool(Some(1), None));
+    let (_, input, first) = stream(&clock, &mux, "a");
+    until("first context", || provider.count() == 1 && provider.socket(0).sent() == ["open a"])
+        .await;
+    mux.invalidate();
+    input.send(end()).unwrap();
+    first.ended().await.unwrap();
+
+    let (_, _input, second) = stream(&clock, &mux, "b");
+    until("second context", || provider.count() == 2 && provider.socket(1).sent() == ["open b"])
+        .await;
+    mux.aclose().await;
+    assert_eq!(second.ended().await.unwrap_err().attempt_error().error_kind, ErrorKind::Connection);
+}
+
+// A peer failure can use a fresh socket. A closed pool cannot supply one.
+#[tokio::test]
+async fn a_shared_stream_retries_a_peer_failure_but_not_pool_shutdown() {
+    let clock = Arc::new(VirtualClock::new());
+    let provider = Provider::default();
+    let mux = mux(&clock, &provider, quiet(), pool(Some(1), None));
+    let (protocol, _input) = Protocol::new(quiet());
+    let run = Run::spawn(Session::shared(
+        Arc::clone(&protocol) as Arc<dyn WebSocketHost>,
+        options(3),
+        "fake".into(),
+        env(&clock),
+        Arc::clone(&mux),
+        "a".into(),
+    ));
+    until("opened", || provider.count() == 1 && provider.socket(0).sent() == ["open a"]).await;
+    provider.socket(0).close(Some(1011), Some("the provider failed"));
+    until("reconnected", || provider.count() == 2 && provider.socket(1).sent() == ["open a"]).await;
+
+    mux.aclose().await;
+    let error = run.ended().await.unwrap_err().attempt_error();
+    assert_eq!((error.error_kind, error.retryable), (ErrorKind::Connection, false));
+    assert_eq!(*protocol.retried.lock(), [ErrorKind::Server]);
+}
+
+// Every route must receive the end even when no stream sends another frame.
+#[tokio::test]
+async fn closing_a_shared_socket_fails_every_live_route() {
+    let clock = Arc::new(VirtualClock::new());
+    let provider = Provider::default();
+    let mux = mux(&clock, &provider, quiet(), routed(None));
+    let (_, _a, first) = stream(&clock, &mux, "a");
+    let (_, _b, second) = stream(&clock, &mux, "b");
+    until("both contexts", || provider.count() == 1 && provider.socket(0).sent().len() == 2).await;
+    mux.aclose().await;
+    for run in [first, second] {
+        assert_eq!(
+            run.ended().await.unwrap_err().attempt_error().error_kind,
+            ErrorKind::Connection
+        );
+    }
+}
+
 // The peer ended a live stream; its close acknowledgement is still being written when the
 // application closes the provider. Canceling the reader must leave that same close owned.
 #[tokio::test]
