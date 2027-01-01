@@ -1,9 +1,9 @@
 //! Transcript text: what the user and the agent said, as the conversation and the room show it.
 
-use lk_agents_abi::Role;
+use lk_agents_abi::{ChatMessage, Role};
 use lk_agents_fuzz::check::check_all;
 use lk_agents_fuzz::drive::{RoomLegs, Run, Setup, TtsAlignment, simulate};
-use lk_agents_fuzz::input::{AgentText, Input, Millis, Ref, SayInput, TurnMode, UserText};
+use lk_agents_fuzz::input::{AgentText, Count, Input, Millis, Ref, SayInput, TurnMode, UserText};
 use lk_agents_fuzz::record::{Recording, Sink};
 use lk_agents_voice::events::SessionEvent;
 use lk_agents_voice::trace::{PlayoutStep, Step};
@@ -312,4 +312,97 @@ fn adjoining_sentence_chunks_follow_their_own_voice_stamps() {
     let (failures, expectations) = check_all(&run.record);
     assert!(expectations.get("aligned_transcript_follows_tts").is_some_and(|count| *count > 0));
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+const NOTICE: &str =
+    "This call may be recorded for training. You can ask us to stop the recording at any time.";
+
+fn assistant_messages(record: &Recording) -> Vec<ChatMessage> {
+    record
+        .host_view()
+        .events()
+        .into_iter()
+        .filter_map(|(_, ev)| match ev {
+            SessionEvent::ConversationItemAdded { item, .. } => {
+                item.as_message().filter(|m| m.role == Role::Assistant).cloned()
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn run_audio_say(sync_transcription: bool, rest: &[Input]) -> Recording {
+    let setup = Setup { sync_transcription, ..Setup::default() };
+    simulate(async {
+        let mut run = Run::start(&setup, 0, Default::default()).await;
+        let text = AgentText(NOTICE.into());
+        run.apply(&Input::Say { text, input: SayInput::Audio, allow: None, to_ctx: true }).await;
+        for input in rest {
+            crate::playout::apply_with_playout(&mut run, input).await;
+        }
+        run.record
+    })
+}
+
+/// Catches (#9474): `say(text, audio=...)` overwrote the synchronizer's cut transcript with the
+/// full segment text, keeping unheard words in history after an interruption.
+#[test]
+fn an_interrupted_audio_say_keeps_only_the_heard_words() {
+    use Input::*;
+    use PlayoutStep::{PlaybackFinished, TranscriptShown};
+    let s = Ref::new(0);
+    let inputs = [
+        FeedAudio { stream: s, chunks: Count(200) },
+        Advance { ms: Millis(1_000) },
+        FeedAudio { stream: s, chunks: Count(200) },
+        FeedEnd { stream: s },
+        Advance { ms: Millis(1_000) },
+        Interrupt { force: true, wait: false },
+        Advance { ms: Millis(3_000) },
+    ];
+
+    let synced = run_audio_say(true, &inputs);
+    let [msg] = assistant_messages(&synced).try_into().expect("one assistant message");
+    let heard = msg.raw_text_content().unwrap_or_default();
+    assert!(msg.interrupted && !heard.is_empty() && heard.len() < NOTICE.len());
+    let (mut words, mut cut_at) = (lk_agents_voice::transcription::HeardWords::default(), None);
+    for (_, step) in synced.journal() {
+        match step {
+            Step::Playout(TranscriptShown { text, start, end, spoken, .. }) => {
+                words.push(text, *spoken, *start, *end);
+            }
+            Step::Playout(PlaybackFinished { position, interrupted: true, .. }) => {
+                cut_at = Some(position.as_secs_f64() + 1e-6);
+            }
+            _ => {}
+        }
+    }
+    let expected = lk_agents_voice::transcription::plain(&words.heard(cut_at.unwrap()));
+    assert!(heard.split_whitespace().eq(expected.split_whitespace()), "{heard:?} != {expected:?}");
+    assert!(check_all(&synced).0.is_empty());
+
+    // Without a synchronizer, Frames::text() still supplies the fallback text.
+    let unsynced = run_audio_say(false, &inputs);
+    let [msg] = assistant_messages(&unsynced).try_into().expect("one assistant message");
+    assert!(msg.interrupted && msg.raw_text_content().as_deref() == Some(NOTICE));
+    assert!(check_all(&unsynced).0.is_empty());
+}
+
+/// An audio say interrupted before any frame keeps no unheard words, while an empty audio stream
+/// ending normally preserves the full text.
+#[test]
+fn unplayed_and_empty_audio_say_keep_expected_history() {
+    use Input::*;
+    let empty =
+        run_audio_say(true, &[FeedEnd { stream: Ref::new(0) }, Advance { ms: Millis(500) }]);
+    let [msg] = assistant_messages(&empty).try_into().expect("one assistant message");
+    assert!(!msg.interrupted && msg.raw_text_content().as_deref() == Some(NOTICE));
+
+    let cut = [
+        Advance { ms: Millis(20) },
+        Interrupt { force: true, wait: false },
+        Advance { ms: Millis(1_000) },
+    ];
+    let unplayed = assistant_messages(&run_audio_say(true, &cut));
+    assert!(unplayed.iter().all(|m| m.raw_text_content().unwrap_or_default().is_empty()));
 }
