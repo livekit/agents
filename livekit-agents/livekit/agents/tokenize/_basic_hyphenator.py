@@ -54,7 +54,7 @@ _INDIC_SYLLABLE_START = re.compile(
 
 # An English part of a mixed word starts at its first letter, "తెలుగు-English"
 _MIXED_WORD_SPLIT = re.compile(
-    rf"{_INDIC_SYLLABLE_START.pattern}|(?<![^\W\d_\u0980-\u0dff])(?<!['’])(?=[A-Za-z])"
+    rf"{_INDIC_SYLLABLE_START.pattern}|(?<![^\W_\u0980-\u0dff])(?<!['’])(?=[A-Za-z])"
 )
 
 

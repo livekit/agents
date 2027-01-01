@@ -443,6 +443,7 @@ def test_hyphenate_word():
         ("windowలో", ["win", "dow", "లో"]),
         ("తెలుగు-English", ["తె", "లు", "గు-", "Eng", "lish"]),
         ("don'tలు", ["don't", "లు"]),
+        ("1stలో", ["1st", "లో"]),
     ],
 )
 def test_hyphenate_indic_word(word: str, expected: list[str]):
