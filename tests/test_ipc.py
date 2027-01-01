@@ -25,6 +25,7 @@ import pytest
 
 from livekit import api
 from livekit.agents import JobContext, JobProcess, ipc, job, utils
+from livekit.agents.cli.log import ColoredFormatter, JsonFormatter
 from livekit.agents.ipc.log_queue import LogQueueHandler, LogQueueListener
 from livekit.agents.llm import LLMError
 from livekit.agents.utils.aio import duplex_unix
@@ -1069,6 +1070,41 @@ def test_log_queue_preserves_exception_text_and_later_records() -> None:
     assert received[1].attempt == 3
     assert received[2].errors == ["<BrokenError>"]
     assert received[2].value == "<LocalValue>"
+
+
+@pytest.mark.parametrize(
+    "formatter",
+    [
+        pytest.param(JsonFormatter(), id="start"),
+        pytest.param(ColoredFormatter("%(levelname)s %(message)s %(extra)s"), id="dev"),
+        pytest.param(logging.Formatter(), id="stdlib"),
+    ],
+)
+def test_job_record_is_printed_like_one_from_the_worker(formatter: logging.Formatter) -> None:
+    """With one traceback and one stack, both after the message."""
+    logged: list[logging.LogRecord] = []
+    received: list[logging.LogRecord] = []
+    parent, child = socket.socketpair()
+    listener = LogQueueListener(duplex_unix._Duplex.open(parent), received.append)
+    listener.start()
+    handler = LogQueueHandler(duplex_unix._Duplex.open(child))
+    logger = logging.Logger("test_ipc_traceback")
+    logger.addHandler(handler)
+    logger.addFilter(lambda record: logged.append(record) or True)
+    try:
+        try:
+            raise ValueError("boom")
+        except ValueError:
+            logger.exception("%s failed", "lookup", stack_info=True, extra={"attempt": 2})
+    finally:
+        handler.close()
+        handler.thread.join(timeout=2)
+        listener.stop()
+
+    assert received[0].getMessage() == "lookup failed"
+    assert received[0].exc_text is not None
+    assert received[0].exc_text.endswith("ValueError: boom")
+    assert formatter.format(received[0]) == formatter.format(logged[0])
 
 
 @pytest.mark.parametrize(

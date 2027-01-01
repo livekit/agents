@@ -149,12 +149,19 @@ class LogQueueHandler(logging.Handler):
             if sys.is_finalizing():
                 return
 
-            # Format before clearing the traceback and arguments. Only change
-            # the copy sent to the worker so other handlers see the original.
-            msg = self.format(record)
+            # The worker's formatters add the traceback and the stack to the message, so
+            # they are sent apart from it. A traceback can't be pickled, but its text can.
+            exc_text, stack_info = record.exc_text, record.stack_info
+            if record.exc_info and not exc_text:
+                exc_text = logging.Formatter().formatException(record.exc_info)
+
+            # Format before clearing the arguments. Only change the copy sent to the
+            # worker so other handlers see the original.
             record = copy.copy(record)
-            record.message = record.msg = msg
-            record.args = record.exc_info = record.stack_info = None
+            record.exc_info = record.exc_text = record.stack_info = None
+            record.message = record.msg = self.format(record)
+            record.args = None
+            record.exc_text, record.stack_info = exc_text, stack_info
 
             # The websockets library attaches the live connection to the record.
             if hasattr(record, "websocket"):
