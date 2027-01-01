@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Sequence
 from typing import Any
 
 import pytest
@@ -18,6 +19,7 @@ from livekit.agents.llm.delegation import _DelegatedResponse
 from livekit.agents.voice.agent_activity import AgentActivity
 from livekit.agents.voice.events import FunctionToolsExecutedEvent, SpeechCreatedEvent
 from livekit.agents.voice.generation import (
+    _PARALLEL_HANDOFFS_ERROR,
     _RUNNING_PLACEHOLDER_KEY,
     _UNHEARD_RESULTS_NOTE_ID,
     _inject_running_tool_calls,
@@ -297,7 +299,9 @@ async def test_realtime_handoff_tool_reports_its_cancellation_when_interrupted()
 # --- the interruption timeout releases a tool still running --------------------------
 
 
-def _start_realtime_tool_reply(rt_session: object, *, with_message: bool) -> None:
+def _start_realtime_tool_reply(
+    rt_session: object, *, with_message: bool, tools: Sequence[str] = ("lookup",)
+) -> None:
     message_ch = utils.aio.Chan[llm.MessageGeneration]()
     function_ch = utils.aio.Chan[llm.FunctionCall]()
     if with_message:
@@ -318,7 +322,8 @@ def _start_realtime_tool_reply(rt_session: object, *, with_message: bool) -> Non
         audio_ch.send_nowait(_audio_frame(1.0))
         audio_ch.close()
     message_ch.close()
-    function_ch.send_nowait(llm.FunctionCall(call_id="1", name="lookup", arguments="{}"))
+    for i, name in enumerate(tools, start=1):
+        function_ch.send_nowait(llm.FunctionCall(call_id=str(i), name=name, arguments="{}"))
     function_ch.close()
     rt_session._reply_futs[0].set_result(  # type: ignore[attr-defined]
         llm.GenerationCreatedEvent(
@@ -452,6 +457,101 @@ async def test_interrupt_timeout_releases_the_running_pipeline_tool() -> None:
     assert "still in progress" in output.output
     [final] = _outputs(agent.chat_ctx, "1_final")
     assert "order 42 shipped" in final.output
+
+
+# --- several handoffs in one step --------------------------------------------------
+
+
+@pytest.mark.parametrize("auto_reply", [False, True])
+async def test_realtime_parallel_handoffs_answer_as_errors_and_ask_for_a_reply(
+    auto_reply: bool,
+) -> None:
+    class TransferAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="You are a helpful assistant.")
+
+        @function_tool
+        async def to_billing(self) -> Agent:
+            """Transfer to billing."""
+            return Agent(instructions="You are the billing agent.")
+
+        @function_tool
+        async def to_support(self) -> Agent:
+            """Transfer to support."""
+            return Agent(instructions="You are the support agent.")
+
+    model = FakeRealtimeModel(capabilities=fake_capabilities(auto_tool_reply_generation=auto_reply))
+    agent = TransferAgent()
+    events: list[FunctionToolsExecutedEvent] = []
+
+    async with AgentSession(llm=model) as session:
+        session.output.audio = FakeAudioOutput()
+        session.on("function_tools_executed", events.append)
+        await session.start(agent)
+        rt_session = model.active_session
+
+        session.generate_reply()
+        while not rt_session._reply_futs:
+            await asyncio.sleep(0)
+        _start_realtime_tool_reply(
+            rt_session, with_message=False, tools=("to_billing", "to_support")
+        )
+        await asyncio.sleep(1.0)
+
+        assert session.current_agent is agent, "ambiguous handoffs must not be applied"
+        [event] = events
+        assert event.has_tool_reply
+        for label, items in (
+            ("agent chat_ctx", agent.chat_ctx.items),
+            ("session history", session.history.items),
+            ("realtime session", rt_session.chat_ctx.items),
+        ):
+            outs = [i for i in items if i.type == "function_call_output"]
+            assert {o.call_id for o in outs} == {"1", "2"}, label
+            assert all(o.is_error and o.output == _PARALLEL_HANDOFFS_ERROR for o in outs), label
+
+        # a model that replies to tool outputs itself is not asked for another reply
+        assert rt_session.generate_reply_calls == (1 if auto_reply else 2)
+
+
+async def test_a_cut_off_reply_to_parallel_handoffs_leaves_no_note() -> None:
+    """The note tells the model not to repeat the calls, but it has to request one again."""
+    requests: list[ChatContext] = []
+
+    class _RecordingLLM(FakeLLM):
+        def chat(self, *, chat_ctx: ChatContext, **kwargs):  # type: ignore[no-untyped-def]
+            requests.append(chat_ctx.copy())
+            return super().chat(chat_ctx=chat_ctx, **kwargs)
+
+    @function_tool
+    async def transfer() -> Agent:
+        """Transfer the user."""
+        return Agent(instructions="You are the next agent.")
+
+    calls = [FunctionToolCall(name="transfer", arguments="{}", call_id=c) for c in ("1", "2")]
+    llm_ = _RecordingLLM(
+        fake_responses=[
+            FakeLLMResponse(input="Transfer me.", content="", tool_calls=calls, ttft=0, duration=0),
+            FakeLLMResponse(
+                input=_PARALLEL_HANDOFFS_ERROR, content="Which one first?", ttft=1, duration=5
+            ),
+        ]
+    )
+    session = AgentSession(vad=None, turn_handling={"turn_detection": None})
+    await session.start(Agent(instructions="test", llm=llm_, tools=[transfer]))
+    try:
+        session.generate_reply(user_input="Transfer me.")
+        while len(requests) < 2:
+            await asyncio.sleep(0.1)
+        await session.interrupt(force=True)
+        await session.run(user_input="Billing.")
+    finally:
+        await session.aclose()
+
+    assert len(requests) == 3
+    outputs = [i for i in requests[-1].items if i.type == "function_call_output"]
+    assert [o.output for o in outputs] == [_PARALLEL_HANDOFFS_ERROR] * 2
+    assert all(i.id != _UNHEARD_RESULTS_NOTE_ID for i in requests[-1].items)
 
 
 # --- running tool placeholders in the LLM context -----------------------------------

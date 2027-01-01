@@ -12,8 +12,15 @@ from typing import Any
 
 import pytest
 
-from livekit.agents import Agent, AgentSession, ToolResult, function_tool
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    FunctionToolsExecutedEvent,
+    ToolResult,
+    function_tool,
+)
 from livekit.agents.llm import FunctionCallOutput, FunctionToolCall, StopResponse
+from livekit.agents.voice.generation import _PARALLEL_HANDOFFS_ERROR
 
 from .fake_session import FakeActions, create_session, run_session
 
@@ -205,3 +212,105 @@ async def test_tool_result_does_not_suppress_other_tools_replies() -> None:
         if item.type == "message" and item.role == "assistant"
     ]
     assert replies == ["Working on it.", "Done."]
+
+
+class TransferAgent(Agent):
+    def __init__(self) -> None:
+        super().__init__(instructions="You are a helpful assistant.")
+
+    @function_tool
+    async def to_billing(self) -> Agent:
+        """Transfer to billing."""
+        return Agent(instructions="You are the billing agent.")
+
+    @function_tool
+    async def to_support(self) -> tuple[Agent, str]:
+        """Transfer to support."""
+        return Agent(instructions="You are the support agent."), "Transferred to support"
+
+    @function_tool
+    async def lookup(self) -> ToolResult:
+        """Look something up."""
+        return ToolResult("Found", reply_required=False)
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        pytest.param(["to_billing", "to_support"], id="different_targets"),
+        pytest.param(["to_billing", "to_billing"], id="same_target"),
+        pytest.param(["to_billing", "lookup", "to_support"], id="with_an_ordinary_tool"),
+    ],
+)
+async def test_parallel_handoffs_answer_as_errors_and_ask_for_a_reply(tools: list[str]) -> None:
+    """None of them is applied, so the model must hear it and the user must not get silence."""
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "Transfer me.")
+    actions.add_llm(
+        content="Working on it.",
+        tool_calls=[
+            FunctionToolCall(name=name, arguments="{}", call_id=str(i))
+            for i, name in enumerate(tools)
+        ],
+    )
+    actions.add_tts(1.0)
+    for output in (_PARALLEL_HANDOFFS_ERROR, "Found"):
+        actions.add_llm(input=output, content="Which one first?")
+        actions.add_tts(1.0)
+
+    session = create_session(actions)
+    agent = TransferAgent()
+    await asyncio.wait_for(run_session(session, agent), timeout=SESSION_TIMEOUT)
+
+    assert session.current_agent is agent, "ambiguous handoffs must not be applied"
+    for items in (agent.chat_ctx.items, session.history.items):
+        names = {item.call_id: item.name for item in items if item.type == "function_call"}
+        outputs = [item for item in items if item.type == "function_call_output"]
+        assert sorted(names[item.call_id] for item in outputs) == sorted(tools)
+        for item in outputs:
+            if names[item.call_id] == "lookup":
+                assert (item.output, item.is_error) == ("Found", False)
+            else:
+                assert (item.output, item.is_error) == (_PARALLEL_HANDOFFS_ERROR, True)
+
+        replies = [
+            item.text_content
+            for item in items
+            if item.type == "message" and item.role == "assistant"
+        ]
+        assert replies == ["Working on it.", "Which one first?"]
+
+
+async def test_parallel_handoffs_reply_can_be_cancelled() -> None:
+    """They are rejected before the event, so a listener sees the errors and decides."""
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "Transfer me.")
+    actions.add_llm(
+        content="Working on it.",
+        tool_calls=[
+            FunctionToolCall(name="to_billing", arguments="{}", call_id="1"),
+            FunctionToolCall(name="to_support", arguments="{}", call_id="2"),
+        ],
+    )
+    actions.add_tts(1.0)
+    actions.add_llm(input=_PARALLEL_HANDOFFS_ERROR, content="Which one first?")
+    actions.add_tts(1.0)
+
+    session = create_session(actions)
+    events: list[FunctionToolsExecutedEvent] = []
+
+    @session.on("function_tools_executed")
+    def _on_tools_executed(ev: FunctionToolsExecutedEvent) -> None:
+        events.append(ev.model_copy(deep=True))
+        ev.cancel_tool_reply()
+
+    await asyncio.wait_for(run_session(session, TransferAgent()), timeout=SESSION_TIMEOUT)
+
+    [event] = events
+    assert event.has_tool_reply
+    assert not event.has_agent_handoff
+    assert all(output.is_error for output in event.function_call_outputs)
+    assert not any(
+        item.type == "message" and item.text_content == "Which one first?"
+        for item in session.history.items
+    )

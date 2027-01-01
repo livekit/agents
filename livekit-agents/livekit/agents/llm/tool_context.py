@@ -143,6 +143,9 @@ class ToolResult:
             Other tool results can still request a reply, and interruption or
             ``cancel_tool_reply()`` can still prevent one.
 
+    If several tools return an agent in the same step, no handoff happens, and each of
+    their outputs becomes an error that requests a reply.
+
     Example:
         return ToolResult("Successfully sent DTMF events: 1", reply_required=False)
     """

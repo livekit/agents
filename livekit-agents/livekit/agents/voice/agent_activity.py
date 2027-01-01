@@ -88,6 +88,7 @@ from .generation import (
     _ForwardOutput,
     _inject_running_tool_calls,
     _interrupted_tool_output,
+    _reject_parallel_handoffs,
     _release_running_tools,
     _remove_by_id,
     _strip_assistant_markup,
@@ -4982,10 +4983,10 @@ class AgentActivity(RecognitionHooks):
 
             speech_handle._num_steps += 1
 
+            _reject_parallel_handoffs(tool_output.output)
             new_calls: list[llm.FunctionCall] = []
             new_fnc_outputs: list[llm.FunctionCallOutput] = []
             new_agent_task: Agent | None = None
-            agent_task_count = 0
             fnc_executed_ev = FunctionToolsExecutedEvent(
                 function_calls=[], function_call_outputs=[]
             )
@@ -4998,22 +4999,14 @@ class AgentActivity(RecognitionHooks):
 
                 if sanitized_out.agent_task is not None:
                     new_agent_task = sanitized_out.agent_task
-                    agent_task_count += 1
 
-            ignore_task_switch = agent_task_count > 1
-            if ignore_task_switch:
-                logger.error(
-                    "multiple tools requested handoffs; skipping the task switch",
-                    extra={"expected_count": 1, "actual_count": agent_task_count},
-                )
-
-            if new_agent_task and not ignore_task_switch:
+            if new_agent_task:
                 fnc_executed_ev._handoff_required = True
 
             self._session.emit("function_tools_executed", fnc_executed_ev)
 
             draining = self.scheduling_paused
-            if fnc_executed_ev._handoff_required and new_agent_task and not ignore_task_switch:
+            if fnc_executed_ev._handoff_required and new_agent_task:
                 self._session.update_agent(new_agent_task)
                 draining = True
 
@@ -5991,12 +5984,12 @@ class AgentActivity(RecognitionHooks):
             max_steps_reached = speech_handle.num_steps >= self._session.options.max_tool_steps + 1
             speech_handle._num_steps += 1
 
+            _reject_parallel_handoffs(tool_output.output)
             new_fnc_outputs: list[llm.FunctionCallOutput] = []
             fnc_executed_ev = FunctionToolsExecutedEvent(
                 function_calls=[], function_call_outputs=[]
             )
             new_agent_task: Agent | None = None
-            agent_task_count = 0
 
             for sanitized_out in tool_output.output:
                 if sanitized_out.fnc_call.call_id in sent_call_ids:
@@ -6016,23 +6009,15 @@ class AgentActivity(RecognitionHooks):
 
                 if sanitized_out.agent_task is not None:
                     new_agent_task = sanitized_out.agent_task
-                    agent_task_count += 1
 
-            ignore_task_switch = agent_task_count > 1
-            if ignore_task_switch:
-                logger.error(
-                    "multiple tools requested handoffs; skipping the task switch",
-                    extra={"expected_count": 1, "actual_count": agent_task_count},
-                )
-
-            if new_agent_task and not ignore_task_switch:
+            if new_agent_task:
                 fnc_executed_ev._handoff_required = True
 
             if fnc_executed_ev.function_calls:
                 self._session.emit("function_tools_executed", fnc_executed_ev)
 
             draining = self.scheduling_paused
-            if fnc_executed_ev._handoff_required and new_agent_task and not ignore_task_switch:
+            if fnc_executed_ev._handoff_required and new_agent_task:
                 self._session.update_agent(new_agent_task)
                 draining = True
 

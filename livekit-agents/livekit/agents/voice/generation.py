@@ -1301,6 +1301,36 @@ def _interrupted_tool_output(out: ToolExecutionOutput) -> llm.FunctionCallOutput
     return fnc_call_out
 
 
+_PARALLEL_HANDOFFS_ERROR = (
+    "the agent handoff did not happen because several were requested at once; request only one"
+)
+
+
+def _reject_parallel_handoffs(outputs: list[ToolExecutionOutput]) -> None:
+    """Turn every handoff of a step into an error when more than one tool requested one.
+
+    Only one agent can take over, so none is applied and the model is asked to choose.
+    """
+    handoffs = [out for out in outputs if out.agent_task is not None]
+    if len(handoffs) <= 1:
+        return
+
+    logger.error(
+        "multiple tools requested handoffs; skipping the task switch",
+        extra={
+            "expected_count": 1,
+            "actual_count": len(handoffs),
+            "hint": "disable parallel tool calls, or let a single tool choose the agent",
+        },
+    )
+    for out in handoffs:
+        out.agent_task = None
+        out.fnc_call_out.output = _PARALLEL_HANDOFFS_ERROR
+        out.fnc_call_out.is_error = True
+        # the next agent was expected to speak, and there is none
+        out.fnc_call_out.reply_required = True
+
+
 async def _release_running_tools(
     session: AgentSession, started_calls: list[llm.FunctionCall], speech_handle: SpeechHandle
 ) -> None:
@@ -1476,6 +1506,8 @@ class _UnheardResults:
             elif (
                 item.type != "function_call_output"
                 or not item.reply_required
+                # the note asks not to repeat the calls, which is how the model recovers here
+                or item.output == _PARALLEL_HANDOFFS_ERROR
                 or any(item.call_id in c for c in self._delegated_tool_calls.values())
                 or any(
                     isinstance(r, llm.FunctionCallOutput) and r.id == item.id for r in self._results
