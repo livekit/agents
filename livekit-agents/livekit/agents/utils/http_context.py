@@ -3,11 +3,15 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import ipaddress
 import os
 import ssl
 from collections.abc import AsyncIterator, Callable
 from typing import Any
-from urllib.request import proxy_bypass_environment  # type: ignore[attr-defined]
+from urllib.request import (  # type: ignore[attr-defined]
+    getproxies_environment,
+    proxy_bypass_environment,
+)
 
 import aiohttp
 import certifi
@@ -76,6 +80,74 @@ def _ssl_context_for(cafile: str | None, capath: str | None) -> ssl.SSLContext:
     return ctx
 
 
+def _normalize_ipv6_no_proxy(no_proxy: str) -> str:
+    """Canonicalize IPv6 literals inside a ``NO_PROXY`` list to bracketed form.
+
+    Wrapping bare IPv6 entries in ``[...]`` lets ``proxy_bypass_environment`` match
+    them against bracketed ``[addr]:port`` targets without ``_splitport`` mistaking a
+    trailing numeric IPv6 group (e.g. ``:2`` in ``fd00::1:2``) for a port.
+    """
+    entries: list[str] = []
+    for raw in no_proxy.split(","):
+        entry = raw.strip()
+        if not entry or ":" not in entry:
+            entries.append(entry)
+            continue
+        if entry.startswith("["):
+            addr, sep, rest = entry[1:].partition("]")
+            if sep and (not rest or rest.startswith(":")):
+                try:
+                    entries.append(f"[{ipaddress.IPv6Address(addr)}]{rest}")
+                    continue
+                except ValueError:
+                    pass
+        else:
+            try:
+                entries.append(f"[{ipaddress.IPv6Address(entry)}]")
+                continue
+            except ValueError:
+                pass
+        entries.append(entry)
+    return ",".join(entries)
+
+
+def _should_bypass_proxy(url: URL) -> bool:
+    """Whether ``url`` matches a ``NO_PROXY`` / ``no_proxy`` environment entry.
+
+    Includes the port so port-qualified entries (e.g. ``127.0.0.1:7880`` or
+    ``.internal:8443``) match alongside host-only entries, checks both decoded
+    and ASCII Punycode host spellings when they differ, and normalizes IPv6
+    literals across bare and RFC 3986 bracketed forms (``::1``, ``[::1]``,
+    ``[::1]:7880``).
+    """
+    host = url.host
+    if not host:
+        return False
+
+    port = url.port
+    if ":" in host:
+        proxies: dict[str, str] = getproxies_environment()
+        no_proxy = proxies.get("no")
+        if not no_proxy:
+            return False
+        try:
+            host = str(ipaddress.IPv6Address(host))
+        except ValueError:
+            pass
+        normalized = {"no": _normalize_ipv6_no_proxy(no_proxy)}
+        bracketed = f"[{host}]:{port}" if port is not None else f"[{host}]"
+        return bool(proxy_bypass_environment(bracketed, proxies=normalized))
+
+    candidates = [host]
+    if url.raw_host and url.raw_host != host:
+        candidates.append(url.raw_host)
+    for candidate in candidates:
+        target = f"{candidate}:{port}" if port is not None else candidate
+        if proxy_bypass_environment(target):
+            return True
+    return False
+
+
 def _env_proxy_request_class(proxy: str) -> type[aiohttp.ClientRequest]:
     env_proxy = URL(proxy)
 
@@ -83,8 +155,7 @@ def _env_proxy_request_class(proxy: str) -> type[aiohttp.ClientRequest]:
         """Uses the env proxy for a request with no proxy of its own, unless NO_PROXY lists the host."""
 
         def update_proxy(self, proxy: URL | None, *args: Any, **kwargs: Any) -> None:
-            host = self.url.host
-            if proxy is None and not (host and proxy_bypass_environment(host)):
+            if proxy is None and not _should_bypass_proxy(self.url):
                 proxy = env_proxy
             super().update_proxy(proxy, *args, **kwargs)
 

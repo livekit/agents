@@ -14,6 +14,7 @@ import uuid
 import aiohttp
 import certifi
 import pytest
+from yarl import URL
 
 from livekit.agents import JobContext, JobExecutorType, JobProcess, inference, ipc, job
 from livekit.agents.utils import http_context
@@ -312,6 +313,89 @@ async def test_no_proxy_hosts_skip_the_session_proxy(monkeypatch: pytest.MonkeyP
         "/get",
         "/ws",
     ]
+
+
+@pytest.mark.no_concurrent  # NO_PROXY is process-wide
+async def test_no_proxy_port_qualified_entry_matches_only_that_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    origin_a, port_a, at_origin_a = await _record_requests()
+    origin_b, port_b, at_origin_b = await _record_requests()
+    proxy, proxy_port, at_proxy = await _record_requests()
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv("NO_PROXY", f"127.0.0.1:{port_a}")
+    session = http_context._create_session(
+        f"http://127.0.0.1:{proxy_port}", True, aiohttp.TCPConnector()
+    )
+    try:
+        for port in (port_a, port_b):
+            url = f"http://127.0.0.1:{port}"
+            async with session.get(url + "/get"):
+                pass
+            with pytest.raises(aiohttp.WSServerHandshakeError):
+                await session.ws_connect(url.replace("http", "ws") + "/ws")
+    finally:
+        await session.close()
+        for server in (origin_a, origin_b, proxy):
+            server.close()
+            await server.wait_closed()
+
+    assert at_origin_a == ["/get", "/ws"]
+    assert at_origin_b == []
+    assert [target.partition(f"//127.0.0.1:{port_b}")[2] for target in at_proxy] == [
+        "/get",
+        "/ws",
+    ]
+
+
+@pytest.mark.no_concurrent  # NO_PROXY is process-wide
+@pytest.mark.parametrize(
+    ("url", "no_proxy", "expected"),
+    [
+        ("http://127.0.0.1:7880/twirp", "127.0.0.1:7880", True),
+        ("http://127.0.0.1:7880/twirp", "127.0.0.1:9000", False),
+        ("http://127.0.0.1:7880/twirp", "127.0.0.1", True),
+        ("https://api.internal/v1", "api.internal:443", True),
+        ("https://api.internal/v1", "api.internal:8443", False),
+        ("https://api.internal/v1", ".internal", True),
+        ("https://api.internal:8443/v1", ".internal:8443", True),
+        ("https://api.internal:443/v1", ".internal:8443", False),
+        ("ws://localhost:7880/agent", "localhost:7880", True),
+        ("wss://livekit.internal/agent", "livekit.internal:443", True),
+        ("http://[::1]:7880/twirp", "::1", True),
+        ("http://[::1]:7880/twirp", "[::1]", True),
+        ("http://[::1]:7880/twirp", "[::1]:7880", True),
+        ("http://[::1]:7880/twirp", "[::1]:9000", False),
+        ("http://[::1]/twirp", "[::1]:80", True),
+        ("http://[0:0:0:0:0:0:0:1]:7880/twirp", "[0:0:0:0:0:0:0:1]:7880", True),
+        ("http://[0:0:0:0:0:0:0:1]:7880/twirp", "[0:0:0:0:0:0:0:1]:9000", False),
+        ("http://[::1]:7880/twirp", "[0:0:0:0:0:0:0:1]:7880", True),
+        ("http://[0:0:0:0:0:0:0:1]:7880/twirp", "0:0:0:0:0:0:0:1", True),
+        ("http://[fd00::1]:7880/twirp", "fd00:0:0:0:0:0:0:1", True),
+        ("http://[fd00::1:2]:7880/twirp", "fd00:0:0:0:0:0:0:1", False),
+        ("http://[fd00::1:2]:7880/twirp", "fd00::1", False),
+        ("https://[2001:db8::1]:8443/v1", "[2001:0DB8:0000:0000:0000:0000:0000:0001]:8443", True),
+        ("https://[2001:db8::1]:443/v1", "[2001:0DB8:0000:0000:0000:0000:0000:0001]:8443", False),
+        ("https://xn--bcher-kva.internal:8443/v1", "xn--bcher-kva.internal:8443", True),
+        ("https://xn--bcher-kva.internal:9443/v1", "xn--bcher-kva.internal:8443", False),
+        ("https://xn--bcher-kva.internal:8443/v1", "bücher.internal:8443", True),
+        ("https://xn--bcher-kva.internal:8443/v1", "xn--bcher-kva.internal", True),
+        ("http://example.com/", "*", True),
+        ("http://example.com/", None, False),
+    ],
+)
+def test_should_bypass_proxy_matches_ports_and_ipv6(
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+    no_proxy: str | None,
+    expected: bool,
+) -> None:
+    monkeypatch.delenv("no_proxy", raising=False)
+    if no_proxy is None:
+        monkeypatch.delenv("NO_PROXY", raising=False)
+    else:
+        monkeypatch.setenv("NO_PROXY", no_proxy)
+    assert http_context._should_bypass_proxy(URL(url)) is expected
 
 
 @pytest.mark.no_concurrent  # NO_PROXY is process-wide
