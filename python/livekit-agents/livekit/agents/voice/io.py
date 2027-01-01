@@ -103,6 +103,7 @@ class AudioOutput(
         self._sample_rate = sample_rate
         self._next_in_chain = next_in_chain
         self._tracker = _core.PlaybackTracker()
+        self._capture_segment: PlaybackSegment | None = None
         self._parent: AudioOutput | None = None
         if next_in_chain is not None:
             next_in_chain._set_parent(self)
@@ -144,6 +145,7 @@ class AudioOutput(
     def _withdraw_capture(self) -> None:
         # a capture raised or was cancelled before any audio of its segment was taken: no report
         # will come for the segment it opened, at this link or below
+        self._capture_segment = None
         _core._core_playback_withdraw_capture(self._tracker)
         if self.next_in_chain is not None:
             self.next_in_chain._withdraw_capture()
@@ -151,7 +153,7 @@ class AudioOutput(
     @property
     def playback_segment(self) -> PlaybackSegment | None:
         """Latch this key when accepting audio and retain it with delayed playback reports."""
-        return _core._core_playback_current_segment(self._tracker)
+        return self._capture_segment or _core._core_playback_current_segment(self._tracker)
 
     def on_playback_started(self, *, segment: PlaybackSegment, created_at: float) -> None:
         if _core._core_playback_started(self._tracker, segment, created_at):
@@ -210,11 +212,15 @@ class AudioOutput(
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         """Capture an audio frame for playback; frames can be pushed faster than real time.
         Overrides call ``super()``: the first frame after a flush opens a segment."""
-        _core._core_playback_note_capture(self._tracker)
+        # On interruption the core can flush the tracker while a frame is still in flight.
+        # Keep that frame on the same segment until the Python flush reaches this output.
+        if self._capture_segment is None:
+            self._capture_segment = _core._core_playback_note_capture(self._tracker)
 
     @abstractmethod
     def flush(self) -> None:
         """Mark the current segment complete. Overrides call ``super()``."""
+        self._capture_segment = None
         self._tracker.note_flush()
 
     @abstractmethod

@@ -15,7 +15,7 @@ from aiohttp import web
 
 from livekit import rtc
 from livekit.agents import Agent, APIConnectOptions, APIError, VoiceSession, _core, stt, tts
-from livekit.agents._websocket import _Decoder
+from livekit.agents._websocket import WebSocketHost, _Decoder
 from tests.fakes import until
 from tests.type_checks.websocket_protocols import (
     CodecSttStream,
@@ -310,6 +310,40 @@ async def test_tts_segments_play_in_order_whatever_order_the_provider_answers(
     tones = [data[0] for _, data in heard if any(data)]
     assert tones == sorted(tones) and set(tones) == {1, 2}
     await tts_.mux.aclose()
+
+
+async def test_realtime_close_joins_the_pending_control_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native shutdown can return before the loop receives the control read's cancellation."""
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+    finished = asyncio.Event()
+
+    class Socket:
+        def __init__(self, host: WebSocketHost, *args: object, **kwargs: object) -> None:
+            self.host = host
+
+        async def run(self) -> None:
+            async def read() -> None:
+                started.set()
+                try:
+                    await self.host._core_next_control()
+                finally:
+                    finished.set()
+
+            tasks.create_task(read())
+            await stopped.wait()
+
+        async def aclose(self) -> None:
+            stopped.set()
+
+    monkeypatch.setattr(_core, "WebSocketSession", Socket)
+    async with asyncio.TaskGroup() as tasks:
+        session = LoopbackRealtime("ws://unused", NO_RETRY).session()
+        await started.wait()
+        await session.aclose()
+        assert finished.is_set()
 
 
 # Catches: a realtime plugin's own reconnect loop and ping answering, and a change applied to

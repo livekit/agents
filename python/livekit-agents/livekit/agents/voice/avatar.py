@@ -679,7 +679,7 @@ class QueueAudioOutput(
 
     def _apply(self, effects: QueueEffects) -> None:
         if effects.flushed:
-            self._tracker.note_flush()
+            super().flush()
         for segment in effects.started:
             self.on_playback_started(segment=segment, created_at=time.time())
         for finished in effects.finished:

@@ -529,13 +529,18 @@ class WebSocketHost:
         try:
             await session.run()
         finally:
-            await session.aclose()
+            await self.aclose()
             if mux is not None and context is not None:
                 mux._streams.pop(context, None)
 
     async def aclose(self) -> None:
         if (session := self._session) is not None:
             await session.aclose()
+        # Dropping the native control read schedules cancellation on the loop. Join it here
+        # so the last connection's reader cannot outlive the stream.
+        if (taking := self._taking_control) is not None:
+            await utils.aio.cancel_and_wait(taking)
+            self._taking_control = None
 
     def contexts(self) -> list[str]:
         """The stream's open contexts on its multiplexer's socket."""
