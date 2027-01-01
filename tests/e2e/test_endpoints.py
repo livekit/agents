@@ -314,7 +314,8 @@ async def test_the_apps_close_code_reaches_the_client(
         message = await ws.receive()
 
     assert message.type == aiohttp.WSMsgType.CLOSE
-    assert ws.close_code == 4000
+    # aiohttp can replace ws.close_code with 1006 while acknowledging the received frame.
+    assert message.data == 4000
 
 
 async def test_a_pushing_websocket_keeps_streaming_through_heartbeats(
@@ -389,7 +390,7 @@ async def test_drain_closes_open_websockets_with_going_away(
     await draining
 
     assert message.type == aiohttp.WSMsgType.CLOSE
-    assert ws.close_code == 1001
+    assert message.data == 1001
 
 
 async def test_drain_lets_a_streaming_response_finish(
