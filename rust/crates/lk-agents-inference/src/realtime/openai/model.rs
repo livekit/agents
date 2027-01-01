@@ -117,11 +117,18 @@ fn build(env: &ProcessEnv, config: Config) -> Result<OpenAIRealtime, RealtimeCon
     let dialect = named.unwrap_or_else(|| Dialect::for_base_url(&base_url));
     let is_inference = dialect.provider == RealtimeProvider::Inference;
     let mut opts = SessionOptions::from_dialect(&dialect, false);
+    let omit_session_model = azure_openai && config.model.is_none();
     if let Some(model) = config.model {
         opts.model = model;
     } else if azure_openai {
-        // Azure selects the model by deployment. Keep the existing session label.
-        opts.model = "gpt-realtime".into();
+        // Use the deployment for metrics. A model in the URL takes precedence in process_base_url.
+        opts.model = url::Url::parse(&base_url)
+            .ok()
+            .and_then(|url| {
+                url.query_pairs().find(|(key, _)| key == "model").map(|(_, v)| v.into_owned())
+            })
+            .or_else(|| config.azure_deployment.clone())
+            .unwrap_or_default();
     }
     let model_provider = opts
         .model
@@ -191,6 +198,7 @@ fn build(env: &ProcessEnv, config: Config) -> Result<OpenAIRealtime, RealtimeCon
     )
     .with_options(opts, turn_detection_given)
     .with_connect(connect);
+    native.omit_session_model = omit_session_model;
     if let Some(label) = config.label {
         native = native.with_label(label);
     }

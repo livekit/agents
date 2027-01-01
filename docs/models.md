@@ -565,7 +565,8 @@ model = openai.realtime.RealtimeModel(
 ```
 
 OpenAI Realtime defaults to `gpt-realtime-2.1`. Azure OpenAI selects the model by
-deployment and keeps `gpt-realtime` as the default session label.
+deployment in the connection URL. Unless you pass `model` explicitly, Azure session
+updates omit `model` and metrics use the deployment name.
 Selecting Azure (`azure_deployment=` or `entra_token=`) reads `AZURE_OPENAI_API_KEY` and
 `AZURE_OPENAI_ENDPOINT` and defaults to `whisper-1` transcription and server VAD.
 

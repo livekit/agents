@@ -145,7 +145,8 @@ async def _voice(
     [
         (None, None, "gpt-realtime-2.1"),
         ("gpt-realtime", None, "gpt-realtime"),
-        (None, "my-deployment", "gpt-realtime"),
+        (None, "my-deployment", "my-deployment"),
+        ("my-deployment", "my-deployment", "my-deployment"),
         ("custom", "my-deployment", "custom"),
     ],
 )
@@ -154,10 +155,25 @@ async def test_session_model_and_deployment(
 ) -> None:
     peer = _Peer()
     async with _voice(peer, model_name=model_name, deployment=deployment) as session:
+        assert session.llm is not None and session.llm.model == expected
         await session.generate_reply(instructions="greet the user")
 
     assert peer.models == [deployment or expected]
-    assert peer.sessions[0]["model"] == expected
+    assert peer.sessions
+    if deployment is not None and model_name is None:
+        assert all("model" not in update for update in peer.sessions)
+    else:
+        assert peer.sessions[0]["model"] == expected
+
+
+async def test_azure_model_label_follows_the_deployment_in_the_url() -> None:
+    model = RealtimeModel.with_azure(
+        api_key="sk-local",
+        base_url="https://example.invalid/openai/v1/realtime?model=via-url",
+        azure_deployment="other",
+    )
+    assert model.model == "via-url"
+    await model.aclose()
 
 
 async def test_a_spoken_reply_is_recorded_with_its_transcript() -> None:
