@@ -754,8 +754,16 @@ async def test_r3_a_cut_off_result_is_not_replayed_whole(delegation: Delegation)
 
         speech = await call.hearing()
         await speech.heard("Your flight")
+        # a model that is told what the person missed says only that
+        delegation.override(
+            FRONTEND,
+            "It leaves at nine. The reference is ABC123.",
+            shown="What time does it leave?",
+        )
         await call.say("What time does it leave?", reply="It leaves at nine.")
-        assert await call.hear() == "It leaves at nine."
+        # what the frontend's model has to tell the missed part from
+        await delegation.told(FRONTEND, 'They heard up to: "Your')
+        assert await call.hear() == "It leaves at nine. The reference is ABC123."
         await call.hears_nothing(3.0)
 
 
@@ -771,8 +779,8 @@ async def test_r3_a_result_cut_off_before_its_first_word_is_still_heard(
         # the frontend's model is presenting the result, and none of it has played
         await delegation.told(FRONTEND, "Your flight to Lisbon is booked.")
         await call.say("Is breakfast included?", reply="Breakfast is included.")
-        assert await call.hear() == "Breakfast is included."
-        assert await call.hear() == "Your flight to Lisbon is booked."
+        assert await call.hear() == "Breakfast is included. Your flight to Lisbon is booked."
+        await call.hears_nothing(3.0)
 
 
 async def test_r4_a_backend_keeps_working_after_the_call_ends(delegation: Delegation) -> None:

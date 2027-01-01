@@ -86,9 +86,12 @@ def _frontend(
                 calls.append({"start": backend.name, "request": text})
         if calls:
             return calls
-        # 1d. else the reply the test gave, then each question it was given to ask and has not
-        # asked; one the list of open tasks only mentions is not asked again
+        # 1d. else the reply the test gave, then each result or failure that the request shows
+        # after the person's words and it has not said, then each question it was given to ask and
+        # has not asked; one the list of open tasks only mentions is not asked again
         reply = [] if utterance.reply is None else [utterance.reply]
+        after = "\n".join(_text(item) for item in chat_ctx.items[at + 1 :])
+        reply += [t for t in _unsaid(director, chat_ctx, ("result", "fail")) if t in after]
         if reply := reply + _unsaid(director, chat_ctx, ("ask",), mentioned):
             return [" ".join(reply)]
         # 1e. else words the session forwards by itself are acknowledged
