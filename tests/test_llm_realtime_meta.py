@@ -1792,6 +1792,10 @@ def test_livekit_inference_url_from_the_base_url() -> None:
     server = FakeMuse()
     local = _inference_model(server, base_url="http://localhost:8080/v1/")
     assert local._opts.url == "ws://localhost:8080/v1/realtime"
+    internal = _inference_model(server, base_url="http://agent-gateway.internal/v1")
+    assert internal._opts.url == "ws://agent-gateway.internal/v1/realtime"
+    with pytest.raises(ValueError):
+        _inference_model(server, base_url="http://agent-gateway.internal/v1#fragment")
     with pytest.raises(ValueError):
         _inference_model(server, url="wss://api.meta.ai/v1/voice/realtime")
     with pytest.raises(ValueError):
