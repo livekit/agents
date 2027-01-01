@@ -219,3 +219,33 @@ async def test_tee_cancelled_error_does_not_propagate_to_peers() -> None:
 
     await asyncio.wait_for(task1, timeout=2.0)
     assert peer1_results == items
+
+
+@pytest.mark.parametrize("delay", [0.0, -1.0])
+async def test_nonpositive_sleep_yields_to_runnable_task(delay: float) -> None:
+    order: list[str] = []
+
+    async def peer() -> None:
+        order.append("peer")
+
+    task = asyncio.create_task(peer())
+    await aio.sleep(delay)
+    order.append("sleep")
+    await task
+    assert order == ["peer", "sleep"]
+
+
+async def test_zero_sleep_can_be_reset_before_completion() -> None:
+    sleep = aio.sleep(0)
+    loop = asyncio.get_running_loop()
+    loop.call_soon(sleep.reset, 0.01)
+    started = loop.time()
+    await sleep
+    assert loop.time() - started >= 0.01
+
+
+async def test_zero_sleep_cancellation() -> None:
+    sleep = aio.sleep(0)
+    asyncio.get_running_loop().call_soon(sleep.cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await sleep
