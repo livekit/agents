@@ -832,6 +832,118 @@ class TestNoParametersSchema:
         assert "required" not in params
 
 
+class TestAnnotatedRunContextSchema:
+    """RunContext parameters wrapped in Annotated or Optional must stay out of the schema."""
+
+    def test_annotated_run_context_is_omitted_from_schema(self) -> None:
+        from livekit.agents.voice.events import RunContext
+
+        @function_tool
+        async def lookup(
+            ctx: Annotated[RunContext, Field(description="injected context")],
+            city: str,
+        ) -> str:
+            """Look up a city."""
+            return city
+
+        params = build_strict_openai_schema(lookup)["function"]["parameters"]
+        assert "ctx" not in params["properties"]
+        assert params["properties"]["city"]["type"] == "string"
+        assert params["required"] == ["city"]
+
+    def test_optional_run_context_is_omitted_from_schema(self) -> None:
+        from livekit.agents.voice.events import RunContext
+
+        @function_tool
+        async def lookup(ctx: RunContext | None, city: str) -> str:
+            """Look up a city."""
+            return city
+
+        params = build_strict_openai_schema(lookup)["function"]["parameters"]
+        assert "ctx" not in params["properties"]
+        assert params["required"] == ["city"]
+
+    def test_annotated_run_context_is_injected_on_call(self) -> None:
+        from livekit.agents.voice.events import RunContext
+
+        @function_tool
+        async def lookup(
+            ctx: Annotated[RunContext, Field(description="injected context")],
+            city: str,
+        ) -> str:
+            """Look up a city."""
+            return city
+
+        run_ctx = _make_run_context(name="lookup")
+        args, kwargs = prepare_function_arguments(
+            fnc=lookup, json_arguments='{"city": "Oslo"}', call_ctx=run_ctx
+        )
+        assert kwargs == {}
+        assert args[0] is run_ctx
+        assert args[1] == "Oslo"
+
+    @pytest.mark.asyncio
+    async def test_nullable_run_context_binds_none_without_session_context(self) -> None:
+        """Standalone execute_function_call has no RunContext; a nullable injected
+        parameter with no default must still bind so the tool can run."""
+        from livekit.agents.llm.llm import FunctionToolCall
+        from livekit.agents.llm.utils import execute_function_call
+        from livekit.agents.voice.events import RunContext
+
+        seen: dict[str, object] = {}
+
+        @function_tool
+        async def lookup(ctx: RunContext | None, city: str) -> str:
+            """Look up a city."""
+            seen["ctx"] = ctx
+            return city
+
+        result = await execute_function_call(
+            FunctionToolCall(name="lookup", arguments='{"city": "Oslo"}', call_id="call-1"),
+            ToolContext([lookup]),
+        )
+        assert result.fnc_call_out is not None
+        assert result.fnc_call_out.is_error is False
+        assert result.fnc_call_out.output == "Oslo"
+        assert seen["ctx"] is None
+
+        args, kwargs = prepare_function_arguments(
+            fnc=lookup, json_arguments='{"city": "Oslo"}', call_ctx=None
+        )
+        assert kwargs == {}
+        assert args[0] is None
+        assert args[1] == "Oslo"
+
+    def test_optional_annotated_run_context_binds_none_without_session_context(self) -> None:
+        from livekit.agents.voice.events import RunContext
+
+        @function_tool
+        async def lookup(
+            ctx: Annotated[RunContext, Field(description="injected context")] | None,
+            city: str,
+        ) -> str:
+            """Look up a city."""
+            return city
+
+        args, kwargs = prepare_function_arguments(
+            fnc=lookup, json_arguments='{"city": "Oslo"}', call_ctx=None
+        )
+        assert kwargs == {}
+        assert args[0] is None
+        assert args[1] == "Oslo"
+
+    def test_non_nullable_run_context_still_requires_context(self) -> None:
+        from livekit.agents.voice.events import RunContext
+
+        @function_tool
+        async def lookup(ctx: RunContext, city: str) -> str:
+            """Look up a city."""
+            return city
+
+        with pytest.raises(ToolError, match="missing a required argument: 'ctx'"):
+            prepare_function_arguments(fnc=lookup, json_arguments='{"city": "Oslo"}', call_ctx=None)
+
+
 class _NullableEnumModel(BaseModel):
     status: Literal["active", "inactive"] | None = Field(None)
 

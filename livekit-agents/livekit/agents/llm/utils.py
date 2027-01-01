@@ -9,10 +9,14 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from types import UnionType
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
+    Union,
     cast,
+    get_args,
     get_origin,
     get_type_hints,
 )
@@ -158,9 +162,43 @@ def compute_chat_ctx_diff(old_ctx: ChatContext, new_ctx: ChatContext) -> DiffOps
     return DiffOps(to_remove=to_remove, to_create=to_create, to_update=to_update)
 
 
+def _unwrap_context_annotation(ty: Any) -> Any:
+    """Strip ``Annotated`` and ``Optional`` wrappers from a parameter annotation."""
+    while True:
+        origin = get_origin(ty)
+        if origin is Annotated:
+            args = get_args(ty)
+            if not args:
+                return ty
+            ty = args[0]
+            continue
+        if origin is Union or origin is UnionType:
+            non_none = [arg for arg in get_args(ty) if arg is not type(None)]
+            if len(non_none) == 1:
+                ty = non_none[0]
+                continue
+        return ty
+
+
+def _context_annotation_allows_none(ty: Any) -> bool:
+    """Return True when a context annotation includes ``None``."""
+    while True:
+        origin = get_origin(ty)
+        if origin is Annotated:
+            args = get_args(ty)
+            if not args:
+                return False
+            ty = args[0]
+            continue
+        if origin is Union or origin is UnionType:
+            return type(None) in get_args(ty)
+        return False
+
+
 def is_context_type(ty: type, *, allow_subclasses: bool = False) -> bool:
     from ..voice.events import RunContext
 
+    ty = _unwrap_context_annotation(ty)
     origin = get_origin(ty)
 
     if not allow_subclasses:
@@ -779,13 +817,22 @@ def _prepare_function_arguments(
         raise ValueError(f"Unsupported function tool type: {type(fnc)}")
 
     # inject RunContext (or subclasses) if needed
-    context_dict = {}
-    for param_name, _ in signature.parameters.items():
+    context_dict: dict[str, Any] = {}
+    for param_name, param in signature.parameters.items():
         type_hint = type_hints[param_name]
-        if not is_context_type(type_hint, allow_subclasses=True) or call_ctx is None:
+        if not is_context_type(type_hint, allow_subclasses=True):
             continue
 
-        expected_type = get_origin(type_hint) or type_hint
+        if call_ctx is None:
+            # Standalone calls have no session context. Bind None for a nullable
+            # injected parameter with no default so signature binding can proceed.
+            # Declared defaults and non-nullable parameters keep the existing path.
+            if param.default is param.empty and _context_annotation_allows_none(type_hint):
+                context_dict[param_name] = None
+            continue
+
+        unwrapped = _unwrap_context_annotation(type_hint)
+        expected_type = get_origin(unwrapped) or unwrapped
         if isinstance(call_ctx, expected_type):
             context_dict[param_name] = call_ctx
         else:
