@@ -125,6 +125,25 @@ async def test_streamed_sent_tokenizer(tokenizer: tokenize.SentenceTokenizer, ex
 
 
 MULTILINGUAL_SENT_CASES = [
+    ("「元気ですか？」今日は晴れです。", ["「元気ですか？」", "今日は晴れです。"]),
+    ("『出発します。』次は東京です。", ["『出発します。』", "次は東京です。"]),
+    ("「彼は『はい！』」次の質問です。", ["「彼は『はい！』」", "次の質問です。"]),
+    (
+        "My favorite song is 「あの日のことを今でも覚えていますか？」. I listen to it every day.",
+        [
+            "My favorite song is 「あの日のことを今でも覚えていますか？」.",
+            "I listen to it every day.",
+        ],
+    ),
+    (
+        "“She asked me in Japanese, 「本当にそうなんですか？」” The interpreter waited.",
+        ["“She asked me in Japanese, 「本当にそうなんですか？」”", "The interpreter waited."],
+    ),
+    (
+        "彼は「結局どの開発環境が一番使いやすいですか？」.NETについて詳しく説明します。",
+        ["彼は「結局どの開発環境が一番使いやすいですか？」", ".NETについて詳しく説明します。"],
+    ),
+    ("『時間は？』.5 seconds.", ["『時間は？』", ".5 seconds."]),
     # Arabic question mark
     (
         "هل تريد حجز موعد غداً؟ لدينا مواعيد متاحة في الصباح.",
@@ -173,12 +192,31 @@ def test_sent_tokenizer_terminator_runs(
     assert tokenizer.tokenize(text=text) == expected
 
 
+def test_basic_sent_tokenizer_preserves_adjacent_dialogue():
+    tokenizer = basic.SentenceTokenizer(min_sentence_len=1)
+    first = '"The delivery will arrive tomorrow morning!"'
+    second = '"Can you confirm the address?"'
+    assert tokenizer.tokenize(first + second) == [first, second]
+
+
 def test_basic_sent_tokenizer_keeps_terminator_runs_unspaced():
     # with the default min_sentence_len the pieces were merged back with spaces
     text = "That is amazing!!! I cannot believe it happened today."
     assert basic.SentenceTokenizer().tokenize(text=text) == [
         "That is amazing!!! I cannot believe it happened today."
     ]
+
+
+@pytest.mark.parametrize("factory", [basic.SentenceTokenizer, blingfire.SentenceTokenizer])
+async def test_streamed_sent_tokenizer_keeps_leading_dot_after_quote(factory):
+    first = "彼は「どれを使いますか？」"
+    second = ".NETについて詳しく説明します。"
+    stream = factory(min_sentence_len=1).stream()
+    for char in first + second:
+        stream.push_text(char)
+    stream.end_input()
+    assert [event.token async for event in stream] == [first, second]
+    await stream.aclose()
 
 
 async def test_streamed_sent_tokenizer_emits_hindi_before_end_of_input():
