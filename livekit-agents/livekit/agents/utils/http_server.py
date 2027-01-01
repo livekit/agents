@@ -23,10 +23,18 @@ class HttpServer:
         return self._port
 
     async def start(self) -> None:
-        self._runner = web.AppRunner(self._app)
-        await self._runner.setup()
-        site = web.TCPSite(self._runner, self._host, self._port)
-        await site.start()
+        runner = web.AppRunner(self._app)
+        self._runner = runner
+        try:
+            await runner.setup()
+            site = web.TCPSite(runner, self._host, self._port)
+            await site.start()
+        except BaseException:
+            try:
+                await runner.cleanup()
+            finally:
+                self._runner = None
+            raise
 
         if self._port == 0:
             address = self._runner.addresses
