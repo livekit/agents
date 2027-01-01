@@ -218,6 +218,103 @@ def test_parallel_calls_without_index_are_split_by_id() -> None:
 
 
 # ---------------------------------------------------------------------------
+# streamed reasoning from OpenAI-compatible providers
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
+async def test_streamed_reasoning_is_exposed_and_accumulated_in_collect(field: str) -> None:
+    body = (
+        _chunk({"role": "assistant", field: "step 1"})
+        + _chunk({"role": "assistant", field: "\n"})
+        + _chunk({"role": "assistant", field: "step 2", "content": "hi"})
+        + _chunk({"role": "assistant", field: "", "content": ""})
+        + _STOP
+        + _DONE
+    )
+    model = openai_plugin.LLM(model="m", client=_client(lambda _: _sse_response(body)))
+
+    async with model.chat(chat_ctx=_ctx()) as stream:
+        chunks = [c async for c in stream if c.delta is not None]
+    collected = await model.chat(chat_ctx=_ctx()).collect()
+    await model.aclose()
+
+    assert [c.delta.extra["reasoning"] for c in chunks if c.delta and c.delta.extra] == [
+        "step 1",
+        "\n",
+        "step 2",
+    ]
+    assert len(chunks) == 3
+    assert chunks[-1].delta is not None and chunks[-1].delta.content == "hi"
+    assert collected.text == "hi"
+    assert collected.extra == {"reasoning": "step 1\nstep 2"}
+
+
+def test_reasoning_merges_with_extra_content_and_completed_tool_calls() -> None:
+    extra_content = {"google": {"thought_signature": "sig"}}
+    delta = ChoiceDelta.model_construct(
+        content="hi",
+        extra_content=extra_content,
+        reasoning_content="thinking",
+        tool_calls=[_city_call(0, "Paris")],
+    )
+    chunk = _stream()._parse_choice(
+        "chunk", Choice(index=0, finish_reason="tool_calls", delta=delta), ThinkingTokenFilter()
+    )
+    assert chunk is not None and chunk.delta is not None
+    assert chunk.delta.extra == {"google": {"thought_signature": "sig"}, "reasoning": "thinking"}
+    assert extra_content == {"google": {"thought_signature": "sig"}}
+    assert _cities(chunk.delta.tool_calls) == ["Paris"]
+
+
+async def test_reasoning_only_chunks_remain_retryable_before_output() -> None:
+    reasoning_only = _chunk({"role": "assistant", "reasoning_content": "let me think"})
+    error, attempts = await _run_stalled([reasoning_only])
+
+    assert len(attempts) == 3
+    assert "after 3 attempts" in str(error)
+
+
+async def test_voice_generation_exposes_reasoning_to_llm_node_without_storing_on_message() -> None:
+    from livekit.agents.voice import ModelSettings, generation
+
+    body = (
+        _METADATA_ONLY
+        + _chunk({"role": "assistant", "reasoning_content": "first "})
+        + _chunk({"role": "assistant", "reasoning_content": "second", "content": "hello"})
+        + _STOP
+        + _DONE
+    )
+    model = openai_plugin.LLM(model="m", client=_client(lambda _: _sse_response(body)))
+    seen_reasoning: list[str] = []
+
+    async def node(
+        chat_ctx: llm.ChatContext, tools: list[llm.Tool], settings: ModelSettings
+    ) -> AsyncIterator[llm.ChatChunk]:
+        async with model.chat(chat_ctx=chat_ctx, tools=tools) as stream:
+            async for chunk in stream:
+                if chunk.delta and chunk.delta.extra and "reasoning" in chunk.delta.extra:
+                    seen_reasoning.append(chunk.delta.extra["reasoning"])
+                yield chunk
+
+    task, data = generation.perform_llm_inference(
+        node=node,
+        chat_ctx=_ctx(),
+        tool_ctx=llm.ToolContext([]),
+        model_settings=ModelSettings(),
+    )
+    assert await task is True
+    await model.aclose()
+
+    assert "".join(seen_reasoning) == "first second"
+    assert data.generated_text == "hello"
+    assert "reasoning" not in data.generated_extra
+    assert data.generated_extra == {
+        "livekit": {"inference_deployment": "d", "inference_tier_billed": "standard"}
+    }
+
+
+# ---------------------------------------------------------------------------
 # usage reporting (shared by the openai plugin's chat-completions stream)
 # ---------------------------------------------------------------------------
 
