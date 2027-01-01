@@ -12,8 +12,8 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from livekit import rtc
-from livekit.agents.beta.workflows import TwilioConnectorWarmTransferTask, warm_transfer
 from livekit.agents.llm import ToolError
+from livekit.agents.workflows import TwilioConnectorWarmTransferTask, warm_transfer
 
 pytestmark = [pytest.mark.unit, pytest.mark.no_concurrent]
 

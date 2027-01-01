@@ -44,11 +44,9 @@ from livekit.agents.utils import is_given, resolve_env_int
 from openai.types import ReasoningEffort
 from openai.types.chat import ChatCompletionToolChoiceOptionParam, completion_create_params
 
-from .log import logger
 from .models import (
     _REASONING_EFFORT_LOW_MODELS,
     _REASONING_EFFORT_NONE_MODELS,
-    _REASONING_EFFORT_TOOL_REQUIRES_NONE_MODELS,
     _TOOLS_REQUIRE_RESPONSES_API_MODELS,
     CerebrasChatModels,
     ChatModels,
@@ -103,7 +101,7 @@ class LLM(llm.LLM):
     def __init__(
         self,
         *,
-        model: str | ChatModels = "gpt-4.1",
+        model: str | ChatModels = "gpt-5.4",
         api_key: NotGivenOr[str] = NOT_GIVEN,
         base_url: NotGivenOr[str] = NOT_GIVEN,
         client: openai.AsyncClient | None = None,
@@ -137,20 +135,16 @@ class LLM(llm.LLM):
         ``api_key`` must be set to your OpenAI API key, either using the argument or by setting the
         ``OPENAI_API_KEY`` environmental variable.
 
+        The default model is GPT-5.4. For known OpenAI models before GPT-5.6, the SDK
+        warns and ignores
+        ``prompt_cache_options``.
+
         ``prompt_cache_breakpoints`` sends each :class:`livekit.agents.llm.CacheBreakpoint` in the
         chat context as an OpenAI ``prompt_cache_breakpoint``. ``"auto"`` does so against
         ``api.openai.com`` for models that accept the field (GPT-5.6 and later); Azure and
         OpenAI-compatible endpoints opt in with ``True``.
         """
         super().__init__()
-
-        if not is_given(reasoning_effort) and _supports_reasoning_effort(model):
-            if model in _REASONING_EFFORT_NONE_MODELS:
-                reasoning_effort = "none"
-            elif model in _REASONING_EFFORT_LOW_MODELS:
-                reasoning_effort = "low"
-            else:
-                reasoning_effort = "minimal"
 
         self._opts = _LLMOptions(
             model=model,
@@ -1165,21 +1159,28 @@ class LLM(llm.LLM):
         if is_given(response_format):
             extra["response_format"] = llm_utils.to_openai_response_format(response_format)  # type: ignore
 
-        # hosted tools are dropped on chat completions, so only function tools count
-        has_function_tools = bool(tools and llm.ToolContext(tools).function_tools)
-        if has_function_tools and self._opts.model in _REASONING_EFFORT_TOOL_REQUIRES_NONE_MODELS:
-            if self._opts.reasoning_effort != "none":
-                logger.warning(
-                    "%s only supports reasoning_effort='none' with function tools, "
-                    "overriding reasoning_effort=%r",
-                    self._opts.model,
-                    self._opts.reasoning_effort,
-                )
-            extra["reasoning_effort"] = "none"
+        requested_model = extra.pop("model", self._opts.model)
+        extra_body = extra.get("extra_body")
+        model = (
+            extra_body.get("model", requested_model)
+            if isinstance(extra_body, dict)
+            else requested_model
+        )
+        if (
+            "reasoning_effort" not in extra
+            and not is_given(self._opts.reasoning_effort)
+            and _supports_reasoning_effort(str(model))
+        ):
+            if model in _REASONING_EFFORT_NONE_MODELS:
+                extra["reasoning_effort"] = "none"
+            elif model in _REASONING_EFFORT_LOW_MODELS:
+                extra["reasoning_effort"] = "low"
+            else:
+                extra["reasoning_effort"] = "minimal"
 
         return LLMStream(
             self,
-            model=self._opts.model,
+            model=str(model),
             provider_fmt=self._provider_fmt,
             strict_tool_schema=self._strict_tool_schema,
             client=self._client,
@@ -1188,9 +1189,6 @@ class LLM(llm.LLM):
             conn_options=conn_options,
             extra_kwargs=extra,
             prompt_cache_breakpoints=self._resolve_prompt_cache_breakpoints(),
-            tools_require_responses_api=(
-                has_function_tools and self._opts.model in _TOOLS_REQUIRE_RESPONSES_API_MODELS
-            ),
         )
 
     def _resolve_prompt_cache_breakpoints(self) -> bool:
@@ -1219,9 +1217,7 @@ class LLMStream(_LLMStream):
         conn_options: APIConnectOptions,
         extra_kwargs: dict[str, Any],
         prompt_cache_breakpoints: bool = False,
-        tools_require_responses_api: bool = False,
     ) -> None:
-        self._tools_require_responses_api = tools_require_responses_api
         super().__init__(
             llm,
             model=model,
@@ -1235,15 +1231,15 @@ class LLMStream(_LLMStream):
             prompt_cache_breakpoints=prompt_cache_breakpoints,
         )
 
-    async def _run(self) -> None:
-        # raised in the stream so AgentSession's error policy counts it like a provider error
-        if self._tools_require_responses_api:
+    def _prepare_request(self, *, model: str, tools: list[Any]) -> None:
+        if any(isinstance(tool, dict) and tool.get("type") == "function" for tool in tools):
+            if model not in _TOOLS_REQUIRE_RESPONSES_API_MODELS:
+                return
             raise APIError(
-                f"{self._model} does not support function tools on /v1/chat/completions; "
+                f"{model} does not support function tools on /v1/chat/completions; "
                 "use openai.responses.LLM instead",
                 retryable=False,
             )
-        await super()._run()
 
 
 # Above the gateway's first-token deadline for every model in VLMRunChatModels, 30 s and 60 s for
