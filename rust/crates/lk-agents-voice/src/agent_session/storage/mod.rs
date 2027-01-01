@@ -131,8 +131,8 @@ pub(crate) struct StorageTurns {
 }
 
 impl StorageTurns {
-    pub(super) fn new(enabled: bool) -> Self {
-        Self { enabled, ..Default::default() }
+    pub(super) fn new(enabled: bool, stored: Vec<ChatItem>) -> Self {
+        Self { enabled, stored, ..Default::default() }
     }
 
     pub(crate) fn capture(&self, items: Vec<ChatItem>) -> VoiceHistory {

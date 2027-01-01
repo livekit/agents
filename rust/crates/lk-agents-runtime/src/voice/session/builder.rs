@@ -147,6 +147,8 @@ pub struct DriverBuilder {
     /// The session starts from the agent's constructor context. Seeded before the instructions, so
     /// the system message lands in it.
     pub chat_ctx: Option<Vec<lk_agents_abi::ChatItem>>,
+    /// Partition rows read from storage at startup; establishes the driver's baseline.
+    pub stored_history: Vec<lk_agents_abi::ChatItem>,
     /// `Some(bound)`: the hooks the sequence needs wait up to `bound`; an overrun is journalled and
     /// skipped. `None`: each hook is finished in place.
     pub hook_bound: Option<Duration>,
@@ -248,6 +250,7 @@ impl DriverBuilder {
             dynamic_instructions: None,
             output_nodes: Default::default(),
             chat_ctx: None,
+            stored_history: Vec::new(),
             hook_bound: None,
             max_unrecoverable_errors: 3,
             conn: Default::default(),
@@ -423,6 +426,7 @@ impl DriverBuilder {
                 room_link: self.room_link.take(),
                 agent: self.agent.clone(),
                 chat_ctx: self.chat_ctx.clone(),
+                stored_history: self.stored_history.clone(),
                 session_id,
                 id_seed,
                 storage_enabled: self.storage.is_some(),
