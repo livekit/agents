@@ -59,6 +59,15 @@ def _mime_to_av_format(mime: str | None) -> str | None:
         "audio/ogg": "ogg",
         "audio/webm": "webm",
         "audio/mp4": "mp4",
+        # G.711 has no header, so these demuxers need the rate from the caller
+        "audio/basic": "mulaw",
+        "audio/pcmu": "mulaw",
+        "audio/mulaw": "mulaw",
+        "audio/x-mulaw": "mulaw",
+        "audio/ulaw": "mulaw",
+        "audio/pcma": "alaw",
+        "audio/alaw": "alaw",
+        "audio/x-alaw": "alaw",
     }
     return _TABLE.get(mime)
 
@@ -412,21 +421,28 @@ class AudioStreamDecoder:
         container: av.container.InputContainer | None = None
         resampler: av.AudioResampler | None = None
         try:
+            options = {
+                "probesize": "32",
+                "analyzeduration": "0",
+                "fflags": "nobuffer+flush_packets",
+                "flags": "low_delay",
+                "reorder_queue_size": "0",
+                "max_delay": "0",
+                "avioflags": "direct",
+            }
+            if self._av_format in ("mulaw", "alaw"):
+                # raw G.711 says nothing about its rate or channels, so it is read as the
+                # stream the TTS declared (8 kHz when none is given)
+                options["sample_rate"] = str(self._sample_rate or 8000)
+                options["ch_layout"] = self._layout
+
             # open container in low-latency streaming mode
             container = av.open(
                 self._input_buf,
                 mode="r",
                 format=self._av_format,
                 buffer_size=256,
-                options={
-                    "probesize": "32",
-                    "analyzeduration": "0",
-                    "fflags": "nobuffer+flush_packets",
-                    "flags": "low_delay",
-                    "reorder_queue_size": "0",
-                    "max_delay": "0",
-                    "avioflags": "direct",
-                },
+                options=options,
             )
             # explicitly disable internal buffering flags on the FFmpeg container
             container.flags |= cast(
