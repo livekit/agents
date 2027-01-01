@@ -274,6 +274,16 @@ async def test_token_minted_per_chat(monkeypatch: pytest.MonkeyPatch) -> None:
             {},
             None,
             "prompt_cache_options",
+            None,
+        ),
+        (
+            {
+                "model": "openai/gpt-5.6-luna",
+                "extra_kwargs": {"prompt_cache_options": {"ttl": "30m"}},
+            },
+            {},
+            None,
+            "prompt_cache_options",
             {"ttl": "30m"},
         ),
         (
@@ -308,6 +318,7 @@ async def test_token_minted_per_chat(monkeypatch: pytest.MonkeyPatch) -> None:
         "extra-kwargs",
         "update-replaces-extra-kwargs",
         "update-model",
+        "prompt-cache-ttl-unsupported",
         "prompt-cache-ttl",
         "per-call-parallel-tool-calls",
         "per-call-tool-choice-converted",
