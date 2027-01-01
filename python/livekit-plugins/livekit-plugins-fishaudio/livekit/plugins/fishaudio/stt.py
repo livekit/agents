@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import time
 import weakref
@@ -419,7 +420,9 @@ class SpeechStream(stt.WebSocketStream[_Message, bytes]):
         # the session has its config: a later option change is a message of its own
         self._configured = False
         self._made_progress = False
-        # the server said that it ends the session, with a close of this kind
+        # the server said that it ends the session, acted on or not
+        self._end_announced = False
+        # the announced end that the plugin acts on: the kind of the close that follows
         self._ending: ErrorKind | None = None
         # audio_done went: the server commits the open turn and ends the session
         self._draining = False
@@ -432,6 +435,17 @@ class SpeechStream(stt.WebSocketStream[_Message, bytes]):
         try:
             await super()._run()
         except APIConnectionError as e:
+            # the planned close refuses nothing that was sent, though 4413 reads as if it did:
+            # while there is input to go on with, it is retried
+            if (
+                self._end_announced
+                and not self.input.closed
+                and e.kind == "invalid_request"
+                and e.message.endswith("(close code 4413)")
+            ):
+                raise APIConnectionError(
+                    e.message, kind="server", detail=e.detail, request_id=e.request_id
+                ) from None
             # a session that ends after the last audio has nothing to go on with: the close it
             # announced completes the stream as session_done does. A turn still open, or any
             # other failure, means that words may be lost.
@@ -461,7 +475,7 @@ class SpeechStream(stt.WebSocketStream[_Message, bytes]):
         self._turn = None
         self._session_id = None
         self._request_id = ""
-        self._made_progress = self._draining = False
+        self._made_progress = self._draining = self._end_announced = False
         self._ending = None
         self._audio_at = None
         self._nothing_owed()
@@ -717,7 +731,9 @@ class SpeechStream(stt.WebSocketStream[_Message, bytes]):
         error_type = message.get("error_type")
         ending = _SESSION_ENDS.get(error_type or "")
         if message.get("recoverable") or ending:
-            logger.warning(
+            # the plugin handles a planned end itself
+            logger.log(
+                logging.DEBUG if ending else logging.WARNING,
                 "fish audio stt error",
                 extra={
                     "error_type": error_type,
@@ -725,6 +741,8 @@ class SpeechStream(stt.WebSocketStream[_Message, bytes]):
                     "lk.pii.error": message.get("message"),
                 },
             )
+            if ending:
+                self._end_announced = True
             # a session that reached its maximum duration ran its course, even an idle one;
             # one restarted before it recognized anything fails with its close, as a retry
             if ending and (

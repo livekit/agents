@@ -627,17 +627,168 @@ async def test_an_idle_session_at_its_maximum_duration_goes_on(
     await connected(fish, stream, 2)
 
 
+@pytest.mark.parametrize("close", [1000, 1012, 4413])
 async def test_a_restart_before_anything_was_heard_is_a_failure(
-    fish: WsPeer, model: Callable[..., STT]
+    fish: WsPeer, model: Callable[..., STT], close: int
 ) -> None:
     # Catches: a server that restarts every session at once reconnected to without end.
     stream = model().stream(conn_options=NO_RETRY)
     await connected(fish, stream)
-    await fish.send(error("server_restarting", 503, recoverable=True), Close(1012))
+    await fish.send(error("server_restarting", 503, recoverable=True), Close(close))
     with pytest.raises(APIError) as failed:
         await rest(stream)
     assert failed.value.retryable
     assert len(fish.connections) == 1
+
+
+ONE_RETRY = APIConnectOptions(max_retry=1, retry_interval=0.0)
+announced = pytest.mark.parametrize(
+    ("error_type", "code", "recoverable"),
+    [("server_restarting", 503, True), ("max_duration_exceeded", 413, False)],
+)
+
+
+@announced
+@pytest.mark.parametrize("close", [1000, 1012, 4413])
+async def test_an_announced_close_before_the_reconnect_is_retried(
+    fish: WsPeer,
+    model: Callable[..., STT],
+    error_type: str,
+    code: int,
+    recoverable: bool,
+    close: int,
+) -> None:
+    # Catches: a call past the maximum duration left without STT, as its close reads as a
+    # refused request.
+    stream = model().stream(conn_options=ONE_RETRY)
+    await connected(fish, stream)
+    await fish.send(speech_start(), user_turn_taken(), draft("book"))
+    await heard(stream, 2)
+    # the open turn is never committed, so no reconnect was asked for
+    await fish.send(error(error_type, code, recoverable=recoverable), Close(close))
+    assert shown(await heard(stream, 2)) == [(FINAL, "book"), (END, "")]
+    await connected(fish, stream, 2)
+    await fish.send(speech_start(), user_turn_taken(), committed("For two."))
+    assert shown(await heard(stream, 3)) == [(START, ""), (FINAL, "For two."), (END, "")]
+    assert len(fish.connections) == 2
+
+
+async def test_an_announced_close_while_audio_is_written_is_retried(
+    fish: WsPeer, model: Callable[..., STT]
+) -> None:
+    # Catches: the close that comes before the reconnect asked for at the notice ending the stream.
+    ending = [error("max_duration_exceeded", 413, recoverable=False), Close(4413)]
+    answer = fish.reply
+
+    def reply(connection: Connection, message: str | bytes) -> list[Frame]:
+        first = connection is fish.connections[0]
+        if first and len(sent(connection, "audio")) == 1:
+            return ending
+        return cast("list[Frame]", answer(connection, message))
+
+    fish.reply = reply
+    stream = model().stream(conn_options=ONE_RETRY)
+    stream.push_frame(audio(30_000))
+    await connected(fish, stream, 2)
+    await fish.send(speech_start(), user_turn_taken(), committed("For two."))
+    assert shown(await heard(stream, 3)) == [(START, ""), (FINAL, "For two."), (END, "")]
+
+
+@pytest.mark.parametrize("after_a_planned_end", [False, True])
+async def test_a_close_for_the_duration_that_was_not_announced_is_final(
+    fish: WsPeer, model: Callable[..., STT], after_a_planned_end: bool
+) -> None:
+    # Catches: a refused request sent again, or one session's notice excusing the next one's close.
+    stream = model().stream(conn_options=ONE_RETRY)
+    await connected(fish, stream)
+    if after_a_planned_end:
+        await fish.send(error("max_duration_exceeded", 413, recoverable=False), Close(4413))
+        await connected(fish, stream, 2)
+    await fish.send(Close(4413))
+    with pytest.raises(APIConnectionError) as failed:
+        await rest(stream)
+    assert (failed.value.kind, failed.value.retryable) == ("invalid_request", False)
+    assert len(fish.connections) == (2 if after_a_planned_end else 1)
+
+
+@announced
+@pytest.mark.parametrize(
+    ("close", "kind"),
+    [
+        (4401, "auth"),
+        (1008, "auth"),
+        (4402, "quota"),
+        (4400, "invalid_request"),
+        (1002, "invalid_request"),
+    ],
+)
+async def test_another_failure_after_the_notice_is_final(
+    fish: WsPeer,
+    model: Callable[..., STT],
+    error_type: str,
+    code: int,
+    recoverable: bool,
+    close: int,
+    kind: str,
+) -> None:
+    # Catches: a refusal retried and reported as a server failure, as the notice came before it.
+    stream = model().stream(conn_options=ONE_RETRY)
+    await connected(fish, stream)
+    await fish.send(speech_start(), user_turn_taken(), draft("book"))
+    await heard(stream, 2)
+    await fish.send(error(error_type, code, recoverable=recoverable), Close(close))
+    with pytest.raises(APIConnectionError) as failed:
+        await rest(stream)
+    assert (failed.value.kind, failed.value.retryable) == (kind, False)
+    assert len(fish.connections) == 1
+
+
+@announced
+@pytest.mark.parametrize("close", [1000, 1012, 4413])
+async def test_an_announced_close_after_the_last_audio_is_not_retried(
+    fish: WsPeer,
+    model: Callable[..., STT],
+    error_type: str,
+    code: int,
+    recoverable: bool,
+    close: int,
+) -> None:
+    # Catches: a finished stream connecting again, or one that ends as if all were heard.
+    def reply(_: Connection, message: str | bytes) -> list[Frame]:
+        if msgpack.unpackb(cast(bytes, message))["type"] != "audio_done":
+            return []
+        return [error(error_type, code, recoverable=recoverable), Close(close)]
+
+    fish.reply = reply
+    stream = model().stream(conn_options=ONE_RETRY)
+    stream.push_frame(audio())
+    stream.end_input()
+    if (error_type, close) in [("server_restarting", 1012), ("max_duration_exceeded", 4413)]:
+        assert await rest(stream) == []
+    else:
+        with pytest.raises(APIConnectionError) as failed:
+            await rest(stream)
+        assert failed.value.retryable == (close != 4413)
+    assert len(fish.connections) == 1
+
+
+@announced
+async def test_a_planned_end_is_not_a_warning(
+    fish: WsPeer,
+    model: Callable[..., STT],
+    caplog: pytest.LogCaptureFixture,
+    error_type: str,
+    code: int,
+    recoverable: bool,
+) -> None:
+    stream = model().stream(conn_options=NO_RETRY)
+    await connected(fish, stream)
+    with caplog.at_level(logging.DEBUG, logger="livekit.plugins.fishaudio"):
+        await fish.send(committed("Hello."), error(error_type, code, recoverable=recoverable))
+        await connected(fish, stream, 2)
+    notices = [r for r in caplog.records if getattr(r, "error_type", None) == error_type]
+    assert [r.levelno for r in notices] == [logging.DEBUG]
+    assert all(r.levelno < logging.WARNING for r in caplog.records)
 
 
 @planned_ends
@@ -858,6 +1009,25 @@ async def test_calls_that_share_an_stt_do_not_share_what_is_said(
             await until(lambda c=connection, n=taken: len(sent(c, "audio")) > n + 3, "it goes on")
         assert b"Ada" not in b"".join(cast("list[bytes]", connection.received))
     assert types(connections[1]) == ["config", "audio"]
+
+
+async def test_a_call_goes_on_after_its_session_reached_the_maximum_duration(
+    fish: WsPeer, call: Callable[..., Awaitable[VoiceSession]]
+) -> None:
+    # Catches: the agent deaf for the rest of the call.
+    llm = FakeLLM(["For when?"])
+    await call(llm=llm)
+    await listening(fish)
+    await fish.send(
+        speech_start(),
+        user_turn_taken(),
+        error("max_duration_exceeded", 413, recoverable=False),
+        Close(4413),
+    )
+    await listening(fish, 2)
+    await fish.send(speech_start(), user_turn_taken(), committed("Book a table."))
+    await until(lambda: llm.requests, "the later turn gets its reply")
+    assert last_input(llm.requests[0]) == "Book a table."
 
 
 async def test_a_sessions_stereo_input_is_sent_in_mono(
