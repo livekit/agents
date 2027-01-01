@@ -81,6 +81,8 @@ pub struct WireUsage {
 pub struct WirePromptTokensDetails {
     #[serde(default)]
     pub cached_tokens: Option<u32>,
+    #[serde(default)]
+    pub cache_write_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -209,17 +211,16 @@ fn calls_chunk(
 pub fn usage_chunk(chunk: &WireChunk) -> Option<LlmChunk> {
     let usage = chunk.usage.as_ref()?;
     let n = |n: Option<u32>| n.map(u64::from);
+    let prompt = usage.prompt_tokens_details.as_ref();
     Some(LlmChunk {
         id: chunk.id.clone(),
         delta: None,
-        // OpenAI's prompt tokens include the cached ones; its schema reports no cache writes.
+        // Prompt tokens include both cache reads and writes.
         usage: Some(Box::new(TokenUsage {
             input_tokens: n(usage.prompt_tokens).unwrap_or(0),
             output_tokens: n(usage.completion_tokens).unwrap_or(0),
-            cache_read_tokens: n(usage
-                .prompt_tokens_details
-                .as_ref()
-                .and_then(|d| d.cached_tokens)),
+            cache_read_tokens: n(prompt.and_then(|d| d.cached_tokens)),
+            cache_write_tokens: n(prompt.and_then(|d| d.cache_write_tokens)),
             output_reasoning_tokens: n(usage
                 .completion_tokens_details
                 .as_ref()
