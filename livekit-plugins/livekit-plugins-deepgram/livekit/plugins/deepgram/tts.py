@@ -26,7 +26,7 @@ from livekit.agents.types import (
 )
 from livekit.agents.utils import is_given
 
-from ._utils import _to_deepgram_url
+from ._utils import _format_speak_text, _to_deepgram_url
 from .log import logger
 from .models import TTSModels
 
@@ -36,6 +36,8 @@ NUM_CHANNELS = 1
 # with a 400, which on the WebSocket path surfaces only as a failed handshake.
 MIN_SPEED = 0.7
 MAX_SPEED = 1.5
+# Matches the JS plugin so both SDKs chunk identically.
+MIN_SENTENCE_LEN = 8
 
 
 @dataclass
@@ -43,7 +45,7 @@ class _TTSOptions:
     model: TTSModels | str
     encoding: str
     sample_rate: int
-    word_tokenizer: tokenize.WordTokenizer
+    word_tokenizer: tokenize.WordTokenizer | tokenize.SentenceTokenizer
     base_url: str
     api_key: str
     mip_opt_out: bool = False
@@ -62,7 +64,7 @@ class TTS(tts.TTS):
         speed: float | None = None,
         api_key: str | None = None,
         base_url: str = BASE_URL,
-        word_tokenizer: NotGivenOr[tokenize.WordTokenizer] = NOT_GIVEN,
+        word_tokenizer: NotGivenOr[tokenize.WordTokenizer | tokenize.SentenceTokenizer] = NOT_GIVEN,
         http_session: aiohttp.ClientSession | None = None,
         mip_opt_out: bool = False,
     ) -> None:
@@ -82,7 +84,11 @@ class TTS(tts.TTS):
                 See https://developers.deepgram.com/docs/tts-voice-controls
             api_key (str): Deepgram API key. If not provided, will look for DEEPGRAM_API_KEY in environment.
             base_url (str): Base URL for Deepgram TTS API. Defaults to "https://api.deepgram.com/v1/speak"
-            word_tokenizer (tokenize.WordTokenizer): Tokenizer for processing text. Defaults to basic WordTokenizer.
+            word_tokenizer (tokenize.WordTokenizer | tokenize.SentenceTokenizer): Tokenizer used to
+                chunk text into the `Speak` messages sent to Deepgram. Defaults to a sentence
+                tokenizer: per-word `Speak` framing maximizes exposure to a server-side synthesis
+                boundary race that can silently drop the word following a pause punctuation
+                (`.`/`...`). Pass a `tokenize.WordTokenizer` to restore word-at-a-time framing.
             http_session (aiohttp.ClientSession): Optional aiohttp session to use for requests.
 
         """  # noqa: E501
@@ -100,7 +106,7 @@ class TTS(tts.TTS):
             raise ValueError(f"speed must be between {MIN_SPEED} and {MAX_SPEED}, but got {speed}")
 
         if not is_given(word_tokenizer):
-            word_tokenizer = tokenize.basic.WordTokenizer(ignore_punctuation=False)
+            word_tokenizer = tokenize.basic.SentenceTokenizer(min_sentence_len=MIN_SENTENCE_LEN)
 
         self._opts = _TTSOptions(
             model=model,
@@ -311,7 +317,7 @@ class SynthesizeStream(tts.SynthesizeStream):
         self._opts = replace(tts._opts)
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
-        segments_ch = utils.aio.Chan[tokenize.WordStream]()
+        segments_ch = utils.aio.Chan[tokenize.WordStream | tokenize.SentenceStream]()
         request_id = utils.shortuuid()
         output_emitter.initialize(
             request_id=request_id,
@@ -322,8 +328,8 @@ class SynthesizeStream(tts.SynthesizeStream):
         )
 
         async def _tokenize_input() -> None:
-            # Converts incoming text into WordStreams and sends them into segments_ch
-            word_stream = None
+            # Converts incoming text into token streams and sends them into segments_ch
+            word_stream: tokenize.WordStream | tokenize.SentenceStream | None = None
             async for input in self._input_ch:
                 if isinstance(input, str):
                     if word_stream is None:
@@ -361,7 +367,9 @@ class SynthesizeStream(tts.SynthesizeStream):
             await utils.aio.gracefully_cancel(*tasks)
 
     async def _run_ws(
-        self, word_stream: tokenize.WordStream, output_emitter: tts.AudioEmitter
+        self,
+        word_stream: tokenize.WordStream | tokenize.SentenceStream,
+        output_emitter: tts.AudioEmitter,
     ) -> None:
         segment_id = utils.shortuuid()
         output_emitter.start_segment(segment_id=segment_id)
@@ -369,7 +377,10 @@ class SynthesizeStream(tts.SynthesizeStream):
 
         async def send_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             async for word in word_stream:
-                speak_msg = {"type": "Speak", "text": f"{word.token} "}
+                speak_msg = {
+                    "type": "Speak",
+                    "text": _format_speak_text(word.token, self._opts.word_tokenizer),
+                }
                 self._mark_started()
                 await ws.send_str(json.dumps(speak_msg))
                 input_sent_event.set()
@@ -413,7 +424,11 @@ class SynthesizeStream(tts.SynthesizeStream):
                     elif mtype in ("Error", "error"):
                         raise APIError(message="Deepgram TTS returned error", body=resp)
                     elif mtype == "Metadata":
-                        pass
+                        # Deepgram returns its request id here. Record it so a trace can be
+                        # correlated with Deepgram's server-side logs; without it, reports of
+                        # dropped or malformed audio on this path are untraceable.
+                        if isinstance(resp.get("request_id"), str):
+                            output_emitter._note_provider_request_id(resp["request_id"])
                     else:
                         logger.debug(
                             "ignored an unknown Deepgram TTS message",

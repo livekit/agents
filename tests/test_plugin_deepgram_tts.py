@@ -74,6 +74,10 @@ class _FakeEmitter:
         self.segments_started = 0
         self.segments_ended = 0
         self.pushed: list[bytes] = []
+        self.provider_request_ids: list[str] = []
+
+    def _note_provider_request_id(self, context_id: str) -> None:
+        self.provider_request_ids.append(context_id)
 
     def start_segment(self, *, segment_id: str) -> None:
         self.segments_started += 1
@@ -110,6 +114,24 @@ def _make_stream(ws: _FakeWS):  # noqa: ANN201
         _mark_started=lambda: None,
     )
     stream._run_ws = SynthesizeStreamv2._run_ws.__get__(stream)
+    return stream
+
+
+def _make_aura_stream(ws: _FakeWS, word_tokenizer=None):  # noqa: ANN201
+    # The same shortcut for the Aura (v1) stream's _run_ws.
+    from livekit.agents import tokenize
+    from livekit.plugins.deepgram.tts import MIN_SENTENCE_LEN, SynthesizeStream
+
+    if word_tokenizer is None:
+        word_tokenizer = tokenize.basic.SentenceTokenizer(min_sentence_len=MIN_SENTENCE_LEN)
+
+    stream = SimpleNamespace(
+        _tts=SimpleNamespace(_pool=_FakePool(ws)),
+        _conn_options=SimpleNamespace(timeout=5.0),
+        _opts=SimpleNamespace(word_tokenizer=word_tokenizer),
+        _mark_started=lambda: None,
+    )
+    stream._run_ws = SynthesizeStream._run_ws.__get__(stream)
     return stream
 
 
@@ -416,3 +438,91 @@ async def test_flux_update_options_speed_invalidates_pool():
     assert tts._opts.speed is None
 
     assert calls == [True, True]
+
+
+# --- tokenizer chunking + provider request id ----------------------------------------
+
+
+def _spoken(ws: _FakeWS) -> list[str]:
+    return [json.loads(m)["text"] for m in ws.sent if json.loads(m).get("type") == "Speak"]
+
+
+def test_aura_defaults_to_a_sentence_tokenizer():
+    # Deepgram's Aura guidance is to send text in sentence-sized chunks:
+    # https://developers.deepgram.com/docs/tts-text-chunking
+    from livekit.agents import tokenize
+    from livekit.plugins.deepgram import TTS
+
+    tts = TTS(api_key="test-key")
+
+    assert isinstance(tts._opts.word_tokenizer, tokenize.SentenceTokenizer)
+
+
+def test_flux_keeps_word_at_a_time_framing():
+    # Flux places flush boundaries server-side and asks clients to stream text as it is
+    # produced rather than chunk it, so it keeps the word tokenizer.
+    from livekit.agents import tokenize
+    from livekit.plugins.deepgram import TTSv2
+
+    tts = TTSv2(api_key="test-key")
+
+    assert isinstance(tts._opts.word_tokenizer, tokenize.WordTokenizer)
+
+
+async def test_aura_sentence_tokens_are_sent_without_double_spacing():
+    ws = _FakeWS([_FakeMsg.text({"type": "Flushed"})])
+    stream = _make_aura_stream(ws)
+
+    await asyncio.wait_for(
+        stream._run_ws(_FakeWordStream(["Hello there.", "How are you? "]), _FakeEmitter()),
+        timeout=5.0,
+    )
+
+    assert _spoken(ws) == ["Hello there. ", "How are you? "]
+
+
+async def test_aura_word_tokenizer_still_produces_word_at_a_time_framing():
+    from livekit.agents import tokenize
+
+    ws = _FakeWS([_FakeMsg.text({"type": "Flushed"})])
+    stream = _make_aura_stream(ws, tokenize.basic.WordTokenizer(ignore_punctuation=False))
+
+    await asyncio.wait_for(
+        stream._run_ws(_FakeWordStream(["hello", "world"]), _FakeEmitter()), timeout=5.0
+    )
+
+    assert _spoken(ws) == ["hello ", "world "]
+
+
+async def test_aura_records_deepgram_request_id_from_metadata():
+    # Aura used to discard Metadata, leaving only a client-side uuid on the trace.
+    ws = _FakeWS(
+        [
+            _FakeMsg.text({"type": "Metadata", "request_id": "aura-req-1"}),
+            _FakeMsg.text({"type": "Flushed"}),
+        ]
+    )
+    stream = _make_aura_stream(ws)
+    emitter = _FakeEmitter()
+
+    await asyncio.wait_for(stream._run_ws(_FakeWordStream(["Hi there."]), emitter), timeout=5.0)
+
+    assert emitter.provider_request_ids == ["aura-req-1"]
+
+
+async def test_flux_records_deepgram_request_id():
+    # Without this the only id on the trace is a client-side uuid, which makes customer
+    # reports of dropped audio impossible to correlate with Deepgram's server logs.
+    ws = _FakeWS(
+        [
+            _FakeMsg.text({"type": "Connected", "request_id": "flux-req-1"}),
+            _FakeMsg.text({"type": "SpeechMetadata", "request_id": "flux-req-1"}),
+        ]
+    )
+    stream = _make_stream(ws)
+    emitter = _FakeEmitter()
+
+    await asyncio.wait_for(stream._run_ws(_FakeWordStream(["hi"]), emitter), timeout=5.0)
+
+    # One call per lifecycle message carrying the id; the real emitter dedups.
+    assert emitter.provider_request_ids == ["flux-req-1", "flux-req-1"]
