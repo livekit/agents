@@ -12,6 +12,7 @@ import socket
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
@@ -19,9 +20,12 @@ from multiprocessing.context import BaseContext
 from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import jwt
 import psutil
 import pytest
+from multidict import CIMultiDict, CIMultiDictProxy
+from yarl import URL
 
 from livekit import api
 from livekit.agents import JobContext, JobProcess, ipc, job, utils
@@ -1119,6 +1123,50 @@ def test_log_listener_reports_first_failure_and_summarizes_repeated_failures(
         )
     else:
         assert not summary
+
+
+def test_log_queue_keeps_request_headers_out_of_the_logs() -> None:
+    """str() of a container shows the repr of an error, which has the request headers."""
+    url = URL("https://example.com/orders")
+    headers = CIMultiDictProxy(CIMultiDict({"Authorization": "Bearer secret"}))
+    error = aiohttp.ClientResponseError(
+        aiohttp.RequestInfo(url, "GET", headers, url), (), status=401, message="Unauthorized"
+    )
+    lock = threading.Lock()
+    loop_ref: list[object] = [error, lock]
+    loop_ref.append(loop_ref)
+
+    received: list[logging.LogRecord] = []
+    parent, child = socket.socketpair()
+    listener = LogQueueListener(duplex_unix._Duplex.open(parent), received.append)
+    listener.start()
+    handler = LogQueueHandler(duplex_unix._Duplex.open(child))
+    logger = logging.Logger("test_ipc_headers")
+    logger.addHandler(handler)
+    try:
+        for value in (
+            [error, lock],
+            {"first": (error, lock), "attempt": 2},
+            {lock: error},
+            {"first": error}.values(),
+            deque([error, lock]),
+            loop_ref,
+        ):
+            logger.error("request failed", extra={"value": value})
+    finally:
+        handler.close()
+        handler.thread.join(timeout=2)
+        listener.stop()
+
+    assert [vars(r)["value"] for r in received] == [
+        [str(error), str(lock)],
+        {"first": [str(error), str(lock)], "attempt": 2},
+        {str(lock): str(error)},
+        [str(error)],
+        [str(error), str(lock)],
+        "<list>",
+    ]
+    assert not any("Bearer secret" in repr(vars(r)) for r in received)
 
 
 def test_log_queue_drains_before_stop():
