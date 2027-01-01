@@ -696,6 +696,17 @@ class TestToolExecution:
         args, _ = prepare_function_arguments(fnc=mock_tool_1, json_arguments='{"arg1": "<|safe|>"}')
         assert args == ("<|safe|>", None)
 
+    def test_repaired_arguments_keep_values_without_template_tokens(self):
+        """Values with no leaked token must survive the repair path unchanged:
+        whitespace inside strings and empty strings in lists are real data."""
+        from livekit.agents.llm.utils import parse_function_arguments
+
+        # closing brace missing, as in a truncated stream
+        assert parse_function_arguments('{"text": "  hello  ", "tags": ["a", "", null]') == {
+            "text": "  hello  ",
+            "tags": ["a", "", None],
+        }
+
     def test_parse_function_arguments_strict(self):
         """parse_function_arguments should accept valid JSON unchanged."""
         from livekit.agents.llm.utils import parse_function_arguments

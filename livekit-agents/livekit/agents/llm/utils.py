@@ -594,12 +594,17 @@ def _strip_template_tokens(value: Any) -> Any:
         out = value
         for pat in _TEMPLATE_TOKEN_PATTERNS:
             out = pat.sub("", out)
-        return out.strip()
+        return out.strip() if out != value else value
     if isinstance(value, list):
-        cleaned = [_strip_template_tokens(v) for v in value]
-        # Drop empties that were left behind purely as separators between leaked
-        # tokens (e.g. `["<|", "X<|", ""]` -> `["X"]`).
-        return [v for v in cleaned if v not in ("", None)]
+        # Drop items that held nothing but leaked tokens (e.g. `["<|", "X<|"]`
+        # -> `["X"]`); empty strings the model sent stay.
+        cleaned: list[Any] = []
+        for v in value:
+            c = _strip_template_tokens(v)
+            if c == "" and v != "":
+                continue
+            cleaned.append(c)
+        return cleaned
     if isinstance(value, dict):
         return {k: _strip_template_tokens(v) for k, v in value.items()}
     return value
