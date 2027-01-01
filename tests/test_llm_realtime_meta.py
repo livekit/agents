@@ -2896,7 +2896,8 @@ async def test_logs_and_errors_never_include_transcripts_or_tool_content(
     server = FakeMuse()
     session, rec = await start(server, tools=[get_weather])
     ws = server.ws
-    secret = "account 9876"
+    account_id = "muse-test-9876"
+    secret = f"account {account_id}"
 
     user_turn(ws, "item_u1", f"what is the balance of {secret}")
     reply(ws, "resp_1", f"Checking {secret}.", done=False)
@@ -2927,7 +2928,7 @@ async def test_logs_and_errors_never_include_transcripts_or_tool_content(
     assert len(rec.errors) == 2 and caplog.records  # failures were reported and logged
     reported = [str(r.__dict__) for r in caplog.records]
     reported += [f"{e.error} {e.error!r}" for e in rec.errors]
-    assert [text for text in reported if "9876" in text] == []
+    assert [text for text in reported if account_id in text] == []
     await session.aclose()
 
 
