@@ -87,7 +87,7 @@ async def test_a12_a_live_backend_that_crashed_after_its_progress_settles_the_ta
 
 
 @CRASH_FAILED
-async def test_a12_a_nested_backend_crash_reaches_the_person_through_the_middle_backend(
+async def test_a12_a_nested_backend_crash_reaches_the_frontend_through_the_middle_backend(
     delegation: Delegation,
 ) -> None:
     payments = delegation.backend("payments")
@@ -122,7 +122,7 @@ async def test_a12_a_backend_shutting_down_finishes_its_running_task(
         await delegation.exited(flights)
 
 
-async def test_a12_a_backend_that_lost_its_lease_stops_its_turn_and_the_person_is_told(
+async def test_a12_a_backend_that_lost_its_lease_stops_its_turn_and_the_frontend_is_told(
     delegation: Delegation,
 ) -> None:
     flights = delegation.backend("flights")
