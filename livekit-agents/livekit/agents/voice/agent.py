@@ -1099,6 +1099,22 @@ class AgentTask(Agent, Generic[TaskResult_T]):
                     run_state = session._global_run_state
 
                     on_enter_task = self._activity._on_enter_task if self._activity else None
+                    if on_enter_task:
+
+                        def _handle_on_enter_done(task: asyncio.Task[None]) -> None:
+                            if self.__fut.done() or task.cancelled():
+                                return
+                            if (exc := task.exception()) is not None:
+                                if isinstance(exc, Exception):
+                                    self.complete(exc)
+                                else:
+                                    self.__fut.set_exception(exc)
+                                    self.__fut.exception()
+
+                        # register before run_state._watch_handle so __fut resolves
+                        # before RunResult._mark_done_if_needed checks the suspension
+                        on_enter_task.add_done_callback(_handle_on_enter_done)
+
                     if on_enter_task and run_state and not run_state.done():
                         # watch the on_enter task as a guard so RunResult won't complete
                         # before on_enter has registered its own speech handles
@@ -1125,16 +1141,21 @@ class AgentTask(Agent, Generic[TaskResult_T]):
                     suspension.active = True
                     if run_state and not run_state.done():
                         run_state._mark_done_if_needed(None)
-
-                    if on_enter_task and not pending_on_enter_task:
-                        # no active run to guard — just wait for on_enter directly
-                        await asyncio.shield(on_enter_task)
                 # asyncio.CancelledError derives from BaseException, not Exception
                 except BaseException:
                     self.__inactive_ev.set()
                     raise
 
                 try:
+                    if on_enter_task and not pending_on_enter_task:
+                        # no active run to guard — wait for on_enter directly, letting
+                        # failures resolve __fut and fall through to resume old_agent
+                        try:
+                            await asyncio.shield(on_enter_task)
+                        except BaseException as e:
+                            if isinstance(e, asyncio.CancelledError) or not self.done():
+                                raise
+
                     return await asyncio.shield(self.__fut)
 
                 finally:
