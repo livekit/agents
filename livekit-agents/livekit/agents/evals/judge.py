@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -59,6 +60,14 @@ class JudgmentResult:
 
 def _format_items(items: list) -> str:
     """Format a list of chat items into a string."""
+    # Parallel tools can finish out of order. Link their results by a local number
+    # so the judge doesn't have to infer the pairing or compare opaque provider IDs.
+    counts = Counter(item.call_id for item in items if item.type == "function_call")
+    labels = {
+        call_id: f" #{i}"
+        for i, (call_id, count) in enumerate(counts.items(), start=1)
+        if call_id and count == 1
+    }
     parts: list[str] = []
     for item in items:
         if item.type == "message":
@@ -68,12 +77,12 @@ def _format_items(items: list) -> str:
             else:
                 parts.append(f"{item.role}: {text}")
         elif item.type == "function_call":
-            parts.append(f"[function call: {item.name}({item.arguments})]")
+            label = labels.get(item.call_id, "")
+            parts.append(f"[function call{label}: {item.name}({item.arguments})]")
         elif item.type == "function_call_output":
-            if item.is_error:
-                parts.append(f"[function error: {item.output}]")
-            else:
-                parts.append(f"[function output: {item.output}]")
+            label = labels.get(item.call_id, "")
+            kind = "error" if item.is_error else "output"
+            parts.append(f"[function {kind}{label}: {item.output}]")
         elif item.type == "agent_handoff":
             parts.append(f"[agent handoff: {item.old_agent_id} -> {item.new_agent_id}]")
         elif item.type == "agent_config_update":
