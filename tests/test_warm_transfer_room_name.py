@@ -8,12 +8,12 @@ import pytest
 
 from livekit import rtc
 from livekit.agents import JobContext, job, utils
-from livekit.agents.beta.workflows import (
+from livekit.agents.llm import ToolError
+from livekit.agents.workflows import (
     TwilioConnectorWarmTransferTask,
     WarmTransferTask,
     warm_transfer,
 )
-from livekit.agents.llm import ToolError
 from livekit.protocol import agent, models
 
 pytestmark = [pytest.mark.unit, pytest.mark.no_concurrent]
