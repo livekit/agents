@@ -129,7 +129,7 @@ async def test_an_update_between_two_streams_keeps_the_socket(vartaloop: Vartalo
     assert vartaloop.connections == 1
 
 
-@pytest.mark.parametrize("voice", ["hx_bela", "x_becca"])
+@pytest.mark.parametrize("voice", ["hx6_bela", "hx_bela", "x_becca"])
 async def test_an_expressive_voice_is_never_sent_a_style(
     voice: str, vartaloop: Vartaloop, caplog: pytest.LogCaptureFixture
 ) -> None:

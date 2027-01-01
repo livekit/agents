@@ -33,9 +33,10 @@ import os
 import weakref
 from collections import deque
 from dataclasses import dataclass, replace
-from typing import Literal, NotRequired, TypedDict, assert_never, get_args
+from typing import Annotated, Literal, NotRequired, assert_never, get_args
 
-from pydantic import JsonValue
+from pydantic import Field, JsonValue
+from typing_extensions import TypedDict  # the one pydantic reads on Python 3.11
 
 from livekit.agents import APIConnectOptions, APIError, APIStatusError, http, tokenize, tts, utils
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
@@ -54,7 +55,7 @@ SAMPLE_RATE = 24000
 SAMPLE_RATES = (8000, 16000, 24000)
 EXPRESSIONS: tuple[str, ...] = get_args(TTSExpressions)
 # Voice ids of the expressive models: they take direction as tags in the text and refuse `style`.
-_EXPRESSIVE_PREFIXES = ("hx_", "x_")
+_EXPRESSIVE_PREFIXES = ("hx6_", "hx_", "x_")
 NUM_CHANNELS = 1
 USER_AGENT = f"livekit-plugins-vartaloop/{__version__}"
 REQUEST_ID_HEADER = "x-request-id"
@@ -113,7 +114,7 @@ def _check_options(o: _TTSOptions) -> None:
         raise ValueError(f"expression must be one of {', '.join(EXPRESSIONS)}")
     if o.expression != "neutral" and o.voice.startswith(_EXPRESSIVE_PREFIXES):
         logger.warning(
-            "expression is not supported on expressive voices (hx_, x_), it will play neutral"
+            "expression is not supported on expressive voices (hx6_, hx_, x_), it will play neutral"
         )
 
 
@@ -441,7 +442,7 @@ class _Error(TypedDict):
     retry_after: NotRequired[JsonValue]
 
 
-_Message = bytes | _Start | _End | _Error
+_Message = Annotated[bytes | _Start | _End | _Error, Field(discriminator="type")]
 
 
 class _Pool(tts.WebSocketMultiplexer[_Message, _Utterance]):
