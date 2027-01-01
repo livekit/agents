@@ -16,7 +16,7 @@ pub fn tool_schemas(tools: &[ToolSpec], strict: bool) -> Result<Vec<Map<String, 
         .iter()
         .filter(|tool| tool.provider_tool.is_none())
         .map(|tool| {
-            if !strict {
+            if !strict || tool.flags.non_strict {
                 return Ok(lk_agents_core::llm::schema::build_legacy_openai_schema(
                     &tool.name,
                     Some(&tool.description),

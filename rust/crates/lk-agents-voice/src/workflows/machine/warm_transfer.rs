@@ -88,6 +88,7 @@ pub fn transfer_tools() -> Vec<RawFunctionDescription> {
                 "required": required,
                 "additionalProperties": false,
             }),
+            strict: None,
         }
     };
     vec![

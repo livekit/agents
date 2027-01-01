@@ -204,6 +204,25 @@ fn tool_schemas_are_built_in_the_strict_openai_form() {
     assert!(tool_schemas(&[], true).unwrap().is_empty());
 }
 
+// Catches: a raw or MCP tool forced into strict mode, which OpenAI refuses for a free-form object.
+#[test]
+fn a_non_strict_tool_keeps_its_own_schema() {
+    let json_schema = json!({
+        "type": "object",
+        "properties": {"flights": {"type": "array", "items": {"type": "object"}}},
+    });
+    let tool = ToolSpec {
+        provider_tool: None,
+        name: "book".into(),
+        description: "book flights".into(),
+        json_schema: json_schema.clone(),
+        flags: lk_agents_abi::ToolFlags { non_strict: true, ..Default::default() },
+    };
+    let built = tool_schemas(&[tool], true).expect("a usable schema");
+    assert!(built[0]["function"].get("strict").is_none());
+    assert_eq!(built[0]["function"]["parameters"], json_schema);
+}
+
 /// A strict parameterless tool is sent as an object schema with an empty `required` list.
 /// https://github.com/livekit/agents/issues/7637
 #[test]

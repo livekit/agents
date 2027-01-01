@@ -230,6 +230,7 @@ impl abi::ToolSearch for ToolDiscovery {
                 "properties": {"query": {"type": "string", "description": query_description}},
                 "required": ["query"],
             }),
+            strict: None,
         }
     }
 
@@ -248,6 +249,7 @@ impl abi::ToolSearch for ToolDiscovery {
                 },
                 "required": ["name", "parameters"],
             }),
+            strict: None,
         }
     }
 

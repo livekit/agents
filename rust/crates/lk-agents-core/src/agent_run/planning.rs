@@ -114,7 +114,7 @@ mod tests {
             name: name.into(),
             description: String::new(),
             json_schema: json!({"type": "object"}),
-            flags: ToolFlags { ignore_on_enter },
+            flags: ToolFlags { ignore_on_enter, ..Default::default() },
         };
         let tools = [tool("lookup", false), tool("collect_dob", true)];
         let stale = ChatItem::Message(ChatMessage::text(
