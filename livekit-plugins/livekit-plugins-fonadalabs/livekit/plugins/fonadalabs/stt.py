@@ -118,6 +118,7 @@ class STT(stt.STT):
                 f"Unsupported STT model {model!r}. Supported: {', '.join(_STT_MODEL_NAMES)}"
             )
         self._model = model
+        self._served_model: str | None = None  # model the server actually ran
         self._language = _resolve_stt_language(language)
         self._mode = _validate_mode(mode, self._language, self._model)
         self._hotwords = _validate_hotwords(hotwords if utils.is_given(hotwords) else None)
@@ -132,7 +133,8 @@ class STT(stt.STT):
 
     @property
     def model(self) -> str:
-        return self._model
+        # komet_latest resolves on the server; report the model that actually ran.
+        return self._served_model or self._model
 
     @property
     def provider(self) -> str:
@@ -224,12 +226,14 @@ class STT(stt.STT):
         except aiohttp.ClientError as e:
             raise APIConnectionError(f"FonadaLabs STT connection failed: {e}") from e
 
+        self._served_model = data.get("model") or self._served_model
         text = (data.get("text") or "").strip()
         detected = data.get("language") or ("" if lang == "auto" else lang)
         # Never log the transcript itself: it is user speech.
         logger.debug(
             "STT transcript received",
             extra={
+                "model": data.get("model"),
                 "text_chars": len(text),
                 "language": detected,
                 "language_source": data.get("language_source"),
