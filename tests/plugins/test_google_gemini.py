@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import ssl
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+import httpx2 as httpx
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from google.auth.transport import mtls
 from google.genai import types
 from google.oauth2.credentials import Credentials
 
@@ -423,6 +426,101 @@ async def test_vertex_authenticates_with_workload_credentials(
 
     token = "explicit-token" if explicit else "ambient-token"
     assert gemini.requests[0].headers["Authorization"] == f"Bearer {token}"
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "host"),
+    [
+        ("auto", "us-central1-aiplatform.mtls.googleapis.com"),
+        ("never", "us-central1-aiplatform.googleapis.com"),
+    ],
+)
+async def test_vertex_uses_the_client_certificate_and_selected_endpoint(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, host: str
+) -> None:
+    cert_context = ssl.create_default_context()
+    monkeypatch.setenv("GOOGLE_API_USE_MTLS_ENDPOINT", endpoint)
+    monkeypatch.setattr(mtls, "get_default_ssl_context", lambda: cert_context)
+    transports: list[httpx.AsyncHTTPTransport] = []
+    init = httpx.AsyncHTTPTransport.__init__
+
+    def capture(self: httpx.AsyncHTTPTransport, **kwargs: Any) -> None:
+        if kwargs.get("verify") is cert_context:
+            transports.append(self)
+        init(self, **kwargs)
+
+    seen: list[tuple[bool, str, str, float]] = []
+
+    async def respond(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        seen.append(
+            (
+                self in transports,
+                request.url.host,
+                request.headers["host"],
+                request.extensions["timeout"]["read"],
+            )
+        )
+        return httpx.Response(
+            200,
+            text=f"data: {json.dumps(answer())}\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "__init__", capture)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    async with LLM(
+        vertexai=True,
+        project="test-project",
+        location="us-central1",
+        credentials=Credentials(token="test"),
+        conn_options=APIConnectOptions(max_retry=0, read_timeout=90),
+    ) as model:
+        assert (await model.chat(chat_ctx=user_says("hi")).collect()).text == "Hello"
+    assert seen == [(True, host, host, 90)]
+
+
+@pytest.mark.parametrize("status", [307, 308])
+async def test_gemini_redirect_keeps_the_post_and_timeouts(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    seen: list[httpx.Request] = []
+
+    async def respond(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        await request.aread()
+        seen.append(request)
+        if len(seen) == 1:
+            return httpx.Response(status, headers={"location": "/canonical"})
+        return httpx.Response(
+            200,
+            text=f"data: {json.dumps(answer())}\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    async with LLM(
+        api_key="test", conn_options=APIConnectOptions(max_retry=0, read_timeout=90)
+    ) as model:
+        assert (await model.chat(chat_ctx=user_says("hi")).collect()).text == "Hello"
+    original, redirected = seen
+    assert redirected.url.path == "/canonical"
+    assert redirected.method == "POST"
+    assert redirected.content == original.content
+    assert redirected.extensions["timeout"]["read"] == 90
+
+
+async def test_gemini_blocks_a_redirect_to_another_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[httpx.Request] = []
+
+    async def respond(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(307, headers={"location": "https://other.invalid/chat"})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    async with LLM(api_key="test") as model:
+        with pytest.raises(APIError) as exc:
+            await model.chat(chat_ctx=user_says("hi")).collect()
+    assert not exc.value.retryable
+    assert len(seen) == 1
 
 
 # ---- request shape

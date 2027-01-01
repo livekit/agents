@@ -24,7 +24,9 @@ from typing import cast
 import httpx2 as httpx
 
 import google.auth.credentials
+from google.auth.transport import mtls
 from google.genai import Client, types
+from google.genai._api_client import to_mtls_url
 from google.genai.errors import APIError as GenAIError, ClientError, ServerError
 from livekit.agents import (
     APIConnectionError,
@@ -49,6 +51,27 @@ from .log import logger
 from .models import ChatModels
 from .utils import ResponseSchema, auth, create_tools_config, genai_http_options, to_response_format
 from .version import __version__
+
+
+def _http_client(*, vertexai: bool) -> httpx.AsyncClient:
+    # GenAI skips certificate setup and automatic endpoint selection for an injected client.
+    context = mtls.get_default_ssl_context() if vertexai else None
+    use_mtls = context is not None and mtls.should_use_mtls_endpoint(client_cert_available=True)
+
+    async def prepare(request: httpx.Request) -> None:
+        # HTTPX copies extensions and the Gemini API key to redirected requests.
+        if "gemini_origin" not in request.extensions:
+            if use_mtls:
+                request.url = httpx.URL(to_mtls_url(str(request.url)))
+                request.headers["Host"] = request.url.netloc.decode("ascii")
+            request.extensions["gemini_origin"] = request.url.origin
+        elif request.url.origin != request.extensions["gemini_origin"]:
+            raise APIError("Gemini redirect changed origin", kind="invalid_request")
+        await apply_timeouts(request)
+
+    return httpx.AsyncClient(
+        verify=context or True, follow_redirects=True, event_hooks={"request": [prepare]}
+    )
 
 
 def _is_gemini_3_model(model: str) -> bool:
@@ -276,7 +299,7 @@ class LLM(llm.LLM):
             cached_content=cached_content,
             media_resolution=media_resolution,
         )
-        self._http_client = httpx.AsyncClient(event_hooks={"request": [apply_timeouts]})
+        self._http_client = _http_client(vertexai=use_vertexai)
         self._client = Client(
             http_options=types.HttpOptions(httpx_async_client=self._http_client),
             api_key=gemini_api_key,
