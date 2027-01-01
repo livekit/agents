@@ -943,7 +943,7 @@ class LLMStream(llm.LLMStream):
                 status_code=e.code,
                 body=f"{e.message} {e.status}",
                 request_id=request_id,
-                retryable=True if e.code in {429, 499} else False,
+                retryable=retryable and e.code in {429, 499},
             ) from e
         except ServerError as e:
             raise APIStatusError(

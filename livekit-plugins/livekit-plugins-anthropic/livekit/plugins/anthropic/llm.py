@@ -385,7 +385,8 @@ class LLMStream(llm.LLMStream):
                     chat_chunk = self._parse_event(event)
                     if chat_chunk is not None:
                         self._event_ch.send_nowait(chat_chunk)
-                        retryable = False
+                        if chat_chunk.has_response():
+                            retryable = False
 
                 # a stream that ended without reporting a stop_reason has nothing to check
                 # the held call against, so it goes out as before this check existed
@@ -417,6 +418,7 @@ class LLMStream(llm.LLMStream):
                 status_code=e.status_code,
                 request_id=e.request_id,
                 body=e.body,
+                retryable=retryable,
             ) from e
         except Exception as e:
             raise APIConnectionError(retryable=retryable) from e

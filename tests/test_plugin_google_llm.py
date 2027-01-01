@@ -4,9 +4,9 @@ from importlib import import_module
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from google.genai import types
+from google.genai import errors, types
 
-from livekit.agents import llm
+from livekit.agents import APIError, llm
 from livekit.agents.llm import ChatContext, function_tool
 from livekit.agents.types import APIConnectOptions
 from livekit.plugins.google.llm import LLM, LONG_DECODE_HTTP_TIMEOUT_MS, LLMStream
@@ -103,6 +103,32 @@ async def test_stream_uses_transport_from_selected_http_backend(
     assert len(requests) == 1
     assert any(chunk.delta and chunk.delta.content == "hello" for chunk in chunks)
     assert (http_options.async_client_args or {}) == original_async_args
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "attempts"), [(None, 2), ("Your total is", 1)], ids=["before_output", "after_output"]
+)
+async def test_rate_limit_in_the_stream_is_retried_only_before_output(
+    text: str | None, attempts: int
+) -> None:
+    async def rate_limited_stream():
+        if text is not None:
+            content = types.Content(role="model", parts=[types.Part(text=text)])
+            yield types.GenerateContentResponse(candidates=[types.Candidate(content=content)])
+        raise errors.ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}})
+
+    model = LLM(model="gemini-2.5-flash", api_key="test")
+    fake = AsyncMock(side_effect=lambda **_: rate_limited_stream())
+    with patch.object(model._client.aio.models, "generate_content_stream", fake):
+        stream = model.chat(
+            chat_ctx=ChatContext.empty(),
+            conn_options=APIConnectOptions(max_retry=1, retry_interval=0),
+        )
+        with pytest.raises(APIError):
+            await stream.collect()
+
+    assert fake.await_count == attempts
 
 
 class TestParsePartFunctionCall:

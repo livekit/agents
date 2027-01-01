@@ -412,6 +412,88 @@ async def test_retry_after_a_dropped_stream_does_not_replay_a_held_tool_call() -
     assert [c.call_id for c in response.tool_calls] == ["call_1"]
 
 
+async def test_error_event_after_output_is_not_retried() -> None:
+    # a retry would say the text again and run the first tool a second time
+    body = _sse(
+        _message_start({"input_tokens": 10, "output_tokens": 1}),
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": ""},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "Let me check."},
+        },
+        {"type": "content_block_stop", "index": 0},
+        *_tool_use_block(1, "call_1", '{"city": "Paris"}'),
+        *_tool_use_block(2, "call_2", '{"city": "Rome"}'),
+        {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}},
+    )
+    stream = _streaming_llm(body).chat(
+        chat_ctx=ChatContext(),
+        tools=[get_weather],
+        conn_options=APIConnectOptions(max_retry=1, retry_interval=0),
+    )
+
+    text = ""
+    tool_calls = []
+    with pytest.raises(APIStatusError, match="overloaded_error") as exc_info:
+        async for chunk in stream:
+            if chunk.delta is not None:
+                text += chunk.delta.content or ""
+                tool_calls.extend(chunk.delta.tool_calls)
+
+    assert text == "Let me check."
+    # the second call was still held when the error arrived
+    assert [c.call_id for c in tool_calls] == ["call_1"]
+    assert not exc_info.value.retryable
+
+
+async def test_error_event_after_an_empty_chunk_is_still_retried() -> None:
+    # the end of a hidden <thinking> block goes out as an empty chunk: nothing was said yet
+    first = _sse(
+        _message_start({"input_tokens": 10, "output_tokens": 1}),
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": ""},
+        },
+        *(
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": text},
+            }
+            for text in ("<thinking>", "plan", "</thinking>")
+        ),
+        {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}},
+    )
+    second = _tool_use_body("tool_use", _tool_use_block(0, "call_1", '{"city": "Paris"}'))
+    bodies = [first, second]
+
+    client = anthropic.AsyncClient(
+        api_key="sk-ant-test",
+        http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(
+                    200, headers={"content-type": "text/event-stream"}, content=bodies.pop(0)
+                )
+            )
+        ),
+    )
+    instance = LLM(model="claude-sonnet-4-6", api_key="sk-ant-test", client=client)
+
+    response = await instance.chat(
+        chat_ctx=ChatContext(),
+        tools=[get_weather],
+        conn_options=APIConnectOptions(max_retry=1, retry_interval=0),
+    ).collect()
+
+    assert [c.call_id for c in response.tool_calls] == ["call_1"]
+
+
 async def test_usage_only_delta_before_the_stop_reason_keeps_the_tool_call_held() -> None:
     # several message_delta events may arrive and stop_reason is optional on each: a delta
     # carrying only usage must not release a call that the next delta reports as cut off
