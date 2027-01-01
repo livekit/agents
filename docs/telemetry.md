@@ -143,7 +143,9 @@ out. While the session joins its job or applies another change, a change raises.
   stops new records; what was already sent or written to the collector's file remains.
 - `traces` applies as each span ends. Turning it off drops queued spans.
   Metrics follow whether any signal is on.
-- `redaction` is fixed at `start()`. Redacted audio requires the transcript.
+- `redaction` is fixed at `start()`. Simulations redact only when you set
+  `record={"redaction": True}`. For other jobs, a session can enable redaction
+  but cannot turn off project redaction. Redacted audio requires the transcript.
 - Worker and prewarm logs and your own OTLP endpoint are unaffected.
 
 At session end the framework uploads the session report; an

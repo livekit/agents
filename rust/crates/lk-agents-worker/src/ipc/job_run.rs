@@ -143,8 +143,12 @@ struct ThreadReport {
 }
 
 impl JobExecution for JobRun {
+    fn redaction(&self) -> bool {
+        self.inner.state.lock().redaction
+    }
+
     fn check_recording(&self, options: &telemetry::RecordingOptions) -> Result<(), String> {
-        if self.inner.state.lock().redaction && options.audio && !options.transcript {
+        if self.redaction() && options.audio && !options.transcript {
             return Err("audio upload requires transcript upload when redaction is enabled".into());
         }
         Ok(())
@@ -776,9 +780,9 @@ impl lk_agents_abi::worker::ipc_host::JobRun for JobRun {
         self.inner.state.lock().shutdown_callbacks.push(callback);
     }
 
-    fn start_trace(&self, job: StartJob, thread: Option<String>) {
+    fn start_trace(&self, job: StartJob, thread: Option<String>) -> bool {
         let inner = &self.inner;
-        inner.state.lock().early_logs = job.info.job.enable_recording;
+        let early_logs = job.info.job.enable_recording;
         {
             use lk_agents_abi::worker::job::{dispatch_channel, job_channel, job_thread};
             let dispatched = &job.info.job;
@@ -792,9 +796,17 @@ impl lk_agents_abi::worker::ipc_host::JobRun for JobRun {
         }
         let telemetry::JobTrace { job, span } =
             telemetry::start_job(&inner.tracer, inner.cloud.as_ref(), &job, thread.as_deref());
+        let redaction = {
+            let mut state = inner.state.lock();
+            state.early_logs = early_logs;
+            // Simulations opt into redaction at session start, independently of the project.
+            state.redaction &= job.simulation.is_none();
+            state.redaction
+        };
         inner.thread_resolved(span.cx());
         let _ = inner.job.set(job);
         *inner.root.lock() = Some(span);
+        redaction
     }
 
     /// The host's `observability_url`, else the server's when it is LiveKit Cloud's.

@@ -705,7 +705,7 @@ fn handed_over_job(
         &ProcessEnv::current_runtime(),
         fake,
         5.0,
-        false,
+        job.enable_redaction,
         "ws://localhost".into(),
         None,
         5.0,
@@ -729,6 +729,32 @@ fn handed_over_job(
     let (parent, child) = crate::ipc::ipc_channel::memory::<ToChild, ToParent>(&crate::test_rt());
     run.report_to(Arc::new(child));
     (run, parent)
+}
+
+// A simulation opts in per session. An incomplete dispatch must not bypass project redaction.
+#[tokio::test]
+async fn simulation_redaction_requires_an_explicit_session_request() {
+    for (dispatch, requested, redacted) in [
+        (r#"{"simulationRunId":"SR_1"}"#, false, false),
+        (r#"{"simulationRunId":"SR_1"}"#, true, true),
+        (r#"{"simulationRunId":""}"#, false, true),
+        ("{}", false, true),
+    ] {
+        let mut job = livekit_protocol::Job {
+            id: "AJ_redaction".into(),
+            enable_redaction: true,
+            ..Default::default()
+        };
+        job.attributes.insert(lk_agents_abi::ATTRIBUTE_SIMULATOR_DISPATCH.into(), dispatch.into());
+        let (run, _parent) = handed_over_job(true, job, None);
+        let result = run.init_recording(BTreeMap::from([
+            ("redaction".into(), requested),
+            ("transcript".into(), false),
+        ]));
+        assert_eq!(result.is_err(), redacted, "audio without a transcript: {dispatch}");
+        run.init_recording(BTreeMap::from([("redaction".into(), requested)])).unwrap();
+        assert_eq!(run.redaction(), redacted);
+    }
 }
 
 fn session_on(thread: Option<&str>) -> telemetry::Cx {

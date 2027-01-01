@@ -352,6 +352,10 @@ pub enum FrameworkShutdown {
 /// and avatars reach it.
 #[crate::host(native(refused = "expected a native JobRun"))]
 pub trait JobExecution: Any + Send + Sync {
+    /// Whether the job requires its sessions to redact report events.
+    fn redaction(&self) -> bool {
+        false
+    }
     /// Whether `update_recording` takes `options`, the reason when it does not.
     fn check_recording(
         &self,
@@ -424,9 +428,10 @@ pub trait JobRun: Send + Sync + Sized + 'static {
         name: String,
     );
     /// Opens the job's root span for the job the parent handed over, before its run starts;
-    /// `thread` is the call's resolved thread, its `gen_ai.conversation.id`.
+    /// `thread` is the call's resolved thread, its `gen_ai.conversation.id`. Returns the job's
+    /// initial redaction decision for hosted logs.
     #[host(call)]
-    fn start_trace(&self, job: StartJob, thread: Option<String>);
+    fn start_trace(&self, job: StartJob, thread: Option<String>) -> bool;
     /// The application ends the job.
     #[host(call)]
     fn shutdown(&self, reason: String);

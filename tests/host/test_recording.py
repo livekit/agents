@@ -15,7 +15,7 @@ from livekit.agents import (
 )
 from livekit.agents.voice.agent_session import RecordingOptions
 from livekit.protocol import agent as proto
-from tests.fakes import until
+from tests.fakes import FakeLLM, until
 
 from .conftest import RunJob
 
@@ -105,6 +105,44 @@ def hosted_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
         monkeypatch.setattr(handler, "filters", list(handler.filters))
 
     return tmp_path
+
+
+@pytest.mark.parametrize(
+    ("simulation", "requested", "redacted"),
+    [(False, False, True), (True, False, False), (True, True, True)],
+)
+async def test_project_redaction_and_simulation_opt_in(
+    run_job: RunJob, hosted_dir: Path, simulation: bool, requested: bool, redacted: bool
+) -> None:
+    """The session report and hosted logs agree, including logs held before start."""
+    reports: list[tuple[bool, bool]] = []
+
+    async def entrypoint(ctx: JobContext) -> None:
+        logger = logging.getLogger("test.hosted")
+        logger.warning("starting", extra={"lk.pii.input": "early content"})
+        async with VoiceSession(vad=None, llm=FakeLLM(["answer"])) as session:
+            await session.start(Agent(instructions="Help."), record={"redaction": requested})
+            await session.generate_reply(user_input="private question")
+            report = ctx.make_session_report()
+            assert isinstance(report.options, dict)
+            reports.append(
+                (
+                    report.options["recording_options"]["redaction"],
+                    "private question" in str(report.events),
+                )
+            )
+            logger.warning("started", extra={"lk.pii.input": "session content"})
+        ctx.shutdown("done")
+
+    job = proto.Job(id="AJ_privacy", enable_recording=True, enable_redaction=True)
+    if simulation:
+        job.attributes["lk.simulator.dispatch"] = '{"simulationRunId":"SR_privacy"}'
+    await run_job(entrypoint, job)
+    assert reports == [(redacted, not redacted)]
+    logs = (hosted_dir / "job-AJ_privacy.export.done.log").read_text()
+    assert "starting" in logs and "started" in logs
+    assert ("early content" in logs) != redacted
+    assert ("session content" in logs) != redacted
 
 
 @pytest.mark.parametrize("enabled", [True, False])

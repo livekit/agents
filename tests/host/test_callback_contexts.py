@@ -1935,7 +1935,13 @@ async def test_job_logs_reach_the_application_with_its_own_policy(
 
 
 @pytest.mark.parametrize(
-    ("requested", "hosted", "expected"), [(True, False, 1), (False, False, 0), (True, True, 0)]
+    ("requested", "hosted", "simulation", "expected"),
+    [
+        (True, False, False, 1),
+        (False, False, False, 0),
+        (True, True, False, 0),
+        (True, False, True, 1),
+    ],
 )
 async def test_job_ends_before_the_recording_decision(
     collector: Collector,
@@ -1943,6 +1949,7 @@ async def test_job_ends_before_the_recording_decision(
     monkeypatch: pytest.MonkeyPatch,
     requested: bool,
     hosted: bool,
+    simulation: bool,
     expected: int,
 ) -> None:
     monkeypatch.setenv("LIVEKIT_OBSERVABILITY_URL", collector.endpoint)
@@ -1952,15 +1959,18 @@ async def test_job_ends_before_the_recording_decision(
         logging.getLogger("early").warning("startup failed", extra={"lk.pii.error": "secret"})
         ctx.shutdown("done")
 
+    job = agent_proto.Job(id="AJ_early", enable_recording=requested, enable_redaction=True)
+    if simulation:
+        job.attributes["lk.simulator.dispatch"] = '{"simulationRunId":"SR_early"}'
     await run_job(
         entrypoint,
-        agent_proto.Job(id="AJ_early", enable_recording=requested, enable_redaction=True),
+        job,
         fake_job=False,
         env={"LIVEKIT_API_KEY": "key", "LIVEKIT_API_SECRET": "a" * 32},
     )
     await collector.exported()
     assert len(collector.cloud_logs) == expected
-    assert "secret" not in str(collector.cloud_logs)
+    assert ("secret" in str(collector.cloud_logs)) == simulation
     if expected:
         assert "startup failed" in str(collector.cloud_logs)
     assert "startup failed" in str(collector.logs)

@@ -297,7 +297,7 @@ class JobContext:
     def _close_hosted_output(self) -> None:
         if self._hosted_output is not None:
             self._hosted_output.decide(
-                logs=self.job.enable_recording, redaction=self.job.enable_redaction
+                logs=self.job.enable_recording, redaction=self._hosted_output.redaction
             )
             self._hosted_output.close()
             self._hosted_output = None

@@ -97,6 +97,7 @@ class JobOutput(Protocol):
     """A job's log file, renamed to record the session's logs decision."""
 
     fields: dict[str, Any]
+    redaction: bool
 
     def decide(self, *, logs: bool, redaction: bool) -> None: ...
 
