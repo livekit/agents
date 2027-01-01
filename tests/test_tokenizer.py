@@ -351,6 +351,8 @@ def test_word_tokenizer_ignores_non_ascii_punctuation(text: str, expected: list[
             "お会計は１，０００。会議は１０：３０から。",
             ["お会計は１，０００。", "会議は１０：３０から。"],
         ),
+        ("金额是１，０００，请确认。", ["金额是１，０００，", "请确认。"]),
+        ("步骤２：开始录音。", ["步骤２：", "开始录音。"]),
         # a mark that doesn't follow CJK text, e.g. in an SSML attribute, doesn't end a
         # word, since ElevenLabs rejoins the words of a tag with spaces
         (
