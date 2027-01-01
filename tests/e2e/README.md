@@ -130,7 +130,7 @@ These are model-quality evaluations, not required correctness CI.
 | `test_cli.py` | The CLI launcher: module launch, failure exits, one shutdown budget across drain and cleanup, signals while a real job process runs | Hermetic: real OS processes and signals |
 | `test_preload.py` | Application preloads before readiness, spawn and forkserver, copy-on-write, unsafe preloads refused | Hermetic; forkserver cases run on Linux only |
 | `test_text.py` | Text across two workers: shared history and idempotent replay, input required and approval answered on the other worker, a worker killed mid-turn; a dropped stream read back by `tasks/get` | Worker processes need live AgentDB; in-process servers run on SQLite (and AgentDB when configured) |
-| `test_endpoints.py` | HTTP and WebSocket through the LiveKit node: streaming, drain, abnormal close, token forwarding; a console worker delegating to its own endpoint over loopback | Node journeys need a live project; the console journey is hermetic |
+| `test_endpoints.py` | HTTP and WebSocket routing, streaming, drain and abnormal close. Private routes check token forwarding and grant enforcement locally and on Cloud. | An isolated `livekit-server` for local routes, a live project for `[cloud]` cases and loopback for the console journey |
 | `test_room.py` | Room waits settle on a real SFU disconnect; a later publication is seen | An isolated `livekit-server` (`sfu.py`) |
 | `test_job_regressions.py` | Past worker bugs through real job processes: tool subprocesses, crashed entrypoints, child log levels, explicit credentials, dev vs production drain, failed spawns | Hermetic: real OS processes, local aiohttp stand-ins |
 | `test_room_regressions.py` | Past room bugs: participant waits, concurrent connects, room deletion, agent leaving, dispatch metadata, background and initial speech, encrypted data, callback publication, native memory | An isolated `livekit-server` (`sfu.py`) |
@@ -170,8 +170,8 @@ uv run --no-sync pytest tests/e2e/test_text.py --e2e -k text_session_storage
 
 - Live journeys: `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` naming a project with
   AgentDB. A missing variable fails the selected test, except a Cloud case whose row above says
-  it skips, such as the delegation cloud scenario. Against a local development node, also set
-  `LIVEKIT_WORKER_INSECURE=1` for `test_endpoints.py`.
+  it skips, such as the delegation cloud scenario. Run the private Cloud route checks alone with
+  `uv run --no-sync pytest tests/e2e/test_endpoints.py --e2e -k cloud`.
 - Room journeys: `livekit-server` on `PATH`; `sfu.py` runs its own on free ports with private
   keys, so a developer's server on :7880 is never touched.
 - Noise cancellation: `livekit-plugins-noise-cancellation` and `livekit-plugins-ai-coustics` are
