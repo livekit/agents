@@ -34,6 +34,7 @@ from livekit.agents.types import (
     NotGivenOr,
 )
 from livekit.agents.utils import is_given, resolve_env_int
+from livekit.agents.utils.aio.websocket import WebSocketCloseError
 
 from . import gpt_live_types as types
 from .gpt_live_types import DecisionEventEnvelope as DecisionEventEnvelope
@@ -774,7 +775,12 @@ class GPTLiveSession(
         t0 = time.perf_counter()
         try:
             ws = await asyncio.wait_for(
-                self._live_model._ensure_http_session().ws_connect(url=url, headers=headers),
+                self._live_model._ensure_http_session().ws_connect(
+                    # pings are WebSocketMonitor's, so a stalled connection is noticed
+                    url=url,
+                    headers=headers,
+                    autoping=False,
+                ),
                 self._opts.conn_options.timeout,
             )
             self._report_connection_acquired(time.perf_counter() - t0)
@@ -841,10 +847,27 @@ class GPTLiveSession(
 
             await _close_ws()
 
+        monitor = utils.aio.WebSocketMonitor(
+            ws_conn, liveness_timeout=self._opts.conn_options.liveness_timeout
+        )
+
         async def _recv_task() -> None:
             while True:
                 try:
-                    msg = await ws_conn.receive()
+                    # raises APIConnectionError once the peer stops answering pings
+                    msg = await monitor.receive()
+                except WebSocketCloseError:
+                    if closing or self._session_closed_fut.done():
+                        return
+                    raise APIConnectionError(
+                        f"{self._live_model._provider_label} connection closed unexpectedly"
+                    ) from None
+                except APIConnectionError as e:
+                    if closing or self._session_closed_fut.done():
+                        return
+                    if isinstance(e.__cause__, aiohttp.ServerTimeoutError):
+                        raise
+                    raise APIConnectionError("GPT-Live receive failed") from None
                 except (aiohttp.ClientError, ConnectionError, asyncio.TimeoutError):
                     raise APIConnectionError("GPT-Live receive failed") from None
                 if msg.type in (

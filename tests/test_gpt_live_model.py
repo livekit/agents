@@ -60,6 +60,8 @@ class _FakeWS:
         self.sent: list[dict[str, Any]] = []
         self.auto_start = auto_start
         self.session: GPTLiveSession | None = None
+        self.close_code: int | None = None
+        self._incoming: asyncio.Queue[aiohttp.WSMessage] = asyncio.Queue()
 
     async def send_str(self, data: str) -> None:
         event = json.loads(data)
@@ -73,8 +75,11 @@ class _FakeWS:
                 {"type": "session.closed", "reason": "close_requested", "usage": {"seconds": 0}}
             )
 
-    async def receive(self) -> None:
-        await asyncio.Event().wait()
+    async def receive(self) -> aiohttp.WSMessage:
+        return await self._incoming.get()
+
+    async def ping(self) -> None:
+        self._incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.PONG, b"", ""))
 
     async def close(self) -> None:
         pass
@@ -101,6 +106,7 @@ class _LifecycleWS:
         self.started = asyncio.Event()
         self.close_requested = asyncio.Event()
         self.closed = asyncio.Event()
+        self.close_code: int | None = None
 
     def emit(self, event: dict[str, Any]) -> None:
         self.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps(event), ""))
@@ -119,6 +125,9 @@ class _LifecycleWS:
 
     async def receive(self) -> aiohttp.WSMessage:
         return await self.incoming.get()
+
+    async def ping(self) -> None:
+        self.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.PONG, b"", ""))
 
     async def close(self) -> None:
         self.closed.set()
@@ -3273,3 +3282,92 @@ async def test_a_delegation_keeps_its_span_across_a_handoff_that_reuses_the_sess
     assert all(r.parent and r.parent.span_id == delegation.context.span_id for r in requests)
     assert delegation.attributes[trace_types.ATTR_ERROR_TYPE] == "session_closed"
     assert_trace_well_formed(spans)
+
+
+async def test_create_ws_conn_disables_autoping(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def fake_ws_connect(*args: Any, **kwargs: Any) -> _FakeWS:
+        calls.append(kwargs)
+        return _FakeWS(auto_start=True)
+
+    model = GPTLiveModel(api_key="sk-test")
+    monkeypatch.setattr(
+        model, "_ensure_http_session", lambda: SimpleNamespace(ws_connect=fake_ws_connect)
+    )
+    session = model.session()
+    try:
+        await session._create_ws_conn()
+        assert len(calls) == 1
+        assert calls[0]["autoping"] is False
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.no_concurrent
+async def test_silent_websocket_fails_with_connection_error() -> None:
+    silent_release = asyncio.Event()
+
+    async def silent(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(autoping=False)
+        await ws.prepare(request)
+        await silent_release.wait()
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", silent)
+    runner = web.AppRunner(app, shutdown_timeout=0.1)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    try:
+        model = GPTLiveModel(
+            base_url=f"http://127.0.0.1:{runner.addresses[0][1]}/v1",
+            api_key="sk-test",
+            conn_options=APIConnectOptions(max_retry=0, timeout=5.0, liveness_timeout=0.3),
+        )
+        session = model.session()
+        errors: list[llm.RealtimeModelError] = []
+        session.on("error", errors.append)
+        try:
+            await session._update_session(instructions="Be concise.")
+            with pytest.raises(APIConnectionError):
+                await asyncio.wait_for(asyncio.shield(session._main_atask), timeout=5.0)
+            assert len(errors) == 1
+            assert isinstance(errors[0].error, APIConnectionError)
+        finally:
+            silent_release.set()
+            with contextlib.suppress(APIError):
+                await session.aclose()
+            await model.aclose()
+    finally:
+        silent_release.set()
+        await runner.cleanup()
+
+
+async def test_policy_close_code_remains_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
+    ws = _LifecycleWS(start=True)
+
+    async def connect(self: GPTLiveSession) -> _LifecycleWS:
+        return ws
+
+    monkeypatch.setattr(GPTLiveSession, "_create_ws_conn", connect)
+    model = GPTLiveModel(
+        api_key="sk-test",
+        conn_options=APIConnectOptions(max_retry=0, retry_interval=0),
+    )
+    session = model.session()
+    try:
+        await session._update_session(instructions="Be concise.")
+        await asyncio.wait_for(ws.started.wait(), timeout=2.0)
+        ws.close_code = 1008
+        ws.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1008, "policy"))
+        with pytest.raises(APIConnectionError) as exc_info:
+            await asyncio.wait_for(asyncio.shield(session._main_atask), timeout=2.0)
+        assert exc_info.value.retryable is True
+        assert exc_info.value.__cause__ is None
+    finally:
+        with contextlib.suppress(APIError):
+            await session.aclose()
+        await model.aclose()
