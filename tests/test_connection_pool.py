@@ -1,5 +1,6 @@
 import asyncio
 import time
+from types import SimpleNamespace
 
 import pytest
 from aiohttp import RequestInfo, WSServerHandshakeError
@@ -387,3 +388,134 @@ async def test_cancelling_a_drain_leaves_the_connection_queued_for_a_later_close
     finish.set()
     await pool.aclose()
     assert doomed in closed, "Expected the requeued connection to be closed later."
+
+
+@pytest.mark.parametrize("expired, fail_replacement", [(False, False), (True, False), (True, True)])
+async def test_get_closes_expired_connection_before_replacement(
+    monkeypatch, expired: bool, fail_replacement: bool
+):
+    now = 0.0
+    monkeypatch.setattr(
+        "livekit.agents.utils.connection_pool.time",
+        SimpleNamespace(time=lambda: now, perf_counter=time.perf_counter),
+    )
+    events = []
+    connect = dummy_connect_factory()
+
+    async def connect_cb(timeout: float):
+        conn = await connect(timeout)
+        events.append(("connect", conn.id))
+        if fail_replacement and conn.id == 2:
+            raise ConnectionError("replacement failed")
+        return conn
+
+    async def close_cb(conn: DummyConnection):
+        events.append(("close", conn.id))
+
+    pool = ConnectionPool(max_session_duration=60, connect_cb=connect_cb, close_cb=close_cb)
+    try:
+        original = await pool.get(timeout=10.0)
+        pool.put(original)
+        now = 61.0 if expired else 30.0
+
+        if fail_replacement:
+            with pytest.raises(ConnectionError, match="replacement failed"):
+                await pool.get(timeout=10.0)
+        else:
+            acquired = await pool.get(timeout=10.0)
+            if expired:
+                assert acquired is not original
+            else:
+                assert acquired is original
+
+        if expired:
+            assert events == [("connect", 1), ("close", 1), ("connect", 2)]
+        else:
+            assert events == [("connect", 1)]
+    finally:
+        await pool.aclose()
+
+
+async def test_cancelling_an_expired_connection_close_allows_cleanup_to_retry(monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(
+        "livekit.agents.utils.connection_pool.time",
+        SimpleNamespace(time=lambda: now, perf_counter=time.perf_counter),
+    )
+    closing = asyncio.Event()
+    finish = asyncio.Event()
+    closed = []
+
+    async def close_cb(conn: DummyConnection):
+        closing.set()
+        await finish.wait()
+        closed.append(conn)
+
+    pool = ConnectionPool(
+        max_session_duration=60,
+        connect_cb=dummy_connect_factory(),
+        close_cb=close_cb,
+    )
+    original = await pool.get(timeout=10.0)
+    pool.put(original)
+    now = 61.0
+    acquiring = asyncio.create_task(pool.get(timeout=10.0))
+    try:
+        await asyncio.wait_for(closing.wait(), timeout=1.0)
+        acquiring.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await acquiring
+        assert closed == []
+
+        finish.set()
+        replacement = await pool.get(timeout=10.0)
+        assert closed == [original]
+        assert replacement.id == 2
+    finally:
+        finish.set()
+        acquiring.cancel()
+        await asyncio.gather(acquiring, return_exceptions=True)
+        await pool.aclose()
+
+
+@pytest.mark.parametrize("expires_during_close", [False, True])
+async def test_get_rechecks_expiry_after_closing_another_connection(
+    monkeypatch, expires_during_close: bool
+):
+    now = 0.0
+    monkeypatch.setattr(
+        "livekit.agents.utils.connection_pool.time",
+        SimpleNamespace(time=lambda: now, perf_counter=time.perf_counter),
+    )
+    connections = iter([1, 2, 3])
+    closed = []
+
+    async def connect_cb(timeout: float):
+        return next(connections)
+
+    async def close_cb(conn: int):
+        nonlocal now
+        closed.append(conn)
+        if conn == 1:
+            await asyncio.sleep(0)
+            now = 80.0 if expires_during_close else 65.0
+
+    pool = ConnectionPool(max_session_duration=60, connect_cb=connect_cb, close_cb=close_cb)
+    try:
+        first = await pool.get(timeout=10.0)
+        now = 10.0
+        second = await pool.get(timeout=10.0)
+        pool.put(first)
+        pool.put(second)
+        now = 61.0
+
+        acquired = await pool.get(timeout=10.0)
+
+        if expires_during_close:
+            assert closed == [first, second]
+            assert acquired == 3
+        else:
+            assert closed == [first]
+            assert acquired == second
+    finally:
+        await pool.aclose()
