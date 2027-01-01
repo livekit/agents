@@ -6,10 +6,12 @@ import asyncio
 import logging
 from typing import Any
 
+import numpy as np
 import pytest
 
+from livekit import rtc
 from livekit.agents.utils.aio.channel import ChanEmpty
-from livekit.plugins.liveavatar.avatar import AvatarSession
+from livekit.plugins.liveavatar.avatar import SAMPLE_RATE, AvatarSession
 
 pytestmark = pytest.mark.unit
 
@@ -150,3 +152,56 @@ async def test_barge_in_skips_interrupt_when_never_talking(avatar):
 
     with pytest.raises(ChanEmpty):
         session._msg_ch.recv_nowait()
+
+
+def _make_stereo_frame(
+    sample_rate: int, duration_s: float, left: int, right: int
+) -> rtc.AudioFrame:
+    samples = int(sample_rate * duration_s)
+    stereo = np.empty((samples, 2), dtype=np.int16)
+    stereo[:, 0] = left
+    stereo[:, 1] = right
+    return rtc.AudioFrame(
+        data=stereo.tobytes(),
+        sample_rate=sample_rate,
+        num_channels=2,
+        samples_per_channel=samples,
+    )
+
+
+async def test_resample_audio_downmixes_stereo_at_target_sample_rate(
+    avatar: tuple[AvatarSession, _FakeAudioBuffer],
+) -> None:
+    session, _ = avatar
+    frame = _make_stereo_frame(SAMPLE_RATE, 0.1, left=1000, right=3000)
+
+    out = list(session._resample_audio(frame))
+
+    assert len(out) == 1
+    assert out[0].sample_rate == SAMPLE_RATE
+    assert out[0].num_channels == 1
+    assert out[0].duration == pytest.approx(0.1)
+    assert session._audio_resampler is None
+    samples = np.frombuffer(out[0].data, dtype=np.int16)
+    assert np.all(samples == 2000)
+
+
+async def test_resample_audio_downmixes_stereo_before_resampling(
+    avatar: tuple[AvatarSession, _FakeAudioBuffer],
+) -> None:
+    session, _ = avatar
+    frames = [_make_stereo_frame(48000, 0.1, left=1000, right=3000) for _ in range(5)]
+
+    out = [f for frame in frames for f in session._resample_audio(frame)]
+    assert session._audio_resampler is not None
+    out.extend(session._audio_resampler.flush())
+
+    total_duration = sum(f.duration for f in out)
+    assert all(f.sample_rate == SAMPLE_RATE and f.num_channels == 1 for f in out)
+    # Without downmixing first, a mono resampler treats interleaved stereo samples
+    # as mono and produces ~1.0s (2x duration) instead of ~0.5s.
+    assert total_duration == pytest.approx(0.5, abs=0.02)
+    merged = np.concatenate([np.frombuffer(f.data, dtype=np.int16) for f in out])
+    # Skip filter warm-up/tail edges and verify the steady-state downmixed amplitude (~2000).
+    steady = merged[len(merged) // 4 : (3 * len(merged)) // 4]
+    assert np.mean(steady) == pytest.approx(2000, abs=50)

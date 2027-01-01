@@ -24,6 +24,7 @@ from livekit.agents import (
 )
 from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.utils import is_given
+from livekit.agents.utils.audio import downmix_to_mono
 from livekit.agents.voice.avatar import (
     AudioSegmentEnd,
     AvatarSession as BaseAvatarSession,
@@ -212,13 +213,13 @@ class AvatarSession(BaseAvatarSession):
         self._audio_playing = False
 
     def _resample_audio(self, frame: rtc.AudioFrame) -> Iterator[rtc.AudioFrame]:
+        frame = downmix_to_mono(frame)
+
         if self._audio_resampler:
             if frame.sample_rate != self._audio_resampler._input_rate:
                 self._audio_resampler = None
 
-        if self._audio_resampler is None and (
-            frame.sample_rate != SAMPLE_RATE or frame.num_channels != 1
-        ):
+        if self._audio_resampler is None and frame.sample_rate != SAMPLE_RATE:
             self._audio_resampler = rtc.AudioResampler(
                 input_rate=frame.sample_rate,
                 output_rate=SAMPLE_RATE,
