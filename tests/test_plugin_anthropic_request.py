@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Annotated, Any
 
 import anthropic
 import httpx2 as httpx
 import pytest
+from pydantic import BaseModel, Field
 
 from livekit.agents import APIConnectOptions, APIStatusError
 from livekit.agents.llm import ChatContext, ToolChoice, function_tool
@@ -179,6 +180,70 @@ async def test_sampling_params_in_extra_kwargs_sent_in_the_body() -> None:
     assert (request["temperature"], request["top_p"], request["top_k"]) == (0.2, 0.9, 3)
     assert request["metadata"] == {"trace_id": "abc"}
     assert extra_kwargs == {"temperature": 0.2, "top_p": 0.9, "metadata": {"trace_id": "abc"}}
+
+
+class _Seat(BaseModel):
+    row: Annotated[int, Field(ge=1, le=40)]
+
+
+@function_tool
+async def book_table(
+    party_size: Annotated[int, Field(ge=1, le=12, description="Number of guests")],
+    guests: Annotated[list[str], Field(min_length=1, max_length=4)],
+    tip: Annotated[float, Field(gt=0, lt=1, multiple_of=0.05)] = 0.1,
+    tags: set[str] | None = None,
+    slot: tuple[int, int] | None = None,
+    seat: _Seat | None = None,
+) -> str:
+    """Book a table."""
+    return "ok"
+
+
+# numerical and array constraints Anthropic strict mode rejects with a 400
+_STRICT_UNSUPPORTED = {
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "maxItems",
+    "uniqueItems",
+    "prefixItems",
+}
+
+
+def _unsupported_keywords(node: Any, path: str = "") -> list[str]:
+    found: list[str] = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in _STRICT_UNSUPPORTED or (key == "minItems" and value > 1):
+                found.append(f"{path}/{key}")
+            found += _unsupported_keywords(value, f"{path}/{key}")
+    elif isinstance(node, list):
+        for i, value in enumerate(node):
+            found += _unsupported_keywords(value, f"{path}/{i}")
+    return found
+
+
+async def test_strict_tool_constraints_sent_in_the_description() -> None:
+    (tool,) = (await _request(tools=[book_table]))["tools"]
+    assert tool["strict"] is True
+    schema = tool["input_schema"]
+    assert _unsupported_keywords(schema) == []
+
+    props = schema["properties"]
+    assert props["party_size"]["type"] == "integer"
+    assert props["party_size"]["description"].startswith("Number of guests\n\n")
+    assert "minimum: 1" in props["party_size"]["description"]
+    assert "maximum: 12" in props["party_size"]["description"]
+    # minItems of 0 or 1 is supported and stays a constraint
+    assert props["guests"]["minItems"] == 1
+    assert "maxItems: 4" in props["guests"]["description"]
+    for keyword in ("exclusiveMinimum: 0", "exclusiveMaximum: 1", "multipleOf: 0.05"):
+        assert keyword in props["tip"]["description"]
+    assert "uniqueItems: true" in props["tags"]["description"]
+    assert "minItems: 2" in props["slot"]["description"]
+    assert "minimum: 1" in schema["$defs"]["_Seat"]["properties"]["row"]["description"]
 
 
 def _sse(*events: dict[str, Any]) -> bytes:
