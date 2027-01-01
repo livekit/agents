@@ -214,6 +214,7 @@ class _FakeWS:
         silent_from: int | None = None,
         error_after_sends: int = 1,
         hang_sends_from: int | None = None,
+        break_off: tuple[int, int] | None = None,
     ) -> None:
         self.sent: list[dict] = []
         # utterances from this index on get no answer at all (a stalled server)
@@ -240,6 +241,8 @@ class _FakeWS:
         self._error_after_sends = error_after_sends
         # send_str of this utterance (1-based) and later never returns
         self._hang_sends_from = hang_sends_from
+        # this utterance (1-based) fails after so many frames
+        self._break_off = break_off
 
     async def send_str(self, data: str) -> None:
         body = json.loads(data)
@@ -257,11 +260,20 @@ class _FakeWS:
                 self._queue.append(_FakeMsg.text({"type": "error", **tagged, **body}))
         else:
             n = len(self.sent)
+            failure = {"type": "error", "request_id": rid, "status": 500, "error": "frame cap"}
+            if self._break_off == (n, 0):
+                self._queue.append(_FakeMsg.text(failure))
+                self._has_msg.set()
+                return
             self._queue.append(_FakeMsg.text({"type": "start", "request_id": rid, "chunks": 1}))
             self._queue.append(_FakeMsg.binary(bytes([n]) * 3840))
             self._queue.append(
                 _FakeMsg.text({"type": "first_audio_ms", "request_id": rid, "ms": 20})
             )
+            if self._break_off == (n, 1):
+                self._queue.append(_FakeMsg.text(failure))
+                self._has_msg.set()
+                return
             self._queue.append(_FakeMsg.binary(bytes([n]) * 3840))
             self._queue.append(_FakeMsg.text({"type": "end", "request_id": rid, "audio_s": 0.16}))
         self._has_msg.set()
@@ -389,6 +401,41 @@ async def test_stream_server_error_with_other_utterances_in_flight_drops_the_soc
     assert len(ws.sent) == 2
     # the second utterance would still answer on that socket: it is not reused
     assert pool.removed is True
+
+
+@pytest.mark.asyncio
+async def test_a_sentence_broken_off_in_the_middle_does_not_take_the_reply_with_it():
+    from livekit.plugins.vartaloop import TTS
+
+    tts = TTS(api_key=SECRET_API_KEY)
+    pool = _FakePool(_FakeWS(break_off=(1, 1)))
+    tts._pool = pool  # type: ignore[assignment]
+
+    stream = tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=5.0))
+    stream.push_text("Your number is 9876543210. ")
+    stream.push_text("Is that right, or shall I change it?")
+    stream.end_input()
+    audio = b"".join([bytes(ev.frame.data) async for ev in stream])
+
+    # what there is of the first sentence, then the second in full
+    assert audio == b"\x01" * 3840 + b"\x02" * 2 * 3840
+    assert not pool.removed
+
+
+@pytest.mark.asyncio
+async def test_a_sentence_refused_after_another_was_heard_fails_the_stream():
+    from livekit.plugins.vartaloop import TTS
+
+    tts = TTS(api_key=SECRET_API_KEY)
+    tts._pool = _FakePool(_FakeWS(break_off=(2, 0)))  # type: ignore[assignment]
+
+    stream = tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=5.0))
+    stream.push_text("Your number is 9876543210. ")
+    stream.push_text("Is that right, or shall I change it?")
+    stream.end_input()
+    with pytest.raises(APIStatusError, match="frame cap"):
+        async for _ in stream:
+            pass
 
 
 @pytest.mark.asyncio
