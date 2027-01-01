@@ -434,7 +434,8 @@ fn only_another_messages_turn_overtakes_a_tasks_turn() {
     for (turn, overtaken) in [(turn.clone(), false), (turn, false), (later, true)] {
         machine.turn = Some(turn);
         machine.turn_step(Step::Settle, Completion::Done, Duration::ZERO).unwrap();
-        assert_eq!(machine.overtaken, overtaken);
+        assert_eq!(machine.overtaken("task_A"), overtaken);
+        assert!(!machine.overtaken("task_B"));
     }
 }
 

@@ -49,6 +49,9 @@ mod snapshot;
 #[path = "subscription_tests.rs"]
 mod subscription;
 
+#[path = "overlap_tests.rs"]
+mod overlap;
+
 host!(Host, |_ctx, turn| {
     turn.progress("working".into()).await;
     turn.token("reply".into()).await;

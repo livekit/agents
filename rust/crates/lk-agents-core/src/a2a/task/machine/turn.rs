@@ -306,6 +306,7 @@ impl TaskMachine {
             recent_tasks: TASKS_IN_CONTEXT,
             message,
             batch,
+            receipt_id: turn.task_ids.last().expect("a turn has a receipt").clone(),
             caller_transcript,
             task_id: turn.answer_task.clone(),
             policy: self.policy,

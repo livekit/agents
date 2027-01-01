@@ -367,6 +367,16 @@ impl TaskMachine {
         Ok(Some(Operation::PrepareDialogue { source, messages }))
     }
 
+    /// The handler that owns the managed result being committed, including a peer's.
+    pub fn reporting_request(&self) -> Option<&str> {
+        self.live.report.as_ref().map(|report| report.origin.request_id.as_str())
+    }
+
+    /// The report being committed leaves its handler available for further output.
+    pub fn reporting_progress(&self) -> bool {
+        self.live.report.as_ref().is_some_and(|report| report.working)
+    }
+
     pub(super) fn commit_live_turn(&mut self) -> Operation {
         let answer_task = self.turn.take().map(|turn| turn.answer_task);
         self.phase = Phase::Live(LiveStep::Commit);

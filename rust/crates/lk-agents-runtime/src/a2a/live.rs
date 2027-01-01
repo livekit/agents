@@ -141,7 +141,7 @@ impl Turn {
                 result?;
             }
             Some(Read::Exact(output)) => {
-                let result = match &self.publisher {
+                let result = match call.publisher(&id) {
                     Some(publisher) => publisher.exact(&output.task_id, &output.message).await,
                     None => Err(lk_agents_abi::errors::HostError::new(
                         "exact output requires a live A2A observer",
@@ -150,7 +150,7 @@ impl Turn {
                 output.delivered.resolve(result);
             }
             Some(Read::Event(event)) => {
-                if let Some(publisher) = &self.publisher {
+                if let Some(publisher) = call.publisher(&id) {
                     publisher.event(&event).await;
                 }
             }

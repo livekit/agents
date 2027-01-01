@@ -290,12 +290,24 @@ impl Publication {
         context: &str,
         now_ms: i64,
     ) -> Vec<StreamResponse> {
-        let row = &result.task;
+        self.finish_task(&result.task, result.overtaken, context, now_ms)
+    }
+
+    /// The committed task is authoritative even when another request ran it.
+    pub fn finish_task(
+        &mut self,
+        row: &TaskRow,
+        overtaken: bool,
+        context: &str,
+        now_ms: i64,
+    ) -> Vec<StreamResponse> {
         let mut events: Vec<StreamResponse> =
             self.announce(&row.task_id, context, now_ms).into_iter().collect();
         if let Some(answer) = row.data.artifacts.as_ref().and_then(|a| a.first()) {
             let streamed = !self.text.is_empty()
-                && result.output.as_ref().and_then(serde_json::Value::as_str)
+                && crate::a2a::outcome::artifact_text(row)
+                    .as_ref()
+                    .and_then(serde_json::Value::as_str)
                     == Some(self.text.as_str());
             events.push(if streamed {
                 artifact(&row.task_id, context, &self.artifact_id, None, true, true)
@@ -315,7 +327,7 @@ impl Publication {
                     metadata: None,
                 })
             });
-        } else if result.overtaken && !self.text.is_empty() {
+        } else if overtaken && !self.text.is_empty() {
             let cleared = Some(String::new());
             events.push(artifact(&row.task_id, context, &self.artifact_id, cleared, false, true));
         }
