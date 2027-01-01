@@ -993,7 +993,7 @@ class SpeechStream(stt.SpeechStream):
 
         if message_type == "Error":
             code = data.get("error_code")
-            error_text = data.get("error", "")
+            error_text = data.get("error") or ""
             # 3006 also covers inactivity; only malformed requests are permanent.
             invalid_message = code == 3006 and error_text.startswith("Invalid ")
             rate_limited = code == 1008 and "Too many concurrent sessions" in error_text
@@ -1048,16 +1048,16 @@ class SpeechStream(stt.SpeechStream):
                 extra={"message_type": message_type, "session_id": self._session_id},
             )
             return
-        words = data.get("words", [])
-        end_of_turn = data.get("end_of_turn", False)
+        words = data.get("words") or []
+        end_of_turn = bool(data.get("end_of_turn", False))
         end_of_turn_confidence = data.get("end_of_turn_confidence")
-        turn_is_formatted = data.get("turn_is_formatted", False)
+        turn_is_formatted = bool(data.get("turn_is_formatted", False))
         emit_final = end_of_turn and (
             not (is_given(self._opts.format_turns) and self._opts.format_turns) or turn_is_formatted
         )
-        utterance = data.get("utterance", "")
-        transcript = data.get("transcript", "")
-        language = LanguageCode(data.get("language_code", "en"))
+        utterance = data.get("utterance") or ""
+        transcript = data.get("transcript") or ""
+        language = LanguageCode(data.get("language_code") or "en")
         language_confidence = data.get("language_confidence")
 
         # Extract speaker label for diarization (returns "A", "B", ... or "UNKNOWN")
@@ -1098,11 +1098,11 @@ class SpeechStream(stt.SpeechStream):
         # https://www.assemblyai.com/docs/api-reference/streaming-api/streaming-api#receive.receiveTurn.words
         timed_words: list[TimedString] = [
             TimedString(
-                text=word.get("text", ""),
-                start_time=word.get("start", 0) / 1000 + self.start_time_offset,
-                end_time=word.get("end", 0) / 1000 + self.start_time_offset,
+                text=word.get("text") or "",
+                start_time=(word.get("start") or 0) / 1000 + self.start_time_offset,
+                end_time=(word.get("end") or 0) / 1000 + self.start_time_offset,
                 start_time_offset=self.start_time_offset,
-                confidence=word.get("confidence", 0),
+                confidence=word.get("confidence") or 0,
             )
             for word in words
         ]
@@ -1203,8 +1203,8 @@ class SpeechStream(stt.SpeechStream):
             )
 
             if words:
-                first_word_start = words[0].get("start", 0)
-                last_word_end = words[-1].get("end", 0)
+                first_word_start = words[0].get("start") or 0
+                last_word_end = words[-1].get("end") or 0
                 logger.debug(
                     "computed turn duration from word timestamps",
                     extra={
@@ -1217,7 +1217,7 @@ class SpeechStream(stt.SpeechStream):
                 stt.SpeechEvent(
                     type=stt.SpeechEventType.END_OF_SPEECH,
                     alternatives=final_event.alternatives
-                    if words and words[-1].get("end", 0) > 0
+                    if words and (words[-1].get("end") or 0) > 0
                     else [],
                 )
             )
