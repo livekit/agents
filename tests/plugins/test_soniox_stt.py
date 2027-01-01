@@ -144,15 +144,19 @@ async def test_authentication_error_surfaces_without_retry() -> None:
 
 async def test_endpoint_finishes_speech() -> None:
     """An ``<end>`` token closes the utterance. https://github.com/livekit/agents/issues/4034"""
-    events = await recognize([{"tokens": [token("hello")]}, {"tokens": [END]}], 4)
+    events = await recognize([{"tokens": [token("hello")]}, {"tokens": [END]}], 5)
 
     assert [e.type for e in events] == [
         SpeechEventType.START_OF_SPEECH,
         SpeechEventType.INTERIM_TRANSCRIPT,
+        SpeechEventType.RECOGNITION_USAGE,
         SpeechEventType.FINAL_TRANSCRIPT,
         SpeechEventType.END_OF_SPEECH,
     ]
     assert events[1].alternatives[0].text == "hello"
+    assert events[2].recognition_usage is not None
+    assert events[2].recognition_usage.tokens.output_tokens == 1
+    assert events[2].recognition_usage.audio_duration == 0.0
 
 
 async def test_endpoint_after_a_retracted_interim_finishes_speech() -> None:
@@ -167,6 +171,7 @@ async def test_endpoint_after_a_retracted_interim_finishes_speech() -> None:
     events = await recognize_through(messages, "later")
 
     assert SpeechEventType.END_OF_SPEECH in [e.type for e in events[:-1]]
+    assert all(e.recognition_usage is None for e in events)
 
 
 async def test_endpoint_before_the_translation_keeps_the_source_text() -> None:
@@ -180,9 +185,13 @@ async def test_endpoint_before_the_translation_keeps_the_source_text() -> None:
         {"tokens": [token("hello", translation_status="translation"), END]},
     ]
 
-    events = await recognize(messages, 3, params)
+    events = await recognize(messages, 5, params)
 
-    assert events[-1].type == SpeechEventType.END_OF_SPEECH
+    assert events[-2].type == SpeechEventType.END_OF_SPEECH
+    assert [e.recognition_usage.tokens.output_tokens for e in events if e.recognition_usage] == [
+        1,
+        1,
+    ]
     data = first(events, SpeechEventType.FINAL_TRANSCRIPT)
     assert (data.text, data.source_texts) == ("hello", ["hola"])
 
@@ -320,15 +329,10 @@ async def test_usage_follows_interim_only_frames() -> None:
     assert events[-1].recognition_usage.audio_duration == pytest.approx(2.5)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="https://github.com/livekit/agents/pull/6435 reproduces: Soniox reports no output "
-    "token usage",
-)
 async def test_usage_counts_only_final_text_tokens_incrementally() -> None:
     """Usage counts final source and translation tokens once. https://github.com/livekit/agents/pull/6435"""
     params = STTOptions(translation=TranslationConfig(type="one_way", target_language="en"))
-    messages = [
+    messages: list[dict[str, object]] = [
         {
             "tokens": [token("hola", final=False, translation_status="original")],
             "total_audio_proc_ms": 100,
@@ -343,15 +347,16 @@ async def test_usage_counts_only_final_text_tokens_incrementally() -> None:
         },
         {
             "tokens": [token("bye", translation_status="translation"), token("<fin>")],
-            "total_audio_proc_ms": 300,
+            "total_audio_proc_ms": 150,
         },
+        {"total_audio_proc_ms": 300},
     ]
 
-    events = await recognize(messages, 7, params)
+    events = await recognize(messages, 10, params)
 
     usages = [e.recognition_usage for e in events if e.recognition_usage is not None]
-    assert [u.tokens.output_tokens for u in usages] == [0, 2, 1]
-    assert sum(u.audio_duration or 0.0 for u in usages) == pytest.approx(0.3)
+    assert [u.tokens.output_tokens for u in usages] == [0, 2, 1, 0]
+    assert [u.audio_duration for u in usages] == pytest.approx([0.1, 0.1, 0.0, 0.1])
 
 
 async def test_stream_language_override_stays_local_to_its_stream() -> None:
