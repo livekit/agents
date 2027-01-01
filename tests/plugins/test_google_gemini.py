@@ -13,6 +13,7 @@ import httpx2 as httpx
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from google.auth.exceptions import MutualTLSChannelError
 from google.auth.transport import mtls
 from google.genai import types
 from google.oauth2.credentials import Credentials
@@ -429,23 +430,32 @@ async def test_vertex_authenticates_with_workload_credentials(
 
 
 @pytest.mark.parametrize(
-    ("endpoint", "host"),
+    ("endpoint", "cert_loaded", "host"),
     [
-        ("auto", "us-central1-aiplatform.mtls.googleapis.com"),
-        ("never", "us-central1-aiplatform.googleapis.com"),
+        ("auto", True, "us-central1-aiplatform.mtls.googleapis.com"),
+        ("never", True, "us-central1-aiplatform.googleapis.com"),
+        ("invalid", True, "us-central1-aiplatform.mtls.googleapis.com"),
+        ("auto", False, "us-central1-aiplatform.googleapis.com"),
     ],
 )
 async def test_vertex_uses_the_client_certificate_and_selected_endpoint(
-    monkeypatch: pytest.MonkeyPatch, endpoint: str, host: str
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, cert_loaded: bool, host: str
 ) -> None:
     cert_context = ssl.create_default_context()
+
+    def load_certificate() -> ssl.SSLContext:
+        if not cert_loaded:
+            raise MutualTLSChannelError("invalid client certificate")
+        return cert_context
+
     monkeypatch.setenv("GOOGLE_API_USE_MTLS_ENDPOINT", endpoint)
-    monkeypatch.setattr(mtls, "get_default_ssl_context", lambda: cert_context)
+    monkeypatch.setattr(mtls, "get_default_ssl_context", load_certificate)
+    expected_verify = cert_context if cert_loaded else True
     transports: list[httpx.AsyncHTTPTransport] = []
     init = httpx.AsyncHTTPTransport.__init__
 
     def capture(self: httpx.AsyncHTTPTransport, **kwargs: Any) -> None:
-        if kwargs.get("verify") is cert_context:
+        if kwargs.get("verify") is expected_verify:
             transports.append(self)
         init(self, **kwargs)
 

@@ -24,6 +24,7 @@ from typing import cast
 import httpx2 as httpx
 
 import google.auth.credentials
+from google.auth.exceptions import MutualTLSChannelError
 from google.auth.transport import mtls
 from google.genai import Client, types
 from google.genai._api_client import to_mtls_url
@@ -55,8 +56,18 @@ from .version import __version__
 
 def _http_client(*, vertexai: bool) -> httpx.AsyncClient:
     # GenAI skips certificate setup and automatic endpoint selection for an injected client.
-    context = mtls.get_default_ssl_context() if vertexai else None
-    use_mtls = context is not None and mtls.should_use_mtls_endpoint(client_cert_available=True)
+    try:
+        context = mtls.get_default_ssl_context() if vertexai else None
+    except Exception as exc:
+        logger.warning("Failed to load optional Vertex AI client certificate: %s", exc)
+        context = None
+
+    use_mtls = context is not None
+    if use_mtls:
+        try:
+            use_mtls = mtls.should_use_mtls_endpoint(client_cert_available=True)
+        except MutualTLSChannelError as exc:
+            logger.warning("Invalid Vertex AI endpoint setting, using mTLS: %s", exc)
 
     async def prepare(request: httpx.Request) -> None:
         # HTTPX copies extensions and the Gemini API key to redirected requests.
