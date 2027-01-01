@@ -5,11 +5,12 @@ import multiprocessing as mp
 import os
 import socket
 import sys
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import psutil
 import pytest
 
+from livekit.agents.ipc import proto
 from livekit.agents.ipc.supervised_proc import (
     _MEMORY_WARN_COOLDOWN,
     _MEMORY_WARN_RESET_DELTA_MB,
@@ -240,3 +241,47 @@ def test_sample_memory_falls_back_to_rss_when_full_info_unavailable() -> None:
 
     assert metric == "rss"
     assert value_mb > 0
+
+
+@pytest.mark.parametrize("case", ["success", "timeout", "error"])
+async def test_initialize_does_not_overwrite_completed_future(case: str) -> None:
+    proc = _make_proc()
+    proc._pch = object()  # type: ignore[assignment]
+    # Simulate kill() completing _initialize_fut while initialize() is awaiting the response.
+    proc._initialize_fut.set_exception(
+        RuntimeError("process killed before initialization completed")
+    )
+
+    if case == "success":
+        side_effect: object = [proto.InitializeResponse()]
+    elif case == "timeout":
+        side_effect = asyncio.TimeoutError()
+    else:
+        side_effect = RuntimeError("channel closed")
+
+    dump = AsyncMock()
+    kill = AsyncMock()
+    with (
+        patch("livekit.agents.ipc.supervised_proc.channel.asend_message", new=AsyncMock()),
+        patch(
+            "livekit.agents.ipc.supervised_proc.channel.arecv_message",
+            new=AsyncMock(side_effect=side_effect),
+        ),
+        patch.object(proc, "_send_dump_signal", new=dump),
+        patch.object(proc, "_send_kill_signal", new=kill),
+    ):
+        if case == "success":
+            await proc.initialize()
+        elif case == "timeout":
+            with pytest.raises(asyncio.TimeoutError):
+                await proc.initialize()
+            dump.assert_awaited_once()
+            kill.assert_awaited_once()
+        else:
+            with pytest.raises(RuntimeError, match="channel closed"):
+                await proc.initialize()
+
+    assert isinstance(proc._initialize_fut.exception(), RuntimeError)
+    assert str(proc._initialize_fut.exception()) == (
+        "process killed before initialization completed"
+    )
