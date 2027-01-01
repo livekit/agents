@@ -4323,6 +4323,11 @@ class AgentActivity(RecognitionHooks):
         tool_ctx = llm.ToolContext(tools)
         tool_ctx._exclude(self._on_enter_ignored_tools(tool_ctx))
 
+        # history the caller left out of this reply's context, through generate_reply(chat_ctx=)
+        # or on_user_turn_completed; the refresh for a tool reply below must not bring it back
+        given_ids = {item.id for item in chat_ctx.items}
+        left_out_ids = {i.id for i in self._agent._chat_ctx.items if i.id not in given_ids}
+
         steer: str | None = None
         if (
             check_user_turn
@@ -5065,7 +5070,12 @@ class AgentActivity(RecognitionHooks):
                 # Conversational analog of the update_instructions() refresh below.
                 # tool_messages must be added first so merge() dedups them by id.
                 chat_ctx.items.extend(tool_messages)
-                chat_ctx.merge(self._agent._chat_ctx, exclude_instructions=True)
+                chat_ctx.merge(
+                    llm.ChatContext(
+                        [i for i in self._agent._chat_ctx.items if i.id not in left_out_ids]
+                    ),
+                    exclude_instructions=True,
+                )
 
                 # refresh instructions in chat_ctx so that any update_instructions()
                 # calls made inside tool functions are reflected in the tool response

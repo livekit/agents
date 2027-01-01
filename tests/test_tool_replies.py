@@ -454,6 +454,117 @@ async def test_interrupt_timeout_releases_the_running_pipeline_tool() -> None:
     assert "order 42 shipped" in final.output
 
 
+# --- the context of the reply to a tool call --------------------------------------------
+
+
+def _lookup_llm(requests: list[ChatContext]) -> FakeLLM:
+    class _RecordingLLM(FakeLLM):
+        def chat(self, *, chat_ctx: ChatContext, **kwargs):  # type: ignore[no-untyped-def]
+            requests.append(chat_ctx.copy())
+            return super().chat(chat_ctx=chat_ctx, **kwargs)
+
+    def _step(said: str, content: str, *tools: str) -> FakeLLMResponse:
+        calls = [FunctionToolCall(name=name, arguments="{}", call_id=name) for name in tools]
+        return FakeLLMResponse(input=said, content=content, tool_calls=calls, ttft=0, duration=0)
+
+    return _RecordingLLM(
+        fake_responses=[
+            _step("new question", "", "lookup"),
+            _step("found", "", "lookup_more"),
+            _step("found more", "new answer"),
+        ]
+    )
+
+
+class _LookupAgent(Agent):
+    def __init__(self) -> None:
+        chat_ctx = ChatContext()
+        chat_ctx.add_message(role="user", content="old question")
+        chat_ctx.add_message(role="assistant", content="old answer")
+        super().__init__(instructions="test", chat_ctx=chat_ctx)
+
+    @function_tool
+    async def lookup(self) -> str:
+        """Look it up."""
+        return "found"
+
+    @function_tool
+    async def lookup_more(self) -> str:
+        """Look up the rest."""
+        return "found more"
+
+
+class _TrimmingAgent(_LookupAgent):
+    async def on_user_turn_completed(
+        self, turn_ctx: ChatContext, new_message: llm.ChatMessage
+    ) -> None:
+        turn_ctx.truncate(max_items=0)
+
+
+def _texts(chat_ctx: ChatContext) -> list[str | None]:
+    return [i.text_content for i in chat_ctx.messages() if i.role != "system"]
+
+
+async def test_tool_reply_keeps_the_context_given_to_generate_reply() -> None:
+    requests: list[ChatContext] = []
+    agent = _LookupAgent()
+    async with AgentSession(llm=_lookup_llm(requests)) as session:
+        await session.start(agent)
+        chat_ctx = ChatContext()
+        chat_ctx.add_message(role="user", content="new question")
+        await session.generate_reply(chat_ctx=chat_ctx)
+
+    assert [_texts(request) for request in requests] == [["new question"]] * 3
+    assert [i.output for i in requests[-1].items if i.type == "function_call_output"] == [
+        "found",
+        "found more",
+    ]
+    # only the requests are narrowed, the agent keeps its history
+    assert _texts(agent.chat_ctx) == ["old question", "old answer", "new answer"]
+
+
+async def test_tool_reply_keeps_the_edits_of_on_user_turn_completed() -> None:
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 1.5, "new question")
+    actions.add_tts(0.5, input="new answer")
+    session = create_session(actions)
+    requests: list[ChatContext] = []
+    session._llm = _lookup_llm(requests)
+
+    await asyncio.wait_for(run_session(session, _TrimmingAgent()), timeout=SESSION_TIMEOUT)
+
+    # preemptive generation starts before the hook runs, so look at the turn's own requests
+    assert [_texts(request) for request in requests[-3:]] == [["new question"]] * 3
+
+
+async def test_tool_reply_sees_what_was_said_in_an_agent_task() -> None:
+    requests: list[ChatContext] = []
+
+    class _Ask(AgentTask[None]):
+        async def on_enter(self) -> None:
+            await self.session.say("which one?")
+            self.complete(None)
+
+    class _AskingAgent(_LookupAgent):
+        @function_tool
+        async def lookup(self) -> str:
+            """Ask, then look it up."""
+            await _Ask(instructions="ask")
+            return "found"
+
+    async with AgentSession(llm=_lookup_llm(requests)) as session:
+        await session.start(_AskingAgent())
+        chat_ctx = ChatContext()
+        chat_ctx.add_message(role="user", content="new question")
+        await session.generate_reply(chat_ctx=chat_ctx)
+
+    assert [_texts(request) for request in requests] == [
+        ["new question"],
+        ["new question", "which one?"],
+        ["new question", "which one?"],
+    ]
+
+
 # --- running tool placeholders in the LLM context -----------------------------------
 
 
