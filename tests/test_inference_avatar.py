@@ -9,6 +9,7 @@ the standalone (no job context) room paths.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from typing import Any
 
@@ -17,7 +18,8 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from livekit.agents import APIStatusError
+from livekit import rtc
+from livekit.agents import AgentSession, APIStatusError
 from livekit.agents._hosted_logs import _redact
 from livekit.agents.inference import avatar as avatar_mod
 from livekit.agents.inference._utils import HEADER_INFERENCE_PROVIDER
@@ -463,6 +465,114 @@ async def test_start_twice_raises(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert calls["n"] == 1, "second start() must not call the gateway again"
     assert av.provider_session_id == "ls_1", "the first session's terminate handle must survive"
+
+
+@pytest.mark.parametrize("action", ["start", "close", "cancel_close"])
+async def test_concurrent_start_or_close_keeps_one_terminable_session(
+    monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    """Hold the first paid create open while another caller starts or closes."""
+    submitted = asyncio.Event()
+    respond = asyncio.Event()
+    released = asyncio.Event()
+    creates: list[str] = []
+    terminated: list[dict[str, Any]] = []
+
+    async def handler(request: web.Request) -> web.Response:
+        if request.path.endswith("/terminate"):
+            terminated.append(await request.json())
+            released.set()
+            return web.json_response({"terminated": True})
+
+        creates.append(request.headers["Idempotency-Key"])
+        n = len(creates)
+        if n == 1:
+            submitted.set()
+            await respond.wait()
+        return web.json_response(
+            {
+                "session_id": f"AVS_{n}",
+                "provider_session_id": f"ls_{n}",
+                "terminate_token": f"tt_{n}",
+            }
+        )
+
+    monkeypatch.setattr(avatar_mod, "get_job_context", lambda *a, **k: _FakeJobCtx())
+
+    async with _gateway(handler, path="/v1/avatar/{tail:.*}") as (base_url, session):
+        av = _make_avatar(base_url=base_url, http_session=session)
+
+        async def start() -> None:
+            await av.start(
+                AgentSession(vad=None),
+                rtc.Room(),
+                livekit_url="wss://example.livekit.cloud",
+            )
+
+        first = asyncio.create_task(start())
+        try:
+            await asyncio.wait_for(submitted.wait(), timeout=2)
+            if action == "cancel_close":
+                waiter = asyncio.create_task(av.aclose())
+                await asyncio.sleep(0)
+                waiter.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiter
+            elif action == "close":
+                closing = asyncio.gather(av.aclose(), av.aclose())
+                await asyncio.sleep(0)  # both shutdown callbacks run before the response
+            else:
+                with pytest.raises(RuntimeError, match="only be called once"):
+                    await start()
+        finally:
+            respond.set()
+            await first
+
+        if action == "cancel_close":
+            # No second close may be needed to initiate the terminate request.
+            await asyncio.wait_for(released.wait(), timeout=1)
+            await av.aclose()
+        elif action == "close":
+            await closing
+        else:
+            await av.aclose()
+
+    assert len(creates) == 1
+    assert terminated == [
+        {"provider": "lemonslice", "provider_session_id": "ls_1", "terminate_token": "tt_1"}
+    ]
+    assert av.provider_session_id is None
+
+
+@pytest.mark.virtual_time
+async def test_close_before_room_ready_prevents_late_avatar_create(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A room SID is not needed to close a session that has yet to reach the gateway."""
+    from unittest.mock import AsyncMock
+
+    class ConnectingRoom(_FakeRoom):
+        sid: asyncio.Future[str] = asyncio.Future()
+
+    monkeypatch.setattr(_FakeJobRoom, "sid", "")
+    monkeypatch.setattr(avatar_mod, "get_job_context", lambda *a, **k: _FakeJobCtx())
+    av = _make_avatar()
+    create = AsyncMock(return_value={"session_id": "AVS_1"})
+    monkeypatch.setattr(av, "_create_session", create)
+    room = ConnectingRoom()
+    first = asyncio.create_task(
+        av.start(
+            AgentSession(vad=None),
+            room,  # type: ignore[arg-type]
+            livekit_url="wss://example.livekit.cloud",
+        )
+    )
+    await asyncio.sleep(0)
+    await asyncio.wait_for(av.aclose(), timeout=1)
+    room.sid.set_result("RM_123")
+    with pytest.raises(RuntimeError, match="closed"):
+        await first
+    create.assert_not_awaited()
 
 
 class _FakeBrokenOutput:
