@@ -134,6 +134,8 @@ struct Inner {
     started_at: OnceLock<f64>,
     recording_options: Mutex<RecordingOptions>,
     recording_control: Mutex<RecordingControl>,
+    /// A job can require redaction even when this session requests none.
+    job_redaction: OnceLock<bool>,
     audio: OnceLock<(String, Arc<SessionRecorder>)>,
     /// The console's call recorded with `--record`: its recording is kept past the job.
     console_recording: OnceLock<bool>,
@@ -467,6 +469,8 @@ impl Inner {
         let _ = self.started_at.set(lk_agents_abi::unix_secs(self.env.clock.wall()));
         let _ = self.console_recording.set(args.console.is_some() && record_audio);
         let Some(job) = job else { return Ok(()) };
+        let run = job.run();
+        let _ = self.job_redaction.set(run.project_redaction());
         if capture_audio {
             let dir = std::path::PathBuf::from(job.recording_dir()?);
             let path = dir.join("audio.ogg").to_string_lossy().into_owned();
@@ -487,7 +491,7 @@ impl Inner {
                 }
             })
         };
-        job.run().add_framework_shutdown(
+        run.add_framework_shutdown(
             "VoiceSession.aclose".into(),
             FrameworkShutdown::Native(Box::new(close)),
         );
@@ -640,6 +644,7 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
             started_at: OnceLock::new(),
             recording_options: Mutex::new(RECORDING_ALL_OFF),
             recording_control: Mutex::new(RecordingControl::Pending(RecordingRequest::default())),
+            job_redaction: OnceLock::new(),
             audio: OnceLock::new(),
             console_recording: OnceLock::new(),
             retention: Mutex::new(Retention::process()),
@@ -933,7 +938,9 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
     }
 
     fn recording_options(&self) -> RecordingOptions {
-        *self.0.recording_options.lock()
+        let mut options = *self.0.recording_options.lock();
+        options.redaction |= self.0.job_redaction.get().copied().unwrap_or(false);
+        options
     }
 
     fn recording_path(&self) -> Option<String> {

@@ -136,7 +136,9 @@ class _JobProc:
         await self._job_ctx._prepare_store(self._args.partition_key)
         thread = self._job_ctx._thread
         # The root span must exist before the job task can run.
-        run.start_trace(job, thread.id if thread is not None else None)
+        redaction = run.start_trace(job, thread.id if thread is not None else None)
+        if (output := self._job_ctx._hosted_output) is not None:
+            output.redaction = redaction
         job_task = self._tasks.spawn(self._run_job_task(), name="job_task")
         job_task.add_done_callback(lambda _: self._client.stop())
         return run

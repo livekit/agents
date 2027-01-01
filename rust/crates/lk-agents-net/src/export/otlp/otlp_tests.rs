@@ -635,6 +635,37 @@ async fn recording_disabled_stops_that_jobs_export() {
     assert_eq!(attr(&span.attributes, "job_id").cloned(), string("AJ_2"));
 }
 
+// Catches: OTEL_EXPORTER_OTLP_HEADERS replacing or duplicating Cloud's observability token.
+#[tokio::test]
+async fn application_authorization_stays_off_cloud_requests() {
+    let (cloud_url, mut cloud_rx) = endpoint(ok).await;
+    let (app_url, mut app_rx) = endpoint(ok).await;
+    let exporter = exporter(Limits::default());
+    exporter.configure_cloud(cloud(&cloud_url));
+    exporter.configure_app(AppConfig::from_vars(|name| match name {
+        "OTEL_EXPORTER_OTLP_ENDPOINT" => Some(app_url.clone()),
+        "OTEL_EXPORTER_OTLP_HEADERS" => Some("Authorization=Basic%20other".into()),
+        _ => None,
+    }));
+    exporter.open_job(key("AJ_1"), identity("AJ_1"));
+    exporter.register_job(&key("AJ_1"), recording());
+    exporter.record(span("test", Some("AJ_1"), vec![]));
+    assert!(exporter.flush(None, LIMIT).await);
+
+    fn authorization(request: &Received) -> &str {
+        let mut headers =
+            request.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+        let (_, value) = headers.next().unwrap();
+        assert!(headers.next().is_none());
+        value
+    }
+    assert_eq!(authorization(&received(&mut app_rx)[0]), "Basic other");
+    let requests = received(&mut cloud_rx);
+    let token = authorization(&requests[0]).strip_prefix("Bearer ").unwrap();
+    let claims = livekit_token::TokenVerifier::with_api_key("key", "secret").verify(token).unwrap();
+    assert!(claims.observability.write);
+}
+
 // Catches: headers not sent, or a new configuration applied to what the previous one already
 // queued.
 #[tokio::test]

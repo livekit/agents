@@ -53,15 +53,20 @@ struct State {
     connected: bool,
     /// The application calls (`delete_room`, ...) still running.
     tasks: Vec<OwnedTask>,
-    /// Whether `init_recording` ran, and the redaction it resolved (the job's until then).
-    recording_initialized: bool,
+    /// Redaction required of every session, independent of the primary session's choice.
+    project_redaction: bool,
     /// The dispatch asked for logs if the job ends before a session decides.
     early_logs: bool,
-    redaction: bool,
-    /// What the session records, from `init_recording`.
+    /// The primary session's effective recording settings, fixed at `init_recording` for redaction.
     recording: Option<telemetry::RecordingOptions>,
     /// `ctx.add_shutdown_callback`'s, in order.
     shutdown_callbacks: Vec<ShutdownCallback>,
+}
+
+impl State {
+    fn recording_redaction(&self) -> bool {
+        self.recording.map_or(self.project_redaction, |options| options.redaction)
+    }
 }
 
 enum ShutdownCallback {
@@ -143,8 +148,12 @@ struct ThreadReport {
 }
 
 impl JobExecution for JobRun {
+    fn project_redaction(&self) -> bool {
+        self.inner.state.lock().project_redaction
+    }
+
     fn check_recording(&self, options: &telemetry::RecordingOptions) -> Result<(), String> {
-        if self.inner.state.lock().redaction && options.audio && !options.transcript {
+        if self.inner.state.lock().recording_redaction() && options.audio && !options.transcript {
             return Err("audio upload requires transcript upload when redaction is enabled".into());
         }
         Ok(())
@@ -153,7 +162,7 @@ impl JobExecution for JobRun {
     fn update_recording(&self, mut options: telemetry::RecordingOptions) -> Result<(), String> {
         self.check_recording(&options)?;
         let mut state = self.inner.state.lock();
-        options.redaction = state.redaction;
+        options.redaction = state.recording_redaction();
         let changed = state.recording.is_some_and(|previous| previous.logs != options.logs);
         let hosted = hosted_logs();
         if changed
@@ -425,7 +434,7 @@ impl Inner {
         if let (Some(exporter), Some(job)) = (telemetry::exporter(), self.job.get()) {
             let early = {
                 let state = self.state.lock();
-                state.early_logs.then_some(state.redaction)
+                state.early_logs.then_some(state.project_redaction)
             };
             if let Some(redaction) = early.filter(|_| self.cloud.is_some() && !hosted_logs()) {
                 exporter.register_job(
@@ -747,7 +756,7 @@ impl lk_agents_abi::worker::ipc_host::JobRun for JobRun {
                 session_end,
                 session_aclose_timeout,
                 observability_url,
-                state: Mutex::new(State { redaction, ..State::default() }),
+                state: Mutex::new(State { project_redaction: redaction, ..State::default() }),
                 ended: CancellationToken::new(),
                 connecting: tokio::sync::Mutex::new(()),
                 tasks_closed: CancellationToken::new(),
@@ -776,9 +785,9 @@ impl lk_agents_abi::worker::ipc_host::JobRun for JobRun {
         self.inner.state.lock().shutdown_callbacks.push(callback);
     }
 
-    fn start_trace(&self, job: StartJob, thread: Option<String>) {
+    fn start_trace(&self, job: StartJob, thread: Option<String>) -> bool {
         let inner = &self.inner;
-        inner.state.lock().early_logs = job.info.job.enable_recording;
+        let early_logs = job.info.job.enable_recording;
         {
             use lk_agents_abi::worker::job::{dispatch_channel, job_channel, job_thread};
             let dispatched = &job.info.job;
@@ -792,9 +801,17 @@ impl lk_agents_abi::worker::ipc_host::JobRun for JobRun {
         }
         let telemetry::JobTrace { job, span } =
             telemetry::start_job(&inner.tracer, inner.cloud.as_ref(), &job, thread.as_deref());
+        let redaction = {
+            let mut state = inner.state.lock();
+            state.early_logs = early_logs;
+            // Simulations opt into redaction at session start, independently of the project.
+            state.project_redaction &= job.simulation.is_none();
+            state.project_redaction
+        };
         inner.thread_resolved(span.cx());
         let _ = inner.job.set(job);
         *inner.root.lock() = Some(span);
+        redaction
     }
 
     /// The host's `observability_url`, else the server's when it is LiveKit Cloud's.
@@ -899,17 +916,15 @@ impl lk_agents_abi::worker::ipc_host::JobRun for JobRun {
         let mut st = self.inner.state.lock();
         // Even a refused option set must not fall back to exporting the early buffer.
         st.early_logs = false;
-        let redaction = st.redaction || get("redaction", false);
+        let redaction = st.recording_redaction() || get("redaction", false);
         if redaction && get("audio", true) && !get("transcript", true) {
             return Err(WorkerError::Invalid(
                 "audio upload requires transcript upload when redaction is enabled".into(),
             ));
         }
-        if st.recording_initialized {
+        if st.recording.is_some() {
             return Ok(());
         }
-        st.recording_initialized = true;
-        st.redaction = redaction;
         let options = telemetry::RecordingOptions {
             audio: get("audio", true),
             traces: get("traces", true),
