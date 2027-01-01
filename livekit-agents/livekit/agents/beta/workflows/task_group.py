@@ -127,9 +127,8 @@ class TaskGroup(AgentTask[TaskGroupResult]):
                         )
                     )
             except _OutOfScopeError as e:
-                task_stack.insert(0, task_id)
-                for task_id in reversed(e.target_task_ids):
-                    task_stack.insert(0, task_id)
+                # A target may already be queued from an earlier correction.
+                task_stack = list(dict.fromkeys([*e.target_task_ids, task_id, *task_stack]))
                 continue
             except Exception as e:
                 if self._return_exceptions:
@@ -192,7 +191,11 @@ class TaskGroup(AgentTask[TaskGroupResult]):
             ],
         ) -> None:
             for task_id in task_ids:
-                if task_id not in self._registered_factories or task_id not in self._visited_tasks:
+                if (
+                    task_id == active_task_id
+                    or task_id not in self._registered_factories
+                    or task_id not in self._visited_tasks
+                ):
                     raise ToolError(f"unable to regress, invalid task id {task_id}")
 
             if not self._current_task.done():
