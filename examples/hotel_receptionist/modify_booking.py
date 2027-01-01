@@ -12,6 +12,7 @@ from hotel_db import (
     RoomType,
     Unavailable,
     describe_room_options,
+    speak_date,
     speak_usd,
 )
 from persona import COMMON_INSTRUCTIONS
@@ -77,8 +78,8 @@ class ModifyBookingTask(AgentTask[RoomBooking]):
         booking_facts = (
             f"\nThe loaded booking: {existing.first_name} {existing.last_name}, "
             f"{existing.room_type.replace('_', ' ')}, "
-            f"check-in {existing.check_in.strftime('%A, %B %-d')}, "
-            f"check-out {existing.check_out.strftime('%A, %B %-d')}, "
+            f"check-in {speak_date(existing.check_in)}, "
+            f"check-out {speak_date(existing.check_out)}, "
             f"{existing.guests} guest{'s' if existing.guests != 1 else ''}, "
             f"extras: {extras}, total {speak_usd(existing.total)}. "
             "These are the ONLY facts to read back - never invent dates or amounts."

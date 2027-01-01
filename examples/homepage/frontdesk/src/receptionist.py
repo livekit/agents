@@ -19,6 +19,7 @@ from clinic import (
     Clinic,
     ClinicError,
     PartOfDay,
+    spoken_time,
 )
 
 GREETING = (
@@ -307,9 +308,13 @@ When they're all set, remind them of the day and time and ask if there's anythin
         return f"Added for {DOCTOR}: {note.strip()}"
 
 
+def _spoken_birthday(born: date) -> str:
+    return f"{born:%B} {born.day}, {born.year}"
+
+
 def clock() -> str:
     now = datetime.now(CLINIC_TZ)
-    return f"It's {now:%A, %B} {now.day}, {now:%-I:%M %p} {CLINIC_TZ_NAME}."
+    return f"It's {now:%A, %B} {now.day}, {spoken_time(now)} {CLINIC_TZ_NAME}."
 
 
 def calendar_context(clinic: Clinic) -> str:
@@ -333,7 +338,7 @@ def caller_script(clinic: Clinic, state: CallState) -> str:
     """What the caller knows and wants right now, for the suggested replies."""
     days = clinic.clinic_days()
     you = clinic.appointments[0]
-    born = clinic.patients[you.patient].strftime("%B %-d, %Y")
+    born = _spoken_birthday(clinic.patients[you.patient])
     target = days[3]
     seeded = SEED["appointments"][0]
     was_at = datetime.combine(
@@ -346,7 +351,7 @@ The caller is {you.patient}, an existing patient at {CLINIC_NAME}, trying out Ri
 - Date of birth: {born}
 - Their appointment: {you.reason}, {_spoken(you.starts_at)}
 They want to move that appointment to {target:%A} morning.
-If the caller has instead said they're a new patient, they are {new_name}, born {new_dob:%B %-d, %Y}, spelled "{_read_back(new_name)}", and they want a check-up {days[2]:%A} afternoon.
+If the caller has instead said they're a new patient, they are {new_name}, born {_spoken_birthday(new_dob)}, spelled "{_read_back(new_name)}", and they want a check-up {days[2]:%A} afternoon.
 """.strip()
     if you.starts_at != was_at:
         stage = "The appointment is moved. Say thanks, that's everything, and goodbye."
@@ -375,7 +380,7 @@ def outbound_caller_script(
     clinic: Clinic, state: CallState, appointment: Appointment
 ) -> str:
     """What the patient Riley called knows and wants right now, for the suggested replies."""
-    born = clinic.patients[appointment.patient].strftime("%B %-d, %Y")
+    born = _spoken_birthday(clinic.patients[appointment.patient])
     on_file = f"""
 Riley from {CLINIC_NAME} called the caller, {appointment.patient}, to confirm their appointment. Their details, the only ones to use:
 - Full name: {appointment.patient}
@@ -409,7 +414,7 @@ def _describe(appointment: Appointment) -> dict[str, str]:
 
 
 def _spoken(starts_at: datetime) -> str:
-    return f"{starts_at:%A %B} {starts_at.day}, {starts_at:%-I:%M %p}"
+    return f"{starts_at:%A %B} {starts_at.day}, {spoken_time(starts_at)}"
 
 
 def _from_letters(spelled: str) -> str:

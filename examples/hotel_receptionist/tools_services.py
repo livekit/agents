@@ -14,6 +14,7 @@ from hotel_db import (
     FollowupKind,
     NotFound,
     Unavailable,
+    speak_date,
     speak_time,
     speak_usd,
 )
@@ -129,7 +130,7 @@ class ServicesToolsMixin:
         except Unavailable as e:
             raise ToolError(f"can't schedule that: {e} - re-confirm the date") from None
         return (
-            f"wake-up call set for room {room}, {call_date.strftime('%A, %B %-d')} at "
+            f"wake-up call set for room {room}, {speak_date(call_date)} at "
             f"{speak_time(call_time)}; reference {_speak_code(code)} | confirm it's set. If the "
             "caller worries about sleeping through: a second call comes about five minutes later "
             "if there's no answer, and no response to that sends staff up for an in-person room "
@@ -218,7 +219,7 @@ class ServicesToolsMixin:
         except (NotFound, Unavailable) as e:
             raise ToolError(str(e)) from None
         return (
-            f"{t.name} booked for {party_size} on {on_date.strftime('%A, %B %-d')}; reference "
+            f"{t.name} booked for {party_size} on {speak_date(on_date)}; reference "
             f"{_speak_code(code)}. Pickup {speak_time(t.pickup_time)} at the {t.pickup_location}; "
             f"total {speak_usd(total)} ({t.description}) | confirm the pickup time, spot, and "
             "total to the caller - these are fixed, give them as facts; no further tool call "
@@ -260,7 +261,7 @@ class ServicesToolsMixin:
         except (NotFound, Unavailable) as e:
             raise ToolError(str(e)) from None
         return (
-            f"{s.name} booked for {party_size} on {on_date.strftime('%A, %B %-d')} at "
+            f"{s.name} booked for {party_size} on {speak_date(on_date)} at "
             f"{speak_time(at_time)}; reference {_speak_code(code)}. {s.duration_min} minutes, "
             f"total {speak_usd(total)} ({s.description}) | confirm the service, date, time, and "
             "total to the caller; no further tool call is needed for this appointment."
@@ -299,7 +300,7 @@ class ServicesToolsMixin:
         except (NotFound, Unavailable) as e:
             raise ToolError(str(e)) from None
         return (
-            f"{s.name} booked for {on_date.strftime('%A, %B %-d')} at {speak_time(at_time)}; "
+            f"{s.name} booked for {speak_date(on_date)} at {speak_time(at_time)}; "
             f"reference {_speak_code(code)}. Total {speak_usd(total)} ({s.description}) | confirm "
             "the service, start time, and total to the caller - these are fixed, give them as "
             "facts; no further tool call is needed."
@@ -339,7 +340,7 @@ class ServicesToolsMixin:
             raise ToolError(str(e)) from None
         return (
             f"{a.name} ordered for delivery to {deliver_to} on "
-            f"{on_date.strftime('%A, %B %-d')}; reference {_speak_code(code)}; total "
+            f"{speak_date(on_date)}; reference {_speak_code(code)}; total "
             f"{speak_usd(total)} | confirm the arrangement, where it's going, the date, and the "
             "total to the caller - no further tool call is needed for this order."
         )
@@ -466,7 +467,7 @@ class ServicesToolsMixin:
             raise ToolError(f"can't book that: {e} - re-confirm the date") from None
         return (
             f"hotel car booked; reference {_speak_code(code)}. Pickup "
-            f"{pickup_date.strftime('%A, %B %-d')} at {speak_time(pickup_time)}, front entrance, "
+            f"{speak_date(pickup_date)} at {speak_time(pickup_time)}, front entrance, "
             f"{passengers} passenger{'s' if passengers != 1 else ''}, flat eighty-five dollars "
             "charged to the room | confirm the time, the front-entrance pickup, the cost, and "
             "the reference to the caller; no further tool call is needed for the car."

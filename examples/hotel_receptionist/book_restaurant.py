@@ -4,7 +4,15 @@ from datetime import date, time
 from typing import Annotated
 
 from context import speech_only
-from hotel_db import MAX_PARTY_SIZE, TODAY, HotelDB, RestaurantReservation, Unavailable, speak_time
+from hotel_db import (
+    MAX_PARTY_SIZE,
+    TODAY,
+    HotelDB,
+    RestaurantReservation,
+    Unavailable,
+    speak_date,
+    speak_time,
+)
 from persona import COMMON_INSTRUCTIONS
 from pydantic import Field
 
@@ -95,14 +103,14 @@ class BookRestaurantTask(AgentTask[RestaurantReservation]):
         if not open_times:
             # Same reasoning as BookRoomTask.set_stay: don't persist a
             # fully-booked date - the caller needs to pick another.
-            return f"fully booked on {on_date.strftime('%A, %B %-d')} for {party_size} - date not recorded; ask for another date"
+            return f"fully booked on {speak_date(on_date)} for {party_size} - date not recorded; ask for another date"
 
         self._date, self._party_size = on_date, party_size
         self._open_times = open_times
         if self._time and self._time not in self._open_times:
             self._time = None  # prior slot no longer open for the new date/party
         labels = ", ".join(speak_time(t) for t in sorted(self._open_times))
-        return f"party recorded ({on_date.strftime('%A, %B %-d')}, {party_size} guests); open times: {labels} | {self._status()}"
+        return f"party recorded ({speak_date(on_date)}, {party_size} guests); open times: {labels} | {self._status()}"
 
     @function_tool()
     async def choose_time(self, at_time: time, notes: str | None = None) -> str:
