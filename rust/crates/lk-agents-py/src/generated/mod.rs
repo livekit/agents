@@ -343,7 +343,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(inference::local_models_init, m)?)?;
     m.add_function(wrap_pyfunction!(inference::tts_markup_provider_key, m)?)?;
     m.add_function(wrap_pyfunction!(inference::min_reasoning_effort, m)?)?;
-    m.add_function(wrap_pyfunction!(inference::gpt_live_error_kind, m)?)?;
     m.add_function(wrap_pyfunction!(inference::amd_auto_select_models, m)?)?;
     m.add_function(wrap_pyfunction!(inference::amd_is_evaluated_model, m)?)?;
     m.add_function(wrap_pyfunction!(inference::llm_unsupported_params, m)?)?;

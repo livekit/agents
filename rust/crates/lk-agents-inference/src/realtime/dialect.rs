@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use lk_agents_abi::errors::ErrorKind;
 use lk_agents_abi::llm::realtime::{RealtimeConfigurationError, RealtimeProvider};
 use lk_agents_abi::llm::realtime_options::{Eagerness, SemanticVad, ServerVad, TurnDetection};
 
@@ -20,42 +19,6 @@ pub const FATAL_ERROR_CODES: &[&str] = &[
     "account_deactivated",
     "billing_hard_limit_reached",
 ];
-
-// The gateway refuses a session.start it cannot run. Retrying sends the same request.
-const GPT_LIVE_GATEWAY_ERRORS: &[&str] = &[
-    "invalid_model",
-    "unsupported_server_tool",
-    "unsupported_service_tier",
-    "invalid_delegated_model",
-    "unsupported_delegated_model",
-    "invalid_triggers",
-    "decisions_not_enabled",
-    "decisions_not_available",
-];
-
-/// A new code must not hide a known terminal type. Prefer a recognized code when both match.
-fn error_kind(code: Option<&str>, type_: Option<&str>, extra: &[&str]) -> ErrorKind {
-    for value in code.into_iter().chain(type_) {
-        if FATAL_ERROR_CODES.contains(&value) {
-            return match value {
-                "invalid_api_key" | "account_deactivated" => ErrorKind::Auth,
-                _ => ErrorKind::Quota,
-            };
-        }
-        if extra.contains(&value) {
-            return ErrorKind::InvalidRequest;
-        }
-    }
-    ErrorKind::Server
-}
-
-pub(crate) fn gpt_live_error_kind(
-    code: Option<&str>,
-    type_: Option<&str>,
-    gateway: bool,
-) -> ErrorKind {
-    error_kind(code, type_, if gateway { GPT_LIVE_GATEWAY_ERRORS } else { &[] })
-}
 
 /// OpenAI can change the code while keeping the same terminal error type.
 pub fn is_fatal_error(code: Option<&str>, type_: Option<&str>) -> bool {
@@ -358,7 +321,9 @@ impl Dialect {
 impl Dialect {
     /// `_is_fatal_error`, with this provider's own terminal codes.
     pub fn is_fatal(&self, code: Option<&str>, type_: Option<&str>) -> bool {
-        !error_kind(code, type_, self.extra_fatal_codes).retryable()
+        code.into_iter().chain(type_).any(|value| {
+            FATAL_ERROR_CODES.contains(&value) || self.extra_fatal_codes.contains(&value)
+        })
     }
 
     /// The dialect a `base_url` speaks: xAI's host is xAI's protocol, anything else OpenAI's.
@@ -455,23 +420,6 @@ mod tests {
         assert!(server_turn_taking(Some(&vad(None))));
         assert!(!server_turn_taking(Some(&vad(Some(false)))));
         assert!(!server_turn_taking(None));
-    }
-
-    #[test]
-    fn gpt_live_shares_terminal_errors_and_scopes_gateway_rejections() {
-        assert_eq!(
-            gpt_live_error_kind(Some("credit_balance_exhausted"), None, false),
-            ErrorKind::Quota
-        );
-        assert_eq!(
-            gpt_live_error_kind(Some("new_code"), Some("invalid_api_key"), false),
-            ErrorKind::Auth
-        );
-        assert_eq!(
-            gpt_live_error_kind(None, Some("invalid_triggers"), true),
-            ErrorKind::InvalidRequest
-        );
-        assert_eq!(gpt_live_error_kind(None, Some("invalid_triggers"), false), ErrorKind::Server);
     }
 
     // Catches: reading only `error.code` when classifying a fatal error.

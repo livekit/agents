@@ -13,13 +13,14 @@ from urllib.parse import urlparse, urlunparse
 from pydantic import JsonValue, TypeAdapter
 
 from livekit import rtc
-from livekit.agents import APIError, TokenUsage, _core, llm, utils
+from livekit.agents import APIError, TokenUsage, llm, utils
 from livekit.agents.llm import duplex as llm_duplex
 from livekit.agents.metrics import LLMMetrics, Metadata, RealtimeModelMetrics
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
     APIConnectOptions,
+    ErrorKind,
     NotGivenOr,
 )
 from livekit.agents.utils import is_given
@@ -62,6 +63,15 @@ _SPEAK_NOW = "Do not wait for the caller to speak first. After that, pause and l
 _ASK_INSTRUCTED = f"Immediately follow the instruction below. {_SPEAK_NOW}"
 _ASK_TYPED = f"Reply to the caller now, don't repeat what they said. {_SPEAK_NOW}"
 _ASK_BARE = f"Reply to the caller now. {_SPEAK_NOW}"
+
+# error codes that end the session; any other error event is recoverable
+_ERROR_KINDS: dict[str, ErrorKind] = {
+    "insufficient_quota": "quota",
+    "credit_balance_exhausted": "quota",
+    "invalid_api_key": "auth",
+    "account_deactivated": "auth",
+    "billing_hard_limit_reached": "quota",
+}
 
 _TOOL_SCHEMA = TypeAdapter(dict[str, JsonValue])
 
@@ -850,14 +860,18 @@ class GPTVoiceSession(
             ),
         )
 
-    _uses_gateway = False
+    _error_kinds = _ERROR_KINDS
 
     def _handle_error(self, body: types.ErrorBody | None) -> None:
-        code = body.get("code") if body else None
-        error_type = body.get("type") if body else None
+        kind: ErrorKind = "server"
+        if body is not None:
+            for value in (body.get("code"), body.get("type")):
+                if isinstance(value, str) and value in self._error_kinds:
+                    kind = self._error_kinds[value]
+                    break
         error = APIError(
             "GPT-Live returned an error",
-            kind=_core.gpt_live_error_kind(code, error_type, self._uses_gateway),
+            kind=kind,
             detail=json.dumps(body),
         )
         if not error.retryable:

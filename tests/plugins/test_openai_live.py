@@ -867,28 +867,33 @@ def test_gateway_cannot_restrict_in_session_decisions_to_a_region(
 
 
 @pytest.mark.parametrize(
-    ("code", "error_type", "kind"),
+    ("gateway", "code", "error_type", "kind"),
     [
-        ("invalid_triggers", None, "invalid_request"),
-        ("credit_balance_exhausted", "invalid_request_error", "quota"),
-        ("new_code", "insufficient_quota", "quota"),
-        ("new_code", "invalid_triggers", "invalid_request"),
-        ("server_error", "server_error", "server"),
+        (True, "invalid_triggers", None, "invalid_request"),
+        (True, "credit_balance_exhausted", "invalid_request_error", "quota"),
+        (True, "new_code", "insufficient_quota", "quota"),
+        (True, "new_code", "invalid_triggers", "invalid_request"),
+        (False, "new_code", "invalid_triggers", "server"),
+        (False, "credit_balance_exhausted", None, "quota"),
+        (False, "new_code", "invalid_api_key", "auth"),
+        (False, "server_error", "server_error", "server"),
     ],
 )
-async def test_gateway_classifies_errors_by_code_and_type(
-    code: str, error_type: str | None, kind: str
+async def test_live_classifies_errors_by_code_and_type(
+    gateway: bool, code: str, error_type: str | None, kind: str
 ) -> None:
     """A new code must not hide a terminal error type. https://github.com/livekit/agents/pull/7819"""
     peer = _Peer()
     app = web.Application()
     app.router.add_get("/v1/live/sessions", peer.handle)
     async with TestServer(app) as server, http.open():
-        model = inference.DuplexModel(
-            "openai/gpt-live-1",
-            base_url=str(server.make_url("/v1")),
-            api_key="key",
-            api_secret="secret",
+        url = str(server.make_url("/v1"))
+        model = (
+            inference.DuplexModel(
+                "openai/gpt-live-1", base_url=url, api_key="key", api_secret="secret"
+            )
+            if gateway
+            else GPTLiveModel(base_url=url, api_key="key")
         )
         live = model.session()
         errors: list[llm.RealtimeModelError] = []

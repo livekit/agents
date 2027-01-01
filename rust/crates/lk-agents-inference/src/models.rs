@@ -32,18 +32,6 @@ impl InferenceModels for Models {
         crate::llm::models::min_reasoning_effort(&model).map(str::to_owned)
     }
 
-    fn gpt_live_error_kind(
-        code: Option<String>,
-        error_type: Option<String>,
-        gateway: bool,
-    ) -> lk_agents_abi::errors::ErrorKind {
-        crate::realtime::dialect::gpt_live_error_kind(
-            code.as_deref(),
-            error_type.as_deref(),
-            gateway,
-        )
-    }
-
     fn amd_auto_select_models(livekit_url: String, api_key: String, api_secret: String) -> bool {
         crate::amd::auto_select_models(&livekit_url, &api_key, &api_secret)
     }
