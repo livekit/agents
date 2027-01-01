@@ -22,11 +22,13 @@ from ..llm.tool_context import (
 from ..voice import Agent
 from ..voice.agent_session import VoiceSession, VoiceTask, _live_binding
 from ..voice.events import RunContext
+from ._spelling import join_spelled_identifiers
 
 __all__ = [
     "GetDtmfTask",
     "GetEmailTask",
     "is_expired",
+    "join_spelled_identifiers",
     "normalize_date_of_birth",
     "receive_dtmf",
 ]

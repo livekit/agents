@@ -268,3 +268,4 @@ If the human agent accepts, `run()` returns a `WarmTransferResult` with
 | `DtmfEvent` | the keypad keys: `"0"` to `"9"`, `"*"`, `"#"` and `"A"` to `"D"` |
 | `receive_dtmf(room, num_digits=, timeout=, stop_event=)` | keypad digits as a `GetDtmfResult`, up to the `stop_event` `DtmfEvent` or an inter-digit timeout; `format_dtmf` and `dtmf_event_to_code` render them |
 | `validate_card_number`, `is_expired`, `normalize_date_of_birth`, `normalize_email_address`, `normalize_phone_number` | the checks a capture tool runs on what the model heard |
+| `join_spelled_identifiers(text, case="lower")` | a transcript with each spelled-out identifier written as the value ("j a n e underscore 1 2" becomes "jane_12"; spelling-alphabet words, "x as in y", "double s" and digit words included), for an `on_user_turn_completed` hook to add under the person's words; ordinary speech comes back unchanged |
