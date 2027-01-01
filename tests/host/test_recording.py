@@ -145,6 +145,45 @@ async def test_project_redaction_and_simulation_opt_in(
     assert ("session content" in logs) != redacted
 
 
+@pytest.mark.parametrize(
+    ("simulation", "primary_opt_in", "secondary_opt_in", "expected"),
+    [
+        (True, True, False, [False, True]),
+        (True, False, True, [True, False]),
+        (False, False, False, [False, False]),
+    ],
+)
+async def test_session_reports_apply_redaction_independently(
+    run_job: RunJob,
+    simulation: bool,
+    primary_opt_in: bool,
+    secondary_opt_in: bool,
+    expected: list[bool],
+) -> None:
+    """Only project policy is shared. Each session can redact its own report."""
+    visible: list[bool] = []
+
+    async def entrypoint(ctx: JobContext) -> None:
+        async with (
+            VoiceSession(vad=None, llm=FakeLLM(["first"])) as primary,
+            VoiceSession(vad=None, llm=FakeLLM(["second"])) as secondary,
+        ):
+            await primary.start(Agent(instructions="Help."), record={"redaction": primary_opt_in})
+            await secondary.start(
+                Agent(instructions="Help."), record={"redaction": secondary_opt_in}
+            )
+            for session, text in ((primary, "first question"), (secondary, "second question")):
+                await session.generate_reply(user_input=text)
+                visible.append(text in str(ctx.make_session_report(session).events))
+        ctx.shutdown("done")
+
+    job = proto.Job(id="AJ_reports", enable_recording=True, enable_redaction=True)
+    if simulation:
+        job.attributes["lk.simulator.dispatch"] = '{"simulationRunId":"SR_reports"}'
+    await run_job(entrypoint, job)
+    assert visible == expected
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 async def test_hosted_job_logs_follow_session_updates(
     run_job: RunJob, hosted_dir: Path, enabled: bool

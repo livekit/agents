@@ -353,7 +353,7 @@ pub enum FrameworkShutdown {
 #[crate::host(native(refused = "expected a native JobRun"))]
 pub trait JobExecution: Any + Send + Sync {
     /// Whether the job requires its sessions to redact report events.
-    fn redaction(&self) -> bool {
+    fn project_redaction(&self) -> bool {
         false
     }
     /// Whether `update_recording` takes `options`, the reason when it does not.

@@ -753,7 +753,10 @@ async fn simulation_redaction_requires_an_explicit_session_request() {
         ]));
         assert_eq!(result.is_err(), redacted, "audio without a transcript: {dispatch}");
         run.init_recording(BTreeMap::from([("redaction".into(), requested)])).unwrap();
-        assert_eq!(run.redaction(), redacted);
+        // Updating uploads must preserve the primary session's initial redaction choice.
+        run.update_recording(telemetry::RecordingOptions::default()).unwrap();
+        let audio_only = telemetry::RecordingOptions { transcript: false, ..Default::default() };
+        assert_eq!(run.check_recording(&audio_only).is_err(), redacted);
     }
 }
 

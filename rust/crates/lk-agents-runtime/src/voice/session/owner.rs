@@ -470,7 +470,7 @@ impl Inner {
         let _ = self.console_recording.set(args.console.is_some() && record_audio);
         let Some(job) = job else { return Ok(()) };
         let run = job.run();
-        let _ = self.job_redaction.set(run.redaction());
+        let _ = self.job_redaction.set(run.project_redaction());
         if capture_audio {
             let dir = std::path::PathBuf::from(job.recording_dir()?);
             let path = dir.join("audio.ogg").to_string_lossy().into_owned();

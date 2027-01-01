@@ -82,7 +82,8 @@ impl SessionStartPlans {
         let recording = if job_enabled && is_primary {
             update_recording(RecordingOptions::default(), request)
         } else {
-            RECORDING_ALL_OFF
+            // A session can redact its own report even when it cannot upload a recording.
+            RecordingOptions { redaction: request.redaction.unwrap_or(false), ..RECORDING_ALL_OFF }
         };
         StartPlan {
             recording,
