@@ -203,6 +203,11 @@ _PROSE_TOKEN = re.compile(r"([^\W_]+)[.,!?;:']*")
 # terms whose punctuation is part of their identity and must not collapse to
 # the bare word (c++ vs c#)
 _SPECIAL_TERM = re.compile(r"[^\W_]+[+#]+")
+# CJK (Chinese/Japanese) characters are written without spaces, so a run such as
+# "查询指定城市的天气预报" collapses into a single `[^\W_]+` token that nothing
+# matches. Emit each CJK character as its own token instead. CJK Unified
+# Ideographs, extensions A/B, and Compatibility Ideographs plus Hiragana/Katakana.
+_CJK_CHAR = re.compile(r"[\u4E00-\u9FFF\u3400-\u4DBF\uF900-\uFAFF\u3040-\u30FF]")
 
 
 def _keywords(query: str) -> list[str]:
@@ -218,9 +223,30 @@ def _keywords(query: str) -> list[str]:
 def _bm25_tokens(text: str) -> list[str]:
     """Lowercase word tokens (punctuation dropped, underscores split) plus
     punctuation-bearing terms (c++, c#) kept verbatim so distinct terms stay
-    distinct."""
+    distinct.
+
+    CJK (Chinese/Japanese) runs are written without spaces and are word
+    characters, so they must not be swallowed into one token; each CJK
+    character is emitted as its own token."""
     lowered = text.lower()
-    return re.findall(r"[^\W_]+", lowered) + _SPECIAL_TERM.findall(lowered)
+    tokens: list[str] = []
+    word: list[str] = []
+
+    def flush_word() -> None:
+        if word:
+            tokens.append("".join(word))
+            word.clear()
+
+    for ch in lowered:
+        if _CJK_CHAR.fullmatch(ch):
+            flush_word()
+            tokens.append(ch)
+        elif not re.match(r"\W", ch) and ch != "_":
+            word.append(ch)
+        else:
+            flush_word()
+    flush_word()
+    return tokens + _SPECIAL_TERM.findall(lowered)
 
 
 class KeywordSearchStrategy:
