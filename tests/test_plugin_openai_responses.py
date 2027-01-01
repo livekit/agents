@@ -11,7 +11,11 @@ import httpx2 as httpx
 import pytest
 from openai import AsyncOpenAI
 from openai.types import Reasoning
-from openai.types.responses import ResponseCreatedEvent, ResponseIncompleteEvent
+from openai.types.responses import (
+    ResponseCompletedEvent,
+    ResponseCreatedEvent,
+    ResponseIncompleteEvent,
+)
 
 from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, llm as agents_llm
 from livekit.plugins.openai.responses.llm import (
@@ -972,6 +976,79 @@ async def test_chained_request_sends_only_items_after_previous_response() -> Non
     assert len(interrupted["input"]) == 8
     assert last["previous_response_id"] == "resp_3"
     assert last["input"] == [{"role": "user", "content": "Bye"}]
+
+
+async def test_unstored_http_turn_is_not_chained_from() -> None:
+    def _events(n: int, text: str) -> _ReplayHTTPStream:
+        response = {
+            **_RESPONSE_CREATED["response"],
+            "id": f"resp_{n}",
+            "status": "completed",
+            "output": [_output_message(text)],
+        }
+        created = {"type": "response.created", "sequence_number": 0, "response": response}
+        completed = {"type": "response.completed", "sequence_number": 1, "response": response}
+        return _ReplayHTTPStream(
+            [  # type: ignore[arg-type]
+                ResponseCreatedEvent.model_validate(created),
+                ResponseCompletedEvent.model_validate(completed),
+            ]
+        )
+
+    replies = iter(["one", "two", "three", "four"])
+    counter = iter(range(1, 5))
+    client = MagicMock()
+    client._base_url = httpx.URL("https://api.openai.com/v1")
+    client.responses.create = AsyncMock(
+        side_effect=lambda **_kwargs: _events(next(counter), next(replies))
+    )
+    llm_model = ResponsesLLM(model="gpt-4.1", client=client, store=True, use_websocket=False)
+
+    async def _turn(extra_kwargs: dict[str, object] | None = None) -> None:
+        stream = (
+            llm_model.chat(
+                chat_ctx=chat_ctx,
+                conn_options=APIConnectOptions(max_retry=0, timeout=5.0),
+                extra_kwargs=extra_kwargs,
+            )
+            if extra_kwargs is not None
+            else llm_model.chat(
+                chat_ctx=chat_ctx,
+                conn_options=APIConnectOptions(max_retry=0, timeout=5.0),
+            )
+        )
+        async with stream:
+            async for _ in stream:
+                pass
+
+    chat_ctx = agents_llm.ChatContext.empty()
+    chat_ctx.add_message(role="user", content="a")
+    await _turn()
+    chat_ctx.add_message(role="assistant", content="one")
+    chat_ctx.add_message(role="user", content="b")
+    await _turn(extra_kwargs={"store": False})
+    chat_ctx.add_message(role="assistant", content="two")
+    chat_ctx.add_message(role="user", content="c")
+    await _turn()
+    chat_ctx.add_message(role="assistant", content="three")
+    chat_ctx.add_message(role="user", content="d")
+    await _turn()
+    await llm_model.aclose()
+
+    first, second, third, fourth = (c.kwargs for c in client.responses.create.await_args_list)
+    assert first["store"] is True
+    assert "previous_response_id" not in first
+    # per-call store=False skips chaining from resp_1 and clears the cache
+    assert second["store"] is False
+    assert "previous_response_id" not in second
+    assert len(second["input"]) == 3
+    # follow-up after an unstored turn resends full history without previous_response_id
+    assert third["store"] is True
+    assert "previous_response_id" not in third
+    assert len(third["input"]) == 5
+    # subsequent stored turn resumes chaining from resp_3
+    assert fourth["previous_response_id"] == "resp_3"
+    assert fourth["input"] == [{"role": "user", "content": "d"}]
 
 
 def _phase_message(item_id: str, phase: str | None, text: str) -> dict:
