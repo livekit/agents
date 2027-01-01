@@ -18,7 +18,7 @@ This example shows a warm transfer workflow for call centers when a customer req
 
 **Using the WarmTransferTask**
 
-The `WarmTransferTask` from `livekit.agents.beta.workflows` simplifies the warm transfer flow. You don't need to implement the transfer logic yourself - just call the task with the target phone number and SIP trunk ID:
+The `WarmTransferTask` from `livekit.agents.workflows` simplifies the warm transfer flow. You don't need to implement the transfer logic yourself - just call the task with the target phone number and SIP trunk ID:
 
 ```python
 result = await WarmTransferTask(

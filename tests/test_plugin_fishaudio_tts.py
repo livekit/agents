@@ -27,10 +27,10 @@ def test_default_model_is_s3_pro():
 
 
 def test_model_variants_accepted():
-    """s1, s2-pro, s2.1-pro, s3-pro, and drama-3 are all accepted."""
+    """s2-pro, s2.1-pro, s3-pro, and drama-3 are all accepted."""
     from livekit.plugins.fishaudio import TTS
 
-    for model in ("s1", "s2-pro", "s2.1-pro", "s3-pro", "drama-3"):
+    for model in ("s2-pro", "s2.1-pro", "s3-pro", "drama-3"):
         assert TTS(api_key="test-key", model=model).model == model
 
 
@@ -241,35 +241,25 @@ def test_generation_tuning_validated():
         tts.update_options(early_stop_threshold=-0.1)
 
 
-def test_normalize_loudness_dropped_on_s1_constructor():
-    """On the s1 model normalize_loudness is dropped (warn log), not sent."""
+def test_deprecated_s1_warns_once(caplog: pytest.LogCaptureFixture):
+    """s1 warns when it is chosen, and the message itself names both models."""
     from livekit.plugins.fishaudio import TTS
-    from livekit.plugins.fishaudio.tts import _build_tts_request
 
-    tts = TTS(api_key="test-key", model="s1", normalize_loudness=True)
-    assert _build_tts_request(tts._opts, text="hi")["prosody"] is None
-
-
-def test_normalize_loudness_dropped_on_s1_update_options():
-    """update_options refuses normalize_loudness while the model is s1."""
-    from livekit.plugins.fishaudio import TTS
-    from livekit.plugins.fishaudio.tts import _build_tts_request
+    def warnings() -> list[tuple[str, str]]:
+        for record in caplog.records:
+            assert "s1" in record.getMessage() and "s3-pro" in record.getMessage()
+        return [(r.model, r.replacement_model) for r in caplog.records]
 
     tts = TTS(api_key="test-key", model="s1")
-    tts.update_options(normalize_loudness=True)
-    assert _build_tts_request(tts._opts, text="hi")["prosody"] is None
+    assert warnings() == [("s1", "s3-pro")]
+    tts.update_options(model="s1", normalize_loudness=False)
+    assert warnings() == [("s1", "s3-pro")]
 
-
-def test_normalize_loudness_dropped_on_model_switch_to_s1():
-    """Switching to s1 drops a previously set normalize_loudness."""
-    from livekit.plugins.fishaudio import TTS
-    from livekit.plugins.fishaudio.tts import _build_tts_request
-
-    tts = TTS(api_key="test-key", model="s2-pro", normalize_loudness=True)
-    assert _build_tts_request(tts._opts, text="hi")["prosody"] == {"normalize_loudness": True}
-
+    caplog.clear()
+    tts = TTS(api_key="test-key")
+    assert warnings() == []
     tts.update_options(model="s1")
-    assert _build_tts_request(tts._opts, text="hi")["prosody"] is None
+    assert warnings() == [("s1", "s3-pro")]
 
 
 def test_normalize_loudness_kept_on_s2_pro_family():
@@ -337,16 +327,24 @@ class FishSocket(FakeWebSocket):
 
 
 class FishServer:
-    """Stands in for the HTTP session: each connection gets the next script."""
+    """Stands in for the HTTP session: each connection gets the next script, a POST is refused."""
 
     def __init__(self, *scripts: Callable[[FishSocket, str], None]) -> None:
         self.sockets: list[FishSocket] = []
+        self.headers: list[dict[str, str]] = []
+        self.posted: list[bytes] = []
         self._scripts = scripts
 
     def ws_connect(self, *args, **kwargs) -> FishSocket:
+        self.headers.append(kwargs["headers"])
         ws = FishSocket(self._scripts[len(self.sockets)])
         self.sockets.append(ws)
         return ws
+
+    def post(self, *args, **kwargs):
+        self.headers.append(kwargs["headers"])
+        self.posted.append(kwargs["data"])
+        raise aiohttp.ClientConnectionError
 
 
 def _speaks(ws: FishSocket, event: str) -> None:
@@ -386,6 +384,38 @@ async def _fish(*scripts):
         yield tts, server, errors
     finally:
         await tts.aclose()
+
+
+@pytest.mark.parametrize("switch", [False, True])
+async def test_deprecated_s1_is_sent_as_is(switch: bool):
+    """Fish Audio decides what serves s1, so the name and the options reach it unchanged."""
+    from livekit.agents import APIConnectionError, APIConnectOptions
+    from livekit.plugins.fishaudio import TTS
+
+    server = FishServer(_speaks)
+    tts = TTS(
+        api_key="test-key",
+        model="s3-pro" if switch else "s1",
+        normalize_loudness=False,
+        output_format="pcm",
+        http_session=server,
+    )
+    if switch:
+        tts.update_options(model="s1")
+    try:
+        stream = tts.stream()
+        stream.push_text("Hello there.")
+        stream.end_input()
+        await _collect(stream)
+        with pytest.raises(APIConnectionError):
+            await _collect(tts.synthesize("hi", conn_options=APIConnectOptions(max_retry=0)))
+    finally:
+        await tts.aclose()
+
+    assert [headers["model"] for headers in server.headers] == ["s1", "s1"]
+    start = msgpack.unpackb(server.sockets[0].sent[0])
+    assert start["request"]["prosody"] == {"normalize_loudness": False}
+    assert msgpack.unpackb(server.posted[0])["prosody"] == {"normalize_loudness": False}
 
 
 async def test_error_event_fails_the_stream():
