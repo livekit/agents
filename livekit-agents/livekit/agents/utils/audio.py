@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import threading
 from collections.abc import AsyncGenerator
 
 import aiofiles
@@ -17,6 +18,35 @@ AudioBuffer = list[rtc.AudioFrame] | rtc.AudioFrame
 
 combine_frames = rtc.combine_audio_frames
 merge_frames = rtc.combine_audio_frames
+
+_resampler_init_lock = threading.Lock()
+
+
+def create_audio_resampler(
+    input_rate: int,
+    output_rate: int,
+    *,
+    num_channels: int = 1,
+    quality: rtc.AudioResamplerQuality | None = None,
+) -> rtc.AudioResampler:
+    """Create an ``rtc.AudioResampler`` serialized across threads.
+
+    Concurrent ``rtc.AudioResampler`` initialization across threads can segfault
+    in the underlying FFI layer (see #7432).
+    """
+    with _resampler_init_lock:
+        if quality is None:
+            return rtc.AudioResampler(
+                input_rate=input_rate,
+                output_rate=output_rate,
+                num_channels=num_channels,
+            )
+        return rtc.AudioResampler(
+            input_rate=input_rate,
+            output_rate=output_rate,
+            num_channels=num_channels,
+            quality=quality,
+        )
 
 
 def silence_frame(duration: float, sample_rate: int, num_channels: int = 1) -> rtc.AudioFrame:
@@ -325,7 +355,7 @@ class AudioArrayBuffer:
         """
         frames: list[rtc.AudioFrame] = []
         if self._resampler is None and frame.sample_rate != self._sample_rate:
-            self._resampler = rtc.AudioResampler(
+            self._resampler = create_audio_resampler(
                 input_rate=frame.sample_rate,
                 output_rate=self._sample_rate,
                 num_channels=frame.num_channels,
