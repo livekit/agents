@@ -9,8 +9,8 @@ from unittest.mock import AsyncMock, MagicMock
 import aiohttp
 import pytest
 
-from livekit.agents import APIConnectionError
-from livekit.agents.types import NOT_GIVEN
+from livekit.agents import APIConnectionError, APIStatusError
+from livekit.agents.types import NOT_GIVEN, APIConnectOptions
 from livekit.agents.utils import aio
 
 pytestmark = pytest.mark.plugin("inworld")
@@ -277,6 +277,55 @@ async def test_failed_handshake_fails_all_waiters_and_reconnects():
             await waiter
     assert tts._get_connection() is not conn
     await tts.aclose()
+
+
+@pytest.mark.parametrize(
+    ("status", "retryable", "handshakes"),
+    [(401, False, 1), (403, False, 1), (429, True, 3), (503, True, 3)],
+)
+async def test_rejected_handshake_keeps_its_status(status, retryable, handshakes):
+    """A rejected key fails at once; a rate limit or an outage is still retried."""
+    ws_connect = AsyncMock(
+        side_effect=aiohttp.WSServerHandshakeError(
+            MagicMock(), (), status=status, message="Invalid response status"
+        )
+    )
+    tts = _tts_with_ws_connect(ws_connect)
+    stream = tts.stream(
+        conn_options=APIConnectOptions(max_retry=2, retry_interval=0.01, timeout=5.0)
+    )
+    stream.push_text("Hello there.")
+    stream.end_input()
+
+    with pytest.raises(APIStatusError) as exc_info:
+        async for _ in stream:
+            pass
+    await tts.aclose()
+
+    assert (exc_info.value.status_code, exc_info.value.retryable) == (status, retryable)
+    assert ws_connect.await_count == handshakes
+
+
+async def test_handshake_rejected_with_499_is_not_taken_for_a_cancellation():
+    """The base class ends a stream silently on 499, so a remote one is a connection error."""
+    ws_connect = AsyncMock(
+        side_effect=aiohttp.WSServerHandshakeError(
+            MagicMock(), (), status=499, message="Invalid response status"
+        )
+    )
+    tts = _tts_with_ws_connect(ws_connect)
+    stream = tts.stream(
+        conn_options=APIConnectOptions(max_retry=2, retry_interval=0.01, timeout=5.0)
+    )
+    stream.push_text("Hello there.")
+    stream.end_input()
+
+    with pytest.raises(APIConnectionError):
+        async for _ in stream:
+            pass
+    await tts.aclose()
+
+    assert ws_connect.await_count == 3
 
 
 async def test_handshake_timeout_fails_waiters():

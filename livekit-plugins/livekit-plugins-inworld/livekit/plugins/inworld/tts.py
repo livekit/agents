@@ -35,6 +35,7 @@ from livekit.agents._exceptions import (
     APIError,
     APIStatusError,
     APITimeoutError,
+    create_api_error_from_http,
 )
 from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 from livekit.agents.types import (
@@ -221,7 +222,8 @@ class _InworldConnection:
         """Open the WebSocket and start the send, receive and cleanup loops.
 
         If the handshake fails or exceeds HANDSHAKE_TIMEOUT, the connection is closed and
-        every registered context's waiter fails with APIConnectionError.
+        every registered context's waiter fails: with APIStatusError when Inworld rejects
+        the handshake, and with APIConnectionError otherwise.
         """
         if self._closed:
             return
@@ -245,7 +247,15 @@ class _InworldConnection:
                 "failed to connect to Inworld TTS WebSocket",
                 extra={"request_id": request_id, ATTR_LK_ERROR: str(e) or type(e).__name__},
             )
-            await self._handle_connection_error(APIConnectionError())
+            error: APIError = APIConnectionError()
+            if isinstance(e, aiohttp.WSServerHandshakeError) and e.status != 499:
+                # Keep the status, so a rejected key or request is not retried. 499 stays a
+                # connection error: the base class ends a stream without an error on it, as a
+                # local cancellation.
+                error = create_api_error_from_http(
+                    "Inworld TTS WebSocket handshake failed", status=e.status
+                )
+            await self._handle_connection_error(error)
             return
 
         logger.debug(
