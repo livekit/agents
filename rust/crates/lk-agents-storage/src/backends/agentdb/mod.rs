@@ -291,6 +291,20 @@ impl AgentDbStorage {
         &self.opts
     }
 
+    /// The service consumes the request key on create and keeps it out of thread metadata.
+    pub(crate) async fn resolve_thread(
+        &self,
+        scope: &str,
+        key: &str,
+    ) -> Result<ThreadRecord, StorageError> {
+        self.create_thread(CreateRequest {
+            scope: scope.into(),
+            attributes: [("lk.a2a.first_message.v1".into(), key.into())].into(),
+            ..Default::default()
+        })
+        .await
+    }
+
     /// The threads service: map its errors with [`service_error`].
     pub fn threads(&self) -> &ThreadClient {
         self.api.threads()

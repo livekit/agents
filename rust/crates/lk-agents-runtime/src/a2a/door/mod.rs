@@ -52,7 +52,7 @@ const CREATE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// What a sent message's turn runs its handler in.
 struct TurnCall<'a> {
-    host_context: Option<lk_agents_abi::HostRef>,
+    serving: TextServing,
     span: &'a mut telemetry::ScopedSpan<telemetry::A2aRequest>,
 }
 /// The transport's database frame ceiling also bounds one decoded door payload.
@@ -202,6 +202,28 @@ impl Door {
         host_context: Option<lk_agents_abi::HostRef>,
         parent: Option<telemetry::Cx>,
     ) -> Response {
+        self.dispatch_serving(
+            body,
+            principal,
+            version,
+            last_event_id,
+            body_size,
+            TextServing { host_context, ..Default::default() },
+            parent,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "one request's exchange")]
+    fn dispatch_serving(
+        &self,
+        body: Vec<u8>,
+        principal: AuthPrincipal,
+        version: Option<String>,
+        last_event_id: Option<String>,
+        body_size: Option<usize>,
+        serving: TextServing,
+        parent: Option<telemetry::Cx>,
+    ) -> Response {
         let body_size = body_size.unwrap_or(body.len()).max(body.len());
         let admission = self.admission.try_exchange(body_size);
         let decoded = rpc::admit(
@@ -230,7 +252,7 @@ impl Door {
             let _admission = admission;
             let id = request.id.clone();
             if let Err(error) =
-                inner.execute(request, principal, last_event_id, sender.clone(), host_context, parent).await
+                inner.execute(request, principal, last_event_id, sender.clone(), serving, parent).await
                 && !sender.try_send(match error {
                     DoorError::Storage(error) => Ok(rpc::storage_failure(id, &error)),
                     auth => Err(auth),
@@ -291,7 +313,7 @@ impl Inner {
         principal: AuthPrincipal,
         last_event_id: Option<String>,
         sender: Sender,
-        host_context: Option<lk_agents_abi::HostRef>,
+        serving: TextServing,
         parent: Option<telemetry::Cx>,
     ) -> Result<(), DoorError> {
         let id = request.id;
@@ -307,7 +329,7 @@ impl Inner {
                     },
                 );
                 span.set_channel(&lk_agents_core::a2a::policy::channel_of(&message));
-                let call = TurnCall { host_context, span: &mut span };
+                let call = TurnCall { serving, span: &mut span };
                 let sent =
                     self.send(id, &principal, message, history_length, streaming, &sender, call);
                 let sent = sent.await;
@@ -704,20 +726,38 @@ impl Inner {
         }
     }
 
-    /// The thread a message is for: the one it names, else a new one in the grant's scope;
-    /// `None` when the named thread does not exist.
+    /// Worker and JSON-RPC IDs can change between deliveries. The storage backend
+    /// scopes the key to the project and authorized thread scope.
+    fn first_message_key(&self, serving: &TextServing, caller: &str, message_id: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for field in [
+            self.namespace.project_id().as_str(),
+            &serving.agent_name,
+            &serving.deployment,
+            &self.endpoint_name,
+            &self.partition_key,
+            caller,
+            message_id,
+        ] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+        format!("{:x}", hash.finalize())
+    }
+
+    /// A named thread must exist. A first message creates or recovers its own thread.
     async fn context(
         &self,
         principal: &AuthPrincipal,
-        context: Option<&str>,
+        message: &a2a::Message,
+        serving: &TextServing,
     ) -> Result<Option<String>, DoorError> {
-        let (id, scope) = match context {
+        let (id, scope) = match message.context_id.as_deref() {
             None => {
-                let request = livekit_protocol::agent::agent_thread::CreateRequest {
-                    scope: first_message_scope(principal)?.to_owned(),
-                    ..Default::default()
-                };
-                let info = self.namespace.storage().await?.create_thread(request).await?;
+                let scope = first_message_scope(principal)?;
+                let key = self.first_message_key(serving, &principal.identity, &message.message_id);
+                let info = self.namespace.resolve_thread(scope, &key).await?;
                 (info.thread_id, Some(info.scope))
             }
             Some(context) => match self.namespace.storage().await?.get_thread(context).await {
@@ -741,7 +781,7 @@ impl Inner {
         sender: &Sender,
         call: TurnCall<'_>,
     ) -> Result<Vec<DoorFrame>, DoorError> {
-        let context = match self.context(principal, message.context_id.as_deref()).await? {
+        let context = match self.context(principal, &message, &call.serving).await? {
             Some(context) => context,
             None => {
                 let unknown = message.context_id.unwrap_or_default();
@@ -831,7 +871,7 @@ impl Inner {
             namespace: Some(self.namespace.clone()),
             endpoint: Some(self.endpoint_name.clone()),
             publisher: Some(publisher.clone()),
-            host_context: call.host_context,
+            host_context: call.serving.host_context,
             span: call.span.cx().span(),
             cancels: self.owner.clone(),
             ..Turn::new(

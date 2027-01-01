@@ -135,17 +135,15 @@ async fn rpc<E: HttpExchange>(
     if let Some(negotiated) = lk_agents_core::a2a::rpc::extensions_header(requested.as_deref()) {
         headers.push((EXTENSIONS_HEADER.to_ascii_lowercase().into_bytes(), negotiated.into()));
     }
-    let responses = door
-        .dispatch(
-            body,
-            principal,
-            header(&head.headers, "a2a-version"),
-            header(&head.headers, "last-event-id"),
-            Some(received),
-            serving.host_context,
-            Some(cx),
-        )
-        .await;
+    let responses = door.dispatch_serving(
+        body,
+        principal,
+        header(&head.headers, "a2a-version"),
+        header(&head.headers, "last-event-id"),
+        Some(received),
+        serving,
+        Some(cx),
+    );
     let first = match responses.next().await {
         Ok(Some(first)) => first,
         Ok(None) => return Err(HostError::new("the A2A door produced no response")),

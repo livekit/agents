@@ -24,6 +24,7 @@ const QUEUE: usize = 32;
 pub(super) enum Request {
     Query(Statement, oneshot::Sender<Result<Vec<Row>, StorageError>>),
     Batch(Vec<Statement>, oneshot::Sender<Result<BatchResult, StorageError>>),
+    ResolveThread(super::resolve::Resolve, oneshot::Sender<Result<String, StorageError>>),
     DeleteThread(PathBuf, String, oneshot::Sender<Result<(), StorageError>>),
     /// Resolved, or ended with the worker, once the database is closed.
     Close(lk_agents_net::signal::Producer<Option<()>>),
@@ -80,6 +81,9 @@ async fn serve(
             Request::Batch(statements, reply) => {
                 let run = || batch(conn, &statements);
                 let _ = reply.send(super::lifecycle::with_access(access, run));
+            }
+            Request::ResolveThread(request, reply) => {
+                let _ = reply.send(request.execute(conn));
             }
             Request::DeleteThread(directory, id, reply) => {
                 let _ = reply.send(super::lifecycle::delete(conn, &directory, &id));
@@ -325,7 +329,7 @@ fn cell(v: ValueRef<'_>) -> Result<SqlValue, StorageError> {
 }
 
 /// One statement: its rows when it has columns (`SELECT`, `RETURNING`), else what it changed.
-fn run(
+pub(super) fn run(
     conn: &rusqlite::Connection,
     s: &Statement,
     read_only: bool,

@@ -214,6 +214,18 @@ impl Namespace {
         Ok(self.backend().await?.storage())
     }
 
+    /// Atomically resolve an initial request to its live thread in this namespace.
+    pub async fn resolve_thread(
+        &self,
+        scope: &str,
+        key: &str,
+    ) -> Result<ThreadRecord, StorageError> {
+        match self.backend().await? {
+            Backend::Local(storage) => storage.resolve_thread(scope, key).await,
+            Backend::Cloud(storage) => storage.resolve_thread(scope, key).await,
+        }
+    }
+
     /// Tasks' durable streams, `None` when the namespace keeps none.
     pub async fn task_streams(&self) -> Result<Option<TaskStreams>, StorageError> {
         Ok(match self.backend().await? {
