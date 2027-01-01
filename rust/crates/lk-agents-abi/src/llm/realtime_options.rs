@@ -24,6 +24,10 @@ pub enum OpenAiRealtimeModel {
     GptRealtime15,
     #[host(rename = "gpt-realtime-2")]
     GptRealtime2,
+    #[host(rename = "gpt-realtime-2.1")]
+    GptRealtime21,
+    #[host(rename = "gpt-realtime-2.1-mini")]
+    GptRealtime21Mini,
     #[host(rename = "gpt-realtime-2025-08-28")]
     GptRealtime20250828,
     #[host(rename = "gpt-4o-realtime-preview")]

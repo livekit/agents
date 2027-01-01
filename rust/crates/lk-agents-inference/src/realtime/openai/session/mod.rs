@@ -110,6 +110,8 @@ pub struct OpenAIRealtime {
     /// Whether the caller passed a turn-detection configuration; `can_disable_turn_detection`
     /// reports intent (see [`Dialect::capabilities`]).
     turn_detection_given: bool,
+    /// Keep Azure's deployment label out of session updates when the caller omitted the model.
+    pub(super) omit_session_model: bool,
     /// The host class's `label`, stamped on errors and metrics; `None` names the dialect.
     label: Option<String>,
     /// `self._sessions`: the live sessions an `update_options` reaches.
@@ -137,6 +139,7 @@ impl OpenAIRealtime {
             images,
             ids: Arc::new(RandomIds),
             turn_detection_given: false,
+            omit_session_model: false,
             label: None,
             sessions: parking_lot::Mutex::new(Vec::new()),
         }
@@ -305,11 +308,13 @@ impl OpenAIRealtime {
         });
         self.sessions.lock().push(Arc::downgrade(&commands));
 
+        let mut shape = self.connect.shape(&self.dialect);
+        shape.drop_model |= self.omit_session_model;
         let pump = Pump {
             shared: shared.clone(),
             url,
             connect: self.connect.clone(),
-            shape: self.connect.shape(&self.dialect),
+            shape,
             transport: self.transport.clone(),
             clock: self.clock.clone(),
             provider_label: self.dialect.provider_label,

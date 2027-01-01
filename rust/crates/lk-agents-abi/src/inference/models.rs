@@ -366,6 +366,13 @@ pub enum TtsEncoding {
 
 // Language models.
 
+#[crate::host(file(module = "inference_llm"))]
+const _: () = ();
+
+/// Default for OpenAI Chat Completions and Responses when the caller omits the model.
+#[crate::host(constant(path = "livekit.agents.inference.llm"))]
+pub const OPENAI_DEFAULT_MODEL: &str = "gpt-6-luna";
+
 #[crate::host(record(
     module = "inference_llm",
     path = "livekit.agents.inference.llm",

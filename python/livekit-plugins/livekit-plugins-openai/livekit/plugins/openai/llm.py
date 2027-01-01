@@ -20,7 +20,13 @@ from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
 from livekit.agents import inference, llm
-from livekit.agents.inference.llm import LLMStream as LLMStream, ProviderEndpoint, ReasoningEffort
+from livekit.agents.inference.llm import (
+    OPENAI_DEFAULT_MODEL,
+    LLMStream as LLMStream,
+    ProviderEndpoint,
+    ReasoningEffort,
+    min_reasoning_effort,
+)
 from livekit.agents.llm import ChatContext, ToolChoice, utils as llm_utils
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
@@ -56,24 +62,13 @@ if TYPE_CHECKING:
 Verbosity = Literal["low", "medium", "high"]
 PromptCacheRetention = Literal["in_memory", "24h"]
 
-_REASONING_NONE = (
-    "gpt-5.1",
-    "gpt-5.2",
-    "gpt-5.4",
-    "gpt-5.4-mini",
-    "gpt-5.5",
-    "gpt-5.6-luna",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-)
-
 
 def _request_options(model: str, **options: Any) -> dict[str, Any]:
     """The given options as chat-completions kwargs: a named tool choice in its wire form, and a
     reasoning model's lowest effort when none is given."""
     kwargs = {name: value for name, value in options.items() if is_given(value)}
     if "reasoning_effort" not in kwargs and supports_reasoning_effort(model):
-        kwargs["reasoning_effort"] = "none" if model in _REASONING_NONE else "minimal"
+        kwargs["reasoning_effort"] = min_reasoning_effort(model)
     if "tool_choice" in kwargs:
         kwargs["tool_choice"] = _tool_choice(kwargs["tool_choice"])
     return kwargs
@@ -86,7 +81,7 @@ class LLM(inference.LLM):
     def __init__(
         self,
         *,
-        model: str | ChatModels = "gpt-4.1",
+        model: str | ChatModels = OPENAI_DEFAULT_MODEL,
         api_key: NotGivenOr[str] = NOT_GIVEN,
         base_url: NotGivenOr[str] = NOT_GIVEN,
         user: NotGivenOr[str] = NOT_GIVEN,

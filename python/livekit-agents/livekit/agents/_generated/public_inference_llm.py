@@ -9,6 +9,7 @@ from .inference_llm import (
     GoogleModels as GoogleModels,
     KimiModels as KimiModels,
     LLMModels as LLMModels,
+    OPENAI_DEFAULT_MODEL as OPENAI_DEFAULT_MODEL,
     OpenAIModels as OpenAIModels,
     OpenAIRealtimeModels as OpenAIRealtimeModels,
     RealtimeModels as RealtimeModels,
@@ -36,5 +37,6 @@ __all__: list[str] = [
     "RealtimeModels",
     "ProviderEndpoint",
     "ChatCompletionOptions",
+    "OPENAI_DEFAULT_MODEL",
     "GatewayLLMStream",
 ]

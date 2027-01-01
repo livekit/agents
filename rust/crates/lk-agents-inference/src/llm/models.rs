@@ -46,6 +46,7 @@ const MIN_REASONING_EFFORT: &[(&str, &str)] = &[
     ("gpt-5.6-luna", "none"),
     ("gpt-5.6-sol", "none"),
     ("gpt-5.6-terra", "none"),
+    ("gpt-6-luna", "none"),
     ("gpt-5", "minimal"),
     ("gpt-5-mini", "minimal"),
     ("gpt-5-nano", "minimal"),
@@ -254,6 +255,7 @@ mod tests {
         assert_eq!(min_reasoning_effort("openai/gpt-5-chat-latest"), None);
         assert_eq!(min_reasoning_effort("openai/gpt-5.5"), Some("none"));
         assert_eq!(min_reasoning_effort("openai/gpt-5.6"), None);
+        assert_eq!(min_reasoning_effort("openai/gpt-6-luna"), Some("none"));
         assert_eq!(min_reasoning_effort("openai/gpt-4o"), None);
     }
 

@@ -22,7 +22,11 @@ from livekit.agents import (
     llm,
     utils,
 )
-from livekit.agents.inference.llm import drop_unsupported_params
+from livekit.agents.inference.llm import (
+    OPENAI_DEFAULT_MODEL,
+    drop_unsupported_params,
+    min_reasoning_effort,
+)
 from livekit.agents.llm import ToolChoice
 from livekit.agents.llm.chat_context import ChatContext
 from livekit.agents.llm.tool_context import (
@@ -330,7 +334,7 @@ class LLM(llm.LLM):
     def __init__(
         self,
         *,
-        model: str | ResponsesModel = "gpt-4.1",
+        model: str | ResponsesModel = OPENAI_DEFAULT_MODEL,
         api_key: NotGivenOr[str] = NOT_GIVEN,
         base_url: NotGivenOr[str] = NOT_GIVEN,
         client: openai.AsyncClient | None = None,
@@ -357,19 +361,7 @@ class LLM(llm.LLM):
         super().__init__()
 
         if not is_given(reasoning) and supports_reasoning_effort(model):
-            if model in [
-                "gpt-5.1",
-                "gpt-5.2",
-                "gpt-5.4",
-                "gpt-5.4-mini",
-                "gpt-5.5",
-                "gpt-5.6-luna",
-                "gpt-5.6-sol",
-                "gpt-5.6-terra",
-            ]:
-                reasoning = Reasoning(effort="none")
-            else:
-                reasoning = Reasoning(effort="minimal")
+            reasoning = Reasoning(effort=min_reasoning_effort(model))
 
         if client is not None and use_websocket:
             logger.warning("use_websocket is ignored when a custom client is provided, disabling")
