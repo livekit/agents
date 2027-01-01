@@ -1,6 +1,5 @@
 """HTTP and WebSocket routes through the LiveKit node: a registered worker serves them over the
-endpoint data plane and clients call the node's /agents/{agent}/{deployment}/ front. Against a
-local development node, set LIVEKIT_WORKER_INSECURE=1 for its self-signed WebTransport identity.
+endpoint data plane and clients call the node's /agents/{agent}/{deployment}/ front.
 
 The console journey needs no node: a worker delegates to its own endpoint over loopback."""
 
@@ -138,6 +137,7 @@ def add_routes(endpoint: Endpoint) -> None:
     async def private_ws(websocket: WebSocket) -> None:
         await websocket.accept()
         await websocket.send_json(seen_by_the_app(websocket))
+        await websocket.send_text(await websocket.receive_text())
         await websocket.close()
 
 
@@ -149,7 +149,7 @@ async def _entrypoint(ctx: JobContext) -> None:
 async def endpoint(
     live_credentials: tuple[str, str, str], tmp_path: Path
 ) -> AsyncIterator[Endpoint]:
-    """A worker registered with the live node, serving ``add_routes`` once the node routes."""
+    """A worker registered with the configured project, serving both public and private routes."""
     url, key, secret = live_credentials
     name = "e2e-endpoints-" + uuid.uuid4().hex[:8]
     parts = urlsplit(url)
@@ -157,13 +157,13 @@ async def endpoint(
     server = AgentServer(
         agent_name=name,
         storage=SQLiteStorage(directory=tmp_path),
-        listeners={"health": {"port": 0}},
+        listeners={"health": {"port": 0}, "public": {"host": "127.0.0.1", "port": 0}},
         num_idle_processes=0,
     )
     endpoint = Endpoint(
         f"{scheme}://{parts.netloc}/agents/{name}/_",
         server,
-        token=Credentials(key, secret).project_token(),
+        token=Credentials(key, secret).project_token(ttl_seconds=120),
         room_token=api.AccessToken(key, secret).with_identity("caller").to_jwt(),
     )
     add_routes(endpoint)
@@ -171,12 +171,13 @@ async def endpoint(
     server.rtc_session()(_entrypoint)
     run = asyncio.create_task(server._run(devmode=False))
     try:
+        bearer = {"Authorization": f"Bearer {endpoint.token}"}
         async with aiohttp.ClientSession() as http, asyncio.timeout(STARTUP_SECONDS):
             while True:
                 if run.done():
                     run.result()
                 try:
-                    async with http.get(f"{endpoint.base}/hello") as response:
+                    async with http.get(f"{endpoint.base}/private", headers=bearer) as response:
                         if response.status == 200:
                             break
                 except aiohttp.ClientError:
@@ -189,9 +190,16 @@ async def endpoint(
 
 
 @pytest.fixture
-async def http() -> AsyncIterator[aiohttp.ClientSession]:
+async def client() -> AsyncIterator[aiohttp.ClientSession]:
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(REQUEST_SECONDS)) as session:
         yield session
+
+
+@pytest.fixture
+def http(client: aiohttp.ClientSession, endpoint: Endpoint) -> aiohttp.ClientSession:
+    """Identify the project to Cloud without granting access to private routes."""
+    client.headers["Authorization"] = f"Bearer {endpoint.room_token}"
+    return client
 
 
 # -- HTTP
@@ -306,7 +314,8 @@ async def test_the_apps_close_code_reaches_the_client(
         message = await ws.receive()
 
     assert message.type == aiohttp.WSMsgType.CLOSE
-    assert ws.close_code == 4000
+    # aiohttp can replace ws.close_code with 1006 while acknowledging the received frame.
+    assert message.data == 4000
 
 
 async def test_a_pushing_websocket_keeps_streaming_through_heartbeats(
@@ -350,11 +359,13 @@ async def test_concurrent_websockets_each_get_their_own_echoes(
 async def test_a_vanished_websocket_client_is_an_abnormal_disconnect(endpoint: Endpoint) -> None:
     """A client whose socket is aborted after the upgrade reaches the app as close code 1006."""
     parts = urlsplit(endpoint.base)
-    if parts.scheme == "https":
-        pytest.skip("the raw-socket client speaks plain HTTP only")
-    reader, writer = await asyncio.open_connection(parts.hostname, parts.port or 80)
+    secure = parts.scheme == "https"
+    reader, writer = await asyncio.open_connection(
+        parts.hostname, parts.port or (443 if secure else 80), ssl=secure
+    )
     writer.write(
         f"GET {parts.path}/ws HTTP/1.1\r\nHost: {parts.netloc}\r\nUpgrade: websocket\r\n"
+        f"Authorization: Bearer {endpoint.room_token}\r\n"
         "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
         "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat\r\n\r\n".encode()
     )
@@ -379,7 +390,7 @@ async def test_drain_closes_open_websockets_with_going_away(
     await draining
 
     assert message.type == aiohttp.WSMsgType.CLOSE
-    assert ws.close_code == 1001
+    assert message.data == 1001
 
 
 async def test_drain_lets_a_streaming_response_finish(
@@ -411,46 +422,53 @@ async def test_stopping_mid_stream_is_never_a_clean_body(
 
 
 async def test_a_private_route_refuses_a_caller_without_the_call_grant(
-    endpoint: Endpoint, http: aiohttp.ClientSession
+    endpoint: Endpoint, client: aiohttp.ClientSession
 ) -> None:
     """No token is 401 and a token without the endpoint call grant is 403, on HTTP and WS."""
     room = {"Authorization": f"Bearer {endpoint.room_token}"}
 
-    async with http.get(f"{endpoint.base}/private") as anonymous:
+    async with client.get(f"{endpoint.base}/private") as anonymous:
         pass
-    async with http.get(f"{endpoint.base}/private", headers=room) as ungranted:
+    async with client.get(f"{endpoint.base}/private", headers=room) as ungranted:
         pass
     with pytest.raises(aiohttp.WSServerHandshakeError) as refused:
-        await http.ws_connect(f"{endpoint.base}/private-ws")
+        await client.ws_connect(f"{endpoint.base}/private-ws")
+    with pytest.raises(aiohttp.WSServerHandshakeError) as denied:
+        await client.ws_connect(f"{endpoint.base}/private-ws", headers=room)
 
-    assert (anonymous.status, ungranted.status, refused.value.status) == (401, 403, 401)
+    assert anonymous.status == refused.value.status == 401
+    assert ungranted.status == denied.value.status == 403
 
 
 async def test_a_private_route_receives_the_callers_bearer_token(
-    endpoint: Endpoint, http: aiohttp.ClientSession
+    endpoint: Endpoint, client: aiohttp.ClientSession
 ) -> None:
     """The node admits a granted bearer token and forwards it to the app unchanged."""
     bearer = {"Authorization": f"Bearer {endpoint.token}"}
     forwarded = {"authorized": True, "authorization": f"Bearer {endpoint.token}", "query": ""}
 
-    async with http.get(f"{endpoint.base}/private", headers=bearer) as response:
+    async with client.get(f"{endpoint.base}/private", headers=bearer) as response:
         over_http = await response.json()
-    async with http.ws_connect(f"{endpoint.base}/private-ws", headers=bearer) as ws:
+    async with client.ws_connect(f"{endpoint.base}/private-ws", headers=bearer) as ws:
         over_ws = await ws.receive_json()
+        await ws.send_str("hello")
+        assert await ws.receive_str() == "hello"
 
     assert over_http == over_ws == forwarded
 
 
 async def test_a_private_route_receives_a_token_in_the_query(
-    endpoint: Endpoint, http: aiohttp.ClientSession
+    endpoint: Endpoint, client: aiohttp.ClientSession
 ) -> None:
     """A browser's token rides in the query (it cannot set upgrade headers) and is admitted."""
     query = f"access_token={endpoint.token}"
 
-    async with http.get(f"{endpoint.base}/private?{query}&x=1") as response:
+    async with client.get(f"{endpoint.base}/private?{query}&x=1") as response:
         over_http = await response.json()
-    async with http.ws_connect(f"{endpoint.base}/private-ws?{query}") as ws:
+    async with client.ws_connect(f"{endpoint.base}/private-ws?{query}") as ws:
         over_ws = await ws.receive_json()
+        await ws.send_str("hello")
+        assert await ws.receive_str() == "hello"
 
     assert over_http == {"authorized": True, "authorization": None, "query": f"{query}&x=1"}
     assert over_ws == {"authorized": True, "authorization": None, "query": query}

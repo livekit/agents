@@ -28,6 +28,7 @@ from .test_audio_processors import listening_session, loudness
 
 VOICE = Path(__file__).parents[1] / "fixtures" / "change-sophie.opus"
 NOISE = 1500  # the RMS of the white noise under the voice
+LOCAL_NOISE_LIMIT = NOISE / 4
 Model = rtc.NoiseCancellationOptions | rtc.FrameProcessor[rtc.AudioFrame]
 
 
@@ -68,7 +69,7 @@ MODELS = {
 
 
 def models(*names: str) -> list[object]:
-    """``names`` as test parameters; ai-coustics is a strict xfail."""
+    """``names`` as test parameters."""
     return [pytest.param(MODELS[name], id=name) for name in names]
 
 
@@ -167,18 +168,20 @@ async def test_off_cloud_a_local_model_removes_the_noise(
     heard, spoken, errors = await hear_through(model(), sfu, KEY, SECRET)
 
     assert sum(f.duration for f in heard) > 0.9 * spoken
-    assert noise_floor(heard) < NOISE / 4
+    assert noise_floor(heard) < LOCAL_NOISE_LIMIT
     assert max(loudness(f) for f in heard) > NOISE
     assert errors == []
 
 
-@pytest.mark.parametrize("model", models(*MODELS))
+@pytest.mark.parametrize("name", MODELS)
 async def test_on_livekit_cloud_the_model_removes_the_noise(
-    livekit_cloud: tuple[str, str, str], model: Callable[[], Model]
+    livekit_cloud: tuple[str, str, str], name: str
 ) -> None:
     """On LiveKit Cloud the STT hears the voice with the noise between words removed."""
-    heard, spoken, errors = await hear_through(model(), *livekit_cloud)
+    heard, spoken, errors = await hear_through(MODELS[name](), *livekit_cloud)
 
     assert sum(f.duration for f in heard) > 0.9 * spoken
-    assert noise_floor(heard) < NOISE / 10
+    # Local processors apply the same suppression on either server.
+    assert noise_floor(heard) < (LOCAL_NOISE_LIMIT if name in LOCAL else NOISE / 10)
+    assert max(loudness(f) for f in heard) > NOISE
     assert errors == []
