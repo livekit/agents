@@ -2341,7 +2341,16 @@ async def test_vad_drives_turn_detection_and_closes_with_stream() -> None:
 
 
 @pytest.mark.parametrize(
-    "message_type", ["auth_error", "quota_exceeded", "transcriber_error", "input_error", "error"]
+    "message_type",
+    [
+        "auth_error",
+        "quota_exceeded",
+        "transcriber_error",
+        "input_error",
+        "rate_limited",
+        "commit_throttled",
+        "error",
+    ],
 )
 def test_provider_error_content_stays_in_pii_attributes(
     message_type: str, caplog: pytest.LogCaptureFixture
@@ -2373,6 +2382,8 @@ def test_provider_error_content_stays_in_pii_attributes(
         ("quota_exceeded", False),
         ("input_error", False),
         ("transcriber_error", True),
+        ("rate_limited", True),
+        ("commit_throttled", True),
         ("error", True),
     ],
 )
