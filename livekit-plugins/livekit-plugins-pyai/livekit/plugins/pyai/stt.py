@@ -173,7 +173,7 @@ class SpeechStream(RecognizeStream):
         # without echoing the credential in its response.
         ws = await asyncio.wait_for(
             self._session.ws_connect(
-                url, protocols=["pyai.v1", f"pyai-key.{self._client.api_key}"]
+                url, protocols=["pyai.v1", f"pyai-key.{self._client.api_key}"], autoping=False
             ),
             timeout=self._conn_options.timeout,
         )
@@ -204,9 +204,10 @@ class SpeechStream(RecognizeStream):
         async def recv_events() -> None:
             nonlocal pending
             speaking = False
-            async for msg in ws:
-                if msg.type == aiohttp.WSMsgType.ERROR:
-                    raise APIConnectionError("PyAI Hear WebSocket failed")
+            monitor = utils.aio.WebSocketMonitor(
+                ws, liveness_timeout=self._conn_options.liveness_timeout
+            )
+            async for msg in monitor:
                 if msg.type != aiohttp.WSMsgType.TEXT:
                     continue
                 data = json.loads(msg.data)
@@ -219,6 +220,7 @@ class SpeechStream(RecognizeStream):
                 # Only final contains the corrected full-context transcript.
                 if kind not in ("partial", "partial_stable", "speech_final", "final"):
                     continue
+                self._mark_provider_progress()
                 final = kind == "final"
                 # A delayed automatic endpoint can arrive after a newer flush.
                 # Only a commit completion acknowledges that flush.

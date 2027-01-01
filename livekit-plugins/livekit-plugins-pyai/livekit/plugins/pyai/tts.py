@@ -8,7 +8,7 @@ sample rate and streaming it straight into the agent's audio output. Use as
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 
 import aiohttp
@@ -18,6 +18,7 @@ from livekit.agents import (
     NOT_GIVEN,
     APIConnectionError,
     APIConnectOptions,
+    APIError,
     APIStatusError,
     APITimeoutError,
     NotGivenOr,
@@ -130,6 +131,7 @@ class PyAIChunkedStream(ChunkedStream):
         self._client = client
         self._opts = opts
         self._session = session
+        self._retries = 0
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         output_emitter.initialize(
@@ -138,11 +140,34 @@ class PyAIChunkedStream(ChunkedStream):
             num_channels=1,
             mime_type="audio/pcm",
         )
+        max_retry = 0 if self._in_recovery_check else self._conn_options.max_retry
+        started = False
         for segment in _segments(self._input_text):
-            if segment.strip():
-                await self._synthesize_segment(segment, output_emitter)
+            if not segment.strip():
+                continue
+            sent = False
+            while True:
+                try:
+                    async for chunk in self._synthesize_segment(segment):
+                        output_emitter.push(chunk)
+                        sent = started = True
+                    if not sent:
+                        raise APIError("PyAI Speak returned no audio for a segment")
+                    break
+                except APIError as exc:
+                    # Before the first byte LiveKit can safely retry the entire input.
+                    # Afterwards keep the same emitter and retry only an unplayed segment.
+                    if not started:
+                        self._retries += 1
+                        raise
+                    if sent or not exc.retryable or self._retries >= max_retry:
+                        exc.retryable = False
+                        raise
+                    delay = self._conn_options._interval_for_retry(self._retries)
+                    self._retries += 1
+                    await asyncio.sleep(delay)
 
-    async def _synthesize_segment(self, text: str, output_emitter: tts.AudioEmitter) -> None:
+    async def _synthesize_segment(self, text: str) -> AsyncIterator[bytes]:
         payload = {
             "model": self._opts.model,
             "input": text,
@@ -164,7 +189,7 @@ class PyAIChunkedStream(ChunkedStream):
 
                 async for chunk in resp.content.iter_chunked(4096):
                     if chunk:
-                        output_emitter.push(chunk)
+                        yield chunk
         except asyncio.TimeoutError as e:
             raise APITimeoutError() from e
         except aiohttp.ClientError as e:

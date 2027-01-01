@@ -10,7 +10,7 @@ import aiohttp
 import pytest
 
 from livekit import rtc
-from livekit.agents import APIStatusError, stt
+from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, stt
 from livekit.plugins import pyai
 
 pytestmark = pytest.mark.unit
@@ -46,10 +46,9 @@ class _Socket:
     async def close(self):
         self.closed = True
 
-    async def __aiter__(self):
-        while not self.closed:
-            data = await self.messages.get()
-            yield SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps(data))
+    async def receive(self):
+        data = await self.messages.get()
+        return SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps(data))
 
 
 async def test_hear_keeps_queued_segments_and_drains_finals():
@@ -167,7 +166,9 @@ async def test_automatic_final_does_not_acknowledge_a_later_commit():
         assert [e.alternatives[0].text async for e in stream if e.alternatives] == ["Second."]
 
 
-async def test_speak_splits_long_text_and_joins_audio_in_order():
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("retry_second", [False, True])
+async def test_speak_splits_long_text_and_joins_audio_in_order(retry_second):
     http = MagicMock()
     parts = ["Hello. " * 285, "Goodbye."]
     chunks = [b"\x01\x00" * 2400, b"\x02\x00" * 2400]
@@ -179,9 +180,35 @@ async def test_speak_splits_long_text_and_joins_audio_in_order():
         response.content = MagicMock()
         response.content.iter_chunked.return_value.__aiter__.return_value = [chunk]
         requests.append(request)
+    expected = parts.copy()
+    if retry_second:
+        failed = MagicMock()
+        failed.__aenter__.return_value.status = 503
+        requests.insert(1, failed)
+        expected.insert(1, parts[1])
     http.post.side_effect = requests
     provider = pyai.TTS(api_key="test-token", voice="stock_emma_en_gb", http_session=http)
-    async with provider.synthesize("".join(parts)) as stream:
+    async with provider.synthesize(
+        "".join(parts), conn_options=APIConnectOptions(max_retry=1)
+    ) as stream:
         audio = await stream.collect()
-    assert [call.kwargs["json"]["input"] for call in http.post.call_args_list] == parts
+    assert [call.kwargs["json"]["input"] for call in http.post.call_args_list] == expected
     assert audio.data.tobytes() == b"".join(chunks)
+
+
+async def test_speak_does_not_replay_a_partially_delivered_segment():
+    async def interrupted_audio():
+        yield b"\x01\x00" * 4800
+        raise aiohttp.ClientPayloadError("interrupted")
+
+    http = MagicMock()
+    response = http.post.return_value.__aenter__.return_value
+    response.status = 200
+    response.content = MagicMock()
+    response.content.iter_chunked.side_effect = lambda size: interrupted_audio()
+    provider = pyai.TTS(api_key="test-token", voice="stock_emma_en_gb", http_session=http)
+    async with provider.synthesize("Hello.") as stream:
+        with pytest.raises(APIConnectionError) as exc:
+            await stream.collect()
+    assert not exc.value.retryable
+    http.post.assert_called_once()
