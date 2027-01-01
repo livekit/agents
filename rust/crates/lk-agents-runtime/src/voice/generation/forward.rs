@@ -11,6 +11,7 @@ use lk_agents_abi::voice::io::TranscriptionOutput;
 use lk_agents_abi::{AudioFrame, Tts};
 use lk_agents_voice::agent_session::DriverError;
 use lk_agents_voice::agent_session::machine::activity::scheduling::SpeechId;
+use lk_agents_voice::agent_session::machine::output::OutputBindingError;
 use lk_agents_voice::generation::SpeechSegmentEvent;
 use lk_agents_voice::generation::TurnAccumulator;
 use lk_agents_voice::generation::effects::GenerationPreparationEffect;
@@ -205,11 +206,18 @@ impl Pump<'_> {
         first: Visible,
     ) -> Result<Heard, DriverError> {
         let shared = self.shared;
-        let Some(mut binding) =
-            super::output::OutputBinding::acquire(shared, self.handle, self.nodes).await?
-        else {
-            return Ok(unheard());
-        };
+        let acquired =
+            match super::output::OutputBinding::acquire(shared, self.handle, self.nodes).await {
+                // Others already synthesise ahead of their turn: this one binds at its own.
+                Err(DriverError::OutputBindingRefused(OutputBindingError::Capacity)) => {
+                    if !self.gate.wait(shared, self.handle).await {
+                        return Ok(unheard());
+                    }
+                    super::output::OutputBinding::acquire(shared, self.handle, self.nodes).await?
+                }
+                acquired => acquired?,
+            };
+        let Some(mut binding) = acquired else { return Ok(unheard()) };
         let (kind, aligned_provider) = match &self.voice {
             Voice::Tts(tts) => (VoiceKind::Synthesis, tts.capabilities().aligned_transcript),
             Voice::Frames(_) => (VoiceKind::CallerFrames, false),
