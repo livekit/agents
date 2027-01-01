@@ -325,7 +325,9 @@ impl<E: OggOpusEncoder, W: Write> RecordingFile<E, W> {
             }
             RecordingCommand::FinishRecording(_) => {
                 recorder.flush_resamplers()?;
-                flush(recorder, &mut self.writer, now, &mut self.summary, block, between)?;
+                // Keeping delayed speech in order can place its last samples past session close.
+                let until = now.max(recorder.pending_output_end().unwrap_or(now));
+                flush(recorder, &mut self.writer, until, &mut self.summary, block, between)?;
                 let tail = self.recording.take().expect("recording initialized").finish()?;
                 write(&mut self.writer, &tail, &mut self.summary)?;
                 return Ok(true);
