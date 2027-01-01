@@ -109,6 +109,10 @@ def _default_tool_result_resolver(ctx: MCPToolResultContext) -> str:
     )
 
 
+# Upper bound on tools/list pages, so a server that never stops returning cursors cannot block startup.
+_MAX_TOOL_LIST_PAGES = 1000
+
+
 class MCPServer(ABC):
     def __init__(
         self,
@@ -199,8 +203,26 @@ class MCPServer(ABC):
         if not self._cache_dirty and self._raw_tools is not None:
             return self._raw_tools
 
+        # tools/list is paginated: follow next_cursor so later pages are not dropped.
         result = await self._client.list_tools()
-        self._raw_tools = result.tools
+        tools = list(result.tools)
+        seen_cursors: set[str] = set()
+        while (cursor := getattr(result, "next_cursor", None)) is not None:
+            if cursor in seen_cursors:
+                logger.warning("MCP server repeated tools/list cursor %r", cursor)
+                break
+            if len(seen_cursors) + 1 >= _MAX_TOOL_LIST_PAGES:
+                logger.warning(
+                    "MCP tools/list returned more than %d pages, using the tools read so far",
+                    _MAX_TOOL_LIST_PAGES,
+                )
+                break
+            seen_cursors.add(cursor)
+            result = await self._client.list_tools(
+                params=mcp.types.PaginatedRequestParams(cursor=cursor)
+            )
+            tools.extend(result.tools)
+        self._raw_tools = tools
         self._cache_dirty = False
         return self._raw_tools
 

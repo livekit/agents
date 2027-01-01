@@ -28,17 +28,29 @@ class _FakeToolDesc:
 
 
 class _FakeListToolsResult:
-    def __init__(self, names: list[str]) -> None:
+    def __init__(self, names: list[str], next_cursor: str | None = None) -> None:
         self.tools = [_FakeToolDesc(n) for n in names]
+        self.next_cursor = next_cursor
 
 
 class _FakeClient:
-    def __init__(self, names: list[str]) -> None:
+    def __init__(
+        self,
+        names: list[str],
+        pages: dict[str | None, tuple[list[str], str | None]] | None = None,
+    ) -> None:
         self._names = names
+        self._pages = pages
         self.list_tools_calls = 0
+        self.cursors: list[str | None] = []
 
-    async def list_tools(self) -> _FakeListToolsResult:
+    async def list_tools(self, params: Any = None) -> _FakeListToolsResult:
         self.list_tools_calls += 1
+        cursor = params.cursor if params is not None else None
+        self.cursors.append(cursor)
+        if self._pages is not None:
+            names, next_cursor = self._pages[cursor]
+            return _FakeListToolsResult(names, next_cursor)
         return _FakeListToolsResult(self._names)
 
 
@@ -184,6 +196,49 @@ async def test_list_tools_caches_raw_fetch() -> None:
     server.invalidate_cache()
     await server.list_tools()
     assert server._client.list_tools_calls == 2  # re-fetched after invalidation
+
+
+@pytest.mark.asyncio
+async def test_list_tools_follows_next_cursor_across_pages() -> None:
+    server = _FakeMCPServer()
+    server._client = _FakeClient(  # type: ignore[assignment]
+        [],
+        pages={None: (["a"], "page-2"), "page-2": (["b"], "page-3"), "page-3": (["c"], None)},
+    )
+    tools = await server.list_tools()
+    assert [t.info.name for t in tools] == ["a", "b", "c"]
+    assert server._client.cursors == [None, "page-2", "page-3"]  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_list_tools_stops_when_the_server_repeats_a_cursor() -> None:
+    server = _FakeMCPServer()
+    server._client = _FakeClient(  # type: ignore[assignment]
+        [], pages={None: (["a"], "page-2"), "page-2": (["b"], "page-2")}
+    )
+    tools = await server.list_tools()
+    assert [t.info.name for t in tools] == ["a", "b"]
+    assert server._client.list_tools_calls == 2  # type: ignore[attr-defined]
+
+
+class _EndlessPagesClient(_FakeClient):
+    async def list_tools(self, params: Any = None) -> _FakeListToolsResult:
+        self.list_tools_calls += 1
+        return _FakeListToolsResult(
+            [f"t{self.list_tools_calls}"], f"page-{self.list_tools_calls + 1}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_list_tools_stops_at_the_page_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    import livekit.agents.llm.mcp as mcp_module
+
+    monkeypatch.setattr(mcp_module, "_MAX_TOOL_LIST_PAGES", 3)
+    server = _FakeMCPServer()
+    server._client = _EndlessPagesClient([])  # type: ignore[assignment]
+    tools = await server.list_tools()
+    assert [t.info.name for t in tools] == ["t1", "t2", "t3"]
+    assert server._client.list_tools_calls == 3  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio
