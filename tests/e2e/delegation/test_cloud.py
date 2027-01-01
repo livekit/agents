@@ -12,6 +12,8 @@ QUIET_SECONDS = 5.0
 async def test_a_call_hears_once_the_result_of_a_backend_in_the_frontends_worker(
     delegation: Delegation,
 ) -> None:
+    """The flights backend runs inside the frontend's worker on LiveKit Cloud. The person hears the
+    booking, and does not hear it a second time."""
     delegation.cloud = True
     flights = delegation.backend("flights", worker=FRONTEND)
     async with delegation.call() as call:
