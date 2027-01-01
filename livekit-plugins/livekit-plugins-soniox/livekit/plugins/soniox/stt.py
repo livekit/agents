@@ -606,7 +606,7 @@ class SpeechStream(stt.SpeechStream):
         final_original = _TokenAccumulator()
         is_speaking = False
 
-        def send_endpoint_transcript() -> None:
+        def send_endpoint_transcript(*, force: bool = False) -> None:
             nonlocal is_speaking
             if final.text:
                 # Translation mode determines the role of each accumulator:
@@ -655,6 +655,14 @@ class SpeechStream(stt.SpeechStream):
                 # Reset speaking state, so the next transcript will send START_OF_SPEECH again.
                 is_speaking = False
             else:
+                if not force and is_translation_mode and final_original.expects_translation:
+                    # The endpoint landed before the translation tokens: keep
+                    # the pending source side so the next frame's translation
+                    # pairs with it instead of dropping `source_texts`. The
+                    # utterance is not closed yet. A source side made only of
+                    # untranslated ("none") tokens expects no translation, so
+                    # it must not leak into the next utterance.
+                    return
                 final_original.reset()
                 if is_speaking:
                     # All tokens of the segment were retracted (non-final
@@ -783,7 +791,7 @@ class SpeechStream(stt.SpeechStream):
 
                     # 3) on error or finish, flush any remaining final tokens.
                     if content.get("finished") or has_error:
-                        send_endpoint_transcript()
+                        send_endpoint_transcript(force=True)
 
                     # 4) report processed audio for every frame; gating on
                     #    endpoint/finish frames dropped whatever never reached one.
@@ -1257,6 +1265,10 @@ class _TokenAccumulator:
         self._has_start_time: bool = False
         self._lang_segments: list[tuple[str, str]] = []  # (language, text) pairs
         self._lang_stats: dict[str, _LangStats] = {}
+        # True once an "original" token lands: in translation mode a
+        # translation for it is still expected. "none" tokens (speech
+        # outside the language pair) never get one.
+        self.expects_translation: bool = False
 
     def _get_language(self) -> str:
         """Language with the most characters; ties go to the one that reached the count first."""
@@ -1271,6 +1283,8 @@ class _TokenAccumulator:
         return min(tied, key=lambda t: t[1].updated_at)[0]
 
     def update(self, token: dict[str, Any]) -> None:
+        if token.get("translation_status") == "original":
+            self.expects_translation = True
         text = token["text"]
         lang = token.get("language", "")
         self.text += text
@@ -1314,6 +1328,7 @@ class _TokenAccumulator:
         self._has_start_time = False
         self._lang_segments = []
         self._lang_stats = {}
+        self.expects_translation = False
 
     def to_speech_data(
         self,
