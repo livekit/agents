@@ -515,6 +515,7 @@ class STT(stt.STT):
         profanity_filter: NotGivenOr[bool] = NOT_GIVEN,
         model: NotGivenOr[SpeechModels] = NOT_GIVEN,
         location: NotGivenOr[str] = NOT_GIVEN,
+        min_confidence_threshold: NotGivenOr[float] = NOT_GIVEN,
         denoiser_config: NotGivenOr[cloud_speech_v2.DenoiserConfig] = NOT_GIVEN,
         adaptation: NotGivenOr[
             cloud_speech_v2.SpeechAdaptation | resource_v1.SpeechAdaptation
@@ -559,6 +560,8 @@ class STT(stt.STT):
             self._location = location
             # if location is changed, fetch a new client and recognizer as per the new location
             self._pool.invalidate()
+        if is_given(min_confidence_threshold):
+            self._config.min_confidence_threshold = min_confidence_threshold
         if is_given(denoiser_config):
             self._config.denoiser_config = denoiser_config
         if is_given(adaptation):
@@ -619,6 +622,7 @@ class STT(stt.STT):
                 spoken_punctuation=spoken_punctuation,
                 profanity_filter=profanity_filter,
                 model=model,
+                min_confidence_threshold=min_confidence_threshold,
                 denoiser_config=denoiser_config,
                 adaptation=adaptation,
                 keywords=keywords,
@@ -627,6 +631,10 @@ class STT(stt.STT):
                 endpointing_sensitivity=endpointing_sensitivity,
                 custom_prompt_config=custom_prompt_config,
             )
+            if is_given(location):
+                # location is not a stream option; reconnect so the stream picks up a client
+                # for the new endpoint instead of staying on the old one.
+                stream._reconnect_event.set()
 
     def _get_merged_keywords(self) -> list[tuple[str, float]]:
         # Google biases via (phrase, boost) pairs; the session hook carries no per-term weight,
@@ -767,7 +775,28 @@ class SpeechStream(stt.SpeechStream):
             # longer valid for the new model and must not be sent with it.
             self._config.custom_prompt_config = NOT_GIVEN
 
-        self._reconnect_event.set()
+        # min_confidence_threshold only filters responses locally, so changing it alone must
+        # not tear down the active recognition request (that would drop in-flight audio).
+        if any(
+            is_given(opt)
+            for opt in (
+                languages,
+                detect_language,
+                interim_results,
+                punctuate,
+                spoken_punctuation,
+                profanity_filter,
+                model,
+                denoiser_config,
+                adaptation,
+                keywords,
+                speech_start_timeout,
+                speech_end_timeout,
+                endpointing_sensitivity,
+                custom_prompt_config,
+            )
+        ):
+            self._reconnect_event.set()
 
     def _on_end_of_speech(self) -> None:
         if self._pending_keywords is not None:
