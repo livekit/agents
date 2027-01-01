@@ -446,21 +446,36 @@ async def test_job_shutdown_closes_the_jobs_session_with_the_job_shutdown_reason
     assert reasons == ["job_shutdown"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="https://github.com/livekit/agents/issues/7486 reproduces: add/remove of lk outcome tags break the outcome",
-)
 def test_reserved_outcome_tags_cannot_disagree_with_the_outcome() -> None:
     """The reported outcome always matches its tags and reason.
     https://github.com/livekit/agents/issues/7486"""
     tagger = _core.Tagger()  # what `JobContext.tagger` is
     tagger.fail(reason="booking failed")
-    with contextlib.suppress(ValueError):
-        tagger.add("lk.success")
+    tagger.add("lk.success")
+    assert tagger.tags == {"lk.success"}
+    assert tagger.outcome == "success"
+    assert tagger.outcome_reason is None
 
-    outcome_tags = tagger.tags & {"lk.success", "lk.fail"}
-    assert len(outcome_tags) == 1
-    assert {"lk.success": "success", "lk.fail": "fail"}[next(iter(outcome_tags))] == tagger.outcome
+    tagger.add("lk.fail")
+    assert tagger.tags == {"lk.fail"}
+    assert tagger.outcome == "fail"
+    assert tagger.outcome_reason is None
+
+
+def test_only_removing_the_active_outcome_tag_clears_its_reason() -> None:
+    tagger = _core.Tagger()
+    tagger.success(reason="done")
+    tagger.add("voicemail:true")
+    tagger.remove("voicemail:true")
+    tagger.remove("lk.fail")
+    assert tagger.tags == {"lk.success"}
+    assert tagger.outcome == "success"
+    assert tagger.outcome_reason == "done"
+
+    tagger.remove("lk.success")
+    assert tagger.tags == set()
+    assert tagger.outcome is None
+    assert tagger.outcome_reason is None
 
 
 def test_a_plugin_listing_a_name_it_never_defines_still_lets_jobs_start(
