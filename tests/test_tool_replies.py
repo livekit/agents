@@ -705,6 +705,185 @@ async def test_session_scoped_reply_follows_handoff(caplog: pytest.LogCaptureFix
     assert "link sent" in _tool_outputs(current)
 
 
+@function_tool
+async def transfer_after_update(ctx: RunContext) -> Agent:
+    """Transfer to the second agent after some work."""
+    await ctx.update("please hold on")
+    await asyncio.sleep(TOOL_WORK)
+    return _Second()
+
+
+async def _run_transfer_after_update(
+    agent: Agent,
+    caplog: pytest.LogCaptureFixture,
+    *,
+    session_tools: list[AsyncToolset] | None = None,
+    extra_calls: list[FunctionToolCall] | None = None,
+) -> AgentSession:
+    calls = [
+        FunctionToolCall(
+            name="transfer_after_update", arguments="{}", call_id="call_transfer_after_update"
+        ),
+        *(extra_calls or []),
+    ]
+    fake_llm = FakeLLM(
+        fake_responses=[
+            FakeLLMResponse(
+                input="go", content="one moment", ttft=0.1, duration=0.1, tool_calls=calls
+            ),
+        ]
+    )
+    sess = AgentSession(llm=fake_llm, tools=session_tools or [])
+    await sess.start(agent)
+    with caplog.at_level(logging.DEBUG, logger="livekit.agents"):
+        await asyncio.wait_for(sess.run(user_input="go"), timeout=5.0)
+        await asyncio.sleep(TOOL_WORK * 4)
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert not errors, errors
+    return sess
+
+
+async def test_async_tool_hands_off_after_update(caplog: pytest.LogCaptureFixture) -> None:
+    """Returning an Agent after ctx.update() should still switch agents."""
+    first = Agent(instructions="first agent", tools=[transfer_after_update])
+    sess = await _run_transfer_after_update(first, caplog)
+    try:
+        assert isinstance(sess.current_agent, _Second)
+    finally:
+        await sess.aclose()
+
+
+async def test_session_scoped_async_tool_hands_off_after_update(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Same as above, but for an AsyncToolset tool (the case from #5936)."""
+    toolset = AsyncToolset(id="transfer", tools=[transfer_after_update])
+    sess = await _run_transfer_after_update(
+        _First(with_send_link=False), caplog, session_tools=[toolset]
+    )
+    try:
+        assert isinstance(sess.current_agent, _Second)
+    finally:
+        await sess.aclose()
+
+
+async def test_async_tool_handoff_skipped_after_agent_changed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """If another tool already switched agents, the late handoff shouldn't override it."""
+
+    class _Third(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="third agent")
+
+    class _Starter(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="starter agent", tools=[transfer_after_update])
+
+        @function_tool
+        async def handoff(self) -> Agent:
+            """Hand off to the third agent."""
+            await asyncio.sleep(0.05)
+            return _Third()
+
+    extra = [FunctionToolCall(name="handoff", arguments="{}", call_id="call_handoff")]
+    starter = _Starter()
+    sess = await _run_transfer_after_update(starter, caplog, extra_calls=extra)
+    try:
+        assert isinstance(sess.current_agent, _Third)
+        assert any("skipping its handoff" in r.getMessage() for r in caplog.records)
+        # the model should be told the transfer didn't happen
+        [final] = _outputs(starter.chat_ctx, "call_transfer_after_update_final")
+        assert final.is_error
+        assert "did not happen" in final.output
+    finally:
+        await sess.aclose()
+
+
+@function_tool
+async def transfer_with_message(ctx: RunContext) -> tuple[Agent, str]:
+    """Transfer to the second agent with a message."""
+    await ctx.update("please hold on")
+    await asyncio.sleep(TOOL_WORK)
+    return _Second(), "I found your account"
+
+
+async def test_handoff_waits_for_the_tool_reply(caplog: pytest.LogCaptureFixture) -> None:
+    """A message returned with the agent is saved and spoken before the switch."""
+    calls = [
+        FunctionToolCall(
+            name="transfer_with_message", arguments="{}", call_id="call_transfer_with_message"
+        )
+    ]
+    fake_llm = FakeLLM(
+        fake_responses=[
+            FakeLLMResponse(
+                input="go", content="one moment", ttft=0.1, duration=0.1, tool_calls=calls
+            ),
+            FakeLLMResponse(input="", content="found it", ttft=0.1, duration=0.2),
+        ]
+    )
+    first = Agent(instructions="first agent", tools=[transfer_with_message])
+    async with AgentSession(llm=fake_llm) as sess:
+        speakers = _track_speakers(sess)
+        await sess.start(first)
+        with caplog.at_level(logging.DEBUG, logger="livekit.agents"):
+            await asyncio.wait_for(sess.run(user_input="go"), timeout=5.0)
+            await asyncio.sleep(TOOL_WORK * 4)
+
+        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+        assert not errors, errors
+        assert isinstance(sess.current_agent, _Second)
+        # the user turn, then the reply to the message, both by the first agent
+        assert speakers == ["Agent", "Agent"]
+        assert not any("owning activity closed" in r.getMessage() for r in caplog.records)
+        [final] = _outputs(first.chat_ctx, "call_transfer_with_message_final")
+        assert "I found your account" in final.output
+        assert any(
+            i.type == "function_call_output" and "I found your account" in i.output
+            for i in sess.history.items
+        )
+
+
+async def test_handoff_skipped_when_interrupt_released_the_tool() -> None:
+    """A transfer the user interrupted shouldn't happen just because the tool finished later."""
+    tool_started = asyncio.Event()
+
+    class ToolAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="test")
+
+        @function_tool
+        async def lookup(self) -> Agent:
+            """Transfer after a slow lookup."""
+            tool_started.set()
+            await asyncio.sleep(TOOL_DURATION)
+            return _Second()
+
+    model = FakeRealtimeModel(capabilities=fake_capabilities())
+    agent = ToolAgent()
+
+    async with AgentSession(llm=model) as session:
+        session.output.audio = FakeAudioOutput(can_pause=True)
+        await session.start(agent)
+        rt_session = model.active_session
+
+        handle = session.generate_reply()
+        while not rt_session._reply_futs:
+            await asyncio.sleep(0)
+        _start_realtime_tool_reply(rt_session, with_message=True)
+
+        await asyncio.wait_for(tool_started.wait(), timeout=5)
+        handle.interrupt(force=True)
+        await asyncio.sleep(INTERRUPTION_TIMEOUT + 0.5)
+        await asyncio.sleep(TOOL_DURATION)
+
+        assert session.current_agent is agent
+        [final] = _outputs(rt_session.chat_ctx, "1_final")
+        assert final.is_error
+        assert "interrupted" in final.output
+
+
 async def test_session_scoped_reply_is_dropped_on_close() -> None:
     """A session-scoped reply still pending at close is dropped, and the close completes."""
     calls = [FunctionToolCall(name="send_link", arguments="{}", call_id="call_send_link")]

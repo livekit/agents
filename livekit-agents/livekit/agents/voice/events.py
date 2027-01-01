@@ -69,6 +69,8 @@ class RunContext(Generic[Userdata_T]):
         # set/cleared by the executor around the tool's lifetime
         self._executor: _ToolExecutor | None = None
         self._first_update_fut: asyncio.Future[Any] | None = None
+        # true when an interrupted turn sent the first update for us, not the tool itself
+        self._released_on_interrupt = False
 
         # set by the first update(): whether anything voices its output, and what the step
         # that answers it may call
