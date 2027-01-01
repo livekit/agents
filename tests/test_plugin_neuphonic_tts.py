@@ -33,6 +33,7 @@ import asyncio
 import base64
 import json
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlparse
 
 import aiohttp
 import pytest
@@ -227,3 +228,69 @@ async def test_stream_ends_a_segment_that_has_no_sentence() -> None:
         await tts.aclose()
 
     assert ws.sent == []
+
+
+class _RecordingSession:
+    def __init__(self) -> None:
+        self.ws_url: str | None = None
+        self.post_json: dict | None = None
+
+    async def ws_connect(self, url, headers=None):
+        self.ws_url = url
+        return _FakeWS()
+
+    def post(self, url, *, json=None, **kwargs):
+        self.post_json = json
+        raise aiohttp.ClientConnectionError("stop after recording the request")
+
+
+@pytest.mark.asyncio
+async def test_ws_url_omits_speed_when_none() -> None:
+    """speed=None means "server default"; it must not reach the url as the string "None"."""
+    session = _RecordingSession()
+    tts = TTS(api_key="test-key", speed=None, http_session=session)  # type: ignore[arg-type]
+
+    await tts._connect_ws(1.0)
+
+    assert session.ws_url is not None
+    query = parse_qs(urlparse(session.ws_url).query)
+    assert "speed" not in query
+    assert query["lang_code"] == ["en"]
+    await tts.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ws_url_sends_speed_and_escapes_values() -> None:
+    session = _RecordingSession()
+    tts = TTS(
+        api_key="test-key",
+        speed=1.25,
+        voice_id="a&b=c",
+        jwt_token="x.y&z",
+        http_session=session,  # type: ignore[arg-type]
+    )
+
+    await tts._connect_ws(1.0)
+
+    assert session.ws_url is not None
+    query = parse_qs(urlparse(session.ws_url).query)
+    assert query["speed"] == ["1.25"]
+    assert query["voice_id"] == ["a&b=c"]
+    assert query["jwt_token"] == ["x.y&z"]
+    await tts.aclose()
+
+
+@pytest.mark.asyncio
+async def test_sse_payload_omits_speed_when_none() -> None:
+    session = _RecordingSession()
+    tts = TTS(api_key="test-key", speed=None, http_session=session)  # type: ignore[arg-type]
+
+    stream = tts.synthesize("hello", conn_options=APIConnectOptions(max_retry=0))
+    with pytest.raises(Exception):  # noqa: B017
+        async for _ in stream:
+            pass
+    await stream.aclose()
+
+    assert session.post_json is not None
+    assert "speed" not in session.post_json
+    await tts.aclose()
