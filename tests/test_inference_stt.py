@@ -49,6 +49,7 @@ from livekit.agents.voice import audio_recognition
 from livekit.agents.voice.agent_activity import AgentActivity
 from livekit.agents.voice.events import ConversationItemAddedEvent
 
+from .fake_io import FakeAudioInput, FakeAudioOutput
 from .fake_llm import FakeLLM
 from .fake_stt import FakeUserSpeech
 from .fake_tts import FakeTTS
@@ -2389,3 +2390,41 @@ def test_the_voice_agent_assemblyai_model_does_not_warn(caplog: pytest.LogCaptur
     with caplog.at_level(logging.WARNING):
         _make_stt("assemblyai/assemblyai-stt-3-7-realtime-agent")
     assert not [r for r in caplog.records if hasattr(r, "retirement_date")]
+
+
+def _seconds_sent(gateway: _Gateway) -> float:
+    # input_audio carries base64 16-bit mono PCM at 16 kHz
+    return sum(len(event["audio"]) * 3 / 4 / 2 / 16000 for event in gateway.messages("input_audio"))
+
+
+async def test_session_usage_counts_audio_sent_after_the_last_final() -> None:
+    gateway = _Gateway()
+    session = AgentSession[None](
+        vad=FakeVAD(),
+        stt=_gateway_stt(gateway),
+        llm=FakeLLM(),
+        tts=FakeTTS(),
+        turn_handling={"turn_detection": None},
+        aec_warmup_duration=None,
+    )
+    audio_input = FakeAudioInput()
+    session.input.audio = audio_input
+    session.output.audio = FakeAudioOutput()
+    await session.start(Agent(instructions="test"))
+
+    for _ in range(30):
+        audio_input.push(0.1)
+
+    async def _audio_reached_gateway() -> None:
+        while _seconds_sent(gateway) < 2.8:
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(_audio_reached_gateway(), 5.0)
+
+    # the gateway never sent a final, so all of this audio is still unreported
+    await session.aclose()
+
+    seconds_reported = sum(
+        usage.audio_duration for usage in session.usage.model_usage if usage.type == "stt_usage"
+    )
+    assert seconds_reported == pytest.approx(_seconds_sent(gateway), abs=0.1)

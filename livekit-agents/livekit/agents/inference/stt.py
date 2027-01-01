@@ -1916,6 +1916,8 @@ class SpeechStream(stt.SpeechStream):
             )
         finally:
             transcript_timeout.cancel()
+            # report audio sent after the last final before any await, so aclose() cannot cancel it
+            self._report_unreported_audio(self._request_id)
             closing_connection = self._connection
             self._connection = None
             self._ws = None
@@ -2093,6 +2095,18 @@ class SpeechStream(stt.SpeechStream):
         self._speaking = True
         self._event_ch.send_nowait(stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH))
 
+    def _report_unreported_audio(self, request_id: str) -> None:
+        """Report the audio sent since the last report as usage."""
+        if self._speech_duration > 0 and not self._event_ch.closed:
+            self._event_ch.send_nowait(
+                stt.SpeechEvent(
+                    type=stt.SpeechEventType.RECOGNITION_USAGE,
+                    request_id=request_id,
+                    recognition_usage=stt.RecognitionUsage(audio_duration=self._speech_duration),
+                )
+            )
+            self._speech_duration = 0
+
     def _process_transcript(self, data: dict, is_final: bool) -> None:
         request_id = data.get("request_id", self._request_id)
         text = data.get("transcript", "")
@@ -2105,17 +2119,7 @@ class SpeechStream(stt.SpeechStream):
         speech_data = self._build_speech_data(data)
 
         if is_final:
-            if self._speech_duration > 0:
-                self._event_ch.send_nowait(
-                    stt.SpeechEvent(
-                        type=stt.SpeechEventType.RECOGNITION_USAGE,
-                        request_id=request_id,
-                        recognition_usage=stt.RecognitionUsage(
-                            audio_duration=self._speech_duration,
-                        ),
-                    )
-                )
-                self._speech_duration = 0
+            self._report_unreported_audio(request_id)
 
             # An empty flush result can account for trailing silence without
             # starting another turn after the previous final already ended it.
