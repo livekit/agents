@@ -38,6 +38,8 @@ pub enum TranscriptSyncEvent {
         end: f64,
     },
     AudioEnded,
+    /// The audio ended short of the reply's: the sink's is about to be thrown away.
+    AudioCut,
     /// The sink's audio was thrown away at `at`.
     AudioCleared {
         at: Ts,
@@ -176,7 +178,12 @@ impl TranscriptSync {
                     s.apply(i, TranscriptPacerEvent::Pause { start, end }, out);
                 }
             }),
-            TranscriptSyncEvent::AudioEnded => self.pace(Self::on_audio_end),
+            TranscriptSyncEvent::AudioEnded => {
+                self.pace(|s, out| s.on_audio_end(TranscriptPacerEvent::AudioEnd, out))
+            }
+            TranscriptSyncEvent::AudioCut => {
+                self.pace(|s, out| s.on_audio_end(TranscriptPacerEvent::AudioCut, out))
+            }
             TranscriptSyncEvent::AudioCleared { at } => self.pace(|s, out| s.on_clear(at, out)),
             TranscriptSyncEvent::PlaybackStarted { at } => {
                 self.pace(|s, out| s.on_started(at, out))
@@ -384,7 +391,7 @@ impl TranscriptSync {
         self.apply(i, TranscriptPacerEvent::Audio { secs }, out);
     }
 
-    fn on_audio_end(&mut self, out: &mut Vec<TranscriptSyncEffect>) {
+    fn on_audio_end(&mut self, end: TranscriptPacerEvent, out: &mut Vec<TranscriptSyncEffect>) {
         // Ended before any of its words arrived: a segment with no audio, unless its
         // words will pass unpaced.
         if !self.enabled && self.segments.iter().all(|s| s.audio_ended) {
@@ -398,7 +405,7 @@ impl TranscriptSync {
             return;
         }
         self.segments[i].audio_ended = true;
-        self.apply(i, TranscriptPacerEvent::AudioEnd, out);
+        self.apply(i, end, out);
         if self.segments[i].cut_below {
             // Cut below and no reset came: the sink owes it no finish.
             self.apply(i, TranscriptPacerEvent::Close, out);

@@ -31,6 +31,9 @@ pub(in crate::transcription) enum TranscriptPacerEvent {
         end: f64,
     },
     AudioEnd,
+    /// The audio ended short of the reply's: some of the words have none, so its length says
+    /// nothing of where they are.
+    AudioCut,
     Position(Duration),
     /// The audio paused where the last position left it.
     Paused,
@@ -167,6 +170,8 @@ pub(in crate::transcription) struct TranscriptPacer {
     /// The front word's `(start, end)`, fixed at the speed known when it started.
     front: Option<(f64, f64)>,
     audio_secs: f64,
+    /// The audio was cut: its end is not the reply's.
+    cut_short: bool,
     frames: u64,
     /// The playhead in the segment's own time, every playout since the last split continuing it.
     position: Duration,
@@ -201,6 +206,7 @@ impl TranscriptPacer {
             shown_from: 0.0,
             front: None,
             audio_secs: 0.0,
+            cut_short: false,
             frames: 0,
             position: Duration::ZERO,
             origin: Duration::ZERO,
@@ -252,6 +258,8 @@ impl TranscriptPacer {
     /// | Cleared | - | - | - | - | - | settle (4) | - | cut |
     /// | Finished | warn | warn | warn | warn | warn | warn | warn | -> Closed |
     /// | Closed | warn | warn | warn | warn | warn | warn | warn | warn |
+    ///
+    /// `AudioCut` is as `AudioEnd`, with nothing re-estimated.
     ///
     /// (1) re-estimates the speed. A segment whose inputs ended with no audio shows its text whole
     /// at once: nothing will play it. (2) Interrupted: with its audio over, nothing plays on after
@@ -318,9 +326,16 @@ impl TranscriptPacer {
             (_, TranscriptPacerEvent::Pause { start, end }) => self.pause(start, end),
             (S::Streaming, TranscriptPacerEvent::AudioEnd) => self.end_audio(),
             (S::TextEnded, TranscriptPacerEvent::AudioEnd) => self.inputs_ended(&mut out),
-            (_, TranscriptPacerEvent::Audio { .. } | TranscriptPacerEvent::AudioEnd) => {
-                warn(&mut out, TranscriptPacerWarning::AudioAfterEnd)
+            (S::Streaming | S::TextEnded, TranscriptPacerEvent::AudioCut) => {
+                self.cut_short = true;
+                return self.step(TranscriptPacerEvent::AudioEnd);
             }
+            (
+                _,
+                TranscriptPacerEvent::Audio { .. }
+                | TranscriptPacerEvent::AudioEnd
+                | TranscriptPacerEvent::AudioCut,
+            ) => warn(&mut out, TranscriptPacerWarning::AudioAfterEnd),
         }
         self.place();
         (self, out)
@@ -429,7 +444,7 @@ impl TranscriptPacer {
         }
         let end = match self.speech_end {
             Some(end) => End::Known(end),
-            None if self.state_audio_ended() => End::Known(self.audio_secs),
+            None if self.state_audio_ended() && !self.cut_short => End::Known(self.audio_secs),
             None => End::Open { received: self.audio_secs },
         };
         self.starts =
@@ -466,6 +481,9 @@ impl TranscriptPacer {
             return;
         }
         self.state = TranscriptPacerState::InputsEnded;
+        if self.cut_short {
+            return;
+        }
         self.placed = false;
         // A markup- or emoji-only segment would otherwise set the rate to zero.
         if self.planned_weight > 0.0 && self.audio_secs > 0.0 {

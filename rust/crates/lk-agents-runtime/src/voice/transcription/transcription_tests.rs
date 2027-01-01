@@ -343,6 +343,41 @@ async fn a_playout_reset_mid_segment_plays_on_with_its_words() {
     assert_eq!(heard.as_deref().map(str::trim), Some("one two three four"));
 }
 
+// Catches: a cut ending the segment's audio as if it were whole. All thirty words were placed in the
+// two seconds sent so far, and a cut after one second showed words the voice had not said yet and
+// kept them as heard.
+#[tokio::test]
+async fn a_cut_while_more_audio_was_to_come_adds_no_words() {
+    let c = Chain::new();
+    c.text(&"one two three four five six seven eight nine ten ".repeat(3)).await;
+    let out = c.sync.audio_output();
+    let frame = AudioFrame::new(vec![32u8; 4800], 24_000, 1, 2_400);
+    for _ in 0..20 {
+        out.capture_frame(&frame).await.unwrap();
+    }
+    c.leaf.playback_started(c.key(), Ts::ZERO);
+    c.played(0, 1_000);
+    let words = |shown: Vec<(String, f64)>| {
+        shown.iter().filter(|(word, _)| !word.trim().is_empty()).count()
+    };
+    let before = words(c.take_shown());
+    assert!((2..=5).contains(&before), "the scenario: one second of speech, {before} words");
+
+    out.cut();
+    let cut = PlaybackFinished {
+        playback_position: Duration::from_millis(1_000),
+        interrupted: true,
+        synchronized_transcript: None,
+    };
+    c.leaf.playback_finished(c.key(), cut);
+    // The next word may have started since the last progress report.
+    let late = words(c.take_shown());
+    assert!(late <= 1, "the cut showed {late} more words");
+    let heard = out.wait_for_playout().await.synchronized_transcript.unwrap_or_default();
+    let heard = heard.split_whitespace().count();
+    assert!((1..=before).contains(&heard), "{before} words were shown, {heard} were kept");
+}
+
 // A cut before any audio (`clear_buffer` with nothing captured) shows none of its text.
 #[tokio::test]
 async fn a_segment_cut_before_its_audio_shows_nothing() {

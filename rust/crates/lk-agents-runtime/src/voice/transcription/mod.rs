@@ -357,6 +357,14 @@ impl AudioOutput for SyncedAudioOutput {
         self.sync.apply(TranscriptSyncEvent::AudioCleared { at }, playing);
     }
 
+    /// As the default, but the synchroniser hears that the audio is cut short, not whole.
+    fn cut(&self) {
+        self.tracker.note_flush();
+        self.next.flush();
+        self.sync.apply(TranscriptSyncEvent::AudioCut, None);
+        self.clear_buffer();
+    }
+
     /// The refused frame was counted as its segment's audio, and none of it will play: the
     /// segment ends cut, with nothing heard, so the next speech's audio opens its own.
     fn withdraw_capture(&self) -> Result<()> {

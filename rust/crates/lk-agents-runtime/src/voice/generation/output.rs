@@ -5,8 +5,8 @@ use crate::voice::speech_handle::SpeechHandle;
 use lk_agents_abi::TranscriptChunk;
 use lk_agents_abi::voice::io::Result as IoResult;
 use lk_agents_abi::voice::io::{
-    AudioOutput, AudioOutputExt, PlaybackEvent, PlaybackFinished, PlaybackObserver,
-    PlaybackSegment, TranscriptionOutput,
+    AudioOutput, PlaybackEvent, PlaybackFinished, PlaybackObserver, PlaybackSegment,
+    TranscriptionOutput,
 };
 use lk_agents_abi::voice::nodes::TextNode;
 use lk_agents_voice::agent_session::machine::output::{OutputBindingEvent, SegmentBinding};
