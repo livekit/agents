@@ -33,6 +33,7 @@ fn only_the_assemblyai_u3_pro_family_carries_agent_context() {
     assert!(supports_agent_context_carryover(Some("assemblyai/u3-rt-pro")));
     assert!(supports_agent_context_carryover(Some("assemblyai/universal-3-5-pro")));
     assert!(supports_agent_context_carryover(Some("assemblyai/universal-3-6-pro")));
+    assert!(supports_agent_context_carryover(Some("assemblyai/assemblyai-stt-3-7-realtime-agent")));
     assert!(!supports_agent_context_carryover(Some("assemblyai/universal-streaming")));
     assert!(!supports_agent_context_carryover(Some("deepgram/nova-3")));
     assert!(!supports_agent_context_carryover(None));
@@ -45,6 +46,7 @@ fn only_the_assemblyai_u3_pro_family_carries_agent_context() {
 fn auto_and_unknown_models_are_not_word_aligned() {
     assert!(aligned_transcript_for_model(Some("deepgram/nova-3")));
     assert!(aligned_transcript_for_model(Some("assemblyai/universal-3-6-pro")));
+    assert!(aligned_transcript_for_model(Some("assemblyai/assemblyai-stt-3-7-realtime-agent")));
     assert!(!aligned_transcript_for_model(Some("speechmatics/linden-1")));
     assert!(!aligned_transcript_for_model(Some("auto")));
     assert!(!aligned_transcript_for_model(Some("inworld/inworld-stt-1")));

@@ -39,7 +39,7 @@ DeepgramFluxModels: TypeAlias = Literal["deepgram/flux-general", "deepgram/flux-
 CartesiaModels: TypeAlias = Literal["cartesia/ink-whisper", "cartesia/ink-2"]
 
 
-AssemblyAIModels: TypeAlias = Literal["assemblyai/universal-streaming", "assemblyai/universal-streaming-multilingual", "assemblyai/u3-rt-pro", "assemblyai/universal-3-5-pro", "assemblyai/universal-3-6-pro"]
+AssemblyAIModels: TypeAlias = Literal["assemblyai/universal-streaming", "assemblyai/universal-streaming-multilingual", "assemblyai/u3-rt-pro", "assemblyai/universal-3-5-pro", "assemblyai/universal-3-6-pro", "assemblyai/assemblyai-stt-3-7-realtime-agent"]
 
 
 XaiModels: TypeAlias = Literal["xai/stt-1"]

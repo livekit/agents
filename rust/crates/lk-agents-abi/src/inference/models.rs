@@ -96,6 +96,8 @@ pub enum SttAssemblyAiModel {
     Universal35Pro,
     #[host(rename = "assemblyai/universal-3-6-pro")]
     Universal36Pro,
+    #[host(rename = "assemblyai/assemblyai-stt-3-7-realtime-agent")]
+    Stt37RealtimeAgent,
 }
 
 #[crate::host(record(

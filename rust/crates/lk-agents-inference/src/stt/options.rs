@@ -22,12 +22,17 @@ const WORD_ALIGNED_MODELS: &[&str] = &[
     "assemblyai/u3-rt-pro",
     "assemblyai/universal-3-5-pro",
     "assemblyai/universal-3-6-pro",
+    "assemblyai/assemblyai-stt-3-7-realtime-agent",
     "xai/stt-1",
 ];
 
 /// Models that natively carry `agent_context` (the AssemblyAI U3 Pro family).
-const ASSEMBLYAI_CARRYOVER_MODELS: &[&str] =
-    &["assemblyai/u3-rt-pro", "assemblyai/universal-3-5-pro", "assemblyai/universal-3-6-pro"];
+const ASSEMBLYAI_CARRYOVER_MODELS: &[&str] = &[
+    "assemblyai/u3-rt-pro",
+    "assemblyai/universal-3-5-pro",
+    "assemblyai/universal-3-6-pro",
+    "assemblyai/assemblyai-stt-3-7-realtime-agent",
+];
 
 /// Speechmatics' model that detects turns server-side: no client VAD, no keyterm prompting.
 const SPEECHMATICS_SERVER_TURNS: &str = "speechmatics/linden-1";
