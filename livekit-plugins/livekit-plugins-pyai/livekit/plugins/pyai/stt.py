@@ -68,7 +68,9 @@ class STT(stt.STT):
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         http_session: aiohttp.ClientSession | None = None,
     ) -> None:
-        super().__init__(capabilities=STTCapabilities(streaming=True, interim_results=True))
+        super().__init__(
+            capabilities=STTCapabilities(streaming=True, interim_results=True, manual_flush=True)
+        )
         self._client = Connection.create(base_url, api_key)
         self._opts = _STTOptions(model=model, language=language, sample_rate=sample_rate)
         self._session = http_session
@@ -218,7 +220,13 @@ class SpeechStream(RecognizeStream):
                 if kind not in ("partial", "partial_stable", "speech_final", "final"):
                     continue
                 final = kind == "final"
-                if final and pending:
+                # A delayed automatic endpoint can arrive after a newer flush.
+                # Only a commit completion acknowledges that flush.
+                if (
+                    final
+                    and pending
+                    and data.get("endpoint_reason") in (None, "commit", "client_commit", "eof")
+                ):
                     pending -= 1
                     if not pending:
                         drained.set()
@@ -229,7 +237,9 @@ class SpeechStream(RecognizeStream):
                         self._event_ch.send_nowait(
                             SpeechEvent(type=SpeechEventType.START_OF_SPEECH)
                         )
-                    language = LanguageCode(data.get("language") or self._opts.language)
+                    language = LanguageCode(
+                        data.get("detected_language") or data.get("language") or self._opts.language
+                    )
                     self._event_ch.send_nowait(
                         SpeechEvent(
                             type=SpeechEventType.FINAL_TRANSCRIPT

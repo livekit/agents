@@ -57,6 +57,7 @@ async def test_hear_keeps_queued_segments_and_drains_finals():
     http = MagicMock()
     http.ws_connect = AsyncMock(return_value=socket)
     provider = pyai.STT(api_key="test-token", http_session=http)
+    assert provider.capabilities.manual_flush
     async with provider.stream(language="fr") as stream:
         for _ in range(2):
             stream.push_frame(_frame())
@@ -133,3 +134,54 @@ async def test_speak_preserves_auth_failure_status():
             await stream.collect()
     assert exc.value.status_code == 401
     http.post.assert_called_once()
+
+
+async def test_automatic_final_does_not_acknowledge_a_later_commit():
+    socket = _Socket()
+    http = MagicMock()
+    http.ws_connect = AsyncMock(return_value=socket)
+    provider = pyai.STT(api_key="test-token", http_session=http)
+    async with provider.stream() as stream:
+        stream.push_frame(_frame())
+        stream.end_input()
+        socket.messages.put_nowait(
+            {
+                "type": "final",
+                "endpoint_reason": "silence_backstop",
+                "text": "First.",
+                "detected_language": "en",
+            }
+        )
+        assert (await anext(stream)).type == stt.SpeechEventType.START_OF_SPEECH
+        first = await anext(stream)
+        assert first.alternatives[0].language == "en"
+        assert (await anext(stream)).type == stt.SpeechEventType.END_OF_SPEECH
+        socket.messages.put_nowait(
+            {
+                "type": "final",
+                "endpoint_reason": "client_commit",
+                "text": "Second.",
+                "detected_language": "en",
+            }
+        )
+        assert [e.alternatives[0].text async for e in stream if e.alternatives] == ["Second."]
+
+
+async def test_speak_splits_long_text_and_joins_audio_in_order():
+    http = MagicMock()
+    parts = ["Hello. " * 285, "Goodbye."]
+    chunks = [b"\x01\x00" * 2400, b"\x02\x00" * 2400]
+    requests = []
+    for chunk in chunks:
+        request = MagicMock()
+        response = request.__aenter__.return_value
+        response.status = 200
+        response.content = MagicMock()
+        response.content.iter_chunked.return_value.__aiter__.return_value = [chunk]
+        requests.append(request)
+    http.post.side_effect = requests
+    provider = pyai.TTS(api_key="test-token", voice="stock_emma_en_gb", http_session=http)
+    async with provider.synthesize("".join(parts)) as stream:
+        audio = await stream.collect()
+    assert [call.kwargs["json"]["input"] for call in http.post.call_args_list] == parts
+    assert audio.data.tobytes() == b"".join(chunks)

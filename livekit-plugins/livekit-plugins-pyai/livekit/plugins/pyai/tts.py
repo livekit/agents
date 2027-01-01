@@ -8,6 +8,7 @@ sample rate and streaming it straight into the agent's audio output. Use as
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 import aiohttp
@@ -29,6 +30,20 @@ from ._utils import Connection
 from .log import logger
 
 DEFAULT_SAMPLE_RATE = 24000
+_MAX_INPUT_LENGTH = 2000
+
+
+def _segments(text: str) -> Iterator[str]:
+    """Keep Speak requests within the input limit, preferring a word boundary."""
+    start = 0
+    while len(text) - start > _MAX_INPUT_LENGTH:
+        limit = start + _MAX_INPUT_LENGTH
+        boundary = text.rfind(" ", start, limit)
+        end = boundary + 1 if boundary > start else limit
+        yield text[start:end]
+        start = end
+    if start < len(text):
+        yield text[start:]
 
 
 @dataclass
@@ -99,7 +114,7 @@ class TTS(tts.TTS):
 
 
 class PyAIChunkedStream(ChunkedStream):
-    """Stream a single Speak response into LiveKit's audio emitter."""
+    """Stream Speak audio into LiveKit's audio emitter."""
 
     def __init__(
         self,
@@ -117,9 +132,20 @@ class PyAIChunkedStream(ChunkedStream):
         self._session = session
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
+        output_emitter.initialize(
+            request_id=utils.shortuuid(),
+            sample_rate=self._opts.sample_rate,
+            num_channels=1,
+            mime_type="audio/pcm",
+        )
+        for segment in _segments(self._input_text):
+            if segment.strip():
+                await self._synthesize_segment(segment, output_emitter)
+
+    async def _synthesize_segment(self, text: str, output_emitter: tts.AudioEmitter) -> None:
         payload = {
             "model": self._opts.model,
-            "input": self._input_text,
+            "input": text,
             "voice": self._opts.voice,
             "response_format": "pcm",
             "sample_rate": self._opts.sample_rate,
@@ -136,12 +162,6 @@ class PyAIChunkedStream(ChunkedStream):
                         message="PyAI Speak synthesis failed.", status_code=resp.status
                     )
 
-                output_emitter.initialize(
-                    request_id=utils.shortuuid(),
-                    sample_rate=self._opts.sample_rate,
-                    num_channels=1,
-                    mime_type="audio/pcm",
-                )
                 async for chunk in resp.content.iter_chunked(4096):
                     if chunk:
                         output_emitter.push(chunk)
