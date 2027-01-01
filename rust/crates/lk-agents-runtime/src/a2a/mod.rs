@@ -122,7 +122,11 @@ impl Call {
     }
 
     /// Applies a turn's staged edits, task rows, journal entries and end to the open run.
-    async fn stage(&mut self, staged: Stage) -> Result<Completion, StorageError> {
+    async fn stage(
+        &mut self,
+        staged: Stage,
+        machine: &TaskMachine,
+    ) -> Result<Completion, StorageError> {
         let run = self.run()?;
         for edit in staged.edits {
             edit.apply(run.history_mut());
@@ -133,7 +137,10 @@ impl Call {
         for event in staged.events {
             run.events().append(event);
         }
-        if let Some(end) = staged.end {
+        if let Some(mut end) = staged.end {
+            if machine.can_skip_empty_scopes(&end, run.state()) {
+                skip_installed_scopes(&mut end, run.context_scopes());
+            }
             end_run(run, end);
         }
         Ok(Completion::Done)
@@ -170,6 +177,28 @@ impl Call {
         }
         Ok(Completion::Released(released))
     }
+}
+
+// A held live handler can finish after several other handlers saved the same
+// empty scope. Fresh saves still advance the revision, even with no fields.
+fn skip_installed_scopes(
+    end: &mut RunEnd,
+    installed: &[lk_agents_abi::storage::context::ContextScope],
+) {
+    if !end.app_writes.is_empty() {
+        return;
+    }
+    end.scope_writes.retain(|write| {
+        let proposed = &write.scope;
+        !proposed.fields.is_empty()
+            || !installed.iter().any(|current| {
+                current.scope_id == proposed.scope_id
+                    && current.revision > write.expected_revision
+                    && current.fields.is_empty()
+                    && current.contracts == proposed.contracts
+                    && current.manifests == proposed.manifests
+            })
+    });
 }
 
 /// What a settled turn leaves for the commit; a `None` state keeps the loaded one.
@@ -471,7 +500,7 @@ impl Turn {
             Operation::ReadPending(named) => {
                 Completion::Task(call.run()?.tasks().continuation(&named).await?)
             }
-            Operation::Stage(staged) => call.stage(*staged).await?,
+            Operation::Stage(staged) => call.stage(*staged, machine).await?,
             Operation::Handle(handle) => self.open_handler(call, *handle).await?,
             Operation::NextAll { should_yield, pause } => {
                 self.next_all(call, should_yield, pause).await?
