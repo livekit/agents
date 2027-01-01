@@ -3157,3 +3157,234 @@ async def test_a_turn_still_open_when_the_model_is_swapped_reaches_the_next_mode
 
         assert _user_lines(session.history) == ["thank you, take care"]
         assert _user_lines(backup.active_session.chat_ctx) == ["thank you, take care"]
+
+
+def _mock_job_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    # IVR detection only starts inside a job
+    from livekit.agents.voice import agent_session as agent_session_module
+
+    job = Mock()
+    job.job.enable_recording = False
+    job._primary_agent_session = None
+    job._redaction_enabled = False
+    monkeypatch.setattr(agent_session_module, "get_job_context", Mock(return_value=job))
+
+
+async def test_ivr_detection_works_again_after_a_session_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from livekit.agents.beta.tools.send_dtmf import send_dtmf_events
+
+    _mock_job_context(monkeypatch)
+
+    session = AgentSession(
+        llm=FakeLLM(), vad=None, turn_handling={"turn_detection": "manual"}, ivr_detection=True
+    )
+    notify = Mock()
+    monkeypatch.setattr(session, "generate_reply", notify)
+
+    counts = []
+    for _ in range(2):
+        await session.start(Agent(instructions="Navigate the phone tree."), session_host=False)
+        try:
+            for _ in range(6):
+                session.emit(
+                    "user_input_transcribed",
+                    UserInputTranscribedEvent(transcript="Press one for sales.", is_final=True),
+                )
+            loop_notifications = notify.call_count
+            notify.reset_mock()
+
+            session.emit(
+                "user_state_changed",
+                UserStateChangedEvent(old_state="speaking", new_state="listening"),
+            )
+            session.emit(
+                "agent_state_changed",
+                AgentStateChangedEvent(old_state="speaking", new_state="listening"),
+            )
+            await asyncio.sleep(6)
+            silence_notifications = notify.call_count
+            dtmf_tools = sum(tool is send_dtmf_events for tool in session.tools)
+            counts.append((loop_notifications, silence_notifications, dtmf_tools))
+        finally:
+            await session.aclose()
+        notify.reset_mock()
+
+    assert counts == [(1, 1, 1), (1, 1, 1)]
+
+
+async def test_ivr_detection_keeps_a_caller_supplied_dtmf_tool_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from livekit.agents.beta.tools.send_dtmf import send_dtmf_events
+
+    _mock_job_context(monkeypatch)
+
+    session = AgentSession(
+        llm=FakeLLM(),
+        vad=None,
+        turn_handling={"turn_detection": "manual"},
+        ivr_detection=True,
+        tools=[send_dtmf_events],
+    )
+    await session.start(Agent(instructions="Navigate the phone tree."), session_host=False)
+    try:
+        assert sum(tool is send_dtmf_events for tool in session.tools) == 1
+    finally:
+        await session.aclose()
+
+
+async def test_ivr_detection_keeps_a_caller_dtmf_tool_with_the_same_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from livekit.agents.beta.tools.send_dtmf import send_dtmf_events
+
+    _mock_job_context(monkeypatch)
+
+    @function_tool(name="send_dtmf_events")
+    async def my_dtmf(digits: str) -> str:
+        """Send keypad tones."""
+        return digits
+
+    session = AgentSession(
+        llm=FakeLLM(),
+        vad=None,
+        turn_handling={"turn_detection": "manual"},
+        ivr_detection=True,
+        tools=[my_dtmf],
+    )
+    await session.start(Agent(instructions="Navigate the phone tree."), session_host=False)
+    try:
+        assert my_dtmf.id == send_dtmf_events.id
+        assert [tool.id for tool in session.tools] == [my_dtmf.id]
+    finally:
+        await session.aclose()
+
+
+async def test_ivr_detection_stops_after_a_failed_start_and_starts_on_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_job_context(monkeypatch)
+
+    session = AgentSession(
+        llm=FakeLLM(), vad=None, turn_handling={"turn_detection": "manual"}, ivr_detection=True
+    )
+    notify = Mock()
+    monkeypatch.setattr(session, "generate_reply", notify)
+
+    update_activity = session._update_activity_task
+
+    async def fail_once(*args: object, **kwargs: object) -> None:
+        monkeypatch.setattr(session, "_update_activity_task", update_activity)
+        raise RuntimeError("activity failed to start")
+
+    monkeypatch.setattr(session, "_update_activity_task", fail_once)
+    with pytest.raises(RuntimeError, match="activity failed to start"):
+        await session.start(Agent(instructions="Navigate the phone tree."), session_host=False)
+
+    # the failed start must not leave IVR detection listening on a session that isn't running
+    for _ in range(6):
+        session.emit(
+            "user_input_transcribed",
+            UserInputTranscribedEvent(transcript="Press one for sales.", is_final=True),
+        )
+    assert notify.call_count == 0
+
+    await session.start(Agent(instructions="Navigate the phone tree."), session_host=False)
+    try:
+        for _ in range(6):
+            session.emit(
+                "user_input_transcribed",
+                UserInputTranscribedEvent(transcript="Press one for sales.", is_final=True),
+            )
+        assert notify.call_count == 1
+    finally:
+        await session.aclose()
+
+
+async def test_ivr_detection_starts_with_a_wrapped_legacy_tool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import functools
+
+    from livekit.agents.beta.tools.send_dtmf import send_dtmf_events
+
+    _mock_job_context(monkeypatch)
+
+    @function_tool
+    async def lookup(query: str) -> str:
+        """Look something up."""
+        return query
+
+    @functools.wraps(lookup)
+    async def wrapped(*args: object, **kwargs: object) -> str:
+        return await lookup(*args, **kwargs)
+
+    assert not hasattr(wrapped, "id")
+
+    session = AgentSession(
+        llm=FakeLLM(),
+        vad=None,
+        turn_handling={"turn_detection": "manual"},
+        ivr_detection=True,
+        tools=[wrapped],
+    )
+    await session.start(Agent(instructions="Navigate the phone tree."), session_host=False)
+    try:
+        assert session.tools == [wrapped, send_dtmf_events]
+    finally:
+        await session.aclose()
+
+
+async def test_ivr_detection_adds_dtmf_next_to_a_toolset_sharing_its_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from livekit.agents.beta.tools.send_dtmf import send_dtmf_events
+
+    _mock_job_context(monkeypatch)
+
+    @function_tool
+    async def lookup_directory(name: str) -> str:
+        """Look up a directory entry."""
+        return name
+
+    # a toolset's id only labels the group; it doesn't provide a send_dtmf_events function
+    toolset = Toolset(id="send_dtmf_events", tools=[lookup_directory])
+    session = AgentSession(
+        llm=FakeLLM(),
+        vad=None,
+        turn_handling={"turn_detection": "manual"},
+        ivr_detection=True,
+        tools=[toolset],
+    )
+    await session.start(Agent(instructions="Navigate the phone tree."), session_host=False)
+    try:
+        assert session.tools == [toolset, send_dtmf_events]
+    finally:
+        await session.aclose()
+
+
+async def test_ivr_detection_keeps_a_dtmf_function_from_a_toolset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_job_context(monkeypatch)
+
+    @function_tool(name="send_dtmf_events")
+    async def my_dtmf(digits: str) -> str:
+        """Send keypad tones."""
+        return digits
+
+    toolset = Toolset(id="phone", tools=[my_dtmf])
+    session = AgentSession(
+        llm=FakeLLM(),
+        vad=None,
+        turn_handling={"turn_detection": "manual"},
+        ivr_detection=True,
+        tools=[toolset],
+    )
+    await session.start(Agent(instructions="Navigate the phone tree."), session_host=False)
+    try:
+        assert session.tools == [toolset]
+    finally:
+        await session.aclose()
