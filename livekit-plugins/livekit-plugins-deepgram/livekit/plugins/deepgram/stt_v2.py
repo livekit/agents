@@ -93,21 +93,28 @@ class STTv2(stt.STT):
         """Create a new instance of Deepgram STT.
 
         Args:
-            model: The Deepgram model to use for speech recognition. Defaults to "flux-general-en".
+            model: The Deepgram Flux model to use for speech recognition. Defaults to "flux-general-en".
+                The bare names "flux-general-en" and "flux-general-multi" are floating aliases that
+                resolve to the current default version. Pass a versioned name such as
+                "flux-general-en-v1.5" or "flux-general-multi-v1.0" to pin an exact model. Only the
+                bare name and exact published versions are accepted.
+                See https://developers.deepgram.com/docs/flux/model-versions.
             sample_rate: The sample rate of the audio in Hz. Defaults to 16000.
             audio_chunk_duration_ms: Duration of outgoing PCM audio chunks in milliseconds. Defaults to 50.
                 Deepgram recommends 80 ms for Flux. This controls WebSocket audio batching,
                 independently of incoming RTC frame size and endpointing delay. Set at creation time.
                 See https://developers.deepgram.com/docs/flux/quickstart.
             eager_eot_threshold: The threshold for eager end of turn to enable preemptive generation. Disabled by default. Set to 0.3-0.9 to enable preemptive generation.
+                Values carry over between Flux versions: v1.5 turn timing is about the same as v1.0 on English and close to it on Multilingual, where it can differ slightly by language.
             eot_threshold: The threshold for end of speech detection, ranges 0.5-0.9. Defaults to 0.7. If using eager_eot_threshold, set this higher to allow a higher eager value.
+                Values carry over between Flux versions: v1.5 turn timing is about the same as v1.0 on English and close to it on Multilingual, where it can differ slightly by language.
             eot_timeout_ms: The timeout for end of speech detection. Defaults to 3000.
             keyterm: str or list of str of key terms to improve recognition accuracy. Defaults to None.
             tags: List of tags to add to the requests for usage reporting. Defaults to NOT_GIVEN.
-            language_hint: List of str of language hints to bias the model for improved accuracy. Only usable with `flux-general-multi`. Defaults to NOT_GIVEN.
+            language_hint: List of str of language hints to bias the model for improved accuracy. Only usable with `flux-general-multi` models, including versioned names. Defaults to NOT_GIVEN.
             api_key: Your Deepgram API key. If not provided, will look for DEEPGRAM_API_KEY environment variable.
             http_session: Optional aiohttp ClientSession to use for requests.
-            base_url: The base URL for Deepgram API. Defaults to "https://api.deepgram.com/v1/listen".
+            base_url: The base URL for Deepgram API. Defaults to "wss://api.deepgram.com/v2/listen".
             mip_opt_out: Whether to take part in the model improvement program
             numerals: Whether to convert spoken numbers into numerical formats. Applied at connection time; Flux does not support toggling it mid-stream. Defaults to False.
             profanity_filter: Whether to filter profanity from the transcription. Applied at connection time. Defaults to False.
@@ -647,8 +654,16 @@ class SpeechStreamv2(stt.SpeechStream):
         except aiohttp.ClientResponseError as e:
             # RequestInfo carries the request headers, so chaining this error or
             # formatting it puts the API key in the exception repr (#6739).
+            message = e.message
+            if e.status == 400 and _pins_version(self._opts.model):
+                # an unpublished version (e.g. `-v1`) is one cause of a 400, not the
+                # only one, so name it as a possibility rather than the diagnosis
+                message = (
+                    f"{e.message} (model '{self._opts.model}' pins a version; if that "
+                    "version is not published, deepgram rejects the connection with a 400)"
+                )
             raise APIStatusError(
-                message=e.message, status_code=e.status, request_id=None, body=None
+                message=message, status_code=e.status, request_id=None, body=None
             ) from None
         except Exception as e:
             raise APIConnectionError(
@@ -743,6 +758,28 @@ class SpeechStreamv2(stt.SpeechStream):
                 )
                 self._event_ch.send_nowait(end_event)
 
+        elif data["type"] == "Connected":
+            # with a bare (floating) model name, model_info is the only place the
+            # served version shows up. optional while compatible servers roll out.
+            model_info = data.get("model_info") or []
+            resolved: list[str] = [
+                str(m["name"]) for m in model_info if isinstance(m, dict) and m.get("name")
+            ]
+            extra = {
+                "request_id": self._request_id,
+                "requested_model": self._opts.model,
+                "model_info": model_info,
+            }
+            if resolved:
+                logger.info(
+                    "deepgram flux connected, model '%s' served by %s",
+                    self._opts.model,
+                    ", ".join(resolved),
+                    extra=extra,
+                )
+            else:
+                logger.debug("deepgram flux connected without model_info", extra=extra)
+
         elif data["type"] == "ConfigureSuccess":
             logger.debug("deepgram applied Configure update", extra={"lk.pii.data": data})
 
@@ -794,11 +831,18 @@ def _parse_transcription(
 def _language_hint_applies(model: V2Models | str) -> bool:
     """Whether `language_hint` reaches the wire for this model.
 
-    Deepgram applies a hint only on `flux-general-multi`, its multilingual model, and
-    answers any other model with a 400. The hint stays on the options regardless, so a
-    model switch back to the multilingual one sends it again.
+    Deepgram applies a hint only on `flux-general-multi`, its multilingual model, bare or
+    versioned (e.g. `flux-general-multi-v1.5`), and answers any other model with a 400.
+    The hint stays on the options regardless, so a model switch back to the multilingual
+    one sends it again.
     """
-    return model == "flux-general-multi"
+    return model == "flux-general-multi" or model.startswith("flux-general-multi-")
+
+
+def _pins_version(model: str) -> bool:
+    """True when the model name ends in a version suffix such as `-v1.5` (or a malformed `-v1`)."""
+    suffix = model.rpartition("-")[2]
+    return suffix.startswith("v") and suffix[1:2].isdigit()
 
 
 def _validate_tags(tags: list[str]) -> list[str]:
