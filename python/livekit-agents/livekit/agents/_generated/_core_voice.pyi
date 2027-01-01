@@ -552,7 +552,8 @@ class UserTurn:
     async def end(self, *, reply: bool = True) -> UserTurnResult:
         """Release the turn: it hears a little more audio, every final transcript arrives, then the
         message is added and, unless `reply=False`, answered. Resolves once the message is in the
-        chat history, before the reply.
+        chat history, before the reply. A realtime model answers from the turn's audio: this
+        resolves as the reply is requested, with no message.
         """
     def cancel(self) -> None:
         """Drop the turn: its audio is never transcribed. A no-op once the turn ended."""
