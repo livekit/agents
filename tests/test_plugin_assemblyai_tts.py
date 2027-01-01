@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import json
 import logging
 import re
 import struct
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -16,7 +18,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 
-from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError
+from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, utils
 from livekit.agents.types import USERDATA_TIMED_TRANSCRIPT
 
 pytestmark = pytest.mark.plugin("assemblyai")
@@ -169,8 +171,14 @@ class _FakeServer:
         word_timestamps_after_cancelled: bool = False,
         silent_texts: frozenset[str] = frozenset(),
         legacy_names: bool = False,
+        answer_pings: bool = True,
+        before_begin: Sequence[Literal["ping", "pong"]] = (),
     ) -> None:
         self.frames_per_request = frames_per_request
+        # False: an idle client can't tell the server from one that is gone
+        self.answer_pings = answer_pings
+        # control frames sent ahead of Begin, `begin_delay` apart
+        self.before_begin = before_begin
         # requests synthesized without any audio (and so without WordTimestamps)
         self.silent_texts = silent_texts
         self.frame_delay = frame_delay
@@ -223,7 +231,7 @@ class _FakeServer:
         return [m for s in self.sessions for m in s.received if m.get("type") == kind]
 
     async def _handler(self, request: web.Request) -> web.WebSocketResponse:
-        ws = web.WebSocketResponse()
+        ws = web.WebSocketResponse(autoping=self.answer_pings)
         await ws.prepare(request)
         session = _Session(
             params=dict(request.query),
@@ -251,6 +259,9 @@ class _FakeServer:
                 "WordBoundaries" if timestamps is None else "WordTimestamps"
             )
 
+        for frame in self.before_begin:
+            await (ws.ping() if frame == "ping" else ws.pong())
+            await asyncio.sleep(self.begin_delay)
         if self.begin_delay:
             await asyncio.sleep(self.begin_delay)
         await ws.send_json(
@@ -1405,6 +1416,43 @@ async def test_socket_closed_while_idle_is_replaced() -> None:
 
     assert len(srv.sessions) == 2
     assert audio
+
+
+async def test_socket_lost_without_a_close_is_replaced_while_idle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reply that got a dead socket would wait for its timeout in silence."""
+    monitor = functools.partial(utils.aio.WebSocketMonitor, liveness_timeout=0.1)
+    monkeypatch.setattr(utils.aio, "WebSocketMonitor", monitor)
+    async with _FakeServer(answer_pings=False) as srv:
+        tts = _make_tts(srv)
+        await _speak(tts, ["Hello."])
+        await asyncio.sleep(0.15)
+        await _speak(tts, ["Still here."])
+        await tts.aclose()
+
+    assert len(srv.sessions) == 2
+
+
+@pytest.mark.parametrize("frame", ["ping", "pong"])
+async def test_control_frame_before_begin_does_not_fail_the_connection(
+    frame: Literal["ping", "pong"],
+) -> None:
+    async with _FakeServer(before_begin=[frame]) as srv:
+        tts = _make_tts(srv)
+        audio, _, _ = await _speak(tts, ["Hello."])
+        await tts.aclose()
+
+    assert audio
+    assert len(srv.sessions) == 1
+
+
+async def test_pings_before_begin_do_not_extend_the_timeout() -> None:
+    async with _FakeServer(before_begin=["ping"] * 10, begin_delay=0.1) as srv:
+        tts = _make_tts(srv)
+        with pytest.raises(APIConnectionError, match="timed out waiting for AssemblyAI TTS Begin"):
+            await tts._connect(timeout=0.5)
+        await tts.aclose()
 
 
 @FLUSH_ID_MODELS

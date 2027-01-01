@@ -51,6 +51,7 @@ from livekit.agents import (
 from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
+from livekit.agents.utils.aio.websocket import WebSocketCloseError
 from livekit.agents.voice.io import TimedString
 
 from .log import logger
@@ -372,7 +373,9 @@ class TTS(tts.TTS):
         try:
             ws = await asyncio.wait_for(
                 # the key goes in raw: the service rejects "Bearer <key>" as an invalid key
-                self._ensure_session().ws_connect(url, headers={"Authorization": opts.api_key}),
+                self._ensure_session().ws_connect(
+                    url, headers={"Authorization": opts.api_key}, autoping=False
+                ),
                 timeout,
             )
         except asyncio.TimeoutError:
@@ -389,7 +392,7 @@ class TTS(tts.TTS):
         # an Error frame in place of Begin
         try:
             try:
-                msg = await ws.receive(timeout=timeout)
+                msg = await _receive_first(ws, timeout)
             except asyncio.TimeoutError:
                 raise APITimeoutError("timed out waiting for AssemblyAI TTS Begin") from None
 
@@ -1032,9 +1035,11 @@ class _Connection:
             )
 
     async def _recv_loop(self) -> None:
+        # fails the session when its peer is gone without a close, also while it is idle
+        monitor = utils.aio.WebSocketMonitor(self._ws)
         try:
             while True:
-                msg = await self._ws.receive()
+                msg = await monitor.receive()
                 data = _parse_frame(msg)
                 if data is None:
                     if msg.type in (
@@ -1046,11 +1051,13 @@ class _Connection:
                         break
                     continue
                 self._on_frame(data)
+        except WebSocketCloseError:
+            pass  # reported below, with the close code
         except Exception as e:
             self._fail(
                 APIConnectionError(
                     f"failed to read from AssemblyAI TTS session {self.session_id}: "
-                    f"{type(e).__name__}"
+                    f"{type(e.__cause__ or e).__name__}"
                 )
             )
             return
@@ -1112,6 +1119,19 @@ class _Connection:
             # the id instead of counting holds however the server numbers after a Cancel.
             listener.base_flush_id = flush_id
         listener.push(data)
+
+
+async def _receive_first(ws: aiohttp.ClientWebSocketResponse, timeout: float) -> aiohttp.WSMessage:
+    """The first message of a session. The socket is opened with autoping off, so the
+    pings and pongs that may come ahead of it are handled here."""
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        msg = await ws.receive(timeout=remaining)
+        if msg.type == aiohttp.WSMsgType.PING:
+            await ws.pong(msg.data)
+        elif msg.type != aiohttp.WSMsgType.PONG:
+            return msg
+    raise asyncio.TimeoutError
 
 
 def _parse_frame(msg: aiohttp.WSMessage) -> dict[str, Any] | None:
