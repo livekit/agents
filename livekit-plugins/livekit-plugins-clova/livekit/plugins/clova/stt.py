@@ -45,6 +45,16 @@ from .log import logger
 from .models import ClovaSpeechAPIType, ClovaSttLanguages, clova_languages_mapping
 
 
+def _resolve_language(language: str) -> str:
+    """Use CLOVA's base language mapping for unmapped numeric regions."""
+    code = LanguageCode(language)
+    locale = code.iso
+    region = code.region
+    if region and region.isdigit() and locale not in clova_languages_mapping:
+        locale = code.language
+    return clova_languages_mapping.get(locale, locale)
+
+
 class STT(stt.STT):
     def __init__(
         self,
@@ -71,8 +81,7 @@ class STT(stt.STT):
         self._invoke_url = (
             invoke_url if is_given(invoke_url) else os.environ.get("CLOVA_STT_INVOKE_URL")
         )
-        normalized_language = LanguageCode(language).iso
-        self._language = clova_languages_mapping.get(normalized_language, normalized_language)
+        self._language = _resolve_language(language)
         self._session = http_session
         if clova_secret is None:
             raise ValueError(
@@ -91,8 +100,7 @@ class STT(stt.STT):
 
     def update_options(self, *, language: NotGivenOr[str] = NOT_GIVEN) -> None:
         if is_given(language):
-            normalized = LanguageCode(language).iso
-            self._language = clova_languages_mapping.get(normalized, normalized)
+            self._language = _resolve_language(language)
 
     def _ensure_session(self) -> aiohttp.ClientSession:
         if not self._session:
@@ -111,10 +119,7 @@ class STT(stt.STT):
     ) -> stt.SpeechEvent:
         try:
             url = self.url_builder()
-            lang = self._language
-            if is_given(language):
-                normalized = LanguageCode(language).iso
-                lang = clova_languages_mapping.get(normalized, normalized)
+            lang = _resolve_language(language) if is_given(language) else self._language
             payload = json.dumps({"language": lang, "completion": "sync"})
 
             buffer = merge_frames(buffer)
