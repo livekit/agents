@@ -386,14 +386,7 @@ impl VoiceDriver {
         let TurnEdits { instructions, chat_ctx, user_text, guardrail } = edits;
         let user = self.user_turn_item(info, user_text.as_deref());
         if let Some(preemptive) = adopted {
-            if let Some(state) = self.activity.speech_scheduler.speech_mut(preemptive) {
-                state.set_user_metrics(user.metrics.clone());
-            }
-            self.commit_item(
-                ChatItem::Message(user),
-                Source::UserTurn { turn: info.turn_id },
-                Visibility::Both,
-            );
+            self.commit_preemptive_turn(preemptive, info.turn_id, user);
             self.set_agent_state(self.step.now, AgentState::Thinking);
             self.emit_eou_metrics(info, Some(preemptive));
             return;
@@ -935,7 +928,7 @@ impl VoiceDriver {
         if let Some(state) = self.activity.speech_scheduler.speech_mut(speech)
             && let Err(error) = state.mark_generation_done()
         {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, speech = speech.0, error:% = error; "speech step ended without an active generation");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, speech = speech.0, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "speech step ended without an active generation");
         }
         self.record_trace(SpeechStep::StepSpoken { speech, step, interrupted });
         // The step's edge is spent: the next step's first frame is a new one.

@@ -204,7 +204,7 @@ async def test_a_request_after_an_answer_ended_the_task_starts_new_work(
     requests = ["Open a ticket for my broken login", "High", "Open one for my printer"]
 
     def frontend(history: ChatContext) -> str | FunctionToolCall:
-        if "The work waits for the person's answer" in (last_input(history) or ""):
+        if to_ask(history):
             return QUESTION
         if (last_input(history) or "").startswith("New results arrived from background"):
             return "The login ticket is open."

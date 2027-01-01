@@ -431,6 +431,43 @@ async def test_a_continued_response_does_not_get_its_own_output_again(transport:
     assert len(interrupted["input"]) == 8
 
 
+@pytest.mark.parametrize("transport", ["websocket", "http"])
+@pytest.mark.parametrize(
+    "case", ["same_conversation", "new_conversation", "explicit_parent", "no_store"]
+)
+async def test_only_the_matching_conversation_and_parent_can_skip_input(
+    transport: str, case: str
+) -> None:
+    """Identical visible messages can have different server-side reasoning or tool results."""
+    peer = _Peer([CREATED, TEXT, _completed(output=[_message("hello")])])
+    first = _hi()
+    async with _serve(peer) as base_url:
+        model = _llm(base_url, transport)
+        try:
+            await _reply(model, first)
+            ctx = _hi() if case == "new_conversation" else first.copy()
+            ctx.add_message(role="assistant", content="hello")
+            ctx.add_message(role="user", content="continue")
+            extra: dict[str, object] = {}
+            if case == "explicit_parent":
+                extra["previous_response_id"] = "other"
+            elif case == "no_store":
+                extra["store"] = False
+            await _reply(model, ctx, extra_kwargs=extra)
+        finally:
+            await model.aclose()
+
+    request = peer.requests[1]
+    parent = request.get("previous_response_id")
+    sent = [item["content"] for item in request.get("input", [])]
+    if case == "same_conversation":
+        assert parent == "resp_1"
+        assert sent == ["continue"]
+    else:
+        assert parent == ("other" if case == "explicit_parent" else None)
+        assert sent == ["hi", "hello", "continue"]
+
+
 async def test_verbosity_and_a_json_schema_format_share_the_text_field() -> None:
     """Verbosity joins a caller's json_schema format, which keeps its wire field names."""
     schema = {"type": "object", "properties": {"answer": {"type": "string"}}}

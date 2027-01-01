@@ -66,6 +66,8 @@ class Desk:
 def front_desk(service: BookingService) -> Agent:
     def reply(chat_ctx: ChatContext) -> Reply:
         last = chat_ctx.items[-1]
+        if last.type == "message" and last.role == "system":
+            last = chat_ctx.items[-2]  # a note on the person's message ends the request
         if last.type == "message" and last.role == "user":
             return {
                 "Reserve a room.": tool_call("reserve"),

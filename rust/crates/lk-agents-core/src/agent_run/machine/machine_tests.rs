@@ -710,9 +710,9 @@ fn a_matched_input_origin_does_not_dispatch_or_rewrite_a_tool_call() {
     input.history = first.all_messages.clone();
     input.opening = Opening::Message(Box::new(user("msg_2", "Gold plan")));
     input.id_seed = 2;
-    let run = AgentRun::new(text_agent(tools()), input)
-        .unwrap()
-        .with_input_answers(BTreeSet::from([first.pending_call.as_ref().unwrap().id.clone()]));
+    let run = AgentRun::new(text_agent(tools()), input).unwrap().with_input_answers(
+        BTreeMap::from([(first.pending_call.as_ref().unwrap().id.clone(), "Gold plan".to_owned())]),
+    );
     let mut d = Driver::start(run);
     assert_eq!(d.requests(), 1);
     assert!(d.prepares().is_empty(), "correlation is not a directive to invoke a named tool");

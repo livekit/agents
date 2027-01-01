@@ -209,6 +209,10 @@ pub trait JobTask: Send + Sync {
 /// runs each step of the job's run, in the context the run captured.
 #[crate::host(proxy(host = "livekit.agents.ipc.child._JobProc", owns))]
 pub trait JobProcess: Send + Sync {
+    /// Switch the hosted collector for subsequent job output.
+    #[host(call, name = "_core_update_hosted_logs")]
+    fn update_hosted_logs(&self, enabled: bool) -> Result<(), HostError>;
+
     /// Answers once its loop ran it: a pong measures the loop's responsiveness.
     #[host(await, name = "_core_ping")]
     fn ping(&self, cx: &crate::telemetry::Cx) -> crate::BoxFuture<'_, Result<(), HostError>>;
@@ -348,6 +352,20 @@ pub enum FrameworkShutdown {
 /// and avatars reach it.
 #[crate::host(native(refused = "expected a native JobRun"))]
 pub trait JobExecution: Any + Send + Sync {
+    /// Whether `update_recording` takes `options`, the reason when it does not.
+    fn check_recording(
+        &self,
+        _options: &crate::telemetry::report::RecordingOptions,
+    ) -> Result<(), String> {
+        Err("this job does not support recording updates".into())
+    }
+    /// Apply a primary session's new recording settings before its final report.
+    fn update_recording(
+        &self,
+        options: crate::telemetry::report::RecordingOptions,
+    ) -> Result<(), String> {
+        self.check_recording(&options)
+    }
     /// The job's primary session closed with `reason`: the job ends.
     fn session_closed(&self, reason: String);
     /// `shutdown` runs as the job shuts down, with the application's callbacks and in the
@@ -442,6 +460,13 @@ pub trait JobRun: Send + Sync + Sized + 'static {
     /// Cancels the API calls still running and waits for them.
     #[host(await)]
     async fn close_tasks(&self);
+    /// Sends a host log to this job's Cloud recording, subject to its recording decision.
+    #[host(call)]
+    fn record_log(
+        &self,
+        record: crate::cli::LogRecord,
+        span: Option<crate::telemetry::record::SpanContext>,
+    );
     /// The session's recording options: the job registers with the exporter's Cloud destination
     /// once, at the first call.
     #[host(call)]

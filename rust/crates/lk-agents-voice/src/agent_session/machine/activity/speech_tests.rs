@@ -74,6 +74,37 @@ fn a_spoken_turn_keeps_its_onset_in_its_metrics() {
     assert_eq!(user.created_at, at(9).wall);
 }
 
+/// A provider can continue the same request only if the committed input keeps its ID.
+#[test]
+fn only_an_adopted_preemptive_reply_keeps_the_user_message_id() {
+    for (transcript, adopted) in [("Book Friday.", true), ("Book Saturday.", false)] {
+        let mut driver = crate::agent_session::tests::driver();
+        driver.handle(None, at(2));
+        driver.on_preemptive_generation(at(2).at, "Book Friday".into(), None);
+        let planned_id = driver
+            .settle_step()
+            .into_iter()
+            .find_map(|effect| match effect {
+                VoiceEffect::StartSpeech { context, .. } => {
+                    context.request.chat_ctx.items.into_iter().find_map(|item| match item {
+                        ChatItem::Message(m) if m.role == Role::User => Some(m.id),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .expect("a preemptive request");
+        driver.handle(None, at(3));
+        driver.on_end_of_turn(at(3).at, turn(1, transcript));
+        driver.settle_step();
+        let user = driver.session.chat_ctx.user_turn_message(TurnId(1)).expect("committed turn");
+        assert_eq!(user.id == planned_id, adopted, "{transcript}");
+        assert_eq!(user.raw_text_content().as_deref(), Some(transcript));
+        assert_eq!(user.created_at, at(3).wall);
+        assert_eq!(user.metrics.started_speaking_at, Some(1.0));
+    }
+}
+
 /// What `on_user_turn_completed` adds follows the user's words: they are stamped as the hook is
 /// called, at 5 s, not when it returns.
 #[test]

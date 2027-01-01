@@ -78,7 +78,7 @@ impl Session {
             checkpoint_bytes: 0,
             phase: Phase::NotStarted,
             live: None,
-            deferred_input_offers: BTreeMap::new(),
+            deferred_input: BTreeMap::new(),
             usage: Ledger::default(),
             sequence: 0,
         })
@@ -427,7 +427,7 @@ impl Session {
     }
 
     fn invoke(&mut self, message: Option<ChatMessage>, now: Ts, effects: &mut Vec<SessionEffect>) {
-        self.invoke_offered(message, None, Vec::new(), now, effects);
+        self.invoke_offered(message, None, Vec::new(), None, now, effects);
     }
 
     fn invoke_offered(
@@ -435,6 +435,7 @@ impl Session {
         message: Option<ChatMessage>,
         offered: Option<Vec<super::InputCandidate>>,
         requirements: Vec<lk_agents_abi::agent::run::RunInputRequirement>,
+        note: Option<String>,
         now: Ts,
         effects: &mut Vec<SessionEffect>,
     ) {
@@ -453,7 +454,7 @@ impl Session {
         if frame.pending_calls.iter().any(|call| call.status != ChildCallStatus::Approval) {
             let offered = offered
                 .unwrap_or_else(|| self.offered(None, &self.state.execution_id, self.delegated));
-            self.deferred_input_offers.insert(active.clone(), offered);
+            self.deferred_input.insert(active.clone(), (offered, note));
             if let Some(mut message) = message {
                 let frame = self.state.frames.get_mut(&active).expect("the active frame exists");
                 if !frame.history.iter().any(|item| item.id() == message.id) {
@@ -469,11 +470,15 @@ impl Session {
             self.next_child(now, effects);
             return;
         }
-        let offered = offered.or_else(|| self.deferred_input_offers.remove(&active));
+        let (offered, note) = match offered {
+            Some(offered) => (Some(offered), note),
+            None => self
+                .deferred_input
+                .remove(&active)
+                .map_or((None, note), |(offered, note)| (Some(offered), note)),
+        };
         let invocation_id = self.mint("invocation");
-        let mut answered = BTreeSet::new();
-        let stamp = self.stamp(now);
-        let mut notices = Vec::new();
+        let mut answered = BTreeMap::new();
         let frame = self.active_frame_mut();
         frame.completed = false;
         if frame.parent.is_none() {
@@ -488,30 +493,8 @@ impl Session {
                 continue;
             };
             if let Some(origin) = &request.origin {
-                answered.insert(origin.call_id.clone());
-                if let Some(call) = frame.history.iter().find_map(|item| match item {
-                    ChatItem::FunctionCall(call)
-                        if call.id == origin.call_id
-                            && approval::mark(call)
-                                == Some(lk_agents_abi::llm::tool_executor::Approval::Asked) =>
-                    {
-                        Some(call)
-                    }
-                    _ => None,
-                }) {
-                    notices.push(
-                        ChatMessage::text(
-                            format!("{invocation_id}/approval/{}", origin.call_id),
-                            Role::System,
-                            approval::answered_text(
-                                &call.name,
-                                &response.raw_text_content().unwrap_or_default(),
-                            ),
-                            stamp,
-                        )
-                        .into(),
-                    );
-                }
+                let words = response.raw_text_content().unwrap_or_default();
+                answered.insert(origin.call_id.clone(), words);
             }
             if message.as_ref().is_none_or(|incoming| incoming.id != response.id)
                 && !frame.history.iter().any(|item| item.id() == response.id)
@@ -525,9 +508,8 @@ impl Session {
         // A side question leaves approval and its accepted arguments unresolved. Remove that
         // admission only when the owner delivered a response to the corresponding read-back.
         frame.pending_calls.retain(|call| {
-            call.status != ChildCallStatus::Approval || !answered.contains(&call.parent.call_id)
+            call.status != ChildCallStatus::Approval || !answered.contains_key(&call.parent.call_id)
         });
-        frame.history.extend(notices);
         let frame = &self.state.frames[&self.state.active_frame_id];
         let agent = &self.config.agents[&frame.agent_name];
         let resume = message.is_none();
@@ -560,10 +542,11 @@ impl Session {
         };
         let mut run = match AgentRun::new(agent.definition.clone(), input) {
             Ok(run) => {
-                let run =
-                    run.with_input_answers(answered).with_input_offers(offered.unwrap_or_else(
-                        || self.offered(None, &self.state.execution_id, self.delegated),
-                    ));
+                let run = run.with_input_answers(answered).with_note(note).with_input_offers(
+                    offered.unwrap_or_else(|| {
+                        self.offered(None, &self.state.execution_id, self.delegated)
+                    }),
+                );
                 let run = if self.live.is_some() { run.with_live_tools() } else { run };
                 if self.checkpoints { run.with_checkpoints() } else { run }
             }

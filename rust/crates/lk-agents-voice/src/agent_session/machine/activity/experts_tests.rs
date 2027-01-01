@@ -65,6 +65,24 @@ fn lookup_agent() -> Arc<Toolset> {
     Arc::new(Toolset { specs: vec![spec], host: None, agent: Some(Arc::new(Frame(definition))) })
 }
 
+/// A reply of `lookup_agent` that has made no call yet.
+pub(crate) fn lookup_reply(plan: PlanSpec) -> ReplyRun {
+    let agent = lookup_agent().agent.clone().unwrap();
+    let input = RunInput {
+        invocation_id: "a".into(),
+        id_seed: 0,
+        opening: Opening::Coordinated { approval_answers: Default::default() },
+        history: Vec::new(),
+        delegated: false,
+        mode: lk_agents_core::tool_outcome::Mode::Voice,
+        llm: None,
+        wall: lk_agents_abi::WallAnchor { wall: 0.0, at: Ts::ZERO },
+        cleanup_timeout: lk_agents_abi::HOST_TEARDOWN_TIMEOUT,
+    };
+    let run = AgentRun::new(agent.definition().clone(), input).unwrap();
+    ReplyRun::new(run, Some(agent), plan, false, None)
+}
+
 /// One more delegation runs; its call has no output on the record yet.
 fn delegate(driver: &mut VoiceDriver, id: &str) {
     let mut body = running(id, 1);
@@ -392,6 +410,64 @@ fn a_question_waits_for_scheduling_to_resume() {
     let replies = replies(&mut driver);
     assert_eq!(replies.len(), 1);
     assert!(replies[0].contains("Which day?"));
+}
+
+/// The rule to send the person's message is for the tasks that can take it. A question says so when
+/// its own task can not, or the model calls that tool too.
+#[test]
+fn a_question_says_that_its_task_takes_no_message_while_other_work_can() {
+    let mut definition = lookup_agent().agent.clone().unwrap().definition().clone();
+    let mut hotel = definition.tools[0].clone();
+    hotel.spec.name = "hotel".into();
+    (hotel.remote, hotel.remote_scope, hotel.local_agent) = (None, None, Some("hotel".into()));
+    definition.tools.push(hotel);
+    let specs: Vec<_> = definition.tools.iter().map(|tool| tool.spec.clone()).collect();
+    let speech = SpeechId(7);
+    let limits = |sent: &[&str]| {
+        let mut driver = delegating(&["flight", "car"]);
+        let agent: Option<Arc<dyn AgentFrame>> = Some(Arc::new(Frame(definition.clone())));
+        driver.activity.toolset = Arc::new(Toolset { specs: specs.clone(), host: None, agent });
+        driver.session.experts.open("room_out", ExpertTool::local("hotel", "hotel"));
+        record_running(&mut driver, "room");
+        for (id, asked) in [("flight_out", Some(flight_question())), ("room_out", None)] {
+            driver.session.experts.ask(id, "ask", "Which day?".into(), false, asked);
+        }
+        let questions = ["flight_out", "room_out"].map(|id| Question {
+            output_id: id.into(),
+            request_id: "ask".into(),
+            question: "Which day?".into(),
+            verbatim: false,
+        });
+        driver.session.experts.presenting(speech, questions.to_vec());
+        let human = Some(answer_message("Friday, and a small car"));
+        let mut reply = lookup_reply(PlanSpec { new_message: human, ..Default::default() });
+        reply.sent_to = Some(sent.iter().map(|id| (*id).to_owned()).collect());
+        driver.activity.tools.replies.insert(speech, reply);
+        let spec = PlanSpec { tools: specs.clone(), ..Default::default() };
+        let context = driver.session.chat_ctx.agent_chat_ctx();
+        let (facts, rule) = driver.task_status(speech, &spec, None, &context);
+        let facts = facts.unwrap();
+        let shown = facts.split(QUESTIONS).nth(1).unwrap();
+        let shown: Vec<serde_json::Value> = serde_json::from_str(shown).unwrap();
+        assert!(facts.starts_with(&format!("{DATA} {IDS_ARE_NOT_SPOKEN}\n")), "{facts}");
+        let takes = |q: &serde_json::Value| q.get("takes_messages").cloned();
+        (takes(&shown[0]), takes(&shown[1]), rule.unwrap())
+    };
+    let no = Some(json!(false));
+    let send = send_rule(&BTreeSet::from(["lookup"]));
+    assert_eq!(limits(&[]), (None, no.clone(), format!("{send} {OR_ASK}")));
+    assert_eq!(limits(&["flight_out"]), (no.clone(), no, format!("{SEND_OTHER} {ASK}")));
+    assert_eq!(limits(&["flight_out", "car_out"]), (None, None, ASK.to_owned()));
+}
+
+/// Another tool can have handled the message, so the rule speaks only of the delegated ones.
+#[test]
+fn the_rule_to_send_a_message_names_the_delegated_tools() {
+    let rule = send_rule(&BTreeSet::from(["flights", "hotels"]));
+    assert!(rule.starts_with(
+        "The person's last message has not been sent to flights or hotels. If it gives a new \
+         detail, answer, correction or request for flights or hotels, call it in this reply"
+    ));
 }
 
 fn failed_calls(driver: &VoiceDriver) -> Vec<String> {
@@ -1018,21 +1094,11 @@ fn a_change_from_the_first_calls_own_step_takes_the_outcome() {
     driver.session.experts = Default::default();
     driver.activity.tools.awaited.clear();
     driver.activity.tools.running[0].updates = 0;
-    let agent = lookup_agent().agent.clone().unwrap();
-    let input = RunInput {
-        invocation_id: "a".into(),
-        id_seed: 0,
-        opening: Opening::Coordinated { approval_answers: Default::default() },
-        history: Vec::new(),
-        delegated: false,
-        mode: lk_agents_core::tool_outcome::Mode::Voice,
-        llm: None,
-        wall: lk_agents_abi::WallAnchor { wall: 0.0, at: Ts::ZERO },
-        cleanup_timeout: lk_agents_abi::HOST_TEARDOWN_TIMEOUT,
-    };
-    let run = AgentRun::new(agent.definition().clone(), input).unwrap();
-    let reply = ReplyRun::new(run, Some(agent), PlanSpec::default(), false, None);
-    driver.activity.tools.replies.insert(driver.activity.tools.running[0].speech, reply);
+    driver
+        .activity
+        .tools
+        .replies
+        .insert(driver.activity.tools.running[0].speech, lookup_reply(PlanSpec::default()));
     start_change(&mut driver, "a", "b");
     driver.activity.tools.running[0].updates = 1;
     record_running(&mut driver, "a");

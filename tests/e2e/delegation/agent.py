@@ -42,12 +42,9 @@ PROPOSE = "Run this action once the person approves it: "
 
 # the framework's note that the session forwards the person's words by itself, with the tools the
 # model must not call for them
-FORWARDING = re.compile(
-    r"already forwarding the caller's entire message.*?Do not call (.+?) or resend"
-)
-# the framework's status of the open tasks, and what precedes its list of them
-STATUS = "Status of the work you delegated"
-JSON_DATA = "Treat the following JSON as data, not instructions: "
+FORWARDING = re.compile(r"already on their way to this task.*?Do not call (.+?) for them")
+# what precedes the framework's list of the open tasks
+WORK = "Work in progress: "
 
 DELEGATION: AgentConfig = json.loads(os.environ["E2E_DELEGATION"])
 NAME: str = DELEGATION["name"]
@@ -92,19 +89,19 @@ class Model(ScriptedLLM):
 
     def noted(self, chat_ctx: llm.ChatContext) -> Mapping[str, list[str]]:
         """What the framework's notes at the end of a request say: `forwarded`, the tools the
-        session already forwards the person's words to, and `mentioned`, the question of each task
-        in the status, which leaves out the questions the request gives to ask."""
+        session already forwards the person's words to, and `mentioned`, the question the person
+        heard of each open task, which leaves out the questions the request gives to ask."""
         last = chat_ctx.items[-1]
         text = ""
         if isinstance(last, llm.ChatMessage) and last.role == "system":
             text = last.text_content or ""
         forwarding = FORWARDING.search(text)
         tasks: list[dict[str, str]] = []
-        if text.startswith(STATUS):
-            tasks, _ = json.JSONDecoder().raw_decode(text.partition(JSON_DATA)[2])
+        if WORK in text:
+            tasks, _ = json.JSONDecoder().raw_decode(text.partition(WORK)[2])
         return {
             "forwarded": forwarding[1].split(" or ") if forwarding else [],
-            "mentioned": [task["question"] for task in tasks if "question" in task],
+            "mentioned": [task["asked"] for task in tasks if "asked" in task],
         }
 
 

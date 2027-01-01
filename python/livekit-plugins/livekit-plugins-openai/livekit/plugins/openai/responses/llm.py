@@ -264,12 +264,17 @@ class _ResponseCache:
     _active_streams: int = 0
     _parallel_generation: bool = False
     _response_id: str = ""
+    _input_ids: tuple[str, ...] = ()
     # the input and output the server holds under _response_id, as wire items
     _items: list[dict[str, object]] | None = None
 
-    def previous(self) -> tuple[str, list[dict[str, object]]] | None:
+    def previous(self, input_ids: tuple[str, ...]) -> tuple[str, list[dict[str, object]]] | None:
         """The response the next request can continue, and the items the server holds for it."""
         if self._active_streams or self._items is None or not self._response_id:
+            return None
+        # Independent conversations can start with identical text. Only the input already
+        # had local IDs when the request was sent. The agent assigns IDs to its output later.
+        if input_ids[: len(self._input_ids)] != self._input_ids:
             return None
         return self._response_id, self._items
 
@@ -281,11 +286,15 @@ class _ResponseCache:
         self._active_streams -= 1
         if self._active_streams == 0 and self._parallel_generation:
             self._response_id = ""
+            self._input_ids = ()
             self._items = None
             self._parallel_generation = False
 
-    def complete(self, response_id: str, items: list[dict[str, object]]) -> None:
+    def complete(
+        self, response_id: str, input_ids: tuple[str, ...], items: list[dict[str, object]]
+    ) -> None:
         self._response_id = response_id
+        self._input_ids = input_ids
         self._items = items
 
 
@@ -503,6 +512,10 @@ class LLM(llm.LLM):
             params.pop("temperature", None)
         extra = {k: v for k, v in extra.items() if k in kept and k not in params}
 
+        # A caller-supplied parent owns its own history. Never trim its input or cache its
+        # response as a continuation of the local conversation.
+        auto_chain = kept.get("store") is not False and "previous_response_id" not in extra
+
         return LLMStream(
             self,
             model=opts.model,
@@ -513,10 +526,8 @@ class LLM(llm.LLM):
             conn_options=conn_options,
             params=params,
             extra=extra,
-            # read now: another stream may complete before this one is serialized
-            previous=self._response_cache.previous() if opts.store is not False else None,
             websocket=self._ws,
-            cache=self._response_cache,
+            cache=self._response_cache if auto_chain else None,
             provider_tool_type=self._provider_tool_type,
         )
 
@@ -534,9 +545,8 @@ class LLMStream(llm.LLMStream):
         conn_options: APIConnectOptions,
         params: response_create_params.ResponseCreateParamsBase,
         extra: dict[str, object],
-        previous: tuple[str, list[dict[str, object]]] | None,
         websocket: _ResponsesWebsocket | None,
-        cache: _ResponseCache,
+        cache: _ResponseCache | None,
         provider_tool_type: type[llm.ProviderTool],
     ) -> None:
         super().__init__(llm, chat_ctx=chat_ctx, tools=tools, conn_options=conn_options)
@@ -551,10 +561,14 @@ class LLMStream(llm.LLMStream):
         self._provider_tool_type = provider_tool_type
         self._params = params
         self._extra = extra
-        self._previous = previous
+        # Snapshot now, before another stream can complete.
+        self._input_ids = tuple(item.id for item in chat_ctx.items) if cache else ()
+        self._previous = cache.previous(self._input_ids) if cache else None
         self._input_items: list[dict[str, object]] = []
 
     async def _run(self) -> None:
+        if self._cache is None:
+            return await self._run_impl()
         self._cache.begin()
         try:
             await self._run_impl()
@@ -575,7 +589,8 @@ class LLMStream(llm.LLMStream):
         request["model"] = self._model
         # The agent merges a response's messages into one, whose phase can differ from the
         # phase of each message on the server: do not compare it.
-        self._input_items = [{k: v for k, v in it.items() if k != "phase"} for it in chat_ctx]
+        if self._cache is not None:
+            self._input_items = [{k: v for k, v in it.items() if k != "phase"} for it in chat_ctx]
         if self._previous is not None:
             response_id, held = self._previous
             # Send only what the server does not hold. Any difference, such as an interrupted
@@ -693,9 +708,12 @@ class LLMStream(llm.LLMStream):
                 )
 
         self._response_completed = True
-        self._cache.complete(
-            self._response_id, [*self._input_items, *_output_items(event.response.output)]
-        )
+        if self._cache is not None:
+            self._cache.complete(
+                self._response_id,
+                self._input_ids,
+                [*self._input_items, *_output_items(event.response.output)],
+            )
 
         chunk = None
         if usage := event.response.usage:

@@ -31,6 +31,33 @@ pub fn answered_text(tool: &str, answer: &str) -> String {
     )
 }
 
+/// What the end of a request says of each answered read-back that no repeat has spent. It is read
+/// from the calls each time and never stored, so it is gone once the call ran. `words` gives the
+/// person's answer to a call by its ID.
+pub fn answered_notes<'a>(
+    items: impl IntoIterator<Item = &'a ChatItem>,
+    words: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let calls: Vec<&FunctionCall> = items
+        .into_iter()
+        .filter_map(|item| match item {
+            ChatItem::FunctionCall(call) => Some(call),
+            _ => None,
+        })
+        .collect();
+    let spent = |id: &str| {
+        calls.iter().any(|call| {
+            mark(call) == Some(Approval::Granted)
+                && call.extra.get(APPROVAL_SOURCE_KEY).and_then(Value::as_str) == Some(id)
+        })
+    };
+    calls
+        .iter()
+        .filter(|call| mark(call) == Some(Approval::Asked) && !spent(&call.id))
+        .filter_map(|call| Some(answered_text(&call.name, &words(&call.id)?)))
+        .collect()
+}
+
 /// One string per identity: equal validated arguments compare equal whatever their key order.
 pub fn canonical(identity: &ArgumentIdentity) -> String {
     match identity {

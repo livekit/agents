@@ -87,7 +87,7 @@ def _frontend(
         if calls:
             return calls
         # 1d. else the reply the test gave, then each question it was given to ask and has not
-        # asked; one the status of the open tasks only mentions is not asked again
+        # asked; one the list of open tasks only mentions is not asked again
         reply = [] if utterance.reply is None else [utterance.reply]
         if reply := reply + _unsaid(director, chat_ctx, ("ask",), mentioned):
             return [" ".join(reply)]
@@ -96,7 +96,7 @@ def _frontend(
             return [ACKNOWLEDGEMENT]
         return []
     # 2. text the tools produced that it was shown and has not said is said, in shown order,
-    # except a question the status only mentions
+    # except a question the list of open tasks only mentions
     if unsaid := _unsaid(director, chat_ctx, ("ask", *REPORTED), mentioned):
         return [" ".join(unsaid)]
     # 3. the output of a call that failed, or of one that is no backend's tool (a cancel), is said
@@ -221,7 +221,12 @@ def _route(director: Director, prompt: QuestionsShown | TasksShown) -> Verdict:
 def _backend(director: Director, agent: str, chat_ctx: ChatContext, tools: list[str]) -> list[Part]:
     """A backend hands each message to its tool, passes a nested backend's work on, and reports what
     its tool produced."""
-    last = chat_ctx.items[-1]
+    # an instruction for this request alone can follow the message or output it answers
+    last = next(
+        item
+        for item in reversed(chat_ctx.items)
+        if not (isinstance(item, ChatMessage) and item.role in ("system", "developer"))
+    )
     calls = [item for item in chat_ctx.items if item.type == "function_call"]
     shown = "\n".join(_text(item) for item in chat_ctx.items)
     if isinstance(last, ChatMessage) and last.role == "user":

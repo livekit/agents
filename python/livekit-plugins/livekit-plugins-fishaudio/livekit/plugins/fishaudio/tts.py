@@ -4,15 +4,17 @@ import os
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Literal, NotRequired, TypedDict, assert_never
+from typing import Literal, NotRequired, assert_never
 
 import msgpack
 from pydantic import TypeAdapter, ValidationError
+from typing_extensions import TypedDict  # pydantic refuses typing's own before Python 3.12
 
 from livekit.agents import (
     APIConnectionError,
     APIConnectOptions,
     APIError,
+    LanguageCode,
     http,
     tokenize,
     tts,
@@ -25,11 +27,15 @@ from .log import logger
 from .models import LatencyMode, MP3Bitrate, OpusBitrate, OutputFormat, TTSModels
 from .version import __version__
 
-DEFAULT_MODEL: TTSModels = "s2.1-pro"
+DEFAULT_MODEL: TTSModels = "s3-pro"
 DEFAULT_VOICE_ID = "933563129e564b19a115bedd57b7406a"
 DEFAULT_BASE_URL = "https://api.fish.audio"
 NUM_CHANNELS = 1
 USER_AGENT = f"livekit-plugins-fishaudio/{__version__}"
+
+# How the texts of the `error` events that refuse a request start, as captured from the service:
+# "Invalid sample rate ...", "Reference not found", "reference_id must be ...".
+_REFUSED_REQUEST_PREFIXES = ("Invalid ", "Reference ", "reference_id ")
 
 # Fish Audio's default sample rate per output format. Opus only supports 48 kHz;
 # the other formats default to 24 kHz, which matches the previous plugin default.
@@ -41,12 +47,22 @@ _DEFAULT_SAMPLE_RATE: dict[OutputFormat, int] = {
 }
 
 
+def _warn_if_deprecated_model(model: str) -> None:
+    if model == "s1":
+        logger.warning(
+            "Fish Audio s1 is deprecated and retires on December 31, 2026; after that date "
+            "its requests are served by s3-pro. Use s3-pro instead",
+            extra={"model": model, "replacement_model": "s3-pro"},
+        )
+
+
 @dataclass
 class _TTSOptions:
     model: TTSModels | str
     output_format: OutputFormat
     sample_rate: int
     voice_id: NotGivenOr[str]
+    language: NotGivenOr[LanguageCode]
     base_url: str
     api_key: str
     latency_mode: LatencyMode
@@ -85,7 +101,17 @@ class _Finish(TypedDict):
     reason: str
 
 
-_Message = _Audio | _Finish
+class _Error(TypedDict):
+    """Fish ends a session it cannot start or continue with this, for example for a voice that
+    does not exist. No ``finish`` follows it, and the socket can stay open."""
+
+    event: Literal["error"]
+    error: NotRequired[object]
+    """Why, as text. The session failed whatever this holds, so a value of any other type counts
+    as no text."""
+
+
+_Message = _Audio | _Finish | _Error
 _MESSAGE: TypeAdapter[_Message] = TypeAdapter(_Message)
 
 
@@ -110,6 +136,7 @@ class _Request(TypedDict):
     top_p: float
     temperature: float
     features: list[str]
+    language: NotRequired[str]
     max_new_tokens: NotRequired[int]
     min_chunk_length: NotRequired[int]
     condition_on_previous_chunks: NotRequired[bool]
@@ -137,6 +164,7 @@ class TTS(tts.TTS):
         api_key: NotGivenOr[str] = NOT_GIVEN,
         model: TTSModels | str = DEFAULT_MODEL,
         voice_id: NotGivenOr[str] = DEFAULT_VOICE_ID,
+        language: NotGivenOr[str] = NOT_GIVEN,
         output_format: OutputFormat = "wav",
         sample_rate: NotGivenOr[int] = NOT_GIVEN,
         base_url: NotGivenOr[str] = NOT_GIVEN,
@@ -164,9 +192,14 @@ class TTS(tts.TTS):
 
         Args:
             api_key (NotGivenOr[str]): Fish Audio API key. Reads ``FISH_API_KEY`` if unset.
-            model (TTSModels | str): TTS model to use. Defaults to ``"s2.1-pro"``.
+            model (TTSModels | str): TTS model to use: ``"s2-pro"``, ``"s2.1-pro"``,
+                ``"s3-pro"``, or ``"drama-3"``. Defaults to ``"s3-pro"``.
             voice_id (NotGivenOr[str]): Voice model ID. Fish Audio's API refers to this
                 as ``reference_id``; it's the same value either way.
+            language (NotGivenOr[str]): Language of the input text, as a BCP-47 tag such as
+                ``"en"`` or ``"es-MX"``. Fish uses it when normalizing numbers, dates and
+                abbreviations; it doesn't change the voice or accent. Unset detects the
+                language from the text.
             output_format (OutputFormat): Audio output format. Defaults to ``"wav"``.
             sample_rate (int): Audio sample rate in Hz.
             base_url (NotGivenOr[str]): Custom base URL. Defaults to ``https://api.fish.audio``.
@@ -194,8 +227,7 @@ class TTS(tts.TTS):
                 abbreviations) before synthesis. Defaults to True.
             normalize_loudness (NotGivenOr[bool]): Whether Fish normalizes the output
                 loudness for more consistent volume (Fish ``prosody.normalize_loudness``).
-                S2-Pro family only: on the ``s1`` model the option is dropped with a
-                warning. Unset uses Fish's server default (True).
+                Unset uses Fish's server default (True).
             max_new_tokens (NotGivenOr[int]): Maximum audio tokens Fish generates per
                 text chunk. Unset uses Fish's server default (1024).
             min_chunk_length (NotGivenOr[int]): Minimum characters before Fish splits
@@ -242,15 +274,14 @@ class TTS(tts.TTS):
             raise ValueError("min_chunk_length must be between 0 and 100")
         if is_given(early_stop_threshold) and not 0 <= early_stop_threshold <= 1:
             raise ValueError("early_stop_threshold must be between 0 and 1")
-        if is_given(normalize_loudness) and model == "s1":
-            logger.warning("normalize_loudness is not supported by the s1 model, dropping")
-            normalize_loudness = NOT_GIVEN
+        _warn_if_deprecated_model(model)
 
         self._opts = _TTSOptions(
             model=model,
             output_format=output_format,
             sample_rate=resolved_sample_rate,
             voice_id=voice_id,
+            language=LanguageCode(language) if is_given(language) else NOT_GIVEN,
             base_url=base_url if is_given(base_url) else DEFAULT_BASE_URL,
             api_key=fish_api_key,
             latency_mode=latency_mode,
@@ -306,6 +337,7 @@ class TTS(tts.TTS):
         *,
         model: NotGivenOr[TTSModels | str] = NOT_GIVEN,
         voice_id: NotGivenOr[str] = NOT_GIVEN,
+        language: NotGivenOr[str] = NOT_GIVEN,
         latency_mode: NotGivenOr[LatencyMode] = NOT_GIVEN,
         chunk_length: NotGivenOr[int] = NOT_GIVEN,
         speed: NotGivenOr[float] = NOT_GIVEN,
@@ -338,16 +370,18 @@ class TTS(tts.TTS):
                 raise ValueError("min_chunk_length must be between 0 and 100")
             if is_given(early_stop_threshold) and not 0 <= early_stop_threshold <= 1:
                 raise ValueError("early_stop_threshold must be between 0 and 1")
+            if is_given(language):
+                language = LanguageCode(language)
         if is_given(model) and model != self._opts.model:
             self._opts.model = model
             # the model is a handshake header, not in the per-request body: a pooled
             # socket keeps the old one; other options ride in each request
             self._mux.invalidate()
-            if model == "s1" and is_given(self._opts.normalize_loudness):
-                logger.warning("normalize_loudness is not supported by the s1 model, dropping")
-                self._opts.normalize_loudness = NOT_GIVEN
+            _warn_if_deprecated_model(model)
         if is_given(voice_id):
             self._opts.voice_id = voice_id
+        if is_given(language):
+            self._opts.language = language
         if is_given(latency_mode):
             self._opts.latency_mode = latency_mode
         if is_given(chunk_length):
@@ -367,10 +401,7 @@ class TTS(tts.TTS):
         if is_given(normalize):
             self._opts.normalize = normalize
         if is_given(normalize_loudness):
-            if self._opts.model == "s1":
-                logger.warning("normalize_loudness is not supported by the s1 model, dropping")
-            else:
-                self._opts.normalize_loudness = normalize_loudness
+            self._opts.normalize_loudness = normalize_loudness
         if is_given(max_new_tokens):
             self._opts.max_new_tokens = max_new_tokens
         if is_given(min_chunk_length):
@@ -420,7 +451,7 @@ def _decode(frame: bytes | str) -> _Message | None:
     except ValueError as e:
         raise APIError("Fish Audio sent a malformed frame", kind="protocol", detail=str(e)) from e
     event = value.get("event") if isinstance(value, dict) else None
-    if event not in ("audio", "finish"):
+    if event not in ("audio", "finish", "error"):
         # an event the stream does not read (a log, or one Fish added since): named once
         tts.log_skipped("Fish Audio", str(event))
         return None
@@ -468,6 +499,8 @@ def _build_tts_request(opts: _TTSOptions, *, text: str = "") -> _Request:
         # every synthesis request runs with the quality guard enabled.
         features=["quality-guard"],
     )
+    if is_given(opts.language):
+        request["language"] = opts.language
     # Generation-tuning fields have no plugin default: they are omitted unless
     # set so Fish's server-side defaults stay in effect.
     if is_given(opts.max_new_tokens):
@@ -507,6 +540,7 @@ class ChunkedStream(tts.ChunkedStream):
                 headers={
                     "Authorization": f"Bearer {self._opts.api_key}",
                     "Content-Type": "application/msgpack",
+                    "User-Agent": USER_AGENT,
                     "model": self._opts.model,
                 },
                 data=_pack(payload),
@@ -597,5 +631,18 @@ class SynthesizeStream(tts.WebSocketStream[_Message, bytes]):
                     "Fish Audio TTS reported an error", kind="invalid_request", body=message
                 )
             self.report(tts.SegmentDone(self._segment_id))
+        elif message["event"] == "error":
+            text = message.get("error")
+            detail = text if isinstance(text, str) else ""
+            # Fish refuses the same request again, so a refusal is not retried. Anything else is,
+            # like a dropped connection: a concurrency refusal or a failure on Fish's side can pass.
+            raise APIError(
+                "Fish Audio TTS reported an error",
+                kind="invalid_request"
+                if detail.startswith(_REFUSED_REQUEST_PREFIXES)
+                else "server",
+                body=message,
+                detail=detail or None,
+            )
         else:
             self._skip_unknown_message(message)

@@ -25,7 +25,7 @@ use lk_agents_abi::resources::ResourceId;
 use lk_agents_abi::usage::Usage;
 use lk_agents_abi::{ChatItem, ChatMessage, FunctionCall, Ts, WallAnchor};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 pub use lk_agents_abi::session::{InputAdmission, InputCandidate, InputRoute, InputRoutingRequest};
@@ -206,8 +206,9 @@ pub struct Session {
     phase: Phase,
     live: Option<live::Live>,
     /// A parent may receive human input while its previously accepted child is propagated.
-    /// Remaining siblings cannot widen the occurrences offered to that deferred model turn.
-    deferred_input_offers: BTreeMap<FrameId, Vec<InputCandidate>>,
+    /// Remaining siblings cannot widen the occurrences offered to that deferred model turn. It
+    /// also gets the note on that input.
+    deferred_input: BTreeMap<FrameId, (Vec<InputCandidate>, Option<String>)>,
     /// The turn's ended invocations: the live one is added to it when read.
     usage: Ledger,
     sequence: u64,

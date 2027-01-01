@@ -471,7 +471,7 @@ impl Drop for ProcessResource {
         let Some(control) = self.control() else { return };
         if let Err(error) = control.kill() {
             let pid = control.pid;
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "cannot kill job process {pid}: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "cannot kill job process {pid}");
         }
         // The worker is a spawned child's only waiter: reap it off the async workers. The
         // forkserver reaps its own children.
@@ -685,11 +685,26 @@ async fn watch(
             };
             launching = None;
             if let Some(cause) = cause {
-                runner_log!(logger.runner(), log::Level::Error; "process launch failed: {cause}");
+                runner_log!(logger.runner(), log::Level::Error, exc_text:% = cause; "process launch failed");
                 process.lock().stopping = true;
             }
         }
-        if let Some(exit) = process.lock().poll(&logger) {
+        let exit = process.lock().poll(&logger);
+        if let Some(exit) = exit {
+            if std::env::var("LIVEKIT_HOSTED_LOGS_HANDED_OFF").as_deref() == Ok("1")
+                && let Some(dir) = std::env::var_os("LIVEKIT_HOSTED_LOGS_JOBS_DIR")
+                && let Some(id) = logger.runner().job_id
+            {
+                let dir = std::path::PathBuf::from(dir);
+                // Only the parent knows when the child has stopped writing, including on a crash.
+                for suffix in ["", ".export", ".private"] {
+                    let stem = format!("job-{id}{suffix}");
+                    let _ = std::fs::rename(
+                        dir.join(format!("{stem}.log")),
+                        dir.join(format!("{stem}.done.log")),
+                    );
+                }
+            }
             return exit;
         }
         clock.wait_until(clock.now().saturating_add(POLL)).await;
@@ -751,7 +766,7 @@ impl Runner for JobProcess {
             Err(error) => error,
         };
         if !self.process.lock().exited {
-            runner_log!(self.logger.runner(), log::Level::Warn; "failed to get memory info for process: {error}");
+            runner_log!(self.logger.runner(), log::Level::Warn, exc_text:% = error; "failed to get memory info for process");
         }
         None
     }
@@ -932,6 +947,22 @@ mod tests {
         write_receipt(&mut receipt, 3);
         let exit = tokio::time::timeout(Duration::from_secs(5), runner.finished()).await.unwrap();
         assert_eq!(exit, Ok(Exit { code: 3, killed: false }));
+    }
+
+    #[tokio::test]
+    async fn forkserver_eof_after_os_exit_is_not_a_reaping_receipt() {
+        let child = OwnedChild(Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap());
+        let (runner, receipt) = forkserver_runner(&child);
+        drop(receipt);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !runner.process.lock().failed {
+                tokio::time::sleep(POLL).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(runner.process.lock().exited);
+        assert!(pending(&runner).await);
     }
 
     // Catches: a reaping receipt releasing a process the OS has not seen exit.

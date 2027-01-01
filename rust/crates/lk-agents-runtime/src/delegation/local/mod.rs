@@ -212,7 +212,7 @@ struct Delegate {
 impl Delegate {
     async fn drive(&self, arguments: Value, parent: Vec<ChatItem>, live: bool) -> ToolOutcome {
         let mut history = agent_tool::opening(&parent, self.tool.chat_history);
-        let mut input_answers = std::collections::BTreeSet::new();
+        let mut input_answers = std::collections::BTreeMap::new();
         let mut message = agent_tool::task(self.id("task"), &arguments, self.stamp());
         if live
             && let Err(error) = self
@@ -236,9 +236,7 @@ impl Delegate {
                 .as_ref()
                 .ok()
                 .and_then(|result| result.pending_call.as_ref())
-                .map(|call| call.id.clone())
-                .into_iter()
-                .collect();
+                .map(|call| call.id.clone());
             let all_messages = result.map(|r| r.all_messages).unwrap_or_default();
             match step {
                 Step::Ask { question, verbatim } if live => {
@@ -259,7 +257,7 @@ impl Delegate {
                         );
                     };
                     history = all_messages;
-                    input_answers = matched;
+                    input_answers = matched.into_iter().map(|id| (id, answer.to_owned())).collect();
                     message =
                         ChatMessage::text(self.id("answer"), Role::User, answer, self.stamp());
                 }
@@ -274,7 +272,7 @@ impl Delegate {
         &self,
         history: Vec<ChatItem>,
         mut message: ChatMessage,
-        input_answers: std::collections::BTreeSet<String>,
+        input_answers: std::collections::BTreeMap<String, String>,
     ) -> Result<(Result<RunResult, RunError>, Option<Value>), String> {
         let invocation_id = lk_agents_net::strings::shortuuid("run_");
         let execution_id = lk_agents_core::agent_run::execution::bind(
@@ -351,7 +349,7 @@ impl Delegate {
                     let reported =
                         self.host.progress(&self.cx, &self.context, Some(message), extra, !silent);
                     if let Err(error) = reported.await {
-                        log::warn!(target: lk_agents_abi::LOG_TARGET, "an agent tool's progress was not delivered: {error}");
+                        log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "an agent tool's progress was not delivered");
                     }
                 }
                 Some(RunUpdate::Finished(settled)) => break Ok(*settled),

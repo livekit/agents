@@ -89,8 +89,9 @@ pub(crate) struct OpenTask<'a> {
     pub tool: &'a ExpertTool,
     /// Known here once the task has asked something.
     pub task_id: Option<&'a str>,
-    /// What the work waits for, and whether the person was asked. `None` while it runs.
-    pub question: Option<(&'a str, bool)>,
+    /// The open question that the person heard. One that waits, or that another speech asks now,
+    /// is left out: a model that reads it asks it too, and the person hears it twice.
+    pub asked: Option<&'a str>,
     /// The message that put the question to the person.
     pub spoken: Option<&'a str>,
 }
@@ -378,21 +379,14 @@ impl Experts {
         let d = self.delegations.get(output_id).filter(|d| !d.settled && floor.reaches(&d.tool))?;
         let asked = self.asked.get(output_id);
         let spoken = asked.and_then(|a| a.spoken.as_deref()).map(|message| message.id.as_str());
-        let asked = asked.map(|a| (a.question.as_str(), !a.suspended || spoken.is_some()));
-        let queued = || {
-            self.queue.iter().find_map(|q| match &q.event {
-                ExpertInboxEvent::Question { question, .. } if q.output_id == output_id => {
-                    Some((question.as_str(), false))
-                }
-                _ => None,
-            })
-        };
+        let asking = self.presentations.values().flatten().any(|q| q.output_id == output_id);
+        let asked = asked.filter(|a| !asking && (!a.suspended || spoken.is_some()));
         let task_id = d.requests.values().flatten().find_map(InputRequestRef::remote);
         Some(OpenTask {
             tool: &d.tool,
             spoken,
             task_id: task_id.map(|(_, task, _)| task.task_id.as_str()),
-            question: asked.or_else(queued),
+            asked: asked.map(|a| a.question.as_str()),
         })
     }
 

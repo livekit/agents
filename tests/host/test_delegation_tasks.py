@@ -51,6 +51,8 @@ from tests.fakes import (
     Reply,
     before_status,
     last_input,
+    sends_first,
+    takes_message,
     task_status,
     to_ask,
     tool_call,
@@ -388,6 +390,8 @@ async def test_voice_clarification_reuses_the_live_task_without_claiming_a_respo
             None,
         )
         calls = [item for item in history.items if item.type == "function_call"]
+        if to_ask(history):
+            return "Which date?"
         if latest == "Friday":
             if not any("Friday" in item.arguments for item in calls):
                 arguments = (
@@ -407,8 +411,7 @@ async def test_voice_clarification_reuses_the_live_task_without_claiming_a_respo
         ):
             arguments = {"destination": "Rome"} if structured else {"request": latest}
             return tool_call("flights", **arguments, task_id="booking-42")
-        tasks = to_ask(history) + task_status(history)
-        if any(task.get("question") == "Which date?" for task in tasks):
+        if any(task.get("asked") == "Which date?" for task in task_status(history)):
             return "Which date?"
         if calls:
             initial_reply.set()
@@ -1143,6 +1146,15 @@ async def test_a_change_not_known_to_be_taken_gets_the_result_once_the_ended_tas
         await until(lambda: len(call_outputs(session)) == 2, "the change never ended")
         change = call_outputs(session)[1]
         assert (change.output, change.is_error) == (UNCONFIRMED_CHANGE, False)
+        model = cast(FakeLLM, session.current_agent.llm)
+        await until(lambda: last_input(model.requests[-1]) == UNCONFIRMED_CHANGE, "no reply to it")
+        [task] = task_status(model.requests[-1])
+        # Nothing here says that the task received it.
+        assert task == {
+            "tool": "travel",
+            "request": "Book Friday",
+            "takes_messages": False,
+        }
         assert peer.task_snapshot is not None
         peer.task_snapshot["status"] = {"state": "TASK_STATE_COMPLETED"}
         peer.task_snapshot["history"] = peer.messages if taken else peer.messages[:1]
@@ -2025,7 +2037,7 @@ async def test_a_matched_confirmation_reaches_the_original_task_without_a_fronte
                     for m in model.requests[-1].messages()
                     if m.role in ("system", "developer")
                 )
-                assert "entire message, including any additional request" in instructions
+                assert "already on their way to this task, all of them" in instructions
                 assert "Do not call travel" in instructions
                 assert "Use the matching remote tool" not in instructions
                 assert "Handle any other request normally" not in instructions
@@ -2097,19 +2109,13 @@ async def test_requests_only_grow_at_the_end_while_a_task_is_open(peer: Peer) ->
         await session.wait_for_idle()
         await session.generate_reply(user_input="Any news?")
         await session.wait_for_idle()
-        assert "Status of the work you delegated" not in str(session.history.items)
+        assert not any(m.role == "system" for m in session.history.messages())
 
-    [question] = [q for history in model.requests for q in to_ask(history)]
-    assert question["can_send"] is False, "a standalone question has no new words to forward"
-    task = {
-        "tool": "travel",
-        "request": "Book a flight",
-        "task_id": "remote-task",
-        "can_send": True,
-    }
-    waiting = {"status": "waiting for the person's answer", "question": "Which date?"}
-    assert status["Is it far?"] == [{**task, **waiting, "asked": True}]
-    assert status["Any news?"] == [{**task, "status": "running"}]
+    [asking] = [history for history in model.requests if to_ask(history)]
+    assert not sends_first(asking), "a standalone question has no new words to forward"
+    task = {"tool": "travel", "request": "Book a flight", "task_id": "remote-task"}
+    assert status["Is it far?"] == [{**task, "asked": "Which date?"}]
+    assert status["Any news?"] == [task]
     sent = [message["parts"][0] for message in peer.messages]
     assert sent == [{"text": "Book a flight"}, {"text": "Friday"}], "the answer was sent twice"
 
@@ -2124,13 +2130,6 @@ async def test_requests_only_grow_at_the_end_while_a_task_is_open(peer: Peer) ->
         assert later[: len(earlier)] == earlier, "a request changed something before its end"
     offered = {tuple(tool.id for tool in tools) for tools in model.tools}
     assert len(offered) == 1, "the tool list changed between requests"
-
-
-def sends_first(history: ChatContext) -> bool:
-    """The request tells the model to send the person's message to a task that can take it."""
-    last = history.items[-1]
-    text = (last.text_content or "") if last.type == "message" and last.role == "system" else ""
-    return "the task's tool with those words" in text or "call its tool with them too" in text
 
 
 @pytest.mark.parametrize("routed", ["disabled", "no match", "answer", "unclear"])
@@ -2152,7 +2151,7 @@ async def test_a_message_is_asked_to_be_sent_only_while_it_still_needs_sending(
             return tool_call("travel", request="Book a flight")
         if latest_human(history) == change:
             [task] = task_status(history)
-            assert task["can_send"] == sends_first(history)
+            assert routed == "unclear" or takes_message(task) == sends_first(history)
             first.append(sends_first(history))
         if sends_first(history):
             return tool_call("travel", request=change, task_id="remote-task")
@@ -2319,11 +2318,11 @@ async def test_a_late_question_stays_sendable_after_updating_another_task(
     for history, flight_can_send in [(first, True), (after_flight, False)]:
         [hotel] = to_ask(history)
         [flight] = task_status(history)
-        assert hotel["task_id"] == "hotel" and hotel["can_send"] is True
-        assert flight["request"] == "flight" and flight["can_send"] is flight_can_send
+        assert hotel["task_id"] == "hotel"
+        assert flight["request"] == "flight" and takes_message(flight) is flight_can_send
         assert sends_first(history)
     assert not to_ask(after_both)
-    assert not any(task["can_send"] for task in task_status(after_both))
+    assert not any(takes_message(task) for task in task_status(after_both))
     assert not sends_first(after_both)
     assert [message["taskId"] for message in peer.messages[2:]] == ["flight", "hotel"]
 
@@ -2348,7 +2347,7 @@ async def test_a_request_names_no_tool_to_call_when_none_can_take_the_message(pe
 
     def desk(history: ChatContext) -> str | FunctionToolCall:
         human = latest_human(history) or ""
-        eligible = {task["tool"]: task["can_send"] for task in task_status(history)}
+        eligible = {task["tool"]: takes_message(task) for task in task_status(history)}
         asked[human] = eligible, sends_first(history)
         called = {item.name for item in history.items if item.type == "function_call"}
         for name in ("hotel", "travel"):
@@ -2427,7 +2426,10 @@ async def test_sending_to_one_task_leaves_the_other_eligible_on_the_same_tool(
     flight = None if merged else "flight"
     assert [message.get("taskId") for message in peer.messages] == [None, None, flight, "hotel"]
     assert [
-        ({task["request"]: task["can_send"] for task in task_status(history)}, sends_first(history))
+        (
+            {task["request"]: takes_message(task) for task in task_status(history)},
+            sends_first(history),
+        )
         for history in model.requests
     ] == [
         ({}, False),
@@ -2441,9 +2443,48 @@ async def test_sending_to_one_task_leaves_the_other_eligible_on_the_same_tool(
     ]
 
 
-# Catches: a request that says nothing of ended work. Its result replaced an output far back in
-# the history, so the model tells the person that the work still runs and sends nothing.
-async def test_with_no_task_open_a_request_shows_the_one_that_ended_last(peer: Peer) -> None:
+# Catches: the rule to send a message naming a local agent that this reply already called.
+async def test_a_local_agent_called_in_this_reply_has_the_message() -> None:
+    model = FakeLLM(["Room 4.", "Room 5."])
+    hotel = Agent(name="hotel", instructions="Book.", output_type=str, llm=model)
+    unsent: dict[str, list[bool]] = {}
+    ended: list[str] = []
+
+    def desk(history: ChatContext) -> str | list[Any]:
+        last, human = history.items[-1], latest_human(history)
+        if "New results arrived" in (last.text_content or "" if last.type == "message" else ""):
+            return "Here is the result."
+        steps = unsent.setdefault(human, [])
+        steps.append(sends_first(history))
+        if len(steps) > 1 or human == "Thanks":
+            return "Okay."
+        call = tool_call("hotel", request=human, call_id=human)
+        return [call, tool_call("wait")] if human == "Find another" else [call]
+
+    @function_tool
+    async def wait() -> str:
+        """Outlast the hotel's work."""
+        await until(lambda: "Find another" in ended, "the hotel's work did not end")
+        return "Waited."
+
+    def on_update(event: ToolExecutionUpdatedEvent) -> None:
+        if isinstance(event.update, ToolCallEnded):
+            ended.append(event.update.call_id)
+
+    async with VoiceSession(
+        context=ContextStore().bind(), vad=None, delegation=DelegationOptions(routing_model=None)
+    ) as session:
+        session.on("tool_execution_updated", on_update)
+        tools = [hotel.as_tool(parameters=_Trip), wait]
+        await session.start(Agent(name="desk", instructions="", tools=tools, llm=FakeLLM(desk)))
+        for human in ("Find a room", "Find another", "Thanks"):
+            await session.generate_reply(user_input=human)
+            await session.wait_for_idle()
+    assert unsent == {"Find a room": [False] * 2, "Find another": [True, False], "Thanks": [True]}
+
+
+# Catches: a request that shows ended work as open.
+async def test_an_ended_task_is_not_shown(peer: Peer) -> None:
     peer.question = "Which date?"
     release = asyncio.Event()
     hotel = Agent(
@@ -2460,6 +2501,7 @@ async def test_with_no_task_open_a_request_shows_the_one_that_ended_last(peer: P
         return "Booked."
 
     status: dict[str, list[dict[str, Any]]] = {}
+    ended: dict[str, bool] = {}
 
     def desk(history: ChatContext) -> str | FunctionToolCall | list[Any]:
         if question := asked_question(history):
@@ -2475,9 +2517,9 @@ async def test_with_no_task_open_a_request_shows_the_one_that_ended_last(peer: P
             return tool_call("travel", request="Friday", task_id="remote-task")
         last = history.items[-1]
         if "New results arrived" in (last.text_content or "" if last.type == "message" else ""):
-            assert all(task["status"] not in ("ended", "failed") for task in task_status(history))
             return "Here is the result."
         status[human] = task_status(history)
+        ended[human] = sends_first(history)
         return "Okay."
 
     tools = [hotel.as_tool(parameters=_Trip), RemoteAgent(peer.url, name="travel").as_tool()]
@@ -2499,58 +2541,12 @@ async def test_with_no_task_open_a_request_shows_the_one_that_ended_last(peer: P
         await until(lambda: assistant_replies(session).count(results) == 2, "the room was not told")
         await session.wait_for_idle()
         await session.generate_reply(user_input="Is it done?")
-        assert "Status of the work you delegated" not in str(session.history.items)
+        assert not any(m.role == "system" for m in session.history.messages())
 
     room = {"tool": "hotel", "request": "Find a room"}
-    assert status["And the hotel?"] == [{**room, "status": "running", "can_send": False}]
-    # The hotel's call came first, but its work ended last.
-    assert status["Is it done?"] == [{**room, "status": "ended", "result": "Room 4 is booked."}]
-
-
-async def test_only_the_delegation_is_marked_done_while_a_function_tool_runs() -> None:
-    release = asyncio.Event()
-    hotel = Agent(name="hotel", instructions="Book.", output_type=str, llm=FakeLLM(["Booked."]))
-
-    def reply(history: ChatContext) -> str | FunctionToolCall:
-        match last_input(history):
-            case "Check the train":
-                return tool_call("check_train")
-            case "Book a room":
-                return tool_call("hotel", request="Find a room")
-        return "Okay."
-
-    model = FakeLLM(reply)
-    desk = Agent(name="desk", instructions="", tools=[hotel.as_tool(parameters=_Trip)], llm=model)
-
-    @desk.tool
-    async def check_train(ctx: RunContext) -> str:
-        """Check the train."""
-        await ctx.update("Checking the train.")
-        await release.wait()
-        return "On time."
-
-    async with VoiceSession(context=ContextStore().bind(), vad=None) as session:
-        await session.start(desk)
-        try:
-            await session.generate_reply(user_input="Check the train")
-            await session.wait_for_idle()
-            await session.generate_reply(user_input="Book a room")
-            await until(lambda: "Booked." in outputs(session.history.items), "room not booked")
-            await session.wait_for_idle()
-            await session.generate_reply(user_input="Is it done?")
-            request = model.requests[-1]
-        finally:
-            release.set()
-
-    assert any("Checking the train." in output for output in outputs(request.items))
-    assert task_status(request) == [
-        {"tool": "hotel", "request": "Find a room", "status": "ended", "result": "Booked."}
-    ]
-    prompt = request.items[-1]
-    assert prompt.type == "message" and prompt.text_content
-    assert "No work is running now" not in prompt.text_content
-    assert "that work still runs" not in prompt.text_content
-    assert "This task has ended." in prompt.text_content
+    assert status["And the hotel?"] == [{**room, "takes_messages": False}]
+    assert not ended["And the hotel?"]
+    assert (status["Is it done?"], ended["Is it done?"]) == ([], True)
 
 
 # Catches: a request that asks an open task's question and also shows an ended task.
@@ -2607,41 +2603,6 @@ async def test_a_reply_that_asks_for_an_open_task_shows_no_ended_one(
     assert not task_status(asking[0])
 
 
-async def test_a_failed_task_is_shown_as_failed(peer: Peer) -> None:
-    peer.question = "Which date?"
-    status: dict[str, list[dict[str, Any]]] = {}
-
-    def desk(history: ChatContext) -> str | FunctionToolCall:
-        if question := asked_question(history):
-            return question
-        calls = [item for item in history.items if item.type == "function_call"]
-        human = latest_human(history) or ""
-        if not calls:
-            return tool_call("travel", request="Book a flight")
-        if human == "Friday" and len(calls) == 1:
-            return tool_call("travel", request="Friday", task_id="remote-task")
-        status[human] = task_status(history)
-        return "Okay."
-
-    async with VoiceSession(
-        context=ContextStore().bind(), vad=None, delegation=DelegationOptions(routing_model=None)
-    ) as session:
-        travel = RemoteAgent(peer.url, name="travel").as_tool()
-        await session.start(Agent(name="desk", instructions="", tools=[travel], llm=FakeLLM(desk)))
-        await session.generate_reply(user_input="Book a flight")
-        await until(lambda: said(session, "Which date?"), "the question was not asked")
-        await session.wait_for_idle()
-        peer.fail = "No seats on Friday"
-        await session.generate_reply(user_input="Friday")
-        await until(lambda: "No seats" in str(session.history.items), "the task did not fail")
-        await session.wait_for_idle()
-        await session.generate_reply(user_input="Any news?")
-
-    [shown] = status["Any news?"]
-    assert (shown["tool"], shown["status"]) == ("travel", "failed")
-    assert "No seats on Friday" in shown["result"]
-
-
 async def test_the_task_status_shows_only_what_the_edited_context_shows(peer: Peer) -> None:
     """An application that hides a name from this reply's context hides it from its status."""
     peer.question = "Shall I book it for Ada?"
@@ -2681,7 +2642,7 @@ async def test_the_task_status_shows_only_what_the_edited_context_shows(peer: Pe
         await session.generate_reply(user_input="Any news?")
         shown = {task["tool"]: task for task in task_status(model.requests[-1])}
         assert shown["hotel"]["request"] == "A room for Ada"
-        assert shown["travel"]["question"] == "Shall I book it for Ada?"
+        assert shown["travel"]["asked"] == "Shall I book it for Ada?"
 
         hidden = session.history.copy()
         hidden.items = [
@@ -2691,7 +2652,7 @@ async def test_the_task_status_shows_only_what_the_edited_context_shows(peer: Pe
         await session.generate_reply(user_input="And now?", chat_ctx=hidden)
         shown = {task["tool"]: task for task in task_status(model.requests[-1])}
         assert shown["hotel"]["request"] == "A room for redacted"
-        assert shown["travel"]["status"] == "waiting for the person's answer"
+        assert "asked" not in shown["travel"]
         assert "Ada" not in str(model.requests[-1].items)
         release.set()
 
@@ -3423,10 +3384,9 @@ async def test_a_question_stays_on_its_call_until_the_task_says_something_newer(
             await session.generate_reply(user_input=f"Go on {n}")
 
     first, second, last = read["Go on 1"], read["Go on 2"], read["Go on 3"]
-    assert [(task["task_id"], task["question"]) for task in first] == [("hotel", questions[0])]
-    assert [(task["task_id"], task["question"]) for task in second] == [("hotel", questions[1])]
-    ended = {"request": "Book a room", "last_update": "Two nights", "status": "ended"}
-    assert last == [{"tool": "travel", **ended, "result": "Booked"}]
+    assert [(task["task_id"], task["asked"]) for task in first] == [("hotel", questions[0])]
+    assert [(task["task_id"], task["asked"]) for task in second] == [("hotel", questions[1])]
+    assert last == [], "the work ended"
     assert [output.output for output in call_outputs(session)] == [
         ENDED.format("Book a room"),
         FORWARDED,
@@ -3564,7 +3524,7 @@ async def test_continuing_one_remote_leaves_another_with_the_same_task_id_open(p
         await until(lambda: len(peer.messages) == 3, "missing continuation")
         await session.wait_for_idle()
         await session.generate_reply(user_input="Any news?")
-        questions = {(task["tool"], task.get("question")) for task in status}
+        questions = {(task["tool"], task.get("asked")) for task in status}
         assert questions == {("flight", None), ("hotel", "What hotel budget?")}
         assert unrouted_questions(answer[0]) == [
             {"tool": "flight", "task_id": "shared"},
@@ -3642,7 +3602,7 @@ async def test_a_reply_that_leaves_its_question_out_does_not_loop_and_the_next_t
             return "I will let you know when they confirm."
         if not any(item.type == "function_call" for item in history.items):
             return tool_call("travel", request="Find flights")
-        questions = [task.get("question") for task in task_status(history)]
+        questions = [task.get("asked") for task in task_status(history)]
         if latest_human(history) == "Any news?" and questions == [peer.question]:
             return "May I go ahead and book your trip?"
         return "I'm checking."
@@ -3701,7 +3661,7 @@ async def test_a_question_the_person_has_not_fully_heard_is_in_the_reply_to_thei
     def desk(history: ChatContext) -> str | FunctionToolCall | list[Any]:
         if asked_question(history):
             instruction = last_input(history) or ""
-            assert "work waits for the person's answer" in instruction
+            assert "Work waits for answers to these questions" in instruction
             assert json.dumps(question, ensure_ascii=False) in instruction
             assert asked_question(history) == question
             assert to_ask(history)[0]["task_id"] == "seat"
@@ -4480,7 +4440,6 @@ async def test_an_answer_and_its_correction_reach_the_task_that_asked(
 
     def frontend(history: ChatContext) -> str | list[FunctionToolCall] | FunctionToolCall:
         if (asked := asked_question(history)) is not None:
-            assert "Never speak task IDs" in (last_input(history) or "")
             presented.extend(task["task_id"] for task in to_ask(history))
             return asked
         if before_status(history)[-1].type == "function_call_output":

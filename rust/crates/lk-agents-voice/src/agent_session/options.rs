@@ -43,10 +43,6 @@ pub fn running_layer(
     Ok(update_layer(update))
 }
 
-/// `redaction: false`: "all on" is about the four capture keys.
-pub const RECORDING_ALL_ON: RecordingOptions =
-    RecordingOptions { audio: true, traces: true, logs: true, transcript: true, redaction: false };
-
 pub const RECORDING_ALL_OFF: RecordingOptions = RecordingOptions {
     audio: false,
     traces: false,
