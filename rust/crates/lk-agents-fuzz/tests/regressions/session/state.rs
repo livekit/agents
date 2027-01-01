@@ -914,6 +914,45 @@ mod left_at_close {
         })
     }
 
+    // Seed 2617: a simulated answer cannot finish a body that never reads it.
+    #[test]
+    fn a_hung_tool_stays_open_until_cancelled() {
+        use lk_agents_fuzz::record::{Fault, Site};
+
+        simulate(async {
+            let mut run = Run::start(&Setup::default(), 0, Default::default()).await;
+            run.apply(&Input::GenerateReply { user_input: None, instructions: None, allow: None })
+                .await;
+            run.apply(&Input::Advance { ms: Millis(20) }).await;
+            run.registry.arm_hazards(7); // The next call hangs.
+            for input in [
+                Input::LlmToolCall {
+                    chat: Ref::new(0),
+                    name: "lookup".into(),
+                    args: ToolArgs("{}".into()),
+                },
+                Input::LlmEnd { chat: Ref::new(0) },
+                Input::Advance { ms: Millis(20) },
+                Input::ToolAnswered {
+                    tool: Ref::new(0),
+                    answer: ToolAnswer::Return,
+                    text: AgentText(String::new()),
+                },
+            ] {
+                run.apply(&input).await;
+            }
+            assert!(matches!(run.record.faults(), [(_, Site::ToolBody, Fault::Hang)]));
+            assert!(!run.record.applied().last().unwrap().accepted);
+            assert!(run.record.live().has(Kind::Tool, 0));
+            run.apply(&Input::Advance { ms: Millis(16_000) }).await;
+            run.apply(&Input::Close { drain: false }).await;
+            run.apply(&Input::Advance { ms: Millis(20_000) }).await;
+            assert!(!run.record.live().has(Kind::Tool, 0));
+            let (failures, _) = lk_agents_fuzz::check::check_all(&run.record);
+            assert!(failures.is_empty(), "{failures:#?}");
+        });
+    }
+
     // Catches: a blocking tool the close's bound answered with "session closing" left running at the
     // host, so the body outlived the session and took a late answer (survey seed 189).
     #[test]

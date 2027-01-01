@@ -64,6 +64,8 @@ pub(crate) struct SpeechSpec {
     pub(crate) end_of_turn: Option<EndOfTurnInfo>,
     /// The id a host's `say()` / `generate_reply()` answered with: the speech is created under it.
     pub(crate) host_speech: Option<SpeechId>,
+    /// A reply that only presents (progress, a local tool's question) tells no result.
+    pub(crate) presents: bool,
 }
 
 impl SpeechSpec {
@@ -89,6 +91,7 @@ impl SpeechSpec {
             host_asked: false,
             end_of_turn: None,
             host_speech: None,
+            presents: false,
         }
     }
 }
@@ -383,14 +386,7 @@ impl VoiceDriver {
         let TurnEdits { instructions, chat_ctx, user_text, guardrail } = edits;
         let user = self.user_turn_item(info, user_text.as_deref());
         if let Some(preemptive) = adopted {
-            if let Some(state) = self.activity.speech_scheduler.speech_mut(preemptive) {
-                state.set_user_metrics(user.metrics.clone());
-            }
-            self.commit_item(
-                ChatItem::Message(user),
-                Source::UserTurn { turn: info.turn_id },
-                Visibility::Both,
-            );
+            self.commit_preemptive_turn(preemptive, info.turn_id, user);
             self.set_agent_state(self.step.now, AgentState::Thinking);
             self.emit_eou_metrics(info, Some(preemptive));
             return;
@@ -499,6 +495,7 @@ impl VoiceDriver {
             on_enter: spec.on_enter,
             running_tool_calls: self.activity.tools.running_tool_calls(),
             expressive,
+            presents: spec.presents,
         };
 
         // A reply created while a speech is being cut waits for that speech's item. One created
@@ -694,6 +691,8 @@ impl VoiceDriver {
                 tools_running,
                 item,
                 cut_at,
+                heard,
+                cut_short,
             } => {
                 self.storage_step_spoken(speech);
                 if let Some(position) = cut_at
@@ -706,6 +705,7 @@ impl VoiceDriver {
                 } else {
                     self.activity.tools_in_flight.remove(&speech);
                 }
+                self.step_heard(speech, &heard, interrupted || cut_short);
                 let text = item.as_ref().and_then(|m| m.raw_text_content());
                 self.step_spoken(
                     now,
@@ -734,6 +734,7 @@ impl VoiceDriver {
                     self.say(now, SayText::Text(text), None, true, None);
                 }
             }
+            GenEvent::ModelSkipped { speech } => self.activity.tools.unheard.model_skipped(speech),
             GenEvent::Trace(step) => self.record_trace(step),
             GenEvent::OutputFailed { speech, error } => self.output_failed(now, speech, *error),
             GenEvent::ProviderFailed { speech, leg, recoverable, error } => {
@@ -927,7 +928,7 @@ impl VoiceDriver {
         if let Some(state) = self.activity.speech_scheduler.speech_mut(speech)
             && let Err(error) = state.mark_generation_done()
         {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, speech = speech.0, error:% = error; "speech step ended without an active generation");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, speech = speech.0, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "speech step ended without an active generation");
         }
         self.record_trace(SpeechStep::StepSpoken { speech, step, interrupted });
         // The step's edge is spent: the next step's first frame is a new one.
@@ -1097,6 +1098,10 @@ impl VoiceDriver {
     }
 
     pub(crate) fn release_speech(&mut self, now: Ts, speech: SpeechId) {
+        // a planned step that never reported spoken ended before a word
+        let state = self.activity.speech_scheduler.speech(speech);
+        let interrupted = state.is_some_and(|s| s.interrupted());
+        self.step_heard(speech, "", interrupted);
         let scheduler = &self.activity.speech_scheduler;
         let retry = scheduler.kind(speech) == Some(SpeechKind::TurnReply)
             || scheduler.speech(speech).is_some_and(|s| s.interrupted());

@@ -425,42 +425,57 @@ async def test_an_end_call_tool_closes_the_session_and_shuts_the_job_down(
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="https://github.com/livekit/agents/pull/8039 reproduces: the job's shutdown closes its session as user_initiated",
-)
 async def test_job_shutdown_closes_the_jobs_session_with_the_job_shutdown_reason(
     run_job: RunJob, no_livekit_credentials: None
 ) -> None:
-    """A session the job's shutdown ends reports `job_shutdown`."""
-    reasons: list[str] = []
+    """The job closes both its primary and secondary sessions as `job_shutdown`.
+    https://github.com/livekit/agents/pull/8039"""
+    reasons: list[tuple[str, str]] = []
 
     async def entrypoint(ctx: JobContext) -> None:
-        session = VoiceSession(llm=FakeLLM())
-        session.on("close", lambda ev: reasons.append(ev.reason.value))
-        await session.start(Agent(instructions="Help."))
+        primary = VoiceSession(llm=FakeLLM())
+        secondary = VoiceSession(llm=FakeLLM())
+        primary.on("close", lambda ev: reasons.append(("primary", ev.reason.value)))
+        secondary.on("close", lambda ev: reasons.append(("secondary", ev.reason.value)))
+        await primary.start(Agent(instructions="Help."))
+        await secondary.start(Agent(instructions="Help."))
         ctx.shutdown("done")
 
     await run_job(entrypoint, agent.Job(id="AJ_job_shutdown"))
 
-    assert reasons == ["job_shutdown"]
+    assert sorted(reasons) == [("primary", "job_shutdown"), ("secondary", "job_shutdown")]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="https://github.com/livekit/agents/issues/7486 reproduces: add/remove of lk outcome tags break the outcome",
-)
 def test_reserved_outcome_tags_cannot_disagree_with_the_outcome() -> None:
     """The reported outcome always matches its tags and reason.
     https://github.com/livekit/agents/issues/7486"""
     tagger = _core.Tagger()  # what `JobContext.tagger` is
     tagger.fail(reason="booking failed")
-    with contextlib.suppress(ValueError):
-        tagger.add("lk.success")
+    tagger.add("lk.success")
+    assert tagger.tags == {"lk.success"}
+    assert tagger.outcome == "success"
+    assert tagger.outcome_reason is None
 
-    outcome_tags = tagger.tags & {"lk.success", "lk.fail"}
-    assert len(outcome_tags) == 1
-    assert {"lk.success": "success", "lk.fail": "fail"}[next(iter(outcome_tags))] == tagger.outcome
+    tagger.add("lk.fail")
+    assert tagger.tags == {"lk.fail"}
+    assert tagger.outcome == "fail"
+    assert tagger.outcome_reason is None
+
+
+def test_only_removing_the_active_outcome_tag_clears_its_reason() -> None:
+    tagger = _core.Tagger()
+    tagger.success(reason="done")
+    tagger.add("voicemail:true")
+    tagger.remove("voicemail:true")
+    tagger.remove("lk.fail")
+    assert tagger.tags == {"lk.success"}
+    assert tagger.outcome == "success"
+    assert tagger.outcome_reason == "done"
+
+    tagger.remove("lk.success")
+    assert tagger.tags == set()
+    assert tagger.outcome is None
+    assert tagger.outcome_reason is None
 
 
 def test_a_plugin_listing_a_name_it_never_defines_still_lets_jobs_start(

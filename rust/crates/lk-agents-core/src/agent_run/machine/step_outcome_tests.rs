@@ -37,7 +37,8 @@ fn admitted_answer(definition: AgentDefinition, first: &RunResult, words: &str) 
     let mut next =
         input(Opening::Message(Box::new(user("owner_answer", words))), first.all_messages.clone());
     next.id_seed = first.all_messages.len() as u64;
-    let answered = BTreeSet::from([first.pending_call.as_ref().unwrap().id.clone()]);
+    let call = first.pending_call.as_ref().unwrap().id.clone();
+    let answered = BTreeMap::from([(call, words.to_owned())]);
     Driver::start(AgentRun::new(definition, next).unwrap().with_input_answers(answered))
 }
 
@@ -218,13 +219,8 @@ fn a_recorded_response_requires_owner_admission_before_granting_a_readback_repea
         )
         .unwrap();
         let run = if admitted {
-            run.with_input_answers(BTreeSet::from([first
-                .result()
-                .pending_call
-                .as_ref()
-                .unwrap()
-                .id
-                .clone()]))
+            let call = first.result().pending_call.as_ref().unwrap().id.clone();
+            run.with_input_answers(BTreeMap::from([(call, "yes".to_owned())]))
         } else {
             run
         };
@@ -355,6 +351,29 @@ fn unbound_history_keeps_every_pending_request_as_context_without_answering_one(
     );
 }
 
+/// The note on an answered read-back ends each request until the call ran. A later one would ask
+/// the model to run it again, and a stored one would do so for the rest of the conversation.
+#[test]
+fn the_note_on_an_answered_read_back_ends_with_its_call_and_is_not_stored() {
+    let validated = json!({"date": "Monday", "notify": true});
+    let first = turn(vec![], "cancel", json!({"date": "Monday"}), validated.clone());
+    let mut d = admitted_answer(text_agent(vec![cancel_tool()]), first.result(), "yes");
+    let note = |d: &Driver| {
+        let last = d.request().1.items.last().cloned();
+        last.and_then(|item| item.as_message()?.raw_text_content())
+            .filter(|text| text.starts_with("not run yet"))
+    };
+    assert_eq!(note(&d), Some(approval::answered_text("cancel_appointment", "yes")));
+    d.reply("", &[("cancel_appointment", json!({"date": "Monday"}))]);
+    let (call, _) = *d.prepares().last().unwrap();
+    d.prepared(call, validated);
+    d.run_tools(|_| value("cancelled"));
+    assert_eq!(note(&d), None);
+    d.reply("It is cancelled.", &[]);
+    let history = &d.result().all_messages;
+    assert!(history.iter().all(|i| i.as_message().is_none_or(|m| m.role != Role::System)));
+}
+
 fn approval_tools() -> Vec<lk_agents_abi::agent::FunctionToolInfo> {
     ["delete_first", "delete_second"]
         .into_iter()
@@ -378,7 +397,9 @@ fn repeat_approval(
     )
     .unwrap();
     let run = match admitted {
-        Some(answered) => run.with_input_answers(answered),
+        Some(answered) => run.with_input_answers(
+            answered.into_iter().map(|call| (call, "yes".to_owned())).collect(),
+        ),
         None => run,
     };
     let mut driver = Driver::start(run);

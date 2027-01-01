@@ -17,7 +17,7 @@ use lk_agents_abi::session::{InputRequestRef, SessionCommands as _};
 use lk_agents_abi::telemetry::Cx;
 use lk_agents_abi::text_session::{SessionSnapshot, SessionStateSink as _};
 use lk_agents_abi::voice::session::VoiceSession as _;
-use lk_agents_abi::{BoxFuture, ChatMessage, ChatRequest, Llm, LlmStream, Role};
+use lk_agents_abi::{BoxFuture, ChatItem, ChatMessage, ChatRequest, Llm, LlmStream, Role};
 use lk_agents_fuzz::check::check_all;
 use lk_agents_fuzz::drive::{OPENING_AGENT, Run, Setup, simulate};
 use lk_agents_fuzz::fakes::{FakeLlm, Registry};
@@ -162,7 +162,7 @@ fn frontend(registry: &Arc<Registry>, requests: Arc<Mutex<Vec<ChatRequest>>>) ->
 }
 
 #[test]
-fn admitted_remote_responses_remain_visible_to_later_frontend_replies() {
+fn an_admitted_remote_response_is_noted_only_in_the_reply_to_it() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let binding = waiting_for_date();
     simulate(async {
@@ -210,17 +210,15 @@ fn admitted_remote_responses_remain_visible_to_later_frontend_replies() {
         );
         let captured = requests.lock().clone();
         assert_eq!(captured.len(), 2, "admission and the later reply each reach the frontend");
-        for request in captured.iter() {
-            assert!(
-                request.chat_ctx.items.iter().any(|item| item.as_message().is_some_and(
-                    |message| message.role == Role::System
-                        && message.raw_text_content().is_some_and(
-                            |text| text.contains(REMOTE) && text.contains("date-request")
-                        )
-                )),
-                "a later frontend request lost the recognized response's original destination"
-            );
-        }
+        // The held response goes to its task by itself once an agent has the tool.
+        let notes = captured.iter().map(|request| {
+            let system =
+                |item: &&ChatItem| item.as_message().is_some_and(|m| m.role == Role::System);
+            let text = |item: &ChatItem| item.as_message().and_then(|m| m.raw_text_content());
+            let notes = request.chat_ctx.items.iter().filter(system).filter_map(text);
+            notes.filter(|text| text.contains("date-request")).count()
+        });
+        assert_eq!(notes.collect::<Vec<_>>(), [1, 0], "the note belongs to one request");
         assert!(
             held.chat_history.iter().all(|message| message.role != Role::System),
             "private routing observations must not become perceived human dialogue"
@@ -231,6 +229,76 @@ fn admitted_remote_responses_remain_visible_to_later_frontend_replies() {
         let (failures, _) = check_all(&run.record);
         assert!(failures.is_empty(), "{failures:?}");
     });
+}
+
+/// A message that answers no question adds nothing. An unclear one is a matter for its own reply:
+/// in the history, the note would speak of questions that have closed since.
+#[test]
+fn a_verdict_without_an_answer_leaves_no_note_in_the_history() {
+    const NOTE: &str = "Response routing was unclear";
+    for unclear in [false, true] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let binding = waiting_for_date();
+        simulate(async {
+            let mut run = Run::start_with(
+                &Setup { tts: false, ..Default::default() },
+                0,
+                Default::default(),
+                |args, registry| {
+                    args.session_sink = Some(binding.clone());
+                    args.delegation = Some(DelegationOptions {
+                        routing_model: Some(FakeLlm::new(registry.clone())),
+                    });
+                    args.llm = Some(frontend(registry, requests.clone()));
+                },
+            )
+            .await;
+            let verdict = format!(r#"{{"candidates":[],"unclear":{unclear}}}"#);
+            for input in [
+                Input::GenerateReply {
+                    user_input: Some(UserText("Why do you need it?".into())),
+                    instructions: None,
+                    allow: None,
+                },
+                Input::Advance { ms: Millis(100) },
+                Input::LlmToolCall {
+                    chat: Ref::new(0),
+                    name: "route_input_response".into(),
+                    args: ToolArgs(verdict),
+                },
+                Input::LlmEnd { chat: Ref::new(0) },
+                Input::Advance { ms: Millis(100) },
+                Input::LlmText { chat: Ref::new(1), text: AgentText("To book it.".into()) },
+                Input::LlmEnd { chat: Ref::new(1) },
+                Input::Advance { ms: Millis(500) },
+                Input::GenerateReply { user_input: None, instructions: None, allow: None },
+                Input::Advance { ms: Millis(100) },
+            ] {
+                run.apply(&input).await;
+            }
+            let notes: Vec<Vec<String>> = requests
+                .lock()
+                .iter()
+                .map(|request| {
+                    let messages = request.chat_ctx.items.iter().filter_map(|i| i.as_message());
+                    let system = messages.filter(|message| message.role == Role::System);
+                    let texts = system.filter_map(ChatMessage::raw_text_content);
+                    texts
+                        .filter(|text| text.contains("input request") || text.contains(NOTE))
+                        .collect()
+                })
+                .collect();
+            let [first, later] = notes.as_slice() else { panic!("two replies: {notes:?}") };
+            assert_eq!(first.len(), usize::from(unclear), "{first:?}");
+            assert!(first.iter().all(|note| note.contains(NOTE)), "{first:?}");
+            assert_eq!(later, &[""; 0], "a later reply reads a note about an earlier message");
+            run.apply(&Input::Close { drain: false }).await;
+            run.apply(&Input::Advance { ms: Millis(5_000) }).await;
+            run.apply(&Input::AwaitExit {}).await;
+            let (failures, _) = check_all(&run.record);
+            assert!(failures.is_empty(), "{failures:?}");
+        });
+    }
 }
 
 #[test]
@@ -346,10 +414,12 @@ fn a_corrected_turn_is_classified_again_before_the_frontend_answers_it() {
                 .items
                 .iter()
                 .filter_map(|item| item.as_message())
-                .filter(|message| message.id.starts_with("input_route/"))
+                .filter(|message| message.role == Role::System)
+                .filter_map(|message| message.raw_text_content())
+                .filter(|text| text.contains("date-request"))
                 .count(),
             1,
-            "the revised verdict replaces its old private observation"
+            "only the revised verdict is noted"
         );
         run.apply(&Input::Close { drain: false }).await;
         run.apply(&Input::Advance { ms: Millis(5_000) }).await;

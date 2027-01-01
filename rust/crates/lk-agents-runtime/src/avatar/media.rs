@@ -45,7 +45,7 @@ impl Media {
                 // The constructor cannot await: the close outlives it.
                 background.cleanup("rtc source rollback", async move {
                     if let Err(error) = video.close(&telemetry::Cx::NONE).await {
-                        log::warn!(target: lk_agents_abi::LOG_TARGET, "RTC source rollback: {error}");
+                        log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "RTC source rollback");
                     }
                 });
                 return Err(error);
@@ -126,7 +126,7 @@ impl AvatarMedia for Media {
         Box::pin(async move {
             if let Err(error) = self.publish_tracks().await {
                 if let Err(cleanup) = self.close().await {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, "avatar publication rollback: {cleanup}");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = cleanup; "avatar publication rollback");
                 }
                 return Err(provider_error(error));
             }

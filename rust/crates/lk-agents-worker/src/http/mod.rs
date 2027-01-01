@@ -460,7 +460,7 @@ pub(crate) async fn accept<P: WorkerHost + ?Sized>(
     let preamble = match preamble {
         Ok(Ok(preamble)) => preamble,
         Ok(Err(error)) => {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "endpoint stream without a valid preamble: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "endpoint stream without a valid preamble");
             stream.reset(HttpStreamResetCode::HsrProtocol);
             return;
         }
@@ -489,7 +489,7 @@ pub(crate) async fn dispatch(request: IncomingRequest, server: Option<&EndpointS
     let info = match metadata(preamble) {
         Ok(info) => info,
         Err(error) => {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "invalid HTTP stream metadata: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "invalid HTTP stream metadata");
             stream.reset(HttpStreamResetCode::HsrProtocol);
             return;
         }

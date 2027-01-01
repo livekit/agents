@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 use super::remote_tool::REMOTE_TOOL;
 use super::{
     Control, Registry, Slot,
-    hazard::{Site, strike},
+    hazard::{Fault, Site, strike},
 };
 use crate::{
     input::{AgentText, Input, ToolAnswer as Answer},
@@ -399,6 +399,7 @@ impl FakeTools {
     ) -> ToolOutcome {
         let speech = handle.id().0;
         let (sender, receiver) = oneshot::channel();
+        let hazard = self.registry.hazard(Site::ToolBody);
         let slot = self.registry.register(
             Kind::Tool,
             Detail::Tool {
@@ -409,13 +410,12 @@ impl FakeTools {
                 name: call.name.clone(),
                 speech,
             },
-            Control::Tool(sender),
+            if hazard == Some(Fault::Hang) { Control::HungTool } else { Control::Tool(sender) },
         );
         let (cancel, cancelled) = oneshot::channel();
         self.running.lock().unwrap().insert(call.id.clone(), cancel);
         let mut lifetime = BodyLifetime { tools: self, item_id: &call.id, slot: Some(slot) };
         // A hung body still honours its cancellation, as an awaiting Python body does.
-        let hazard = self.registry.hazard(Site::ToolBody);
         let body = async {
             match hazard {
                 Some(fault) => strike(fault, Site::ToolBody).await,

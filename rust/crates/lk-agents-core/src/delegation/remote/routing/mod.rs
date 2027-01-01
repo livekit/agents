@@ -3,9 +3,7 @@
 
 mod prompt;
 
-use lk_agents_abi::delegation::remote::{
-    A2AJournalPayload, A2ARequest, RemoteAgentState, RemoteTaskRef,
-};
+use lk_agents_abi::delegation::remote::{RemoteAgentState, RemoteTaskRef};
 pub use lk_agents_abi::delegation::routing::{
     CallAdmission, CallCandidate, CallRoute, CallRoutingRequest,
 };
@@ -353,32 +351,29 @@ fn validate_task(
     Ok(())
 }
 
+/// In the order they were sent or received, which only the journal keeps.
 fn task_messages(
     remote: &RemoteAgentState,
     task: &RemoteTaskRef,
 ) -> Vec<lk_agents_abi::a2a_protocol::Message> {
-    let mut messages = Vec::new();
     let mut seen = BTreeSet::new();
-    // Initial sends need not yet contain a taskId. Their observed request association keeps
-    // the original business intent available when the peer's task omits optional history.
-    for event in &remote.events {
-        if remote.requests.get(&event.request_id).is_some_and(|request| {
+    let journal = remote.events.iter().flat_map(|event| {
+        // a first send need not contain a taskId, but its request knows the task it started
+        let sent = remote.requests.get(&event.request_id).is_some_and(|request| {
             request.task.as_ref() == Some(task) && request.request_event == event.sequence
-        }) && let A2AJournalPayload::Request(A2ARequest::Send(send)) = &event.payload
-            && seen.insert(send.message.message_id.clone())
-        {
-            messages.push(send.message.clone());
-        }
-    }
-    for message in remote.messages.values().filter(|message| {
-        message.task_id.as_deref() == Some(task.task_id.as_str())
-            && message.context_id.as_deref() == Some(task.context_id.as_str())
-    }) {
-        if seen.insert(message.message_id.clone()) {
-            messages.push(message.clone());
-        }
-    }
-    messages
+        });
+        super::journal::messages(&event.payload).into_iter().map(move |message| (message, sent))
+    });
+    // compaction can remove the entry of a message that the index still holds
+    journal
+        .chain(remote.messages.values().map(|message| (message, false)))
+        .filter_map(|(message, sent)| {
+            let known = remote.messages.get(&message.message_id)?;
+            let of_task = known.task_id.as_deref() == Some(task.task_id.as_str())
+                && known.context_id.as_deref() == Some(task.context_id.as_str());
+            ((sent || of_task) && seen.insert(&known.message_id)).then(|| known.clone())
+        })
+        .collect()
 }
 
 fn invalid(message: &str) -> StorageError {

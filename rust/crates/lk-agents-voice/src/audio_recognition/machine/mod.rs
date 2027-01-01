@@ -355,6 +355,7 @@ impl FinalTranscriptWait {
 
 fn user_transcript(ev: &SpeechEvent, is_final: bool, speaking: Option<bool>) -> SessionEvent {
     SessionEvent::UserInputTranscribed(Box::new(UserTranscriptEvent {
+        has_onset: false,
         ev: ev.clone(),
         is_final,
         speaking,

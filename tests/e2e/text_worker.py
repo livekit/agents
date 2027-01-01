@@ -32,10 +32,10 @@ def answer(chat_ctx: ChatContext) -> Reply:
     """The model's reply from the request alone: workers share no per-conversation state."""
     items = [item for item in chat_ctx.items if item.type != "agent_handoff"]
     last, text = items[-1], last_input(chat_ctx) or ""
+    if "not run yet:" in text:
+        approved = "answered 'yes'" in text
+        return tool_call("book", call_id="approved", **BOOK) if approved else "declined"
     if last.type == "function_call_output":
-        if last.name == "book" and "not run yet:" in text:
-            approved = "answered 'yes'" in text
-            return tool_call("book", call_id="approved", **BOOK) if approved else "declined"
         return "completed: " + text
     if text == "recall":
         return next(i.text_content or "" for i in items if i.type == "message" and i.role == "user")

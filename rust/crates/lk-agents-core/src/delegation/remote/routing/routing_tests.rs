@@ -1,6 +1,6 @@
 use super::*;
 use lk_agents_abi::a2a_protocol as a2a;
-use lk_agents_abi::delegation::remote::{A2AResponse, RemoteCommand, RemoteInput};
+use lk_agents_abi::delegation::remote::{A2ARequest, A2AResponse, RemoteCommand, RemoteInput};
 use lk_agents_abi::session::SessionInputCommand;
 use lk_agents_abi::{ChatMessage, FunctionCall, Role};
 use serde_json::json;
@@ -407,6 +407,33 @@ fn a_skip_of_a_task_that_waits_for_input_continues_it() {
     let request = routing(&state, "Saturday");
     let task = request.candidates[0].task.clone();
     assert_eq!(skip(&request).unwrap(), CallRoute::Continue(task));
+}
+
+#[test]
+fn a_tasks_messages_are_offered_in_the_order_they_were_sent_and_received() {
+    let (mut state, reference) = reserved();
+    apply(&mut state, send("answer", "Friday. Also find a hotel.", Some(reference)));
+    observe(&mut state, question("another", "Window or aisle?"));
+    let request = routing(&state, "Window");
+    let texts: Vec<_> = request.candidates[0].messages.iter().map(|m| m.text().unwrap()).collect();
+    assert_eq!(
+        texts,
+        ["Find a flight to Rome", "Which day?", "Friday. Also find a hotel.", "Window or aisle?"]
+    );
+}
+
+#[test]
+fn a_new_verdict_for_a_named_task_continues_it_or_is_new_work_once_it_ended() {
+    let (mut state, reference) = reserved();
+    let task = reference.remote().unwrap().1.clone();
+    let mut request = routing(&state, "Use the card ending in 7334");
+    request.selected_task = Some(task.clone());
+    let route = parse(r#"{"action":"new","candidate":null,"response":null}"#, &request).unwrap();
+    assert_eq!(route, CallRoute::Continue(task.clone()));
+    let admitted = |state: &SessionSnapshot| admit(state, &request, Some(Ok(route.clone())));
+    assert_eq!(admitted(&state).unwrap(), CallAdmission::Continue(task));
+    observe(&mut state, status("TASK_STATE_COMPLETED"));
+    assert_eq!(admitted(&state).unwrap(), CallAdmission::New);
 }
 
 #[test]

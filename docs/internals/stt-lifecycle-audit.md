@@ -40,7 +40,6 @@ guarantee must not inherit a guarantee from another provider or model.
 | RTZR | [Streaming STT](https://developers.rtzr.ai/docs/en/stt-streaming/) | `FINALIZE` commits an utterance; `EOS` ends the session. Finalization can produce no result for empty audio. |
 | Sarvam | [Realtime STT](https://docs.sarvam.ai/api/api-guides-tutorials/speech-to-text/realtime-streaming) | Realtime `end` closes gracefully and `session.end` reports billed audio. Legacy flush protocol is separate. |
 | Simplismart | [Whisper API](https://docs.simplismart.ai/api-reference/inference/whisper-v3) | Public reference covers HTTP inference; adapter WebSocket terminal ordering remains unverified. |
-| SLNG | [Nova WebSocket](https://docs.slng.ai/api-reference/speech-to-text/deepgram/deepgram-nova-3/nova-3-websocket) | Backend-specific passthrough. No universal completion guarantee established across supported backends. |
 | Smallest | [Response format](https://docs.smallest.ai/models/speech-to-text/realtime-web-socket/response-format) | `close_stream` produces terminal `is_last`; ordinary `is_final` is only an utterance boundary. |
 | Soniox | [WebSocket API](https://docs.soniox.com/api-reference/stt/websocket-api) | Empty audio ends input, then remaining results and `finished` precede close. Manual-finalization markers are not session completion. |
 | Speechmatics | [Agent STT](https://docs.speechmatics.com/api-ref/agent-stt-websocket) | EndOfStream produces EndOfTranscript after transcripts. Turn boundaries are separate. |

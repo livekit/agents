@@ -78,7 +78,6 @@ members = [
     "livekit-plugins-silero",
     "livekit-plugins-simli",
     "livekit-plugins-simplismart",
-    "livekit-plugins-slng",
     "livekit-plugins-smallestai",
     "livekit-plugins-soniox",
     "livekit-plugins-spatius",
@@ -88,7 +87,6 @@ members = [
     "livekit-plugins-synthesia",
     "livekit-plugins-tavus",
     "livekit-plugins-telnyx",
-    "livekit-plugins-trugen",
     "livekit-plugins-typesafe",
     "livekit-plugins-ultravox",
     "livekit-plugins-upliftai",
@@ -2305,9 +2303,6 @@ simli = [
 simplismart = [
     { name = "livekit-plugins-simplismart" },
 ]
-slng = [
-    { name = "livekit-plugins-slng" },
-]
 smallestai = [
     { name = "livekit-plugins-smallestai" },
 ]
@@ -2331,9 +2326,6 @@ synthesia = [
 ]
 tavus = [
     { name = "livekit-plugins-tavus" },
-]
-trugen = [
-    { name = "livekit-plugins-trugen" },
 ]
 typesafe = [
     { name = "livekit-plugins-typesafe" },
@@ -2429,7 +2421,6 @@ requires-dist = [
     { name = "livekit-plugins-silero", marker = "extra == 'silero'", editable = "python/livekit-plugins/livekit-plugins-silero" },
     { name = "livekit-plugins-simli", marker = "extra == 'simli'", editable = "python/livekit-plugins/livekit-plugins-simli" },
     { name = "livekit-plugins-simplismart", marker = "extra == 'simplismart'", editable = "python/livekit-plugins/livekit-plugins-simplismart" },
-    { name = "livekit-plugins-slng", marker = "extra == 'slng'", editable = "python/livekit-plugins/livekit-plugins-slng" },
     { name = "livekit-plugins-smallestai", marker = "extra == 'smallestai'", editable = "python/livekit-plugins/livekit-plugins-smallestai" },
     { name = "livekit-plugins-soniox", marker = "extra == 'soniox'", editable = "python/livekit-plugins/livekit-plugins-soniox" },
     { name = "livekit-plugins-spatius", marker = "extra == 'spatius'", editable = "python/livekit-plugins/livekit-plugins-spatius" },
@@ -2438,7 +2429,6 @@ requires-dist = [
     { name = "livekit-plugins-spitch", marker = "extra == 'spitch'", editable = "python/livekit-plugins/livekit-plugins-spitch" },
     { name = "livekit-plugins-synthesia", marker = "extra == 'synthesia'", editable = "python/livekit-plugins/livekit-plugins-synthesia" },
     { name = "livekit-plugins-tavus", marker = "extra == 'tavus'", editable = "python/livekit-plugins/livekit-plugins-tavus" },
-    { name = "livekit-plugins-trugen", marker = "extra == 'trugen'", editable = "python/livekit-plugins/livekit-plugins-trugen" },
     { name = "livekit-plugins-typesafe", marker = "extra == 'typesafe'", editable = "python/livekit-plugins/livekit-plugins-typesafe" },
     { name = "livekit-plugins-ultravox", marker = "extra == 'ultravox'", editable = "python/livekit-plugins/livekit-plugins-ultravox" },
     { name = "livekit-plugins-upliftai", marker = "extra == 'upliftai'", editable = "python/livekit-plugins/livekit-plugins-upliftai" },
@@ -2456,7 +2446,7 @@ requires-dist = [
     { name = "starlette", specifier = ">=0.40" },
     { name = "typing-extensions", specifier = ">=4.12" },
 ]
-provides-extras = ["anam", "anthropic", "assemblyai", "asyncai", "avatario", "avatartalk", "aws", "azure", "baseten", "bey", "bithuman", "bland", "boson-avatar", "cambai", "cartesia", "cerebras", "clova", "deepgram", "elevenlabs", "fal", "fishaudio", "fireworksai", "gladia", "gnani", "google", "groq", "hume", "inworld", "keyframe", "langchain", "lemonslice", "liveavatar", "lmnt", "meta", "microsoft-ai", "minimax", "mistralai", "murf", "nabrah", "neuphonic", "nltk", "nvidia", "openai", "palabra", "perplexity", "protoface", "resemble", "respeecher", "rime", "runway", "rtzr", "sarvam", "silero", "simli", "smallestai", "simplismart", "slng", "soniox", "speechify", "speechmatics", "spatius", "spitch", "synthesia", "tavus", "trugen", "typesafe", "ultravox", "upliftai", "vakyam", "vartaloop", "gradium", "vlmrun", "xai", "phonic", "did", "zoom-ai"]
+provides-extras = ["anam", "anthropic", "assemblyai", "asyncai", "avatario", "avatartalk", "aws", "azure", "baseten", "bey", "bithuman", "bland", "boson-avatar", "cambai", "cartesia", "cerebras", "clova", "deepgram", "elevenlabs", "fal", "fishaudio", "fireworksai", "gladia", "gnani", "google", "groq", "hume", "inworld", "keyframe", "langchain", "lemonslice", "liveavatar", "lmnt", "meta", "microsoft-ai", "minimax", "mistralai", "murf", "nabrah", "neuphonic", "nltk", "nvidia", "openai", "palabra", "perplexity", "protoface", "resemble", "respeecher", "rime", "runway", "rtzr", "sarvam", "silero", "simli", "smallestai", "simplismart", "soniox", "speechify", "speechmatics", "spatius", "spitch", "synthesia", "tavus", "typesafe", "ultravox", "upliftai", "vakyam", "vartaloop", "gradium", "vlmrun", "xai", "phonic", "did", "zoom-ai"]
 
 [[package]]
 name = "livekit-api"
@@ -3352,16 +3342,6 @@ requires-dist = [
 ]
 
 [[package]]
-name = "livekit-plugins-slng"
-source = { editable = "python/livekit-plugins/livekit-plugins-slng" }
-dependencies = [
-    { name = "livekit-agents" },
-]
-
-[package.metadata]
-requires-dist = [{ name = "livekit-agents", editable = "python/livekit-agents" }]
-
-[[package]]
 name = "livekit-plugins-smallestai"
 source = { editable = "python/livekit-plugins/livekit-plugins-smallestai" }
 dependencies = [
@@ -3473,16 +3453,6 @@ requires-dist = [
     { name = "livekit-agents", editable = "python/livekit-agents" },
     { name = "livekit-api", specifier = ">=0.6.0" },
 ]
-
-[[package]]
-name = "livekit-plugins-trugen"
-source = { editable = "python/livekit-plugins/livekit-plugins-trugen" }
-dependencies = [
-    { name = "livekit-agents" },
-]
-
-[package.metadata]
-requires-dist = [{ name = "livekit-agents", editable = "python/livekit-agents" }]
 
 [[package]]
 name = "livekit-plugins-typesafe"

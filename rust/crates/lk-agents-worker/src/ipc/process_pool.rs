@@ -101,6 +101,9 @@ impl Executors for HostExecutors {
 
     async fn close(&self, proc: &Executor) -> Result<(), HostError> {
         proc.0.aclose().await;
+        if proc.0.cleanup_incomplete() {
+            return Err(HostError::new("runner cleanup timed out"));
+        }
         Ok(())
     }
 
@@ -253,10 +256,10 @@ impl crate::server::host::JobPool for ProcessPool {
     }
 
     async fn launch(&self, info: RunningJobInfo) -> Result<(), HostError> {
-        let pool = self.pool.clone();
-        let launched =
-            self.spawner.run(async move { pool.launch_job(info, telemetry::Cx::NONE).await }).await;
-        launched.map_err(|error| match error {
+        // The server already runs on the pool runtime. Keep the reservation in the
+        // worker's future so dropping it retires the process before termination looks
+        // it up. A separately spawned launch could commit after that lookup.
+        self.pool.launch_job(info, telemetry::Cx::NONE).await.map_err(|error| match error {
             LaunchError::Launch(error) => error,
             error => HostError::new(error.to_string()),
         })
@@ -266,6 +269,14 @@ impl crate::server::host::JobPool for ProcessPool {
         if let Some(process) = self.job_process(job_id) {
             process.aclose().await;
         }
+    }
+
+    async fn cancel_launch(&self, job_id: &str) -> crate::LaunchCleanup {
+        if let Some(outcome) = self.pool.wait_for_retiring_job(job_id).await {
+            return outcome;
+        }
+        self.terminate(job_id).await;
+        crate::LaunchCleanup::Finished
     }
 
     fn set_target_idle(&self, target: usize) {
@@ -286,3 +297,7 @@ impl crate::server::host::JobPool for ProcessPool {
         self.spawner.run(async move { pool.aclose().await }).await;
     }
 }
+
+#[cfg(test)]
+#[path = "process_pool_tests.rs"]
+mod tests;

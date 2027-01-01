@@ -201,10 +201,11 @@ impl VoiceDriver {
     /// Admission belongs to the conversation. Later replies and agent changes must retain
     /// its destination, even after the assistant reply awaiting the detector was interrupted.
     pub(crate) fn input_reserved(&mut self, message: ChatMessage, admission: InputAdmission) {
-        // Live forwarding gets a turn instruction below.
-        // Its manual forwarding instruction must never enter the conversation history.
-        if let InputObservation::Note(note) | InputObservation::Unclear(note) =
-            admission.observation
+        // The reply to this message reads the note in its own instruction, below. A realtime
+        // server has no such instruction, and reads its history.
+        if self.activity.realtime().is_some()
+            && let InputObservation::Note(note) | InputObservation::Unclear(note) =
+                admission.observation
             && !admission
                 .requests
                 .iter()
@@ -249,7 +250,8 @@ impl VoiceDriver {
                 self.input_plans.insert(plan.speech, (call, plan));
                 continue;
             }
-            self.answer(Some(call), Answer::ReplyPlan(Some(self.plan_reply(plan))));
+            let reply = self.plan_reply(plan);
+            self.answer(Some(call), Answer::ReplyPlan(Some(reply)));
         }
         self.activity.reply_plans = waiting;
         ready
@@ -364,9 +366,8 @@ impl VoiceDriver {
             || matches!(admission.observation, InputObservation::Unclear(_)));
         let observation = match result {
             Some(Ok(_)) if !forwarding.is_empty() => format!(
-                "The session is already forwarding the caller's entire message, including any additional request, \
-                 to the existing task. Do not call {} or resend any part of the message. \
-                 Wait for the result before saying the work is complete.",
+                "The person's last words are already on their way to this task, all of them. \
+                 Do not call {} for them. Ask the person to wait in one short sentence.",
                 forwarding.join(" or "),
             ),
             // Disabled routing leaves the decision to this reply. Its tool filter and
@@ -399,6 +400,10 @@ impl VoiceDriver {
                     },
                 )
             }
+            Some(Ok(InputAdmission {
+                observation: InputObservation::Note(note) | InputObservation::Unclear(note),
+                ..
+            })) => note,
             // The checkpoint owner publishes detector verdicts before resolving this waiter.
             Some(Ok(_)) => String::new(),
             Some(Err(_)) | None => "Response routing could not admit this message. Handle the \
@@ -419,11 +424,12 @@ impl VoiceDriver {
             }
             instructions.push_str(&observation);
         }
-        self.answer(Some(call), Answer::ReplyPlan(Some(self.plan_reply(plan))));
+        let reply = self.plan_reply(plan);
+        self.answer(Some(call), Answer::ReplyPlan(Some(reply)));
     }
 
     fn plan_reply(
-        &self,
+        &mut self,
         plan: crate::generation::ReplyPlan,
     ) -> Box<crate::generation::PlannedReply> {
         let choice = plan.tool_choice.as_ref();

@@ -331,16 +331,13 @@ class _Mux(tts.WebSocketMultiplexer[_Message, _Speak]):
     async def connect(self, conn_options: APIConnectOptions) -> tts.WebSocketTarget:
         url = self._opts.base_url.replace("https://", "wss://").replace("http://", "ws://")
         parts = urlsplit(url)
-        # the API key travels in the query: plain ws only to this machine
+        # Only allow plain WebSockets for local peers.
         if parts.scheme != "wss" and parts.hostname not in _LOOPBACK:
             raise APIError("Secure WebSocket connection (wss://) required", kind="invalid_request")
         return tts.WebSocketTarget(
             f"{url}{self._opts.model}/tts/websocket",
-            params={
-                "api_key": self._opts.api_key,
-                "source": API_VERSION_HEADER,
-                "version": API_VERSION,
-            },
+            headers={API_AUTH_HEADER: self._opts.api_key, API_VERSION_HEADER: API_VERSION},
+            params={"source": "livekit", "version": API_VERSION},
         )
 
     def route(self, message: _Chunk | _Done | _Error) -> str:

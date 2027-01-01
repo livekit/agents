@@ -151,7 +151,7 @@ async fn option_updates_while_the_session_opens_stay_on_the_options() {
         owner.start(storage, host.clone(), None, lk_agents_abi::telemetry::Cx::NONE).unwrap();
     host.preparing.notified().await;
     use Maybe::NotGiven as N;
-    owner.update_options(Maybe::Given(None), N, N, N, N, N, N).unwrap();
+    owner.update_options(Maybe::Given(None), N, N, N, N, N, N, N).unwrap();
     let layer = owner.override_options(N, Maybe::Given(None), N, N, N).unwrap();
     owner.release_override(layer).unwrap();
     host.release.notify_one();
@@ -302,7 +302,7 @@ async fn a_failed_recording_uploads_the_transcript_without_the_audio() {
         recorder.on_input_frame(1000.01, &frame);
         assert_eq!(recorder.flush(1000.01).await.is_err(), full, "the write fails mid-call");
         assert!(owner.0.audio.set(("/recordings/AJ_1/audio.ogg".into(), recorder)).is_ok());
-        assert!(owner.0.recording_options.set(options).is_ok());
+        *owner.0.recording_options.lock() = options;
 
         let report = owner.report(job.clone(), SessionLegs::none(), Vec::new(), history.clone());
         let upload = lk_agents_core::telemetry::report::upload(
@@ -632,7 +632,7 @@ async fn the_report_belongs_to_the_starting_job_and_a_redacted_one_keeps_no_cont
     assert!(owner.admit_event("user_input_transcribed".into()));
     assert!(!owner.accepts_event("not_an_event".into()));
     let redacted = RecordingOptions { redaction: true, ..RECORDING_ALL_OFF };
-    assert!(owner.0.recording_options.set(redacted).is_ok());
+    *owner.0.recording_options.lock() = redacted;
     assert!(!owner.accepts_event("user_input_transcribed".into()));
     assert!(owner.accepts_event("error".into()) && owner.accepts_event("close".into()));
 }

@@ -25,6 +25,10 @@ pub struct Tagger {
     outcome_reason: Option<String>,
 }
 
+fn is_outcome_tag(tag: &str) -> bool {
+    matches!(tag, TAG_SUCCESS | TAG_FAIL)
+}
+
 impl Tagger {
     fn with_clock(clock: Arc<dyn Clock>) -> Self {
         Tagger { clock, tags: Vec::new(), evaluations: Vec::new(), outcome_reason: None }
@@ -32,6 +36,15 @@ impl Tagger {
 
     fn has(&self, tag: &str) -> bool {
         self.tags.iter().any(|(k, _)| k == tag)
+    }
+
+    /// Replaces a tag in place (keeping its position), else appends it.
+    fn insert(&mut self, tag: String, metadata: Option<Value>) {
+        let entry = TagEntry { metadata, timestamp: self.clock.wall() };
+        match self.tags.iter_mut().find(|(k, _)| *k == tag) {
+            Some(slot) => slot.1 = entry,
+            None => self.tags.push((tag, entry)),
+        }
     }
 }
 
@@ -46,27 +59,32 @@ impl lk_agents_abi::telemetry::report::Tagger for Tagger {
     /// Clears any existing `lk.fail` first.
     fn success(&mut self, reason: Option<String>) {
         self.remove(TAG_FAIL.to_owned());
-        self.add(TAG_SUCCESS.to_owned(), None);
+        self.insert(TAG_SUCCESS.to_owned(), None);
         self.outcome_reason = reason;
     }
 
     fn fail(&mut self, reason: Option<String>) {
         self.remove(TAG_SUCCESS.to_owned());
-        self.add(TAG_FAIL.to_owned(), None);
+        self.insert(TAG_FAIL.to_owned(), None);
         self.outcome_reason = reason;
     }
 
-    /// Replaces a tag in place (keeping its position), else appends it.
+    /// Adding an outcome replaces the previous tag and reason, even for the same outcome.
     fn add(&mut self, tag: String, metadata: Option<Value>) {
-        let entry = TagEntry { metadata, timestamp: self.clock.wall() };
-        match self.tags.iter_mut().find(|(k, _)| *k == tag) {
-            Some(slot) => slot.1 = entry,
-            None => self.tags.push((tag, entry)),
+        if is_outcome_tag(&tag) {
+            self.tags.retain(|(name, _)| !is_outcome_tag(name));
+            self.outcome_reason = None;
         }
+        self.insert(tag, metadata);
     }
 
     fn remove(&mut self, tag: String) {
-        self.tags.retain(|(k, _)| *k != tag);
+        if let Some(index) = self.tags.iter().position(|(name, _)| *name == tag) {
+            self.tags.remove(index);
+            if is_outcome_tag(&tag) {
+                self.outcome_reason = None;
+            }
+        }
     }
 
     fn tags(&self) -> BTreeSet<String> {
@@ -89,7 +107,6 @@ impl lk_agents_abi::telemetry::report::Tagger for Tagger {
         self.evaluations.clone()
     }
 
-    /// From tag presence; `lk.success` wins if both are set.
     fn outcome(&self) -> Option<Outcome> {
         if self.has(TAG_SUCCESS) {
             Some(Outcome::Success)
@@ -100,7 +117,6 @@ impl lk_agents_abi::telemetry::report::Tagger for Tagger {
         }
     }
 
-    /// Only another `success`/`fail` overwrites it.
     fn outcome_reason(&self) -> Option<String> {
         self.outcome_reason.clone()
     }
@@ -171,6 +187,20 @@ mod tests {
         assert_eq!(tagger.outcome(), Some(Outcome::Fail));
         tagger.remove("lk.fail".into());
         assert_eq!(tagger.outcome(), None);
+    }
+
+    #[test]
+    fn adding_the_same_outcome_replaces_its_entry_and_clears_its_reason() {
+        let mut tagger = Tagger::with_clock(Arc::new(VirtualClock::new()));
+        tagger.fail(Some("hung up".into()));
+        tagger.add("language:es".into(), None);
+        tagger.add(TAG_FAIL.into(), Some(json!({"code": 42})));
+
+        let report = tagger._core_stamp(SessionReport::default());
+        let names: Vec<_> = report.tags.iter().map(|tag| tag.name.as_str()).collect();
+        assert_eq!(names, ["language:es", TAG_FAIL]);
+        assert_eq!(report.tags[1].metadata, Some(json!({"code": 42})));
+        assert_eq!(report.outcome, Some(ReportOutcome { outcome: Outcome::Fail, reason: None }));
     }
 
     // Catches: a stamped report keeping stale tags, or an outcome without its reason.

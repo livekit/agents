@@ -35,9 +35,9 @@ telemetry.configure(
 
 | `telemetry.configure(...)` | Environment | Default |
 | --- | --- | --- |
-| `endpoint=` | `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | none: no application destination |
-| `headers=` | `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `OTEL_EXPORTER_OTLP_METRICS_HEADERS` | none |
-| none | `OTEL_EXPORTER_OTLP_COMPRESSION`, `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION`, `OTEL_EXPORTER_OTLP_METRICS_COMPRESSION` (`gzip` or `none`) | `none` |
+| `endpoint=` | `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` | none: no application destination |
+| `headers=` | `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `OTEL_EXPORTER_OTLP_METRICS_HEADERS`, `OTEL_EXPORTER_OTLP_LOGS_HEADERS` | none |
+| none | `OTEL_EXPORTER_OTLP_COMPRESSION`, `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION`, `OTEL_EXPORTER_OTLP_METRICS_COMPRESSION`, `OTEL_EXPORTER_OTLP_LOGS_COMPRESSION` (`gzip` or `none`) | `none` |
 | none | `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` (`delta` or `lowmemory` for delta) | cumulative |
 | `metadata=` | none | none |
 | `allow_pii=` | `LIVEKIT_TELEMETRY_ALLOW_PII` | `False` |
@@ -47,7 +47,7 @@ else logs a warning and is ignored. Arguments override the environment. A later 
 configuration for records exported afterwards. `OTEL_SERVICE_NAME` and
 `OTEL_RESOURCE_ATTRIBUTES` set the resource of what this destination receives.
 The destination receives the framework's spans, the application's own spans and
-the framework's metrics.
+the framework's metrics and job logs.
 
 Backends that accept OTLP (Langfuse, Logfire, Datadog, Honeycomb, Grafana and
 an OpenTelemetry Collector) need nothing else. The framework's spans and the
@@ -120,9 +120,33 @@ another's data.
 
 ## LiveKit Cloud
 
-A session in a job connected to LiveKit Cloud records its audio, traces,
-metrics, logs and transcript by default. The session's recording options turn
-parts off. At session end the framework uploads the session report; an
+A voice session in a job connected to LiveKit Cloud records its audio, traces,
+metrics, logs and transcript by default. Turn parts off when the session starts,
+or change them during the call. A boolean sets every signal; a dictionary changes
+only the keys it has. The job must allow recording, and only its primary session
+records. Text sessions have no Cloud recording.
+
+```python
+await session.start(agent, record={"audio": False})
+session.update_options(record={"audio": True})  # Upload the whole call at session end.
+```
+
+Before `start()`, `update_options(record=...)` sets what `start(record=...)` leaves
+out. While the session joins its job or applies another change, a change raises.
+
+- **Audio is captured locally even with `record=False`**, from the start of the call,
+  when the job allows recording. `audio` only controls the upload: if it is on at
+  session end, the upload has the entire call.
+- `transcript` controls the full transcript and the chat items of the session report,
+  by its value at session end. The report's summary is sent while any signal is on.
+- `logs` controls job logs, sent through OTLP or hosted collection. Turning it off
+  stops new records; what was already sent or written to the collector's file remains.
+- `traces` applies as each span ends. Turning it off drops queued spans.
+  Metrics follow whether any signal is on.
+- `redaction` is fixed at `start()`. Redacted audio requires the transcript.
+- Worker and prewarm logs and your own OTLP endpoint are unaffected.
+
+At session end the framework uploads the session report; an
 `rtc_session(on_session_end=)` callback receives the `JobContext` first, and
 `ctx.make_session_report()` builds the same `SessionReport`.
 
@@ -331,12 +355,30 @@ thread:
 
 A batch of messages is on its last message's channel, and a run started inside
 a request is on that request's. Spans and LiveKit Cloud metrics carry the same
-key; the metrics sent to your own endpoint and Prometheus keep their labels. On LiveKit Cloud hosting,
-the hosted agent's log collector ingests them into the session view. The
-framework does not export process logs over OTLP, so a self-hosted agent's
-logs do not appear in the Cloud session view; route standard output to your own
-log pipeline. The session report's records (transcript, events) reach Cloud as
-OTLP log records.
+key; the metrics sent to your own endpoint and Prometheus keep their labels.
+
+The SDK uses `lk.pii.room_name` for the room name. JSON lines and exported job
+logs name the code that logged them in `code.file.path`, `code.function.name`
+and `code.line.number`; a line from the Rust core has no function name.
+
+A job forwards records that reach the root logger to the application OTLP endpoint
+at `/v1/logs`. Set `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` to use a separate URL.
+The application copy follows `allow_pii` independently of Cloud recording. By
+default it omits PII fields and exception stacks and replaces exception messages.
+Keep sensitive values out of the message body. Put them in `lk.pii.*` fields.
+
+Cloud receives job logs over OTLP when the job records logs. The exporter holds
+early logs until the recording decision, subject to its queue limits. If hosted
+collection successfully takes over, the SDK writes per-job files for the collector
+and skips the Cloud OTLP copy. A failed handoff keeps OTLP active. The session
+report uses the Cloud `chat_history` and `evaluations` scopes independently of
+the process log switch. These records never go to the application endpoint.
+
+If a job ends before a session decides whether to record logs, hosted collection
+follows the dispatch recording flag. Worker and prewarm output stays on stdout.
+Thread jobs route Python records by context and native records by the job ID
+captured by Rust. Raw stdout and stderr, including `print`,
+do not pass through the OTLP filter.
 
 A job also tells the LiveKit server the thread it resolved and its channel, so the
 server records the thread the job used and not only the one its dispatch named. The
@@ -361,6 +403,38 @@ a full queue or a dropped worker connection can lose it.
 A worker given a `prometheus` listener serves its own state (load, running jobs)
 at `/metrics` in the Prometheus text format;
 see [listeners](server.md#listeners).
+
+## Migrating telemetry queries
+
+During the transition, the SDK emits both keys when the value is available.
+Prefer the current key and fall back to the legacy key for older sessions.
+Count each value once. A missing counter stays absent in both spellings.
+
+| Current key | Legacy key |
+| --- | --- |
+| `lk.room_id` | `lk.room_sid` |
+| `lk.track_id` | `lk.track_sid` |
+| `gen_ai.usage.text.input_tokens` | `gen_ai.usage.input_text_tokens` |
+| `gen_ai.usage.audio.input_tokens` | `gen_ai.usage.input_audio_tokens` |
+| `gen_ai.usage.text.output_tokens` | `gen_ai.usage.output_text_tokens` |
+| `gen_ai.usage.audio.output_tokens` | `gen_ai.usage.output_audio_tokens` |
+| `gen_ai.usage.cache_read.input_tokens` | `gen_ai.usage.input_cached_tokens` |
+| `gen_ai.usage.reasoning.output_tokens` | `gen_ai.usage.reasoning_tokens` |
+
+On `job_shutdown`, the legacy boolean `lk.shutdown.user_initiated` is true only
+when `lk.shutdown.cause` is `application`. Use the cause to distinguish other
+shutdown paths. No removal release has been set for the legacy keys.
+
+The `session_close` span includes `lk.session_usage` as a JSON array of flat
+per-model usage rows. The session report keeps the 2.0 usage structure.
+For LLM token totals, choose either the `gen_ai.client.token.usage` histogram
+sum by `gen_ai.token.type` or the per-modality counters. Adding both counts
+the same tokens twice.
+
+When a SIP participant links, the session span copies every `sip.*` attribute
+to `lk.sip.*`. Only `sip.phoneNumber` receives the PII marker and appears as
+`lk.pii.sip.phoneNumber`. Custom SIP headers can reach third-party exporters
+even when `allow_pii` is false. Keep sensitive data out of those headers.
 
 ## Reference
 

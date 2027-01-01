@@ -190,7 +190,7 @@ impl Session {
                     self.active_frame_mut().completed = false;
                     self.finish(Err(TextSessionError::Run(RunError::Cancelled)), effects);
                 } else if !requirements.is_empty() {
-                    self.invoke_offered(None, None, requirements, now, effects);
+                    self.invoke_offered(None, None, requirements, None, now, effects);
                 } else if self.state.frames[&active].completed
                     && self.state.frames[&active].parent.is_some()
                 {

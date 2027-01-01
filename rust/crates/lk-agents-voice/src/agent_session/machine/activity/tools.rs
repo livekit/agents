@@ -522,9 +522,10 @@ impl VoiceDriver {
                     verbatim: false,
                     more: None,
                 };
-                let pair = pair_for(&running, &id, progress.into(), wall, || {
+                let mut pair = pair_for(&running, &id, progress.into(), wall, || {
                     self.session.ids.mint("item")
                 });
+                pair.end = None;
                 self.record_trace(TraceToolStep::Updated {
                     call_id: call_id.clone(),
                     id: id.clone(),
@@ -594,8 +595,12 @@ impl VoiceDriver {
     /// Commit the pair to the record at once, so an earlier reply still sees it, deliver what it
     /// owes the person, and batch it for the deferred reply when it asks for one.
     pub(super) fn commit_pair(&mut self, running: &Running, id: String, pair: ToolExecution) {
-        let ToolExecution { call, output, delivery, .. } = pair;
+        let ToolExecution { call, output, delivery, end, .. } = pair;
         let reply_required = output.reply_required;
+        // progress is no result, and no reply tells a result said as written
+        if end.is_some() && !matches!(delivery, Some(Delivery::Say(_))) {
+            self.must_hear(&output);
+        }
         let source = Source::ToolUpdate { speech: running.speech, step: running.step };
         let items = vec![ChatItem::FunctionCall(call), ChatItem::FunctionCallOutput(output)];
         for item in &items {
@@ -609,7 +614,8 @@ impl VoiceDriver {
             hosted.invocation.operation = self.activity.tools.mint_operation();
             let output_id = running.output_id.clone();
             let tail = items.last().map(|item| item.id().to_owned());
-            let pending = Pending { output_id, items, tail, update_id: id, hosted };
+            let progress = end.is_none();
+            let pending = Pending { output_id, items, tail, update_id: id, progress, hosted };
             self.activity.tools.pending.push(pending);
         }
     }
@@ -643,7 +649,7 @@ impl VoiceDriver {
                         lk_agents_abi::llm::tool_executor::ASK_IN_OWN_WORDS,
                         ask.question
                     );
-                    self.reply_with_instructions(now, instructions, None, voice_run)
+                    self.reply_with_instructions(now, instructions, None, voice_run, true)
                 };
                 if let Some(asking) = asking {
                     self.presenting_local_input(asking, call_id);
@@ -688,6 +694,7 @@ impl VoiceDriver {
         text: String,
         chat_ctx: Option<lk_agents_abi::ChatContext>,
         voice_run: VoiceRunParticipation,
+        presents: bool,
     ) -> Option<SpeechId> {
         if self.activity.realtime().is_some() {
             let tool_choice = Some(lk_agents_abi::ToolChoice::Forbidden);
@@ -704,6 +711,7 @@ impl VoiceDriver {
                 turn_instructions: Some(text),
                 tool_choice: Some(lk_agents_abi::ToolChoice::Forbidden),
                 chat_ctx,
+                presents,
                 ..SpeechSpec::new(
                     SpeechKind::GenerateReply,
                     ReplySource::Llm,
@@ -792,6 +800,7 @@ impl VoiceDriver {
 
     fn schedule_tool_reply(&mut self, now: Ts, batch: Batch, at_tail: bool, mut text: String) {
         let update_ids = batch.update_ids();
+        let presents = batch.0.iter().all(|pending| pending.progress);
         // A realtime server may not hold a result, or may keep the output its call first had.
         if self.activity.realtime().is_some() {
             let results: Vec<_> = batch
@@ -827,7 +836,8 @@ impl VoiceDriver {
         // The summary must not start another round of tool calls.
         let instructions = text.clone();
         let outside = VoiceRunParticipation::Outside;
-        let Some(speech) = self.reply_with_instructions(now, text, chat_ctx, outside) else {
+        let Some(speech) = self.reply_with_instructions(now, text, chat_ctx, outside, presents)
+        else {
             return;
         };
         self.tool_reply_scheduled(speech, update_ids, at_tail, instructions);

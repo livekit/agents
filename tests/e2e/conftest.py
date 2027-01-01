@@ -22,10 +22,10 @@ from livekit.agents import _core
 from livekit.agents.storage import SQLiteStorage, Storage
 
 from .delegation import Delegation
-from .delegation.director import Latency, PolicyFailure, directing
+from .delegation.director import Latency, directing
 from .delegation.policy import default
 from .drivers import A2ACaller, Workers
-from .framework.app import E2E
+from .framework.app import E2E, ActorFailure
 from .processes import close_owned_executor
 from .resources import (
     REQUEST_SECONDS,
@@ -48,16 +48,22 @@ from .v1_clients import compat_worker  # noqa: F401  (fixture for the client com
 ROOT = Path(__file__).resolve().parents[2]
 
 
+CALL_FAILED = pytest.StashKey[bool]()
+
+
 @pytest.fixture
 async def e2e(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[E2E]:
+    """The test's apps, clients and timeline; an actor that reported a failure fails a test
+    that has not failed already."""
     framework = E2E(tmp_path, lambda: str(request.getfixturevalue("sfu")))
     try:
         yield framework
     finally:
         await framework.aclose()
+    if framework.timeline.failure is not None and not request.node.stash.get(CALL_FAILED, False):
+        raise ActorFailure(framework.timeline.failure)
 
 
-CALL_FAILED = pytest.StashKey[bool]()
 # marks the reports of a test that runs a delegation, for the result table; its value is
 # the contract choice the scenario states, if any
 SCENARIO = "delegation scenario"
@@ -68,9 +74,8 @@ CASE = re.compile(r"test_([a-z]\d+)_")
 @pytest.fixture
 async def delegation(request: pytest.FixtureRequest, e2e: E2E) -> AsyncIterator[Delegation]:
     """A fresh delegation: its own director and agent processes, on the module's SFU or the
-    project. A scripted model that could not act, or an override no request used, fails the
-    test."""
-    async with directing(default, Latency()) as director:
+    project. An override no request used fails the test."""
+    async with directing(default, Latency(), e2e.timeline) as director:
         delegation = Delegation(e2e, director)
         try:
             yield delegation
@@ -80,14 +85,13 @@ async def delegation(request: pytest.FixtureRequest, e2e: E2E) -> AsyncIterator[
                 await e2e.aclose()
             finally:
                 await finish_cleanup(delegation.aclose())
-        if request.node.stash.get(CALL_FAILED, False):
+        if request.node.stash.get(CALL_FAILED, False) or e2e.timeline.failure is not None:
             return
-        if director.failure is not None:
-            raise PolicyFailure(director.failure)
         unused = [
-            f"{agent} {'router' if router else 'model'}"
-            for (agent, router), replies in director.overrides.items()
-            for _ in replies
+            " ".join(key)
+            for key, replies in director.overrides.items()
+            for shown, _ in replies
+            if shown is None
         ]
         if unused:
             raise AssertionError(f"an override was never asked for: {', '.join(unused)}")
@@ -103,9 +107,14 @@ def pytest_runtest_makereport(
     if "delegation" in getattr(item, "fixturenames", ()):
         choice = item.get_closest_marker("choice")
         report.user_properties.append((SCENARIO, choice.args[0] if choice else ""))
-    delegation = getattr(item, "funcargs", {}).get("delegation")
-    if report.when != "setup" and report.failed and isinstance(delegation, Delegation):
-        report.sections.append(("timeline", delegation.report()))
+    # a failed test prints its timeline; a delegation adds what each of its agents logged
+    funcargs = getattr(item, "funcargs", {})
+    delegation, e2e = funcargs.get("delegation"), funcargs.get("e2e")
+    if report.when != "setup" and report.failed:
+        if isinstance(delegation, Delegation):
+            report.sections.append(("timeline", delegation.report()))
+        elif isinstance(e2e, E2E) and e2e.timeline.entries:
+            report.sections.append(("timeline", e2e.timeline.render()))
     return report
 
 

@@ -31,8 +31,8 @@ pub use transport::{
     WebSocketTransport, WorkerSink, WorkerStream, WorkerTransport, WtTransport, agent_url,
 };
 pub use worker::{
-    DrainError, DrainOutcome, HEARTBEAT_INTERVAL, HostError, HostResult, JobId, RuntimeConfig,
-    RuntimeError, Slot, Snapshot, Worker, WorkerClient, WorkerCommand, WorkerHost,
+    DrainError, DrainOutcome, HEARTBEAT_INTERVAL, HostError, HostResult, JobId, LaunchCleanup,
+    RuntimeConfig, RuntimeError, Slot, Snapshot, Worker, WorkerClient, WorkerCommand, WorkerHost,
     WorkerNotification, retry_delay,
 };
 

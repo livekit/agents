@@ -99,7 +99,7 @@ impl JobTokens {
         for claims in claims {
             if let Err(error) = self.token(claims).await {
                 // A warning: when renewals keep failing, the job loses inference or telemetry.
-                log::warn!(target: lk_agents_abi::LOG_TARGET, claims:% = claims, error:% = error; "failed to renew a job token, retrying");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, claims:% = claims, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "failed to renew a job token, retrying");
                 failed = true;
             }
         }

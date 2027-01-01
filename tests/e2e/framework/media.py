@@ -20,7 +20,12 @@ from livekit.agents.stt import (
     STTCapabilities,
 )
 from livekit.agents.tts import TTS, ChunkedStream, SpeechChunk, SynthesizeStream, TTSCapabilities
-from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
+from livekit.agents.types import (
+    DEFAULT_API_CONNECT_OPTIONS,
+    NOT_GIVEN,
+    APIConnectOptions,
+    NotGivenOr,
+)
 
 PHRASES = {500: "hello there agent", 700: "what time is it", 900: "early words before connect"}
 AGENT_TONE = 1000
@@ -47,11 +52,20 @@ class ToneSTT(STT):
         super().__init__(capabilities=STTCapabilities(streaming=True, interim_results=True))
         self.phrases = dict(phrases)
 
-    async def _recognize_impl(self, buffer: object, **_: object) -> SpeechEvent:
+    async def _recognize_impl(
+        self,
+        buffer: list[rtc.AudioFrame] | rtc.AudioFrame,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        conn_options: APIConnectOptions,
+    ) -> SpeechEvent:
         raise NotImplementedError
 
     def stream(
-        self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS, **_: object
+        self,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> RecognizeStream:
         return _ToneRecognition(stt=self, conn_options=conn_options, phrases=self.phrases)
 
@@ -162,9 +176,9 @@ def read_transcriptions(room: rtc.Room) -> asyncio.Queue[Transcription]:
 
 
 async def next_transcription(
-    transcriptions: asyncio.Queue[Transcription], sender: str, timeout: float = 15
+    transcriptions: asyncio.Queue[Transcription], sender: str, timeout: float | None = 15
 ) -> tuple[dict[str, str], rtc.TextStreamReader]:
-    """The next stream ``sender`` opens."""
+    """The next stream ``sender`` opens; with no `timeout`, the caller bounds the wait."""
     async with asyncio.timeout(timeout):
         while (transcription := await transcriptions.get())[0] != sender:
             pass

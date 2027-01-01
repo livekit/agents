@@ -40,6 +40,10 @@ const CONNECT_WARNING_DELAY: Duration = Duration::from_secs(10);
 #[path = "job_run_tests.rs"]
 mod tests;
 
+fn hosted_logs() -> bool {
+    std::env::var("LIVEKIT_HOSTED_LOGS_HANDED_OFF").as_deref() == Ok("1")
+}
+
 #[derive(Default)]
 struct State {
     /// The first reason the job ends with.
@@ -51,6 +55,8 @@ struct State {
     tasks: Vec<OwnedTask>,
     /// Whether `init_recording` ran, and the redaction it resolved (the job's until then).
     recording_initialized: bool,
+    /// The dispatch asked for logs if the job ends before a session decides.
+    early_logs: bool,
     redaction: bool,
     /// What the session records, from `init_recording`.
     recording: Option<telemetry::RecordingOptions>,
@@ -137,6 +143,37 @@ struct ThreadReport {
 }
 
 impl JobExecution for JobRun {
+    fn check_recording(&self, options: &telemetry::RecordingOptions) -> Result<(), String> {
+        if self.inner.state.lock().redaction && options.audio && !options.transcript {
+            return Err("audio upload requires transcript upload when redaction is enabled".into());
+        }
+        Ok(())
+    }
+
+    fn update_recording(&self, mut options: telemetry::RecordingOptions) -> Result<(), String> {
+        self.check_recording(&options)?;
+        let mut state = self.inner.state.lock();
+        options.redaction = state.redaction;
+        let changed = state.recording.is_some_and(|previous| previous.logs != options.logs);
+        let hosted = hosted_logs();
+        if changed
+            && hosted
+            && let Some((host, _)) = self.inner.host.get()
+        {
+            drop(state);
+            host.update_hosted_logs(options.logs).map_err(|error| error.to_string())?;
+            state = self.inner.state.lock();
+        }
+        state.recording = Some(options);
+        if self.inner.cloud.is_some()
+            && self.inner.observability_url.is_some()
+            && let (Some(exporter), Some(job)) = (telemetry::exporter(), self.inner.job.get())
+        {
+            exporter.update_job(&job.key, &options, hosted);
+        }
+        Ok(())
+    }
+
     fn session_closed(&self, reason: String) {
         self.inner.end(reason, ShutdownCause::SessionClosed);
     }
@@ -280,7 +317,7 @@ impl Inner {
         match parent.try_send(ToParent::ResolvedThread(thread.clone())) {
             Ok(()) => report.sent = Some(thread),
             Err(error) => {
-                log::debug!(target: lk_agents_abi::LOG_TARGET, "the IPC parent did not hear the job's thread: {error}");
+                log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the IPC parent did not hear the job's thread");
             }
         }
     }
@@ -338,6 +375,9 @@ impl Inner {
         let (Some(options), Some(job)) = (self.state.lock().recording, self.job.get()) else {
             return Ok(());
         };
+        if !options.recording_enabled() {
+            return Ok(());
+        }
         let exporter = telemetry::exporter();
         let outputs = telemetry::ReportOutputs {
             exporter: exporter.as_deref(),
@@ -383,6 +423,21 @@ impl Inner {
             lk_agents_net::job_identity::close(&job.key);
         }
         if let (Some(exporter), Some(job)) = (telemetry::exporter(), self.job.get()) {
+            let early = {
+                let state = self.state.lock();
+                state.early_logs.then_some(state.redaction)
+            };
+            if let Some(redaction) = early.filter(|_| self.cloud.is_some() && !hosted_logs()) {
+                exporter.register_job(
+                    &job.key,
+                    telemetry::CloudRecording {
+                        process_logs: true,
+                        redaction,
+                        simulation: job.simulation.clone(),
+                        ..Default::default()
+                    },
+                );
+            }
             exporter.close_job(&job.key, secs(telemetry::SHUTDOWN_TIMEOUT_SECONDS)).await;
         }
         // The job sent its last telemetry, so its tokens can go now.
@@ -451,8 +506,9 @@ impl Inner {
             let cause = st.cause.unwrap_or(ShutdownCause::ProcessShutdown);
             (st.shutdown.clone().unwrap_or_default(), cause)
         };
-        let shutdown =
-            telemetry::start(job, telemetry::JobShutdown { reason: reason.clone(), cause });
+        let attributes = telemetry::JobShutdown::new(reason.clone(), cause);
+        let user_initiated = attributes.user_initiated;
+        let shutdown = telemetry::start(job, attributes);
 
         // The entrypoint returns, or is cancelled.
         if !entry_done
@@ -462,13 +518,13 @@ impl Inner {
         {
             log::warn!(target: lk_agents_abi::LOG_TARGET, "entrypoint did not exit in time, cancelling");
             if let Err(error) = entry.cancel(shutdown.cx(), cx).await {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "cancelling the entrypoint failed: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "cancelling the entrypoint failed");
             }
             telemetry::event(root, telemetry::EntrypointCancelled);
         }
         self.close_session(host, cx, shutdown.cx()).await;
         self.run_session_end(host, cx, shutdown.cx()).await;
-        self.announce_exit(&reason, cause).await;
+        self.announce_exit(&reason, user_initiated).await;
         let disconnect = telemetry::start(shutdown.cx(), telemetry::RoomDisconnect);
         let disconnected = host.disconnect(disconnect.cx(), cx).await;
         telemetry::end(disconnect, disconnected.as_ref());
@@ -573,8 +629,7 @@ impl Inner {
     }
 
     /// The parent learns the job is ending, then why.
-    async fn announce_exit(&self, reason: &str, cause: ShutdownCause) {
-        let user_initiated = cause == ShutdownCause::Application;
+    async fn announce_exit(&self, reason: &str, user_initiated: bool) {
         log::debug!(target: lk_agents_abi::LOG_TARGET, reason = reason, user_initiated = user_initiated; "shutting down job task");
         let Some(parent) = self.parent.with(|parent| parent.clone()) else { return };
         let announced = match parent.send(ToParent::ShuttingDown).await {
@@ -583,7 +638,7 @@ impl Inner {
         };
         // The job exits either way; a parent already gone needs no notice.
         if let Err(error) = announced {
-            log::debug!(target: lk_agents_abi::LOG_TARGET, "the IPC parent did not hear the job exit: {error}");
+            log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the IPC parent did not hear the job exit");
         }
     }
 
@@ -723,6 +778,7 @@ impl lk_agents_abi::worker::ipc_host::JobRun for JobRun {
 
     fn start_trace(&self, job: StartJob, thread: Option<String>) {
         let inner = &self.inner;
+        inner.state.lock().early_logs = job.info.job.enable_recording;
         {
             use lk_agents_abi::worker::job::{dispatch_channel, job_channel, job_thread};
             let dispatched = &job.info.job;
@@ -825,11 +881,24 @@ impl lk_agents_abi::worker::ipc_host::JobRun for JobRun {
         }
     }
 
+    fn record_log(
+        &self,
+        record: lk_agents_abi::cli::LogRecord,
+        span: Option<telemetry::SpanContext>,
+    ) {
+        use lk_agents_abi::telemetry::record::{Record, RecordSink as _};
+        if let (Some(exporter), Some(job)) = (telemetry::exporter(), self.inner.job.get()) {
+            exporter.record(Record::ProcessLog(telemetry::process_log(&job.key, record, span)));
+        }
+    }
+
     /// Audio without its transcript under redaction is refused.
     fn init_recording(&self, options: BTreeMap<String, bool>) -> Result<(), WorkerError> {
         let observability = self.inner.observability_url.is_some();
         let get = |key: &str, default: bool| options.get(key).copied().unwrap_or(default);
         let mut st = self.inner.state.lock();
+        // Even a refused option set must not fall back to exporting the early buffer.
+        st.early_logs = false;
         let redaction = st.redaction || get("redaction", false);
         if redaction && get("audio", true) && !get("transcript", true) {
             return Err(WorkerError::Invalid(
@@ -853,11 +922,11 @@ impl lk_agents_abi::worker::ipc_host::JobRun for JobRun {
         drop(st);
         if let (Some(exporter), Some(job)) = (telemetry::exporter(), self.inner.job.get()) {
             let cloud = observability && self.inner.cloud.is_some();
-            // Metrics follow the recording as a whole; the only logs are the session report's
-            // records.
+            // Report records follow the recording as a whole, independently of stdout collection.
             let recording = telemetry::CloudRecording {
                 traces: cloud && options.traces,
-                logs: cloud && options.logs,
+                logs: cloud && uploads,
+                process_logs: cloud && options.logs && !hosted_logs(),
                 metrics: cloud && uploads,
                 redaction,
                 simulation: job.simulation.clone(),

@@ -183,7 +183,7 @@ class Qwen3Pool(tts.WebSocketMultiplexer[_Message, _Command]):
             return ref
         if self._ref_audio_b64 is None:
             if not os.path.isfile(ref):
-                logger.error("ref_audio %r is neither a URL nor a file", ref)
+                logger.error("ref_audio is neither a URL nor a file")
                 self._opts.ref_audio = None
                 return None
             with open(ref, "rb") as f:

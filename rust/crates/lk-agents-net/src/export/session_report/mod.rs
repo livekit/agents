@@ -37,7 +37,7 @@ async fn write_profile(audio: &str, profile: Vec<u8>) {
     let file = dir.join("profile.pb.gz");
     let io = crate::blocking_io::blocking_io();
     if let Err(error) = io.try_run((), move || std::fs::write(file, profile)).await {
-        log::debug!(target: lk_agents_abi::LOG_TARGET, "the job's profile was not written: {error}");
+        log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the job's profile was not written");
     }
 }
 

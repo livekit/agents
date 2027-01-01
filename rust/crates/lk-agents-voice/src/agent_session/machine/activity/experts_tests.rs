@@ -65,6 +65,24 @@ fn lookup_agent() -> Arc<Toolset> {
     Arc::new(Toolset { specs: vec![spec], host: None, agent: Some(Arc::new(Frame(definition))) })
 }
 
+/// A reply of `lookup_agent` that has made no call yet.
+pub(crate) fn lookup_reply(plan: PlanSpec) -> ReplyRun {
+    let agent = lookup_agent().agent.clone().unwrap();
+    let input = RunInput {
+        invocation_id: "a".into(),
+        id_seed: 0,
+        opening: Opening::Coordinated { approval_answers: Default::default() },
+        history: Vec::new(),
+        delegated: false,
+        mode: lk_agents_core::tool_outcome::Mode::Voice,
+        llm: None,
+        wall: lk_agents_abi::WallAnchor { wall: 0.0, at: Ts::ZERO },
+        cleanup_timeout: lk_agents_abi::HOST_TEARDOWN_TIMEOUT,
+    };
+    let run = AgentRun::new(agent.definition().clone(), input).unwrap();
+    ReplyRun::new(run, Some(agent), plan, false, None)
+}
+
 /// One more delegation runs; its call has no output on the record yet.
 fn delegate(driver: &mut VoiceDriver, id: &str) {
     let mut body = running(id, 1);
@@ -394,6 +412,64 @@ fn a_question_waits_for_scheduling_to_resume() {
     assert!(replies[0].contains("Which day?"));
 }
 
+/// The rule to send the person's message is for the tasks that can take it. A question says so when
+/// its own task can not, or the model calls that tool too.
+#[test]
+fn a_question_says_that_its_task_takes_no_message_while_other_work_can() {
+    let mut definition = lookup_agent().agent.clone().unwrap().definition().clone();
+    let mut hotel = definition.tools[0].clone();
+    hotel.spec.name = "hotel".into();
+    (hotel.remote, hotel.remote_scope, hotel.local_agent) = (None, None, Some("hotel".into()));
+    definition.tools.push(hotel);
+    let specs: Vec<_> = definition.tools.iter().map(|tool| tool.spec.clone()).collect();
+    let speech = SpeechId(7);
+    let limits = |sent: &[&str]| {
+        let mut driver = delegating(&["flight", "car"]);
+        let agent: Option<Arc<dyn AgentFrame>> = Some(Arc::new(Frame(definition.clone())));
+        driver.activity.toolset = Arc::new(Toolset { specs: specs.clone(), host: None, agent });
+        driver.session.experts.open("room_out", ExpertTool::local("hotel", "hotel"));
+        record_running(&mut driver, "room");
+        for (id, asked) in [("flight_out", Some(flight_question())), ("room_out", None)] {
+            driver.session.experts.ask(id, "ask", "Which day?".into(), false, asked);
+        }
+        let questions = ["flight_out", "room_out"].map(|id| Question {
+            output_id: id.into(),
+            request_id: "ask".into(),
+            question: "Which day?".into(),
+            verbatim: false,
+        });
+        driver.session.experts.presenting(speech, questions.to_vec());
+        let human = Some(answer_message("Friday, and a small car"));
+        let mut reply = lookup_reply(PlanSpec { new_message: human, ..Default::default() });
+        reply.sent_to = Some(sent.iter().map(|id| (*id).to_owned()).collect());
+        driver.activity.tools.replies.insert(speech, reply);
+        let spec = PlanSpec { tools: specs.clone(), ..Default::default() };
+        let context = driver.session.chat_ctx.agent_chat_ctx();
+        let (facts, rule) = driver.task_status(speech, &spec, None, &context);
+        let facts = facts.unwrap();
+        let shown = facts.split(QUESTIONS).nth(1).unwrap();
+        let shown: Vec<serde_json::Value> = serde_json::from_str(shown).unwrap();
+        assert!(facts.starts_with(&format!("{DATA} {IDS_ARE_NOT_SPOKEN}\n")), "{facts}");
+        let takes = |q: &serde_json::Value| q.get("takes_messages").cloned();
+        (takes(&shown[0]), takes(&shown[1]), rule.unwrap())
+    };
+    let no = Some(json!(false));
+    let send = send_rule(&BTreeSet::from(["lookup"]));
+    assert_eq!(limits(&[]), (None, no.clone(), format!("{send} {OR_ASK}")));
+    assert_eq!(limits(&["flight_out"]), (no.clone(), no, format!("{SEND_OTHER} {ASK}")));
+    assert_eq!(limits(&["flight_out", "car_out"]), (None, None, ASK.to_owned()));
+}
+
+/// Another tool can have handled the message, so the rule speaks only of the delegated ones.
+#[test]
+fn the_rule_to_send_a_message_names_the_delegated_tools() {
+    let rule = send_rule(&BTreeSet::from(["flights", "hotels"]));
+    assert!(rule.starts_with(
+        "The person's last message has not been sent to flights or hotels. If it gives a new \
+         detail, answer, correction or request for flights or hotels, call it in this reply"
+    ));
+}
+
 fn failed_calls(driver: &VoiceDriver) -> Vec<String> {
     let failed = driver.session.chat_ctx.items().filter_map(|item| match item {
         ChatItem::FunctionCallOutput(output) if output.is_error => Some(output.output.clone()),
@@ -513,6 +589,315 @@ fn a_realtime_reply_carries_a_local_result_after_a_handoff() {
     driver.on_tool_update(Ts::ZERO, "local".into(), 1, "reused".into(), update);
     let asked = asked_of_server(&mut driver);
     assert!(asked.contains("Rain at noon."), "{asked}");
+}
+
+/// The step of `speech` ended, having played `heard`.
+fn spoken(speech: SpeechId, heard: &str, interrupted: bool, cut_short: bool) -> GenEvent {
+    let item = (!heard.is_empty()).then(|| {
+        let role = lk_agents_abi::Role::Assistant;
+        let mut item = ChatMessage::text(format!("said_{speech}"), role, heard, UNIX_EPOCH);
+        item.interrupted = interrupted || cut_short;
+        Box::new(item)
+    });
+    GenEvent::StepSpoken {
+        speech,
+        step: 1,
+        interrupted,
+        has_tool_output: false,
+        tools_running: false,
+        item,
+        cut_at: None,
+        heard: heard.into(),
+        cut_short,
+    }
+}
+
+/// How a reply's words are cut before their end.
+#[derive(Debug, Clone, Copy)]
+enum Cut {
+    Person,
+    Tts,
+    TtsBeforeAWord,
+    AudioOutput,
+}
+
+/// The deferred reply telling a local result and a backend's, cut as `cut` says.
+fn cut_deferred_reply(cut: Cut) -> VoiceDriver {
+    let mut driver = delegating(&["a"]);
+    let mut local = running("local", 1);
+    local.updates = 1;
+    driver.activity.tools.running.push(local);
+    driver.claim_user_turn(Ts::ZERO);
+    finish(&mut driver, "a", value("Table at seven.", false));
+    let update = ToolUpdate::Final { report: value("Rain at noon.", false).into() };
+    driver.on_tool_update(Ts::ZERO, "local".into(), 1, "reused".into(), update);
+    driver.release_user_turn(Ts::ZERO);
+    replies(&mut driver);
+    let speech = driver.activity.speech_scheduler.current_speech().expect("the results are told");
+    let interrupted = match cut {
+        Cut::Person => {
+            driver.force_interrupt_speech(Ts::ZERO, speech, InterruptCause::Host);
+            true
+        }
+        // a lost voice ends the words early, not the speech
+        Cut::Tts | Cut::TtsBeforeAWord => false,
+        Cut::AudioOutput => {
+            let kind = lk_agents_abi::errors::ErrorKind::Server;
+            let error = lk_agents_abi::errors::ApiError::new(kind, "output closed");
+            let error = Box::new(lk_agents_abi::errors::ProviderError::Local(error));
+            driver.on_generation(Ts::ZERO, GenEvent::OutputFailed { speech, error });
+            true
+        }
+    };
+    let heard = if matches!(cut, Cut::TtsBeforeAWord) { "" } else { "Your table" };
+    driver.on_generation(Ts::ZERO, spoken(speech, heard, interrupted, !interrupted));
+    end_reply(&mut driver, speech);
+    driver.handle(None, NOW);
+    driver
+}
+
+/// The note in the request that answers the person's next words.
+fn note_in_next_request(driver: &mut VoiceDriver) -> String {
+    let id = driver.session.ids.mint("item");
+    let user = ChatMessage::text(id, lk_agents_abi::Role::User, "Sorry?", UNIX_EPOCH);
+    let spec = SpeechSpec {
+        new_message: Some(user),
+        ..SpeechSpec::new(SpeechKind::GenerateReply, ReplySource::Llm, true)
+    };
+    driver.start_speech(Ts::ZERO, spec);
+    let request = driver.handle(None, NOW).into_iter().find_map(|effect| match effect {
+        VoiceEffect::StartSpeech { context, .. } => Some(context.request),
+        _ => None,
+    });
+    let items = request.expect("the person is answered").chat_ctx.items;
+    let mut texts = items.iter().filter_map(|item| item.as_message()?.raw_text_content());
+    texts.find(|text| text.contains("may not have told")).unwrap_or_default()
+}
+
+/// A deferred reply cut by the person, a failed TTS or a failed audio output leaves its results
+/// for the next request, which has a note on them that the record never holds.
+#[test]
+fn the_next_request_hears_of_a_cut_off_deferred_reply_and_the_record_does_not() {
+    for (cut, heard) in [
+        (Cut::Person, "They heard up to: \"Your table\""),
+        (Cut::Tts, "They heard up to: \"Your table\""),
+        (Cut::TtsBeforeAWord, "They heard none of that reply."),
+        (Cut::AudioOutput, "They heard up to: \"Your table\""),
+    ] {
+        let mut driver = cut_deferred_reply(cut);
+        let note = note_in_next_request(&mut driver);
+        for part in ["\"Table at seven.\"", "\"Rain at noon.\"", heard] {
+            assert!(note.contains(part), "{cut:?}: {part} in {note}");
+        }
+        let recorded =
+            driver.session.chat_ctx.items().filter_map(|i| i.as_message()?.raw_text_content());
+        assert!(recorded.into_iter().all(|text| !text.contains("may not have told")), "{cut:?}");
+    }
+}
+
+/// After a hand-off, a reply whose request lacks the old agent's result does not tell it, also
+/// when it tells a newer one.
+#[test]
+fn a_reply_does_not_tell_a_result_its_request_lacks() {
+    let mut driver = delegating(&[]);
+    let mut local = running("local", 1);
+    local.updates = 1;
+    driver.activity.note_speech_agent(local.speech, SpeechKind::GenerateReply);
+    driver.activity.tools.running.push(local);
+    let update = crate::agent_session::tests::agent_update("billing", None);
+    driver.update_agent(Ts::ZERO, update);
+    driver.handle(None, NOW);
+    driver.claim_user_turn(Ts::ZERO);
+    let update = ToolUpdate::Final { report: value("Rain at noon.", false).into() };
+    driver.on_tool_update(Ts::ZERO, "local".into(), 1, "reused".into(), update);
+    let step = tool_step(&mut driver, value("Balance is ten.", false));
+    end_reply(&mut driver, step);
+    note_in_next_request(&mut driver);
+    let reply = driver.activity.speech_scheduler.current_speech().expect("the balance is told");
+    driver.on_generation(Ts::ZERO, spoken(reply, "Your balance is ten.", false, false));
+    end_reply(&mut driver, reply);
+    driver.release_user_turn(Ts::ZERO);
+    let requests = replies(&mut driver);
+    assert!(matches!(requests.as_slice(), [r] if r.contains("Rain at noon.")), "{requests:?}");
+    let told = driver.activity.speech_scheduler.current_speech().expect("the rain is told");
+    driver.force_interrupt_speech(Ts::ZERO, told, InterruptCause::Host);
+    driver.on_generation(Ts::ZERO, spoken(told, "By the way", true, false));
+    end_reply(&mut driver, told);
+    let note = note_in_next_request(&mut driver);
+    assert!(note.contains("1. \"Rain at noon.\"") && !note.contains("Balance"), "{note}");
+}
+
+/// Results the person has not heard go with the call to its next agent.
+#[test]
+fn a_handoff_keeps_the_unheard_results() {
+    let mut driver = cut_deferred_reply(Cut::Person);
+    let update = crate::agent_session::tests::agent_update("billing", None);
+    driver.update_agent(Ts::ZERO, update);
+    let note = note_in_next_request(&mut driver);
+    assert!(note.contains("\"Table at seven.\""), "{note}");
+}
+
+/// When the application replaces the history, the note leaves out a result it removed and quotes
+/// one it edited as it is now.
+#[test]
+fn a_replaced_history_decides_what_the_note_quotes() {
+    for handoff in [false, true] {
+        let mut driver = cut_deferred_reply(Cut::Person);
+        let mut items = driver.session.chat_ctx.agent_chat_ctx().items;
+        items.retain_mut(|item| {
+            let ChatItem::FunctionCallOutput(output) = item else { return true };
+            if output.output == "Table at seven." {
+                output.output = "Table at [hidden].".into();
+            }
+            output.output != "Rain at noon."
+        });
+        if handoff {
+            let update = crate::agent_session::tests::agent_update("billing", None);
+            let update = crate::agent_session::AgentUpdate { chat_ctx: Some(items), ..update };
+            driver.update_agent(Ts::ZERO, update);
+        } else {
+            driver.on_frame(Ts::ZERO, crate::agent_session::ActivityCommand::UpdateChatCtx(items));
+        }
+        let note = note_in_next_request(&mut driver);
+        assert!(note.contains("1. \"Table at [hidden].\"\nThey heard"), "{handoff}: {note}");
+    }
+}
+
+/// A new reply's first step ended with one tool's result.
+fn tool_step(driver: &mut VoiceDriver, outcome: ToolOutcome) -> SpeechId {
+    let call = running("inline", 1).call;
+    let execution = answer(&call, outcome.into(), UNIX_EPOCH);
+    let items = vec![execution.call.clone().into(), execution.output.clone().into()];
+    let spec = SpeechSpec::new(SpeechKind::GenerateReply, ReplySource::Llm, true);
+    let speech = driver.start_speech(Ts::ZERO, spec);
+    let step = lk_agents_core::agent_run::StepId(1);
+    let settled = super::super::reply_run::Settled { step, items, terminal_call: None };
+    let end = crate::tool_executor::StepEnd {
+        reply: Default::default(),
+        executions: vec![execution],
+        interrupted_before_tools: false,
+        interrupted: false,
+        forwarded_text_empty: true,
+        max_tool_steps: 5,
+        user_metrics: None,
+    };
+    let ended = super::super::reply_run::Ended { step: 1, end: Box::new(end) };
+    driver.handle_reply_tool_results(speech, (settled, ended));
+    speech
+}
+
+/// A verbatim result is said as written, so no reply tells it: a backend's, a background tool's
+/// or one its own reply waited for.
+#[test]
+fn a_verbatim_result_is_not_listed() {
+    let mut driver = delegating(&["a"]);
+    let mut local = running("local", 1);
+    local.updates = 1;
+    driver.activity.tools.running.push(local);
+    finish(&mut driver, "a", value("Your code is 42.", true));
+    let update = ToolUpdate::Final { report: value("Gate 12.", true).into() };
+    driver.on_tool_update(Ts::ZERO, "local".into(), 1, "reused".into(), update);
+    tool_step(&mut driver, value("Seat 4.", true));
+    assert!(driver.activity.tools.unheard.is_empty(), "{:?}", driver.activity.tools.unheard);
+}
+
+/// A change's receipt is no result; the task's result, written over it, is.
+#[test]
+fn a_changed_tasks_result_is_listed_and_its_receipt_is_not() {
+    let mut driver = delegating(&["a"]);
+    start_change(&mut driver, "a", "new-call-item"); // the call `tool_step` ends
+    tool_step(&mut driver, value(facts::FORWARDED, false));
+    assert!(driver.activity.tools.unheard.is_empty(), "{:?}", driver.activity.tools.unheard);
+    finish(&mut driver, "a", value("Table at seven.", false));
+    assert!(!driver.activity.tools.unheard.is_empty(), "{}", output(&driver, "new-call-item"));
+}
+
+/// A realtime server is sent no note, so a realtime session lists no result.
+#[test]
+fn a_realtime_session_lists_no_result() {
+    let mut driver = crate::agent_session::tests::realtime_driver();
+    let mut local = running("local", 1);
+    local.updates = 1;
+    driver.activity.tools.running.push(local);
+    let update = ToolUpdate::Final { report: value("Rain at noon.", false).into() };
+    driver.on_tool_update(Ts::ZERO, "local".into(), 1, "reused".into(), update);
+    assert!(driver.activity.tools.unheard.is_empty(), "{:?}", driver.activity.tools.unheard);
+}
+
+/// The reply that asks a backend's question after a cut-off reply gets the note, and tells the
+/// results when it plays to its end.
+#[test]
+fn a_backends_question_hears_of_and_tells_unheard_results() {
+    let mut driver = cut_deferred_reply(Cut::Person);
+    delegate(&mut driver, "b");
+    record_running(&mut driver, "b");
+    let asks = ToolOutcome::InputRequired { question: "Which day?".into(), verbatim: false };
+    finish(&mut driver, "b", asks);
+    let requests = replies(&mut driver);
+    let [request] = requests.as_slice() else { panic!("one question: {requests:?}") };
+    assert!(request.contains("may not have told"), "{request}");
+    let speech = driver.activity.speech_scheduler.current_speech().expect("the question plays");
+    driver.on_generation(Ts::ZERO, spoken(speech, "Table at seven. Which day?", false, false));
+    end_reply(&mut driver, speech);
+    assert_eq!(note_in_next_request(&mut driver), "");
+}
+
+/// Progress and a local tool's question are asked for alone: their reply gets no note, and when
+/// it plays to its end the results stay for the next request.
+#[test]
+fn a_reply_that_only_presents_neither_hears_of_nor_tells_unheard_results() {
+    for progress in [true, false] {
+        let mut driver = cut_deferred_reply(Cut::Person);
+        if progress {
+            delegate(&mut driver, "b");
+            record_running(&mut driver, "b");
+            let (message, raw) = ("Checking.".into(), "Checking.".into());
+            let update = ToolUpdate::Progress { message, raw, reply_required: true };
+            driver.on_tool_update(Ts::ZERO, "b".into(), 1, "b".into(), update);
+        } else {
+            let question = lk_agents_abi::agent::run::RunQuestion {
+                question: "Which day?".into(),
+                verbatim: false,
+            };
+            let ask = crate::tool_executor::Delivery::Ask { question, call_id: "local".into() };
+            driver.deliver_outcome(Ts::ZERO, SpeechId(7), ask);
+        }
+        let requests = replies(&mut driver);
+        let [request] = requests.as_slice() else { panic!("one reply: {requests:?}") };
+        assert!(!request.contains("may not have told"), "{request}");
+        let speech = driver.activity.speech_scheduler.current_speech().expect("it plays");
+        driver.on_generation(Ts::ZERO, spoken(speech, "One moment.", false, false));
+        end_reply(&mut driver, speech);
+        assert!(note_in_next_request(&mut driver).contains("\"Table at seven.\""));
+    }
+}
+
+/// A deferred reply about a local tool's progress alone leaves the results for the next request;
+/// one that also has a result tells them.
+#[test]
+fn a_deferred_reply_about_progress_alone_does_not_tell_unheard_results() {
+    for with_result in [false, true] {
+        let mut driver = cut_deferred_reply(Cut::Person);
+        let mut local = running("gate", 1);
+        (local.call.id, local.updates) = ("gate".into(), 1);
+        driver.activity.tools.running.push(local);
+        driver.claim_user_turn(Ts::ZERO);
+        let (message, raw) = ("Checking.".into(), "Checking.".into());
+        let update = ToolUpdate::Progress { message, raw, reply_required: true };
+        driver.on_tool_update(Ts::ZERO, "gate".into(), 1, "reused".into(), update);
+        if with_result {
+            delegate(&mut driver, "b");
+            record_running(&mut driver, "b");
+            finish(&mut driver, "b", value("Taxi at six.", false));
+        }
+        driver.release_user_turn(Ts::ZERO);
+        assert_eq!(replies(&mut driver).len(), 1);
+        let speech = driver.activity.speech_scheduler.current_speech().expect("it plays");
+        driver.on_generation(Ts::ZERO, spoken(speech, "One moment.", false, false));
+        end_reply(&mut driver, speech);
+        let note = note_in_next_request(&mut driver);
+        assert_eq!(note.contains("\"Table at seven.\""), !with_result, "{note}");
+    }
 }
 
 /// The task of `first` takes the message of a new call `id`, which then ends as forwarded.
@@ -709,21 +1094,11 @@ fn a_change_from_the_first_calls_own_step_takes_the_outcome() {
     driver.session.experts = Default::default();
     driver.activity.tools.awaited.clear();
     driver.activity.tools.running[0].updates = 0;
-    let agent = lookup_agent().agent.clone().unwrap();
-    let input = RunInput {
-        invocation_id: "a".into(),
-        id_seed: 0,
-        opening: Opening::Coordinated { approval_answers: Default::default() },
-        history: Vec::new(),
-        delegated: false,
-        mode: lk_agents_core::tool_outcome::Mode::Voice,
-        llm: None,
-        wall: lk_agents_abi::WallAnchor { wall: 0.0, at: Ts::ZERO },
-        cleanup_timeout: lk_agents_abi::HOST_TEARDOWN_TIMEOUT,
-    };
-    let run = AgentRun::new(agent.definition().clone(), input).unwrap();
-    let reply = ReplyRun::new(run, Some(agent), PlanSpec::default(), false, None);
-    driver.activity.tools.replies.insert(driver.activity.tools.running[0].speech, reply);
+    driver
+        .activity
+        .tools
+        .replies
+        .insert(driver.activity.tools.running[0].speech, lookup_reply(PlanSpec::default()));
     start_change(&mut driver, "a", "b");
     driver.activity.tools.running[0].updates = 1;
     record_running(&mut driver, "a");

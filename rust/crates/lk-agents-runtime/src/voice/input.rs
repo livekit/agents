@@ -12,6 +12,10 @@ use lk_agents_core::session::input;
 use lk_agents_voice::agent_session::VoiceEvent;
 use lk_agents_voice::agent_session::machine::activity::scheduling::SpeechId;
 
+#[cfg(test)]
+#[path = "input_tests.rs"]
+mod tests;
+
 impl VoiceRuntime {
     /// Use the original live driver and the same response claim as an explicit tool call.
     /// The driver checkpoints Prepare before I/O. A speech interruption cannot cancel the send.
@@ -21,6 +25,7 @@ impl VoiceRuntime {
             .conversation_snapshot()
             .and_then(|state| self.submit_response(&state, &request, &message));
         let reports = self.reports.clone();
+        let sink = self.session_sink.clone();
         self.spawn("forward remote response", async move {
             let error = match submitted {
                 Ok(None) => return,
@@ -31,6 +36,13 @@ impl VoiceRuntime {
                 },
                 Err(error) => error.to_string(),
             };
+            // The person can say more before this answer is prepared. Those words take its place,
+            // and their own send reports how it went.
+            let state = sink.and_then(|sink| sink.restore().ok().flatten());
+            let current = state.as_ref().and_then(|state| input::human_response(state, &request));
+            if current.is_some_and(|id| id != message.id) {
+                return;
+            }
             let message = Box::new(message);
             let _ = reports.send(VoiceEvent::RemoteResponseFailed { request, message, error });
         });
