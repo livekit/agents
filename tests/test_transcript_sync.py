@@ -138,6 +138,44 @@ async def test_markup_only_turn_keeps_nonzero_speed(segment) -> None:
     assert collector.text == markup_only
 
 
+async def test_flush_does_not_raise_on_a_very_long_number() -> None:
+    sync = TranscriptSynchronizer(
+        next_in_chain_audio=FakeAudioOutput(sample_rate=SAMPLE_RATE),
+        next_in_chain_text=FakeTextOutput(),
+    )
+    try:
+        await sync.text_output.capture_text("1" + "0" * 5000)
+        sync.text_output.flush()
+        for frame in _silent_frames(0.5):
+            await sync.audio_output.capture_frame(frame)
+        # estimates the speed from the syllables of the whole text
+        sync.audio_output.flush()
+        sync.audio_output.on_playback_finished(playback_position=0.5, interrupted=False)
+        await sync.barrier()
+    finally:
+        await sync.aclose()
+
+
+async def test_words_after_a_number_wait_until_it_was_said(segment) -> None:
+    impl, collector = segment
+    # 24 syllables at 4 per second: the number is being read out from 0.25 s to 3.25 s
+    text = "Quote 4829137650, and ask for the billing team when you get through."
+    for frame in _silent_frames(6.0):
+        impl.push_audio(frame)
+    impl.end_audio_input()
+    impl.push_text(text)
+    impl.end_text_input()
+
+    impl.on_playback_started(time.time())
+    await asyncio.sleep(3.0)
+    # an interruption at this point must not keep the words after the number
+    assert "and" not in impl.synchronized_transcript
+
+    await impl._main_atask
+    await impl._capture_atask
+    assert collector.text == text
+
+
 @pytest.mark.parametrize(
     "fragments",
     [

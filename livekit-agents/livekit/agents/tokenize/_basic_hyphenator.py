@@ -1,8 +1,14 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from functools import cache
 from typing import Any
+
+# a number with thousands separators ("2,340", "1,00,000") or a plain run of digits
+_NUMBER = re.compile(r"(\d{1,3}(?:,\d{2,3})+(?!\d)|\d+)")
+# "5th" is one syllable like "5", "th" is not a word of its own
+_ORDINAL_ENDING = re.compile(r"(?:st|nd|rd|th)\b", re.IGNORECASE)
 
 
 # Frank Liang hyphenator. impl from https://github.com/jfinkels/hyphenate
@@ -38,8 +44,12 @@ class Hyphenator:
 
     def hyphenate_word(self, word: str) -> list[str]:
         """Given a word, returns a list of pieces, broken at the possible
-        hyphenation points.
+        hyphenation points. A word with digits is broken into about as many pieces
+        as it has syllables when read out, and some of them can be empty.
         """
+        # The patterns only know letters, they would leave any number whole.
+        if _NUMBER.search(word):
+            return self._hyphenate_number(word)
         # Short words aren't hyphenated.
         if len(word) <= 4:
             return [word]
@@ -70,6 +80,92 @@ class Hyphenator:
             if p % 2:
                 pieces.append("")
         return pieces
+
+    def _hyphenate_number(self, word: str) -> list[str]:
+        """Split a word that contains digits by its syllables when read out in English.
+
+        A digit can take several syllables (the 3 in "2,340" is "three hun-dred"). The
+        extra ones are empty pieces, so the pieces still join back to the word.
+        """
+        # odd items are the numbers, even items are the text around them
+        parts = _NUMBER.split(word)
+        # "24-48" and "1,000-2,000" are ranges, any other hyphen joins a phone number or a code
+        numbers = parts[1::2]
+        is_range = len(numbers) == 2 and (
+            all(len(n) <= 2 for n in numbers) or all(n.endswith("00") for n in numbers)
+        )
+        syllables: list[tuple[str, int]] = []
+        for i, part in enumerate(parts):
+            # what joins this number to the previous and next one, or the numbers around a text
+            before = parts[i - 1] if i > 1 else ""
+            after = parts[i + 1] if i + 2 < len(parts) else ""
+            if i % 2 == 1:
+                counts = _digit_syllables(
+                    part,
+                    before=before,
+                    is_code=not is_range and "-" in (before, after),
+                    is_price=unicodedata.category(parts[i - 1][-1:] or " ") == "Sc",
+                )
+                syllables.extend(zip(part, counts, strict=True))
+            elif part == "." and before and after not in ("", "00"):
+                syllables.append((part, 1))  # "point"
+            elif part == "-" and is_range:
+                syllables.append((part, 1))  # "to"
+            else:
+                if i > 0 and (ending := _ORDINAL_ENDING.match(part)):
+                    syllables.append((ending.group(), 0))
+                    part = part[ending.end() :]
+                for piece in self.hyphenate_word(part):
+                    # punctuation is not a syllable
+                    syllables.append((piece, int(any(c.isalnum() for c in piece))))
+
+        pieces: list[str] = []
+        silent_prefix = ""
+        for text, count in syllables:
+            if count:
+                pieces += [silent_prefix + text] + [""] * (count - 1)
+                silent_prefix = ""
+            elif pieces:
+                pieces[-1] += text
+            else:
+                silent_prefix += text
+        return pieces
+
+
+def _digit_syllables(number: str, *, before: str, is_code: bool, is_price: bool) -> list[int]:
+    """Syllables that each character of a number adds when it is read out in English.
+
+    `before` is the text that joins it to the previous number in the same word.
+    """
+    if number == "00" and before in (":", "."):
+        return [0, 0]  # silent in "10:00" and "$5.00"
+
+    # int() raises on more than 4300 digits, and nobody reads a run that long as a quantity
+    is_quantity = "," in number or (
+        not is_code
+        and (len(number) <= 3 or (len(number) <= 15 and (is_price or number.endswith("000"))))
+    )
+    if int(number[0]) == 0 or before == "." or not is_quantity:
+        # codes, phone numbers, years and decimals: one each, two for "ze-ro" and "sev-en"
+        return [0 if c == "," else 2 if int(c) in (0, 7) else 1 for c in number]
+
+    # anything else is read as a quantity: "two thou-sand three hun-dred for-ty"
+    counts: list[int] = []
+    groups = (number if "," in number else f"{int(number):,}").split(",")
+    for i, group in enumerate(groups):
+        if i > 0 and "," in number:
+            counts.append(0)
+        for place, c in zip(reversed(range(len(group))), group, strict=True):
+            if int(c) == 0:
+                counts.append(0)
+            elif int(c) == 1 and place == 1:
+                counts.append(1)  # "ten", "-teen"
+            else:
+                # the digit, then "-ty" in the tens or "hun-dred" in the hundreds
+                counts.append((2 if int(c) == 7 else 1) + place)
+        if i < len(groups) - 1 and int(group) > 0:
+            counts[-1] += 2  # "thou-sand", "mil-lion"
+    return counts
 
 
 PATTERNS = (
