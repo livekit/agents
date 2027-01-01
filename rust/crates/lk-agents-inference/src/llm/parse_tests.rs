@@ -196,20 +196,41 @@ fn usage_tolerates_a_provider_that_omits_the_token_details() {
     }));
     let u = usage_chunk(&c).unwrap().usage.unwrap();
     assert_eq!((u.output_tokens, u.input_tokens, u.total_tokens()), (7, 11, 18));
-    assert_eq!((u.cache_read_tokens, u.output_reasoning_tokens), (None, None));
+    assert_eq!(
+        (u.cache_read_tokens, u.cache_write_tokens, u.output_reasoning_tokens),
+        (None, None, None)
+    );
 
     let c = chunk(json!({
         "id": "c1",
         "usage": {
             "completion_tokens": 9,
-            "prompt_tokens_details": {"cached_tokens": 0},
+            "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
             "completion_tokens_details": {"reasoning_tokens": 4}
         }
     }));
     let u = usage_chunk(&c).unwrap().usage.unwrap();
-    assert_eq!((u.cache_read_tokens, u.output_reasoning_tokens), (Some(0), Some(4)));
+    assert_eq!(
+        (u.cache_read_tokens, u.cache_write_tokens, u.output_reasoning_tokens),
+        (Some(0), Some(0), Some(4))
+    );
 
     assert!(usage_chunk(&chunk(json!({"id": "c1"}))).is_none(), "no usage, no chunk");
+}
+
+#[test]
+fn cache_reads_and_writes_are_already_in_the_prompt_total() {
+    let c = chunk(json!({
+        "id": "c1",
+        "usage": {
+            "prompt_tokens": 2596,
+            "completion_tokens": 40,
+            "prompt_tokens_details": {"cached_tokens": 1024, "cache_write_tokens": 1536}
+        }
+    }));
+    let u = usage_chunk(&c).unwrap().usage.unwrap();
+    assert_eq!((u.cache_read_tokens, u.cache_write_tokens), (Some(1024), Some(1536)));
+    assert_eq!((u.input_tokens, u.output_tokens, u.total_tokens()), (2596, 40, 2636));
 }
 
 // Catches: emitting the usage chunk with a delta (it would read as a response and block

@@ -558,35 +558,35 @@ async def test_an_unanswered_tool_call_is_left_out_of_the_request() -> None:
     assert len(ctx.items) == 3
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="https://github.com/livekit/agents/pull/7710 reproduces: Responses drops reported "
-    "cache-write token counts",
-)
-async def test_usage_keeps_reasoning_and_cache_counts() -> None:
-    """Reported usage keeps its cache-read, cache-write and reasoning token counts.
+@pytest.mark.parametrize("transport", ["websocket", "http"])
+@pytest.mark.parametrize(("writes", "reasoning"), [(20, 15), (0, 0)])
+async def test_usage_keeps_reasoning_and_cache_counts(
+    transport: str, writes: int, reasoning: int
+) -> None:
+    """Cache and reasoning counts are already included in the input and output totals.
 
     https://github.com/livekit/agents/pull/7710
+    https://github.com/livekit/agents/pull/8033
     """
     usage = {
         "input_tokens": 100,
         "output_tokens": 30,
         "total_tokens": 130,
-        "input_tokens_details": {"cached_tokens": 40, "cache_write_tokens": 20},
-        "output_tokens_details": {"reasoning_tokens": 15},
+        "input_tokens_details": {"cached_tokens": 40, "cache_write_tokens": writes},
+        "output_tokens_details": {"reasoning_tokens": reasoning},
     }
     peer = _Peer([CREATED, _completed(usage=usage)])
     async with _serve(peer) as base_url:
-        model = _llm(base_url)
+        model = _llm(base_url, transport)
         try:
             chunks = await _reply(model, _hi())
         finally:
             await model.aclose()
 
     [tokens] = [chunk.usage for chunk in chunks if chunk.usage]
-    assert (tokens.cache_read_tokens, tokens.output_reasoning_tokens) == (40, 15)
-    assert tokens.cache_write_tokens == 20
+    assert (tokens.cache_read_tokens, tokens.cache_write_tokens) == (40, writes)
+    assert tokens.output_reasoning_tokens == reasoning
+    assert (tokens.input_tokens, tokens.output_tokens, tokens.total_tokens) == (100, 30, 130)
 
 
 async def test_a_gateway_socket_url_keeps_its_query_and_names_the_model() -> None:

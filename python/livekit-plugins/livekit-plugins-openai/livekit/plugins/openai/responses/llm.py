@@ -717,6 +717,9 @@ class LLMStream(llm.LLMStream):
                     cache_read_tokens=usage.input_tokens_details.cached_tokens
                     if usage.input_tokens_details
                     else None,
+                    cache_write_tokens=usage.input_tokens_details.cache_write_tokens
+                    if usage.input_tokens_details
+                    else None,
                     output_reasoning_tokens=usage.output_tokens_details.reasoning_tokens
                     if usage.output_tokens_details
                     else None,
