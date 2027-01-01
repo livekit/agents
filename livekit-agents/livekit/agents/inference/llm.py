@@ -23,7 +23,7 @@ from openai.types.shared_params import Metadata, Reasoning as ReasoningParam
 from typing_extensions import TypedDict
 
 from .. import llm
-from .._exceptions import APIConnectionError, APIStatusError, APITimeoutError
+from .._exceptions import APIConnectionError, APIError, APIStatusError, APITimeoutError
 from ..llm import ToolChoice, utils as llm_utils
 from ..llm.chat_context import ChatContext
 from ..llm.tool_context import Tool
@@ -120,8 +120,19 @@ _KEPT_AT_EFFORT_NONE: dict[str, set[str]] = {
     "gpt-6": _GPT6_REASONING_UNSUPPORTED_PARAMS,
 }
 
-# models that don't support reasoning_effort when function tools are present
-_REASONING_EFFORT_TOOL_INCOMPATIBLE_PREFIXES: set[str] = {"gpt-5.2", "gpt-5.4"}
+# These Chat models default to reasoning on and require explicit "none" with function tools.
+_TOOL_MODELS_REQUIRING_NONE: frozenset[str] = frozenset(
+    {
+        "gpt-5.5",
+        "gpt-5.6",
+        "gpt-5.6-luna",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-6-luna",
+        "gpt-6-sol",
+        "gpt-6.1-terra",
+    }
+)
 
 _MODEL_THINK_TAGS = {
     "google/gemma-4-31b-it": ("<|channel>thought", "<channel|>"),
@@ -134,21 +145,63 @@ def drop_unsupported_params(
     """Remove parameters that are not supported by the given model.
 
     Strips any provider prefix (e.g. ``openai/o3-pro`` -> ``o3-pro``) before
-    matching against known model prefixes.
+    matching against known model prefixes. Chat Completions passes a tool list
+    (possibly empty). Responses omits it and uses the nested reasoning object.
     """
-    model_name = model.split("/")[-1] if "/" in model else model
-    if tools and any(
-        model_name.startswith(p) for p in _REASONING_EFFORT_TOOL_INCOMPATIBLE_PREFIXES
-    ):
-        params = {k: v for k, v in params.items() if k != "reasoning_effort"}
+    result = dict(params)
+    extra_body = result.get("extra_body") if tools is not None else None
+    if not isinstance(extra_body, dict):
+        extra_body = {}
+    request_model = result.get("model", model)
+    effective_model = extra_body.get("model", request_model)
+    if not isinstance(effective_model, str):
+        effective_model = model
+    model_name = effective_model.split("/")[-1]
+    openai_model = effective_model.removeprefix("openai/")
+    requires_none_with_tools = openai_model in _TOOL_MODELS_REQUIRING_NONE
+
+    version = _openai_model_version(effective_model)
+    if tools is not None and version == (4, 1):
+        result.pop("reasoning_effort", None)
+    if "prompt_cache_options" in result and _rejects_prompt_cache_options(effective_model):
+        logger.warning(
+            "Ignoring prompt_cache_options because %s does not support them.", effective_model
+        )
+        result.pop("prompt_cache_options")
+
+    if tools is not None:
+        effective_tools = extra_body.get("tools", result.get("tools", tools))
+        has_function_tools = isinstance(effective_tools, list) and any(
+            isinstance(tool, dict) and tool.get("type") == "function" for tool in effective_tools
+        )
+        effort = extra_body.get("reasoning_effort", result.get("reasoning_effort"))
+        if has_function_tools and (requires_none_with_tools or model_name.startswith("gpt-5.4")):
+            if "reasoning_effort" in extra_body:
+                extra_body = {
+                    key: value for key, value in extra_body.items() if key != "reasoning_effort"
+                }
+                result["extra_body"] = extra_body
+            if requires_none_with_tools:
+                if effort is not None and effort != "none":
+                    logger.warning(
+                        "%s only supports reasoning_effort='none' with function tools, "
+                        "overriding reasoning_effort=%r",
+                        effective_model,
+                        effort,
+                    )
+                result["reasoning_effort"] = "none"
+            else:
+                result.pop("reasoning_effort", None)
+
+        effort = extra_body.get("reasoning_effort", result.get("reasoning_effort"))
+        keep_sampling = effort == "none" or (openai_model == "gpt-5.4" and effort is None)
+    else:
+        keep_sampling = _reasoning_effort_is_none(model_name, result, chat=False)
+
     for prefix, unsupported in _UNSUPPORTED_PARAMS.items():
         if model_name.startswith(prefix):
             kept_at_none = _KEPT_AT_EFFORT_NONE.get(prefix)
-            if (
-                kept_at_none
-                and min_reasoning_effort(model_name) == "none"
-                and _reasoning_effort_is_none(params)
-            ):
+            if kept_at_none and min_reasoning_effort(model_name) == "none" and keep_sampling:
                 # These models accept their sampling params again at effort
                 # "none" (their lowest supported effort). Verified against the
                 # API on gpt-5.6-luna (2026-10): "none" + temperature -> 200,
@@ -160,12 +213,19 @@ def drop_unsupported_params(
                 # and gpt-6 models must be added there or the params stay
                 # stripped.
                 unsupported = unsupported - kept_at_none
-            params = {k: v for k, v in params.items() if k not in unsupported}
+            result = {k: v for k, v in result.items() if k not in unsupported}
             break
-    return params
+    return result
 
 
-def _reasoning_effort_is_none(params: dict[str, Any]) -> bool:
+def _reasoning_effort_is_none(model: str, params: dict[str, Any], *, chat: bool) -> bool:
+    if chat and model == "gpt-5.4":
+        # GPT-5.4 defaults to no reasoning after tool filtering. The OpenAI
+        # client merges extra_body last, so its overrides still apply.
+        extra_body = params.get("extra_body") or {}
+        effort = extra_body.get("reasoning_effort", params.get("reasoning_effort", "none"))
+        return extra_body.get("model", model) in ("gpt-5.4", "openai/gpt-5.4") and effort == "none"
+
     # chat completions sends effort as params["reasoning_effort"]; the
     # responses LLMs send it as params["reasoning"], an openai Reasoning
     # object or a plain dict
@@ -199,8 +259,25 @@ _MIN_REASONING_EFFORT: dict[str, ReasoningEffort] = {
 }
 
 
-_GPT_VERSION = re.compile(r"^gpt-(\d+)(?:\.(\d+))?")
+_GPT_VERSION = re.compile(r"^(?:openai/)?gpt-(\d+)(?:\.(\d+))?(?:-|$)", re.I)
 _BREAKPOINT_FORMATS = ("openai", "openai.responses")
+
+
+def _openai_model_version(model: str) -> tuple[int, int] | None:
+    if re.match(r"^(?:openai/)?gpt-4o(?:-|$)", model, re.I):
+        return (4, 0)
+    match = _GPT_VERSION.match(model)
+    if not match:
+        return None
+    return int(match[1]), int(match[2] or 0)
+
+
+def _rejects_prompt_cache_options(model: str) -> bool:
+    version = _openai_model_version(model)
+    if version is not None:
+        return version < (5, 6)
+    # Unversioned aliases and other providers pass through.
+    return bool(re.match(r"^(?:openai/)?(?:gpt-oss-(?:20|120)b|o[134])(?:-|$)", model, re.I))
 
 
 def supports_prompt_cache_breakpoints(model: str) -> bool:
@@ -211,13 +288,8 @@ def supports_prompt_cache_breakpoints(model: str) -> bool:
     name is out: gpt-oss, the o-series, the chat-latest aliases, and models from
     other providers (``google/...``). Older models answer HTTP 400 to the field.
     """
-    provider, _, name = model.lower().rpartition("/")
-    if provider not in ("", "openai"):
-        return False
-    version = _GPT_VERSION.match(name)
-    if version is None:
-        return False
-    return (int(version.group(1)), int(version.group(2) or 0)) >= (5, 6)
+    version = _openai_model_version(model)
+    return version is not None and version >= (5, 6)
 
 
 def min_reasoning_effort(model: str) -> ReasoningEffort | None:
@@ -694,7 +766,7 @@ class LLMStream(llm.LLMStream):
         self._strict_tool_schema = strict_tool_schema
         self._client = client
         self._llm = llm_v
-        self._extra_kwargs = drop_unsupported_params(model, extra_kwargs, tools=tools)
+        self._extra_kwargs = dict(extra_kwargs)
         self._tool_ctx = llm.ToolContext(tools)
 
     async def _run(self) -> None:
@@ -717,8 +789,31 @@ class LLMStream(llm.LLMStream):
                 list[ChatCompletionToolParam],
                 self._tool_ctx.parse_function_tools("openai", strict=self._strict_tool_schema),
             )
+            request_options = drop_unsupported_params(
+                str(self._model), self._extra_kwargs, tools=tool_schemas
+            )
+            request_model = request_options.pop("model", self._model)
+            request_tools = request_options.pop("tools", tool_schemas or openai.omit)
+            extra_body = request_options.get("extra_body")
+            if not isinstance(extra_body, dict):
+                extra_body = {}
+            effective_model = extra_body.get("model", request_model)
+            effective_tools = extra_body.get("tools", request_tools)
+            if not isinstance(effective_tools, list) or not effective_tools:
+                request_tools = openai.omit
+                request_options.pop("tool_choice", None)
+                if extra_body:
+                    request_options["extra_body"] = {
+                        key: value
+                        for key, value in extra_body.items()
+                        if key not in ("tools", "tool_choice")
+                    }
+            self._prepare_request(
+                model=str(effective_model),
+                tools=effective_tools if isinstance(effective_tools, list) else [],
+            )
             if lk_oai_debug:
-                tool_choice = self._extra_kwargs.get("tool_choice", NOT_GIVEN)
+                tool_choice = request_options.get("tool_choice", NOT_GIVEN)
                 logger.debug(
                     "chat.completions.create",
                     extra={
@@ -727,11 +822,7 @@ class LLMStream(llm.LLMStream):
                         "lk.pii.chat_ctx": chat_ctx,
                     },
                 )
-            if not self._tools:
-                # remove tool_choice from extra_kwargs if no tools are provided
-                self._extra_kwargs.pop("tool_choice", None)
-
-            extra_headers = self._extra_kwargs.setdefault("extra_headers", {})
+            extra_headers = request_options.setdefault("extra_headers", {})
             extra_headers.update(
                 get_inference_headers(
                     inference_class=self._inference_class,
@@ -743,12 +834,12 @@ class LLMStream(llm.LLMStream):
 
             self._oai_stream = stream = await self._client.chat.completions.create(
                 messages=cast(list[ChatCompletionMessageParam], chat_ctx),
-                tools=tool_schemas or openai.omit,
-                model=self._model,
+                tools=request_tools,
+                model=request_model,
                 stream_options={"include_usage": True},
                 stream=True,
                 timeout=httpx.Timeout(self._conn_options.timeout),
-                **self._extra_kwargs,
+                **request_options,
             )
 
             thinking_filter = llm_utils.ThinkingTokenFilter(
@@ -805,8 +896,13 @@ class LLMStream(llm.LLMStream):
                 body=e.body,
                 retryable=retryable,
             ) from None
+        except APIError:
+            raise
         except Exception as e:
             raise APIConnectionError(retryable=retryable) from e
+
+    def _prepare_request(self, *, model: str, tools: list[Any]) -> None:
+        """Apply provider rules after request overrides and before sending each attempt."""
 
     def _log_rate_limited(self, e: openai.APIStatusError) -> None:
         """Log the gateway's quota snapshot when a request is rejected with 429.

@@ -1772,6 +1772,117 @@ def _job_ctx_active(ctx: MagicMock) -> Iterator[None]:
         _JobContextVar.reset(token)
 
 
+@pytest.mark.parametrize("executor", ["thread", "process"])
+def test_early_log_buffer_ownership(executor: str) -> None:
+    from livekit.agents.job import JobContext, JobExecutorType
+
+    ctx = _make_telemetry_job_ctx(room_id="room-a", job_id="job-a", initialized=False)
+    ctx._info.fake_job = False
+    ctx.proc.executor_type = JobExecutorType(executor)
+    other = _make_telemetry_job_ctx(room_id="room-b", job_id="job-b", logs=False)
+    logger = logging.getLogger("test.early")
+    with patch("livekit.agents.job._observability_url", return_value="https://example.com"):
+        JobContext._start_log_buffering(ctx)
+    try:
+        with _job_ctx_active(ctx):
+            logger.warning("own")
+        if executor == "thread":
+            with _job_ctx_active(other):
+                logger.warning("other")
+        logger.warning("no context")
+        expected = ["own"] if executor == "thread" else ["own", "no context"]
+        assert [r.msg for r in ctx._early_log_handler.buffer if r.name == logger.name] == expected
+    finally:
+        JobContext._stop_log_buffering(ctx)
+
+
+def test_live_cloud_handler_skips_logs_until_replay() -> None:
+    from livekit.agents.job import JobContext, JobExecutorType
+    from livekit.agents.telemetry.traces import _cloud_log_handler
+
+    ctx = _make_telemetry_job_ctx(room_id="room-b", job_id="job-b", initialized=False)
+    ctx._info.fake_job = False
+    ctx.proc.executor_type = JobExecutorType.THREAD
+    with _stub_cloud_tracer_deps(), _job_ctx_active(ctx):
+        _setup_cloud_tracer_for_job(job_id="job-a")
+        handler = _cloud_log_handler()
+        assert handler is not None
+        with patch("livekit.agents.job._observability_url", return_value="https://example.com"):
+            JobContext._start_log_buffering(ctx)
+        try:
+            with patch.object(handler, "emit") as emit:
+                logger = logging.getLogger("test.early")
+                logger.warning("early")
+                emit.assert_not_called()
+                JobContext._flush_early_log_buffer(ctx, replay=True)
+                logger.warning("live")
+                assert [call.args[0].msg for call in emit.call_args_list] == ["early", "live"]
+        finally:
+            JobContext._stop_log_buffering(ctx)
+
+
+@pytest.mark.parametrize("ending", ["session_logs_on", "session_logs_off", "no_session"])
+async def test_threaded_job_uploads_only_its_own_early_logs(ending: str) -> None:
+    """Job B ends its early logging while job A is live and job C is still buffering."""
+    from livekit.agents.job import JobContext, JobExecutorType, get_job_context
+    from livekit.agents.telemetry.traces import _cloud_log_handler
+    from livekit.agents.voice.agent_session import RecordingOptions
+
+    def make_ctx(job_id: str) -> JobContext:
+        ctx = object.__new__(JobContext)
+        room = SimpleNamespace(sid=f"room-{job_id}")
+        job = SimpleNamespace(
+            id=job_id, room=room, agent_name="", enable_recording=True, enable_redaction=False
+        )
+        ctx._info = SimpleNamespace(job=job, fake_job=False, url="wss://example.com")
+        ctx._proc = SimpleNamespace(executor_type=JobExecutorType.THREAD)
+        ctx._early_log_handler = ctx._telemetry_state = ctx._hosted_output = None
+        ctx._recording_initialized = False
+        ctx._tempdir = MagicMock()
+        ctx._handlers_with_filter = []
+        ctx._otel_metadata = MagicMock(return_value={})
+        ctx.simulation_context = MagicMock(return_value=None)
+        return ctx
+
+    a, b, c = make_ctx("a"), make_ctx("b"), make_ctx("c")
+    logger = logging.getLogger("test.early")
+    options = RecordingOptions(audio=False, traces=False, logs=True, transcript=False)
+    uploads: list[tuple[str, str]] = []
+
+    def capture(record: logging.LogRecord) -> None:
+        if record.name == logger.name:
+            uploads.append((get_job_context().job.id, record.msg))
+
+    with (
+        _stub_cloud_tracer_deps(),
+        patch("livekit.agents.job._observability_url", return_value="https://example.com"),
+        patch("livekit.agents.job._shutdown_telemetry"),
+    ):
+        try:
+            for ctx in (a, b, c):
+                ctx._start_log_buffering()
+            with _job_ctx_active(a):
+                a.init_recording(options)
+            handler = _cloud_log_handler()
+            assert handler is not None
+            with patch.object(handler, "emit", side_effect=capture):
+                for ctx in (a, b, c):
+                    with _job_ctx_active(ctx):
+                        logger.warning(f"from {ctx.job.id}")
+                with _job_ctx_active(b):
+                    if ending != "no_session":
+                        b.init_recording({**options, "logs": ending == "session_logs_on"})
+                    await b._on_cleanup()
+            expected = [("a", "from a")]
+            if ending != "session_logs_off":
+                expected.append(("b", "from b"))
+            assert uploads == expected
+            assert b._early_log_handler is None
+        finally:
+            for ctx in (a, b, c):
+                ctx._stop_log_buffering()
+
+
 async def test_unconfigured_job_cleanup_does_not_release_telemetry() -> None:
     """_on_cleanup runs for every job, including ones that never configured
     telemetry (recording disabled, no observability URL). Such a job must not
