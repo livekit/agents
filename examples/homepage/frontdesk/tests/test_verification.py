@@ -72,6 +72,7 @@ async def test_new_patient_is_verified_once_registered(agent, context):
     [opening, *_] = json.loads(
         await agent.check_availability(context, "2026-10-05", "2026-10-05")
     )
-    assert (
+    booked = json.loads(
         await agent.book_appointment(context, opening["starts_at"], "Sore throat")
-    ).startswith("Booked Sore throat for")
+    )["booked"]
+    assert booked["reason"] == "Sore throat" and booked["appointment_id"]
