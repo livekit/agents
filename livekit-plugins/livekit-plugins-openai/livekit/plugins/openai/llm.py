@@ -1029,6 +1029,44 @@ class LLM(llm.LLM):
         )
 
     @staticmethod
+    def with_spicyapi(
+        *,
+        model: str,
+        api_key: str | None = None,
+        base_url: str = "https://api.spicyapi.ai/v1",
+        client: openai.AsyncClient | None = None,
+        temperature: NotGivenOr[float] = NOT_GIVEN,
+        top_p: NotGivenOr[float] = NOT_GIVEN,
+        parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
+        tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
+        max_completion_tokens: NotGivenOr[int] = NOT_GIVEN,
+        reasoning_effort: NotGivenOr[ReasoningEffort] = NOT_GIVEN,
+    ) -> LLM:
+        """
+        Create a SpicyAPI Chat Completions LLM.
+
+        Pass a full chat model ID such as ``deepseek/v4.1-flash/chat``. The
+        ``/v1/models`` catalog also lists media models, which cannot be used for chat.
+        Set ``SPICY_API_KEY`` or pass ``api_key`` unless supplying a configured ``client``.
+        """
+        api_key = api_key or os.environ.get("SPICY_API_KEY")
+        if client is None and not api_key:
+            raise ValueError("Pass a SpicyAPI api_key or set SPICY_API_KEY")
+
+        return LLM(
+            model=model,
+            api_key=api_key or NOT_GIVEN,
+            base_url=base_url,
+            client=client,
+            temperature=temperature,
+            top_p=top_p,
+            parallel_tool_calls=parallel_tool_calls,
+            tool_choice=tool_choice,
+            max_completion_tokens=max_completion_tokens,
+            reasoning_effort=reasoning_effort,
+        )
+
+    @staticmethod
     def with_vlmrun(
         *,
         model: str | VLMRunChatModels = "qwen/qwen4-35b-a3b",

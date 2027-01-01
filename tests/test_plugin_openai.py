@@ -1140,6 +1140,55 @@ async def test_realtime_unheard_results_note_keeps_items_only_the_model_has() ->
     assert synced.items[-1].text_content == "note"
 
 
+@pytest.mark.parametrize("api_key", [None, "explicit"])
+async def test_with_spicyapi_route_and_key(
+    monkeypatch: pytest.MonkeyPatch, api_key: str | None
+) -> None:
+    monkeypatch.setenv("SPICY_API_KEY", "from-env")
+    llm = LLM.with_spicyapi(model="deepseek/v4.1-flash/chat", api_key=api_key)
+    try:
+        assert str(llm._client.base_url) == "https://api.spicyapi.ai/v1/"
+        assert llm._client.api_key == (api_key or "from-env")
+    finally:
+        await llm.aclose()
+
+
+def test_with_spicyapi_does_not_fall_back_to_the_openai_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SPICY_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated")
+    with pytest.raises(ValueError, match="SPICY_API_KEY"):
+        LLM.with_spicyapi(model="deepseek/v4.1-flash/chat")
+
+
+async def test_with_spicyapi_streams_with_a_caller_owned_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SPICY_API_KEY", raising=False)
+    body: dict[str, Any] = {}
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body.update(json.loads(request.content))
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=_SSE)
+
+    async with openai.AsyncClient(
+        api_key="own", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    ) as client:
+        llm = LLM.with_spicyapi(model="deepseek/v4.1-flash/chat", client=client, temperature=0.2)
+        try:
+            async with llm.chat(chat_ctx=_user_ctx()) as stream:
+                text = [chunk.delta.content async for chunk in stream if chunk.delta]
+        finally:
+            await llm.aclose()
+        assert not client.is_closed()
+
+    assert "Hi" in text
+    assert body["model"] == "deepseek/v4.1-flash/chat"
+    assert body["stream"] is True
+    assert body["temperature"] == 0.2
+
+
 class _VLMRunTransport(httpx2.AsyncBaseTransport):
     def __init__(self) -> None:
         self.requests: list[httpx2.Request] = []
