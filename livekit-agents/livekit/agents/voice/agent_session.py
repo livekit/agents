@@ -65,7 +65,15 @@ from . import io, room_io
 from ._turn_hooks import TurnHooks
 from ._utils import _set_participant_attributes
 from .agent import Agent, AgentTask
-from .agent_activity import AgentActivity, _ReusableResources
+from .agent_activity import (
+    AgentActivity,
+    _AgentActivityContextVar,
+    _OnEnterContextVar,
+    _PendingUserTurn,
+    _ReusableResources,
+    _SpeechHandleContextVar,
+    _UserTurnContextVar,
+)
 from .amd import AMD, AMDCompletedEvent, AMDPredictionEvent
 from .events import (
     AgentEvent,
@@ -771,6 +779,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         self._early_assistant_metrics: MetricsReport | None = None
         # the latest user turn no agent speech has reported e2e_latency for yet
         self._unanswered_user_metrics: MetricsReport | None = None
+        self._pending_hook_turn: _PendingUserTurn | None = None
 
         # trace
         self._user_speaking_span: trace.Span | None = None
@@ -2022,10 +2031,22 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             if self._activity is not None:
                 self._activity._new_turns_blocked = True
 
-            self._update_activity_atask = task = asyncio.create_task(
-                self._update_activity_task(self._update_activity_atask, self._agent),
-                name="_update_activity_task",
-            )
+            # transition and incoming agent tasks must not inherit the outgoing turn or
+            # activity context (doing so would retain closed activities in task._context)
+            activity_tk = _AgentActivityContextVar.set(None)
+            speech_tk = _SpeechHandleContextVar.set(None)
+            on_enter_tk = _OnEnterContextVar.set(None)
+            user_turn_tk = _UserTurnContextVar.set(None)
+            try:
+                self._update_activity_atask = task = asyncio.create_task(
+                    self._update_activity_task(self._update_activity_atask, self._agent),
+                    name="_update_activity_task",
+                )
+            finally:
+                _UserTurnContextVar.reset(user_turn_tk)
+                _OnEnterContextVar.reset(on_enter_tk)
+                _SpeechHandleContextVar.reset(speech_tk)
+                _AgentActivityContextVar.reset(activity_tk)
             run_state = self._global_run_state
             if run_state:
                 # don't mark the RunResult as done, if there is currently an agent transition happening.  # noqa: E501

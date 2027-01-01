@@ -6,6 +6,7 @@ import contextvars
 import heapq
 import json
 import time
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Coroutine, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -134,8 +135,12 @@ if TYPE_CHECKING:
     from .agent_session import AgentSession, ExpressiveOptions
 
 
-_AgentActivityContextVar = contextvars.ContextVar["AgentActivity"]("agents_activity")
-_SpeechHandleContextVar = contextvars.ContextVar["SpeechHandle"]("agents_speech_handle")
+_AgentActivityContextVar = contextvars.ContextVar["AgentActivity | None"](
+    "agents_activity", default=None
+)
+_SpeechHandleContextVar = contextvars.ContextVar["SpeechHandle | None"](
+    "agents_speech_handle", default=None
+)
 _IdleHoldContextVar = contextvars.ContextVar[bool]("agents_idle_hold", default=False)
 
 # what the LLM does after direct tool calls that return no result, see _generate_reply
@@ -206,6 +211,30 @@ class _OnEnterData:
 
 
 _OnEnterContextVar = contextvars.ContextVar["_OnEnterData | None"]("agents_activity_on_enter")
+
+
+@dataclass
+class _PendingUserTurn:
+    session: AgentSession
+    activity_ref: weakref.ref[AgentActivity]
+    metrics: llm.MetricsReport
+    # True when this turn was published to session._unanswered_user_metrics
+    # (inside a pipeline reply step), so claims check and clear that slot too.
+    session_tracked: bool = False
+    # True once a speech created directly for this turn has claimed it, or
+    # once a hook turn was superseded / handed off to the normal reply.
+    claimed: bool = False
+    # True once the enclosing pipeline reply step has started speaking its own
+    # response (which plays ahead of any speech queued by its tools).
+    reply_spoken: bool = False
+    # True once tool execution for the enclosing reply step has finished, so
+    # background tasks spawned by a tool cannot claim turns after it returns.
+    ended: bool = False
+
+
+_UserTurnContextVar = contextvars.ContextVar["_PendingUserTurn | None"](
+    "agents_activity_user_turn", default=None
+)
 
 
 @dataclass
@@ -457,6 +486,8 @@ class AgentActivity(RecognitionHooks):
 
         self._on_enter_task: asyncio.Task | None = None
         self._on_exit_task: asyncio.Task | None = None
+        # speech handles whose user turn was already answered inside on_user_turn_completed
+        self._answered_user_turn_speeches: weakref.WeakSet[SpeechHandle] = weakref.WeakSet()
 
         # session-scoped truth read by every server-side turn-detection check below
         self._rt_turn_detection_enabled = self._resolve_rt_turn_detection_enabled()
@@ -1142,9 +1173,20 @@ class AgentActivity(RecognitionHooks):
                         if self._session._unanswered_user_metrics is entered_on:
                             self._session._unanswered_user_metrics = None
 
-                self._on_enter_task = task = self._create_speech_task(
-                    _traceable_on_enter(), name="AgentTask_on_enter"
-                )
+                # clear before creating the task so its copied context never retains an
+                # outgoing turn, speech handle, or on_enter marker (resetting inside the
+                # task would restore the inherited value)
+                speech_tk = _SpeechHandleContextVar.set(None)
+                on_enter_tk = _OnEnterContextVar.set(None)
+                user_turn_tk = _UserTurnContextVar.set(None)
+                try:
+                    self._on_enter_task = task = self._create_speech_task(
+                        _traceable_on_enter(), name="AgentTask_on_enter"
+                    )
+                finally:
+                    _UserTurnContextVar.reset(user_turn_tk)
+                    _OnEnterContextVar.reset(on_enter_tk)
+                    _SpeechHandleContextVar.reset(speech_tk)
                 _set_activity_task_info(task, inline_task=True)
             finally:
                 start_span.end()
@@ -1290,12 +1332,19 @@ class AgentActivity(RecognitionHooks):
     async def _start_session(self, *, reuse_resources: _ReusableResources | None = None) -> None:
         assert self._lock.locked(), "_start_session should only be used when locked."
 
-        # session-long tasks must not inherit the on_enter marker of whoever started this activity
+        # session-long tasks must not inherit the on_enter, user-turn, or previous activity
+        # markers of whoever started this activity
+        activity_tk = _AgentActivityContextVar.set(None)
+        speech_tk = _SpeechHandleContextVar.set(None)
         tk = _OnEnterContextVar.set(None)
+        user_turn_tk = _UserTurnContextVar.set(None)
         try:
             await self._start_session_impl(reuse_resources=reuse_resources)
         finally:
+            _UserTurnContextVar.reset(user_turn_tk)
             _OnEnterContextVar.reset(tk)
+            _SpeechHandleContextVar.reset(speech_tk)
+            _AgentActivityContextVar.reset(activity_tk)
 
     async def _start_session_impl(
         self, *, reuse_resources: _ReusableResources | None = None
@@ -1791,6 +1840,11 @@ class AgentActivity(RecognitionHooks):
 
             # on_exit_task should be awaited in `drain`
             self._on_exit_task = None
+            if (
+                pending_hook_turn := self._session._pending_hook_turn
+            ) is not None and pending_hook_turn.activity_ref() is self:
+                pending_hook_turn.claimed = True
+                self._session._pending_hook_turn = None
 
             # cancel cancellable tools and await the rest before teardown
             await self._tool_executor.drain()
@@ -1933,43 +1987,48 @@ class AgentActivity(RecognitionHooks):
             "speech_created",
             SpeechCreatedEvent(speech_handle=handle, user_initiated=True, source="say"),
         )
-        user_metrics = self._take_on_enter_user_metrics()
+        user_metrics, user_turn = self._take_pending_user_metrics()
 
-        if (
-            self._rt_session is not None
-            and not is_given(audio)
-            and not self.tts
-            and isinstance(self.llm, llm.RealtimeModel)
-            and self.llm.capabilities.supports_say
-        ):
-            if not add_to_chat_ctx:
-                logger.warning(
-                    "add_to_chat_ctx=False is not supported when say() uses a RealtimeModel; "
-                    "the message will still be added to the chat context"
+        turn_tk = _UserTurnContextVar.set(None)
+        try:
+            if (
+                self._rt_session is not None
+                and not is_given(audio)
+                and not self.tts
+                and isinstance(self.llm, llm.RealtimeModel)
+                and self.llm.capabilities.supports_say
+            ):
+                if not add_to_chat_ctx:
+                    logger.warning(
+                        "add_to_chat_ctx=False is not supported when say() uses a RealtimeModel; "
+                        "the message will still be added to the chat context"
+                    )
+                self._create_speech_task(
+                    self._realtime_reply_task(
+                        speech_handle=handle,
+                        text=text,
+                        model_settings=ModelSettings(),
+                    ),
+                    speech_handle=handle,
+                    name="AgentActivity.realtime_say",
                 )
-            self._create_speech_task(
-                self._realtime_reply_task(
+            else:
+                task = self._create_speech_task(
+                    self._tts_task(
+                        speech_handle=handle,
+                        text=text,
+                        audio=audio or None,
+                        add_to_chat_ctx=add_to_chat_ctx,
+                        model_settings=ModelSettings(),
+                        _previous_user_metrics=user_metrics,
+                        _previous_user_turn=user_turn,
+                    ),
                     speech_handle=handle,
-                    text=text,
-                    model_settings=ModelSettings(),
-                ),
-                speech_handle=handle,
-                name="AgentActivity.realtime_say",
-            )
-        else:
-            task = self._create_speech_task(
-                self._tts_task(
-                    speech_handle=handle,
-                    text=text,
-                    audio=audio or None,
-                    add_to_chat_ctx=add_to_chat_ctx,
-                    model_settings=ModelSettings(),
-                    _previous_user_metrics=user_metrics,
-                ),
-                speech_handle=handle,
-                name="AgentActivity.tts_say",
-            )
-            task.add_done_callback(self._on_pipeline_reply_done)
+                    name="AgentActivity.tts_say",
+                )
+                task.add_done_callback(self._on_pipeline_reply_done)
+        finally:
+            _UserTurnContextVar.reset(turn_tk)
         self._schedule_speech(handle, SpeechHandle.SPEECH_PRIORITY_NORMAL)
         return handle
 
@@ -1987,6 +2046,7 @@ class AgentActivity(RecognitionHooks):
         check_user_turn: bool = False,
         direct_tool_calls: Mapping[str, Mapping[str, Any]] | None = None,
         direct_tool_calls_reply: _DirectToolCallsReply = "optional",
+        _answer_user_turn: bool = True,
     ) -> SpeechHandle:
         """Create and schedule a reply.
 
@@ -2054,48 +2114,55 @@ class AgentActivity(RecognitionHooks):
             "speech_created",
             SpeechCreatedEvent(speech_handle=handle, user_initiated=True, source="generate_reply"),
         )
-        user_metrics = self._take_on_enter_user_metrics()
+        user_metrics, user_turn = self._take_pending_user_metrics()
+        if not _answer_user_turn:
+            self._answered_user_turn_speeches.add(handle)
 
-        if isinstance(self.llm, llm.RealtimeModel):
-            self._create_speech_task(
-                self._realtime_reply_task(
-                    speech_handle=handle,
-                    # TODO(theomonnom): support llm.ChatMessage for the realtime model
-                    user_input=user_message.raw_text_content if user_message else None,
-                    user_extra=dict(user_message.extra) if user_message else None,
-                    instructions=self._render_realtime_instructions(instructions)
-                    if instructions
-                    else None,
-                    tools=resolved_tools if is_given(resolved_tools) else None,
-                    model_settings=ModelSettings(tool_choice=tool_choice),
-                    check_user_turn=check_user_turn,
-                ),
-                speech_handle=handle,
-                name="AgentActivity.realtime_reply",
-            )
-
-        elif isinstance(self.llm, llm.LLM):
-            task = self._create_speech_task(
-                self._pipeline_reply_task(
-                    speech_handle=handle,
-                    chat_ctx=chat_ctx or self._agent._chat_ctx,
-                    tools=resolved_tools if is_given(resolved_tools) else all_tools,
-                    new_message=user_message if is_given(user_message) else None,
-                    instructions=instructions or None,
-                    model_settings=ModelSettings(
-                        tool_choice=tool_choice
-                        if utils.is_given(tool_choice) or self._tool_choice is None
-                        else self._tool_choice
+        turn_tk = _UserTurnContextVar.set(None)
+        try:
+            if isinstance(self.llm, llm.RealtimeModel):
+                self._create_speech_task(
+                    self._realtime_reply_task(
+                        speech_handle=handle,
+                        # TODO(theomonnom): support llm.ChatMessage for the realtime model
+                        user_input=user_message.raw_text_content if user_message else None,
+                        user_extra=dict(user_message.extra) if user_message else None,
+                        instructions=self._render_realtime_instructions(instructions)
+                        if instructions
+                        else None,
+                        tools=resolved_tools if is_given(resolved_tools) else None,
+                        model_settings=ModelSettings(tool_choice=tool_choice),
+                        check_user_turn=check_user_turn,
                     ),
-                    direct_tool_calls=direct_tool_calls,
-                    direct_tool_calls_reply=direct_tool_calls_reply,
-                    _previous_user_metrics=user_metrics,
-                    check_user_turn=check_user_turn,
-                ),
-                speech_handle=handle,
-                name="AgentActivity.pipeline_reply",
-            )
-            task.add_done_callback(self._on_pipeline_reply_done)
+                    speech_handle=handle,
+                    name="AgentActivity.realtime_reply",
+                )
+
+            elif isinstance(self.llm, llm.LLM):
+                task = self._create_speech_task(
+                    self._pipeline_reply_task(
+                        speech_handle=handle,
+                        chat_ctx=chat_ctx or self._agent._chat_ctx,
+                        tools=resolved_tools if is_given(resolved_tools) else all_tools,
+                        new_message=user_message if is_given(user_message) else None,
+                        instructions=instructions or None,
+                        model_settings=ModelSettings(
+                            tool_choice=tool_choice
+                            if utils.is_given(tool_choice) or self._tool_choice is None
+                            else self._tool_choice
+                        ),
+                        direct_tool_calls=direct_tool_calls,
+                        direct_tool_calls_reply=direct_tool_calls_reply,
+                        _previous_user_metrics=user_metrics,
+                        _previous_user_turn=user_turn,
+                        check_user_turn=check_user_turn,
+                    ),
+                    speech_handle=handle,
+                    name="AgentActivity.pipeline_reply",
+                )
+                task.add_done_callback(self._on_pipeline_reply_done)
+        finally:
+            _UserTurnContextVar.reset(turn_tk)
 
         if schedule_speech:
             self._schedule_speech(handle, SpeechHandle.SPEECH_PRIORITY_NORMAL)
@@ -3520,6 +3587,12 @@ class AgentActivity(RecognitionHooks):
         # the user can edit it for the current generation, but changes will not be kept inside the
         # Agent.chat_ctx
         temp_mutable_chat_ctx = self._agent.chat_ctx.copy()
+        if (prev_hook_turn := self._session._pending_hook_turn) is not None:
+            prev_hook_turn.claimed = True
+        hook_turn = _PendingUserTurn(
+            session=self._session, activity_ref=weakref.ref(self), metrics=metrics_report
+        )
+        self._session._pending_hook_turn = hook_turn
         start_time = time.perf_counter()
         # user code that gates the reply; without a span a slow hook is an unexplained gap
         with tracer.start_as_current_span(
@@ -3531,6 +3604,7 @@ class AgentActivity(RecognitionHooks):
             ),
             attributes={trace_types.ATTR_AGENT_LABEL: self._agent.label},
         ) as hook_span:
+            turn_tk = _UserTurnContextVar.set(hook_turn)
             try:
                 await self._agent.on_user_turn_completed(
                     temp_mutable_chat_ctx, new_message=user_message
@@ -3541,8 +3615,16 @@ class AgentActivity(RecognitionHooks):
                     # A newer turn may already have a retry in _refused_preemptive_info.
                     self._preemptive_generation = None
                     turn_preemptive.speech_handle._cancel()
-                return
+                if hook_turn.claimed:
+                    if isinstance(self.llm, llm.RealtimeModel):
+                        self._session._unanswered_user_metrics = None
+                elif self._session._agent is not self._agent:
+                    # on_user_turn_completed handed off to another agent without speaking
+                    hook_turn.claimed = True
+                    self._session._unanswered_user_metrics = metrics_report
+                return  # ignore this turn
             except Exception as e:
+                hook_turn.claimed = True
                 # the message may quote the transcript: honour the session's redaction too
                 trace_utils.record_exception(
                     hook_span,
@@ -3551,9 +3633,20 @@ class AgentActivity(RecognitionHooks):
                 )
                 logger.exception("error occurred during on_user_turn_completed")
                 return
+            finally:
+                _UserTurnContextVar.reset(turn_tk)
+                if hook_turn.claimed and self._session._pending_hook_turn is hook_turn:
+                    self._session._pending_hook_turn = None
+                on_user_turn_completed_delay = time.perf_counter() - start_time
+                metrics_report["on_user_turn_completed_delay"] = on_user_turn_completed_delay
 
-        on_user_turn_completed_delay = time.perf_counter() - start_time
-        metrics_report["on_user_turn_completed_delay"] = on_user_turn_completed_delay
+        hook_claimed = hook_turn.claimed
+        # control moves to the normal reply; tasks spawned by the hook can no longer claim it
+        hook_turn.claimed = True
+        if self._session._pending_hook_turn is hook_turn:
+            self._session._pending_hook_turn = None
+        if hook_claimed and isinstance(self.llm, llm.RealtimeModel):
+            self._session._unanswered_user_metrics = None
 
         if (
             turn_hooks is not None
@@ -3668,6 +3761,8 @@ class AgentActivity(RecognitionHooks):
                 preemptive.user_message.transcript_confidence = user_message.transcript_confidence
                 preemptive.user_message.extra.update(user_message.extra)
                 preemptive.user_message.metrics = metrics_report
+                if hook_claimed:
+                    self._answered_user_turn_speeches.add(speech_handle)
                 self._schedule_speech(speech_handle, priority=SpeechHandle.SPEECH_PRIORITY_NORMAL)
                 logger.debug(
                     "using preemptive generation",
@@ -3694,6 +3789,7 @@ class AgentActivity(RecognitionHooks):
                 direct_tool_calls=steer_tool_calls,
                 direct_tool_calls_reply=steer_reply,
                 input_details=InputDetails(modality="audio"),
+                _answer_user_turn=not hook_claimed,
             )
             # the invalidated preemptive attempt answered this same turn: one agent_turn
             _continue_discarded_turn(discarded_preemptive, speech_handle)
@@ -3961,6 +4057,7 @@ class AgentActivity(RecognitionHooks):
         add_to_chat_ctx: bool,
         model_settings: ModelSettings,
         _previous_user_metrics: llm.MetricsReport | None = None,
+        _previous_user_turn: _PendingUserTurn | None = None,
     ) -> None:
         with _agent_turn(
             speech_handle,
@@ -3974,6 +4071,7 @@ class AgentActivity(RecognitionHooks):
                 add_to_chat_ctx=add_to_chat_ctx,
                 model_settings=model_settings,
                 _previous_user_metrics=_previous_user_metrics,
+                _previous_user_turn=_previous_user_turn,
             )
 
     async def _tts_task_impl(
@@ -3984,6 +4082,7 @@ class AgentActivity(RecognitionHooks):
         add_to_chat_ctx: bool,
         model_settings: ModelSettings,
         _previous_user_metrics: llm.MetricsReport | None = None,
+        _previous_user_turn: _PendingUserTurn | None = None,
     ) -> None:
         current_span = trace.get_current_span(context=speech_handle._agent_turn_context)
         current_span.set_attribute(trace_types.ATTR_SPEECH_ID, speech_handle.id)
@@ -4186,7 +4285,11 @@ class AgentActivity(RecognitionHooks):
                 assistant_metrics["playback_latency"] = started_speaking_at - started_forwarding_at
 
             # the audio answers the user turn, stored message or not
-            if _previous_user_metrics and "stopped_speaking_at" in _previous_user_metrics:
+            if (
+                _previous_user_metrics
+                and "stopped_speaking_at" in _previous_user_metrics
+                and not (_previous_user_turn and _previous_user_turn.reply_spoken)
+            ):
                 e2e_latency = started_speaking_at - _previous_user_metrics["stopped_speaking_at"]
                 assistant_metrics["e2e_latency"] = e2e_latency
                 current_span.set_attribute(trace_types.ATTR_E2E_LATENCY, e2e_latency)
@@ -4251,18 +4354,47 @@ class AgentActivity(RecognitionHooks):
             and tool.info.flags & ToolFlag.IGNORE_ON_ENTER
         ]
 
-    def _take_on_enter_user_metrics(self) -> llm.MetricsReport | None:
-        """Claim the unanswered user turn for a speech created inside on_enter."""
+    def _take_pending_user_metrics(
+        self,
+    ) -> tuple[llm.MetricsReport | None, _PendingUserTurn | None]:
+        """Claim the unanswered user turn for a speech created while handling it
+        (inside on_enter, on_user_turn_completed, or a tool of the reply chain)."""
         on_enter_data = _OnEnterContextVar.get(None)
         if (
-            on_enter_data is None
-            or on_enter_data.agent != self._agent
-            or on_enter_data.session != self._session
+            on_enter_data is not None
+            and on_enter_data.agent == self._agent
+            and on_enter_data.session == self._session
         ):
-            return None
-        metrics = self._session._unanswered_user_metrics
-        self._session._unanswered_user_metrics = None
-        return metrics
+            metrics = self._session._unanswered_user_metrics
+            self._session._unanswered_user_metrics = None
+            return metrics, None
+
+        turn_data = _UserTurnContextVar.get(None)
+        if (
+            turn_data is None
+            or turn_data.session != self._session
+            or turn_data.activity_ref() is not self
+            or turn_data.ended
+        ):
+            return None, None
+
+        if turn_data.session_tracked:
+            metrics = self._session._unanswered_user_metrics
+            if metrics is None:
+                return None, None
+            if metrics is turn_data.metrics and turn_data.reply_spoken:
+                return None, None
+            self._session._unanswered_user_metrics = None
+            if metrics is turn_data.metrics:
+                turn_data.claimed = True
+                return metrics, turn_data
+            # A newer turn handed back to this running tool by an awaited inline AgentTask
+            return metrics, None
+
+        if turn_data.claimed or turn_data.reply_spoken:
+            return None, None
+        turn_data.claimed = True
+        return turn_data.metrics, turn_data
 
     @utils.log_exceptions(logger=logger)
     async def _pipeline_reply_task(
@@ -4277,6 +4409,7 @@ class AgentActivity(RecognitionHooks):
         direct_tool_calls: Mapping[str, Mapping[str, Any]] | None = None,
         direct_tool_calls_reply: _DirectToolCallsReply = "optional",
         _previous_user_metrics: llm.MetricsReport | None = None,
+        _previous_user_turn: _PendingUserTurn | None = None,
         check_user_turn: bool = False,
     ) -> None:
         with _agent_turn(
@@ -4294,6 +4427,7 @@ class AgentActivity(RecognitionHooks):
                 direct_tool_calls=direct_tool_calls,
                 direct_tool_calls_reply=direct_tool_calls_reply,
                 _previous_user_metrics=_previous_user_metrics,
+                _previous_user_turn=_previous_user_turn,
                 check_user_turn=check_user_turn,
             )
 
@@ -4309,6 +4443,7 @@ class AgentActivity(RecognitionHooks):
         direct_tool_calls: Mapping[str, Mapping[str, Any]] | None = None,
         direct_tool_calls_reply: _DirectToolCallsReply = "optional",
         _previous_user_metrics: llm.MetricsReport | None = None,
+        _previous_user_turn: _PendingUserTurn | None = None,
         check_user_turn: bool = False,
     ) -> None:
         """Run one step of a pipeline reply, then schedule the step that answers its tool calls.
@@ -4618,8 +4753,15 @@ class AgentActivity(RecognitionHooks):
         if new_message is not None and speech_handle.scheduled:
             self._agent._chat_ctx.insert(new_message)
             self._session._conversation_item_added(new_message)
-            user_metrics = new_message.metrics
-            self._session._unanswered_user_metrics = user_metrics
+            if (prev_hook_turn := self._session._pending_hook_turn) is not None:
+                prev_hook_turn.claimed = True
+                self._session._pending_hook_turn = None
+            if speech_handle in self._answered_user_turn_speeches:
+                self._answered_user_turn_speeches.discard(speech_handle)
+                self._session._unanswered_user_metrics = None
+            else:
+                user_metrics = new_message.metrics
+                self._session._unanswered_user_metrics = user_metrics
 
         if speech_handle.interrupted:
             current_span.set_attribute(trace_types.ATTR_SPEECH_INTERRUPTED, True)
@@ -4670,6 +4812,17 @@ class AgentActivity(RecognitionHooks):
         stopped_speaking_at: float | None = None
         started_forwarding_at: float | None = None
         first_tts_gen_data: _TTSGenerationData | None = None  # first segment's tts, for metrics
+        reply_turn: _PendingUserTurn | None = (
+            _PendingUserTurn(
+                session=self._session,
+                activity_ref=weakref.ref(self),
+                metrics=user_metrics,
+                session_tracked=self._session._unanswered_user_metrics is user_metrics,
+            )
+            if user_metrics is not None
+            and not (_previous_user_turn and _previous_user_turn.reply_spoken)
+            else None
+        )
 
         def _on_first_frame(
             fut: asyncio.Future[float] | asyncio.Future[None],
@@ -4694,6 +4847,11 @@ class AgentActivity(RecognitionHooks):
             except BaseException:
                 return
 
+            if reply_turn is not None:
+                reply_turn.reply_spoken = True
+            if user_metrics is not None and self._session._unanswered_user_metrics is user_metrics:
+                self._session._unanswered_user_metrics = None
+
             # purely used for realtime console rendering (metrics are shown
             # as soon as the agent starts speaking, before playout finishes)
             early_metrics: llm.MetricsReport = {}
@@ -4702,7 +4860,11 @@ class AgentActivity(RecognitionHooks):
             if first_tts_gen_data and first_tts_gen_data.ttfb is not None:
                 early_metrics["tts_node_ttfb"] = first_tts_gen_data.ttfb
             early_metrics["playback_latency"] = started_speaking_at - started_forwarding_at
-            if user_metrics and "stopped_speaking_at" in user_metrics:
+            if (
+                user_metrics
+                and "stopped_speaking_at" in user_metrics
+                and not (_previous_user_turn and _previous_user_turn.reply_spoken)
+            ):
                 early_metrics["e2e_latency"] = (
                     started_speaking_at - user_metrics["stopped_speaking_at"]
                 )
@@ -4733,16 +4895,28 @@ class AgentActivity(RecognitionHooks):
             speech_handle._item_added([out.fnc_call_out])
 
         # start to execute tools (only after play())
-        exe_task, tool_output = perform_tool_executions(
-            session=self._session,
-            speech_handle=speech_handle,
-            tool_ctx=tool_ctx,
-            # the tool choice is for the LLM: it doesn't stop calls the LLM didn't make
-            tool_choice=NOT_GIVEN if direct_tool_calls else model_settings.tool_choice,
-            function_stream=llm_gen_data.function_ch,
-            tool_execution_started_cb=_tool_execution_started_cb,
-            tool_execution_completed_cb=_tool_execution_completed_cb,
-        )
+        turn_tk = _UserTurnContextVar.set(reply_turn)
+        try:
+            exe_task, tool_output = perform_tool_executions(
+                session=self._session,
+                speech_handle=speech_handle,
+                tool_ctx=tool_ctx,
+                # the tool choice is for the LLM: it doesn't stop calls the LLM didn't make
+                tool_choice=NOT_GIVEN if direct_tool_calls else model_settings.tool_choice,
+                function_stream=llm_gen_data.function_ch,
+                tool_execution_started_cb=_tool_execution_started_cb,
+                tool_execution_completed_cb=_tool_execution_completed_cb,
+            )
+        finally:
+            _UserTurnContextVar.reset(turn_tk)
+        if reply_turn is not None:
+
+            def _mark_reply_turn_ended(
+                _: asyncio.Task[None], _turn: _PendingUserTurn = reply_turn
+            ) -> None:
+                _turn.ended = True
+
+            exe_task.add_done_callback(_mark_reply_turn_ended)
 
         # use the TTS-aligned timing for the transcript instead of the raw text, when
         # the TTS supports it (resolved per segment below)
@@ -4834,7 +5008,11 @@ class AgentActivity(RecognitionHooks):
             if started_forwarding_at is not None:
                 assistant_metrics["playback_latency"] = started_speaking_at - started_forwarding_at
 
-            if user_metrics and "stopped_speaking_at" in user_metrics:
+            if (
+                user_metrics
+                and "stopped_speaking_at" in user_metrics
+                and not (_previous_user_turn and _previous_user_turn.reply_spoken)
+            ):
                 e2e_latency = started_speaking_at - user_metrics["stopped_speaking_at"]
                 assistant_metrics["e2e_latency"] = e2e_latency
                 current_span.set_attribute(trace_types.ATTR_E2E_LATENCY, e2e_latency)
@@ -5101,6 +5279,15 @@ class AgentActivity(RecognitionHooks):
                         or "auto"
                     )
 
+                next_user_metrics = self._session._unanswered_user_metrics
+                if (
+                    next_user_metrics is None
+                    and reply_turn is not None
+                    and not reply_turn.session_tracked
+                    and not reply_turn.claimed
+                    and not reply_turn.reply_spoken
+                ):
+                    next_user_metrics = user_metrics
                 tool_response_task = self._create_speech_task(
                     self._pipeline_reply_task(
                         speech_handle=speech_handle,
@@ -5110,7 +5297,7 @@ class AgentActivity(RecognitionHooks):
                         # the tool reply answers whatever user turn is still unanswered: this
                         # one if the reply only generated tools, or the last turn of a
                         # sub-conversation an inline AgentTask ran inside the tool
-                        _previous_user_metrics=self._session._unanswered_user_metrics,
+                        _previous_user_metrics=next_user_metrics,
                     ),
                     speech_handle=speech_handle,
                     name="AgentActivity.pipeline_reply",

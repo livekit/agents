@@ -1019,6 +1019,7 @@ class AgentTask(Agent, Generic[TaskResult_T]):
 
         speech_handle = _SpeechHandleContextVar.get(None)
         old_activity = _AgentActivityContextVar.get()
+        assert old_activity is not None
         old_agent = old_activity.agent
         session = old_activity.session
         self._old_agent = old_agent
