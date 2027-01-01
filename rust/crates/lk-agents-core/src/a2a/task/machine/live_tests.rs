@@ -210,6 +210,21 @@ fn a_live_continuation_is_announced_as_the_task_it_names() {
     assert_eq!(accepted, Some(Operation::Accepted("task_asked".into())));
 }
 
+#[test]
+fn managed_progress_leaves_the_task_open_for_its_live_handler() {
+    let mut machine = machine();
+    let source = admit(&mut machine, "task_A");
+    let mut progress = report(&source);
+    progress.working = true;
+    let Some(Operation::Stage(stage)) = machine.managed_turn(progress, Duration::ZERO).unwrap()
+    else {
+        panic!("managed progress should be staged")
+    };
+    let update = stage.transitions.iter().find(|t| t.task_id == "task_A").unwrap();
+    assert_eq!(update.status, TaskState::Working);
+    assert!(!update.patch.answered);
+}
+
 fn inbox_row(
     machine: &TaskMachine,
     id: i64,
