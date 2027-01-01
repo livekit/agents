@@ -25,8 +25,10 @@ from livekit.agents.beta import (
 from livekit.agents.llm import FunctionToolCall, decisions
 from livekit.agents.llm.decisions import DecisionResponse, ProbabilityResult
 from livekit.agents.types import APIConnectOptions, FlushSentinel
+from livekit.agents.voice import SpeechHandle
 from livekit.agents.voice.tool_executor import UPDATE_TEMPLATE
 
+from .fake_io import FakeAudioOutput
 from .fake_session import FakeActions, create_session, run_session
 from .fake_tts import FakeTTS
 
@@ -289,6 +291,291 @@ async def test_agent_turn_sees_each_reply() -> None:
     assert seen == ["Sorry for the wait, how can I help?"]
 
 
+class ManualOutput(FakeAudioOutput):
+    """Hold each audio segment until the test acknowledges playback or a stop."""
+
+    def __init__(self, *, delay_stop: bool = False) -> None:
+        super().__init__()
+        self.playing = asyncio.Event()
+        self.stop_requested = asyncio.Event()
+        self.delay_stop = delay_stop
+
+    def _schedule_flush_completion(self) -> None:
+        self.playing.set()
+
+    def clear_buffer(self) -> None:
+        self.stop_requested.set()
+        if not self.delay_stop:
+            super().clear_buffer()
+
+    def finish(self) -> None:
+        self.playing.clear()
+        duration = self._pushed_duration
+        self._reset_playout()
+        self.on_playback_finished(
+            playback_position=duration, interrupted=self.stop_requested.is_set()
+        )
+
+
+def _playout_session(
+    audio: ManualOutput, *, tool: str = "", block: bool = True, wait: bool = True
+) -> AgentSession:
+    from .fake_llm import FakeLLM, FakeLLMResponse
+
+    content = "Thanks for asking about that order."
+    if block:
+        content += " You will get a full refund today."
+    calls = [FunctionToolCall(name=tool, arguments="{}", call_id="call_1")] if tool else []
+    model = FakeLLM(
+        fake_responses=[
+            FakeLLMResponse(input="help", content=content, ttft=0, duration=0, tool_calls=calls)
+        ]
+    )
+    session = AgentSession(llm=model, tts=FakeTTS(fake_audio_duration=0.2))
+    session.output.audio = audio
+    guardrail = DecisionGuardrail(session, model=KeywordModel("refund"))
+
+    @guardrail.on_agent_sentence(decisions=FLAG)
+    def during_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+        if not ev.get("flag"):
+            return None
+        if wait:
+            return BlockResponse(say="Let me check.", wait_for_playout=True)
+        return BlockResponse(say="Let me check.")
+
+    return session
+
+
+async def _play_allowed_sentence(
+    session: AgentSession, audio: ManualOutput, *, protected: bool = False
+) -> SpeechHandle:
+    reply = session.generate_reply(user_input="help", allow_interruptions=not protected)
+    await asyncio.wait_for(audio.playing.wait(), timeout=5)
+    assert session.current_speech is reply and not reply.done()
+    assert isinstance(session.tts, FakeTTS)
+    assert (
+        session.tts.stream_ch.recv_nowait()._pushed_text.strip()
+        == "Thanks for asking about that order."
+    )
+    audio.finish()
+    return reply
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["allowed", "default", "wait", "interrupt", "interrupt_reply", "protected", "cancel_waiter"],
+)
+async def test_generate_reply_waits_for_sentence_replacement(case: str) -> None:
+    audio = ManualOutput()
+    async with _playout_session(audio, block=case != "allowed", wait=case != "default") as session:
+        await session.start(Agent(instructions="Help with orders."))
+        reply = await _play_allowed_sentence(session, audio, protected=case == "protected")
+        waiter = asyncio.ensure_future(reply)
+        if case == "allowed":
+            assert await asyncio.wait_for(waiter, timeout=5) is reply
+            return
+
+        await asyncio.wait_for(audio.playing.wait(), timeout=5)
+        replacement = session.current_speech
+        assert replacement is not None and replacement is not reply and not replacement.done()
+        assert _history(session)[-1][1].strip() == "Thanks for asking about that order."
+        assert waiter.done() == (case == "default")
+        if case == "cancel_waiter":
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            assert not reply.done() and not replacement.done()
+            waiter = asyncio.ensure_future(reply)
+
+        if case == "interrupt":
+            await asyncio.wait_for(session.interrupt(), timeout=5)
+            assert reply.done()
+        elif case in ("interrupt_reply", "protected"):
+            if case == "protected":
+                assert not replacement.allow_interruptions
+                with pytest.raises(RuntimeError):
+                    reply.interrupt()
+            await asyncio.wait_for(reply.interrupt(force=case == "protected"), timeout=5)
+        else:
+            audio.finish()
+        assert await asyncio.wait_for(waiter, timeout=5) is reply
+        if case == "default":
+            await asyncio.wait_for(replacement, timeout=5)
+        assert replacement.done()
+        if case in ("interrupt", "interrupt_reply", "protected"):
+            assert reply.interrupted and replacement.interrupted
+        else:
+            assert _history(session)[-1][1].strip() == "Let me check."
+
+
+@pytest.mark.parametrize(
+    "wait, tool", [(False, ""), (True, ""), (False, "lookup_order"), (True, "lookup_order")]
+)
+async def test_transcript_only_commit_keeps_replacement_playing(wait: bool, tool: str) -> None:
+    from livekit.agents import LanguageCode, stt
+
+    from .fake_stt import FakeSTT
+    from .fake_vad import FakeVAD
+
+    contexts: list[llm.ChatContext] = []
+
+    class ManualAgent(Agent):
+        @function_tool
+        async def lookup_order(self) -> str:
+            """Look up the order."""
+            return "shipped"
+
+        async def llm_node(
+            self, chat_ctx: llm.ChatContext, tools: list[llm.Tool], model_settings: ModelSettings
+        ) -> AsyncIterable[llm.ChatChunk | str | FlushSentinel]:
+            contexts.append(chat_ctx.copy())
+            if len(contexts) == 1:
+                async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):
+                    yield chunk
+
+    audio = ManualOutput()
+    async with _playout_session(audio, wait=wait, tool=tool) as session:
+        await session.start(
+            ManualAgent(
+                instructions="Help with orders.",
+                stt=FakeSTT(),
+                vad=FakeVAD(),
+                turn_handling={"turn_detection": "manual"},
+            )
+        )
+        reply = await _play_allowed_sentence(session, audio)
+        await asyncio.wait_for(audio.playing.wait(), timeout=5)
+        replacement = session.current_speech
+        assert replacement is not None and replacement is not reply and not replacement.done()
+        assert session._activity is not None
+        recognition = session._activity._audio_recognition
+        assert recognition is not None
+        await recognition._on_stt_event(
+            stt.SpeechEvent(
+                type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+                alternatives=[stt.SpeechData(text="never mind", language=LanguageCode("en"))],
+            )
+        )
+        result = await asyncio.wait_for(
+            session.commit_user_turn(skip_reply=True, return_handle=True), timeout=5
+        )
+        assert result == ("never mind", None)
+        assert ("user", "never mind") in _history(session)
+        assert not replacement.interrupted and not replacement.done()
+        audio.finish()
+        await asyncio.wait_for(replacement, timeout=5)
+        await asyncio.wait_for(reply, timeout=5)
+        assert not reply.interrupted and not replacement.interrupted
+
+        if tool:
+            assert len(contexts) == 2
+            followup = contexts[1].items
+            assert ("output", "shipped") in _history(session)
+            assert any(
+                item.type == "function_call_output" and item.output == "shipped"
+                for item in followup
+            )
+            assert [
+                item.text_content
+                for item in followup
+                if item.type == "message" and item.role == "user"
+            ] == ["help"]
+            # A fresh reply still sees the transcript recorded during playback.
+            await asyncio.wait_for(session.generate_reply(), timeout=5)
+            assert any(
+                item.type == "message" and item.text_content == "never mind"
+                for item in contexts[2].items
+            )
+
+
+@pytest.mark.parametrize("protected", [True, False])
+async def test_interrupt_respects_replacement_queue_order(protected: bool) -> None:
+    audio = ManualOutput()
+    async with _playout_session(audio) as session:
+        await session.start(Agent(instructions="Help with orders."))
+        reply = await _play_allowed_sentence(session, audio)
+        # The scheduler has not resumed yet, so this speech precedes the replacement.
+        ahead = session.say("One moment.", allow_interruptions=not protected)
+        await asyncio.wait_for(audio.playing.wait(), timeout=5)
+        assert session.current_speech is ahead
+        if not protected:
+            await asyncio.wait_for(session.interrupt(), timeout=5)
+            assert reply.interrupted and reply.done()
+            return
+
+        with pytest.raises(RuntimeError):
+            session.interrupt()
+        assert not reply.interrupted
+        audio.finish()
+        await asyncio.wait_for(audio.playing.wait(), timeout=5)
+        audio.finish()
+        await asyncio.wait_for(reply, timeout=5)
+        assert _history(session)[-1][1].strip() == "Let me check."
+
+
+@pytest.mark.parametrize("slow_stop", [False, True])
+async def test_interrupt_replacement_preserves_tool_result_without_followup(
+    slow_stop: bool,
+) -> None:
+    audio = ManualOutput(delay_stop=slow_stop)
+    async with _playout_session(audio, tool="lookup_order") as session:
+        agent = OrderAgent()
+        await session.start(agent)
+        reply = await _play_allowed_sentence(session, audio)
+        await asyncio.wait_for(audio.playing.wait(), timeout=5)
+        assert agent.tool_runs == [("lookup_order", 0)]
+        if slow_stop:
+            committed = asyncio.Event()
+            session.on("function_tools_executed", lambda _: committed.set())
+            reply.interrupt()
+            try:
+                await asyncio.wait_for(audio.stop_requested.wait(), timeout=1)
+                await asyncio.wait_for(committed.wait(), timeout=1)
+                assert ("output", "shipped") in _history(session)
+                assert not reply.done()
+            finally:
+                audio.finish()
+            await asyncio.wait_for(reply, timeout=5)
+        else:
+            await asyncio.wait_for(session.interrupt(), timeout=5)
+        assert reply.done() and reply.interrupted
+        assert ("output", "shipped") in _history(session)
+        assert len(agent.llm_steps) == 1
+
+
+async def test_replacement_respects_running_tool_interruption_policy() -> None:
+    audio = ManualOutput()
+    protected = asyncio.Event()
+    release = asyncio.Event()
+
+    @function_tool
+    async def record_order(ctx: RunContext) -> None:
+        """Protect the order update after the initial generation plays."""
+        await ctx.wait_for_playout()
+        ctx.disallow_interruptions()
+        protected.set()
+        await release.wait()
+
+    async with _playout_session(audio, tool="record_order") as session:
+        await session.start(Agent(instructions="Help with orders.", tools=[record_order]))
+        reply = await _play_allowed_sentence(session, audio)
+        await asyncio.wait_for(audio.playing.wait(), timeout=5)
+        await asyncio.wait_for(protected.wait(), timeout=5)
+        replacement = session.current_speech
+        assert replacement is not None and replacement is not reply
+        try:
+            with pytest.raises(RuntimeError):
+                await session.interrupt()
+            assert not reply.interrupted and not replacement.interrupted
+            audio.finish()
+            await asyncio.wait_for(replacement, timeout=5)
+            assert session.agent_state == "thinking"
+        finally:
+            release.set()
+        await asyncio.wait_for(reply, timeout=5)
+        assert session.agent_state == "listening"
+
+
 async def test_agent_sentence_replacement_is_part_of_the_run_result() -> None:
     from livekit.agents import AgentSession
 
@@ -449,7 +736,6 @@ async def _wait_until(condition: Callable[[], bool]) -> None:
 async def test_blocked_typed_message_stays_local_with_a_realtime_model() -> None:
     from livekit.agents import AgentSession
 
-    from .fake_io import FakeAudioOutput
     from .fake_realtime import FakeRealtimeModel, fake_capabilities
 
     # no TTS and no native say(): the replacement can't be spoken
