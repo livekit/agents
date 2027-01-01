@@ -42,7 +42,7 @@ PROPOSE = "Run this action once the person approves it: "
 
 # the framework's note that the session forwards the person's words by itself, with the tools the
 # model must not call for them
-FORWARDING = re.compile(r"already on their way to this task.*?Do not call (.+?) for them")
+FORWARDING = re.compile(r"Do not call (.+?) for them")
 # what precedes the framework's list of the open tasks
 WORK = "Work in progress: "
 
