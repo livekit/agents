@@ -226,10 +226,17 @@ class _STTPipeline:
         self._recognize_stream: stt.RecognizeStream | None = None
         self._event_ch = aio.Chan[stt.SpeechEvent]()
         self._pump_task = asyncio.create_task(self._stt_pump())
-        self._pump_task.add_done_callback(lambda _: self._event_ch.close())
+        self._pump_task.add_done_callback(self._on_pump_done)
         # copy of the session start wall clock time; the first audio when unset
         # input_started_at + end_time (session relative) = wall-clock end of the speech
         self.input_started_at: float | None = None
+
+    def _on_pump_done(self, _: asyncio.Task[None]) -> None:
+        # Keep audio across retries, but release unread frames once the only reader exits.
+        self._audio_ch.close()
+        while not self._audio_ch.empty():
+            self._audio_ch.recv_nowait()
+        self._event_ch.close()
 
     @property
     def audio_ch(self) -> aio.Chan[rtc.AudioFrame | stt.RecognizeStream._FlushSentinel]:
@@ -240,7 +247,7 @@ class _STTPipeline:
         return self._recognize_stream is not None and self._recognize_stream.manual_flush
 
     def flush(self) -> bool:
-        if not self.manual_flush:
+        if self._audio_ch.closed or not self.manual_flush:
             return False
         self._audio_ch.send_nowait(stt.RecognizeStream._FlushSentinel())
         return True
@@ -866,7 +873,7 @@ class AudioRecognition:
         """
         self._sample_rate = frame.sample_rate
         self._num_channels = frame.num_channels
-        if self._stt_pipeline is not None:
+        if self._stt_pipeline is not None and not self._stt_pipeline.audio_ch.closed:
             # a node that declared no timeline counts from this frame (see input_started_at)
             if self._stt_pipeline.input_started_at is None:
                 self._stt_pipeline.input_started_at = time.time() - frame.duration
