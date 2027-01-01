@@ -64,6 +64,7 @@ class RealtimeModel(_RealtimeModel):
             model=model.removeprefix(_INFERENCE_MODEL_PREFIX),
             access_token=_INFERENCE_ACCESS_TOKEN,
             url=_inference_url(base_url or get_default_inference_url(region_restriction)),
+            _allow_ws=True,
             **kwargs,
         )
         self._opts.inference = _InferenceOptions(

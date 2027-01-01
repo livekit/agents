@@ -184,6 +184,7 @@ class RealtimeModel(llm.RealtimeModel):
         web_search: bool = False,
         http_session: aiohttp.ClientSession | None = None,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        _allow_ws: bool = False,
     ) -> None:
         """Create a Muse Realtime Voice model.
 
@@ -235,7 +236,7 @@ class RealtimeModel(llm.RealtimeModel):
             conn_options: Connection timeout and retries.
         """
         access_token = _resolve_access_token(api_key, access_token)
-        _validate_url(url)
+        _validate_url(url, allow_ws=_allow_ws)
         if not model.strip():
             raise ValueError("model must be non-empty")
         if delegation is not None and delegation != "auto" and delegation not in _DELEGATION_TYPES:
@@ -1869,7 +1870,7 @@ def _bare_key(api_key: str) -> str:
     return api_key
 
 
-def _validate_url(url: str) -> None:
+def _validate_url(url: str, *, allow_ws: bool = False) -> None:
     parsed = urlparse(url)
     if (
         not parsed.hostname
@@ -1877,7 +1878,8 @@ def _validate_url(url: str) -> None:
         or parsed.password is not None
         or parsed.fragment
         or not (
-            parsed.scheme == "wss" or (parsed.scheme == "ws" and parsed.hostname in _LOCAL_HOSTS)
+            parsed.scheme == "wss"
+            or (parsed.scheme == "ws" and (allow_ws or parsed.hostname in _LOCAL_HOSTS))
         )
     ):
         raise ValueError(
