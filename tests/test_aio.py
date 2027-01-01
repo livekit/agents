@@ -219,3 +219,29 @@ async def test_tee_cancelled_error_does_not_propagate_to_peers() -> None:
 
     await asyncio.wait_for(task1, timeout=2.0)
     assert peer1_results == items
+
+
+@pytest.mark.parametrize("started", [False, True])
+async def test_tee_close_abandoned_peer_releases_buffer(started: bool) -> None:
+    tee = Tee(_async_iter([1, 2, 3, 4]), n=2)
+    live, abandoned = tee._children
+    abandoned_buffer = tee._buffers[1]
+    try:
+        assert await anext(live) == 1
+        if started:
+            assert await anext(abandoned) == 1
+            assert await anext(live) == 2
+
+        await abandoned.aclose()
+        await abandoned.aclose()
+        assert len(tee._buffers) == 1
+        assert not abandoned_buffer
+
+        expected = [3, 4] if started else [2, 3, 4]
+        assert [item async for item in live] == expected
+        assert not abandoned_buffer
+        assert not tee._buffers
+        with pytest.raises(StopAsyncIteration):
+            await anext(abandoned)
+    finally:
+        await tee.aclose()
