@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import multiprocessing as mp
 import os
+import signal
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -36,6 +38,25 @@ def test_forkserver_preload_preserves_child_gc() -> None:
 
     assert outcome["freeze_count"] > 0
     assert outcome["child_cycle_collected"] is True
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux forkserver shutdown")
+def test_forkserver_drains_job_on_group_sigterm() -> None:
+    # Isolate both the process group and multiprocessing's process-wide forkserver.
+    helper = Path(__file__).parent / "utils" / "forkserver_sigterm.py"
+    env = {key: value for key, value in os.environ.items() if not key.startswith("LIVEKIT_")}
+    proc = subprocess.Popen(
+        [sys.executable, str(helper)],
+        start_new_session=True,
+        env={**env, "LIVEKIT_AGENTS_PRELOAD_LOCAL_INFERENCE": "0"},
+    )
+    try:
+        assert proc.wait(timeout=30) == 0
+    finally:
+        # on a timeout or failure, take the forkserver and job down with the helper
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
 
 
 def test_preload_resolves_every_inference_export() -> None:

@@ -26,7 +26,7 @@ from ..log import logger
 from ..utils import aio, hw, log_exceptions
 from . import proto
 from .channel import Message
-from .proc_client import _dump_stack_traces_impl, _ProcClient
+from .proc_client import _dump_stack_traces_impl, _ProcClient, _protect_from_sigterm
 
 
 @dataclass
@@ -37,7 +37,8 @@ class ProcStartArgs:
 
 
 def proc_main(args: ProcStartArgs) -> None:
-    from .proc_client import _ProcClient
+    # The forkserver may have imported this module before the child had its name.
+    _protect_from_sigterm()
 
     inf_proc = _InferenceProc(args.runners)
 

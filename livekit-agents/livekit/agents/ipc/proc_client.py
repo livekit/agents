@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
+import signal
 import socket
 import sys
 from collections.abc import Callable, Coroutine
@@ -18,6 +20,25 @@ from .proto import (
     PingRequest,
     PongResponse,
 )
+
+
+def _protect_from_sigterm() -> None:
+    """Let the worker coordinate shutdown without changing how helpers terminate."""
+    if signal.getsignal(signal.SIGTERM) != signal.SIG_DFL:
+        return
+
+    # A caught signal resets on exec, whereas SIG_IGN would survive in external tools.
+    def _ignore(signum: int, frame: FrameType | None) -> None:
+        pass
+
+    def _reset_in_child() -> None:
+        if signal.getsignal(signal.SIGTERM) is _ignore:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+    signal.signal(signal.SIGTERM, _ignore)
+    if hasattr(os, "register_at_fork"):
+        # Other users of the same forkserver must still be able to use Process.terminate().
+        os.register_at_fork(after_in_child=_reset_in_child)
 
 
 class _ProcClient:
