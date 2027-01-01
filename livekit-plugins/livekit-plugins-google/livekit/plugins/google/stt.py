@@ -67,6 +67,11 @@ LanguagesInput = LgType | list[LgType]
 # before that timeout is reached
 _max_session_duration = 240
 
+# Upper bound on how long a retiring stream may keep delivering results after its write side is
+# closed. Google finalizes the audio it already received and then ends the RPC; this bound only
+# limits how long a stalled peer can hold back the replacement connection.
+_rotation_drain_timeout = 2.0
+
 # Google is very sensitive to background noise, so we'll ignore results with low confidence
 _default_min_confidence = 0.65
 
@@ -695,6 +700,7 @@ class SpeechStream(stt.SpeechStream):
         self._recognizer_cb = recognizer_cb
         self._config = config
         self._reconnect_event = asyncio.Event()
+        self._draining_rotation = False
         self._session_connected_at: float = 0
         self._speaking = False
         # keywords set while the user is speaking; applied at END_OF_SPEECH (latest wins)
@@ -767,7 +773,9 @@ class SpeechStream(stt.SpeechStream):
             # longer valid for the new model and must not be sent with it.
             self._config.custom_prompt_config = NOT_GIVEN
 
-        self._reconnect_event.set()
+        # The replacement will use the latest options once the retiring RPC finishes.
+        if not self._draining_rotation:
+            self._reconnect_event.set()
 
     def _on_end_of_speech(self) -> None:
         if self._pending_keywords is not None:
@@ -872,8 +880,10 @@ class SpeechStream(stt.SpeechStream):
     def _build_audio_request(
         self,
         frame: rtc.AudioFrame,
+        *,
+        version: int,
     ) -> cloud_speech_v2.StreamingRecognizeRequest | cloud_speech_v1.StreamingRecognizeRequest:
-        if self._config.version == 2:
+        if version == 2:
             return cloud_speech_v2.StreamingRecognizeRequest(audio=frame.data.tobytes())
         return cloud_speech_v1.StreamingRecognizeRequest(audio_content=frame.data.tobytes())
 
@@ -892,10 +902,11 @@ class SpeechStream(stt.SpeechStream):
             nonlocal audio_pushed
             stop_task = asyncio.create_task(should_stop.wait())
             frame_task: asyncio.Task[object] | None = None
+            version = self._config.version
             try:
                 yield self._build_init_request(client)
 
-                while True:
+                while not should_stop.is_set():
                     # Race the next-frame await against should_stop so this generator
                     # can exit even when no audio is flowing. Without this, on reconnect
                     # the generator stays parked on _input_ch and pins the previous
@@ -904,7 +915,9 @@ class SpeechStream(stt.SpeechStream):
                     done, _ = await asyncio.wait(
                         [frame_task, stop_task], return_when=asyncio.FIRST_COMPLETED
                     )
-                    if stop_task in done:
+                    # A completed read has removed this frame from the queue. Send it
+                    # before half-closing, even if the stop signal arrived with it.
+                    if frame_task not in done:
                         return
                     try:
                         frame = frame_task.result()
@@ -915,7 +928,7 @@ class SpeechStream(stt.SpeechStream):
                         frame_task = None
 
                     if isinstance(frame, rtc.AudioFrame):
-                        yield self._build_audio_request(frame)
+                        yield self._build_audio_request(frame, version=version)
                         if not audio_pushed:
                             audio_pushed = True
 
@@ -934,15 +947,25 @@ class SpeechStream(stt.SpeechStream):
                 cloud_speech_v2.StreamingRecognizeResponse
                 | cloud_speech_v1.StreamingRecognizeResponse
             ],
+            should_stop: asyncio.Event,
         ) -> None:
             self._speaking = False
             last_usage_event_time: float = 0.0
-            async for resp in stream:
+            # set by the first final result received after the session limit
+            rotate = False
+            last_final: stt.SpeechData | None = None
+
+            def handle_response(
+                resp: cloud_speech_v2.StreamingRecognizeResponse
+                | cloud_speech_v1.StreamingRecognizeResponse,
+            ) -> None:
+                nonlocal last_usage_event_time, rotate, last_final
+                is_v2 = isinstance(resp, cloud_speech_v2.StreamingRecognizeResponse)
                 if resp.results or resp.speech_event_type:
                     self._mark_provider_progress()
                 if resp.speech_event_type == (
                     cloud_speech_v2.StreamingRecognizeResponse.SpeechEventType.SPEECH_ACTIVITY_BEGIN
-                    if self._config.version == 2
+                    if is_v2
                     else cloud_speech_v1.StreamingRecognizeResponse.SpeechEventType.SPEECH_ACTIVITY_BEGIN
                 ):
                     self._event_ch.send_nowait(
@@ -954,7 +977,7 @@ class SpeechStream(stt.SpeechStream):
                     resp.speech_event_type
                     == (
                         cloud_speech_v2.StreamingRecognizeResponse.SpeechEventType.SPEECH_EVENT_TYPE_UNSPECIFIED
-                        if self._config.version == 2
+                        if is_v2
                         else cloud_speech_v1.StreamingRecognizeResponse.SpeechEventType.SPEECH_EVENT_UNSPECIFIED
                     )
                     and resp.results
@@ -966,7 +989,7 @@ class SpeechStream(stt.SpeechStream):
                         start_time_offset=self.start_time_offset,
                     )
                     if speech_data is None:
-                        continue
+                        return
 
                     if not result.is_final:
                         self._event_ch.send_nowait(
@@ -982,26 +1005,13 @@ class SpeechStream(stt.SpeechStream):
                                 alternatives=[speech_data],
                             )
                         )
+                        last_final = speech_data
                         if time.time() - self._session_connected_at > _max_session_duration:
-                            logger.debug("Google STT maximum connection time reached. Reconnecting")
-                            self._pool.remove(client)
-                            if self._speaking:
-                                self._event_ch.send_nowait(
-                                    stt.SpeechEvent(
-                                        type=stt.SpeechEventType.END_OF_SPEECH,
-                                        alternatives=[speech_data]
-                                        if speech_data.end_time > self.start_time_offset
-                                        else [],
-                                    )
-                                )
-                                self._speaking = False
-                                self._on_end_of_speech()
-                            self._reconnect_event.set()
-                            return
+                            rotate = True
 
                 if resp.speech_event_type == (
                     cloud_speech_v2.StreamingRecognizeResponse.SpeechEventType.SPEECH_ACTIVITY_END
-                    if self._config.version == 2
+                    if is_v2
                     else cloud_speech_v1.StreamingRecognizeResponse.SpeechEventType.SPEECH_ACTIVITY_END
                 ):
                     end_time = _duration_to_seconds(
@@ -1037,6 +1047,66 @@ class SpeechStream(stt.SpeechStream):
                     )
                     last_usage_event_time += audio_duration
 
+            responses = aiter(stream)
+            async for resp in responses:
+                handle_response(resp)
+                if rotate:
+                    break
+            else:
+                return
+
+            # The session limit was reached on a final result. Cancelling the RPC here would
+            # discard whatever Google is still finalizing for audio it already received, along
+            # with the stream's final usage report. Closing the write side instead makes Google
+            # finish that audio and end the RPC, so keep reading until it does. The wait is
+            # bounded so a stalled peer cannot hold back the replacement connection, and audio
+            # pushed meanwhile stays queued for it.
+            logger.debug("Google STT maximum connection time reached. Reconnecting")
+            self._draining_rotation = True
+            self._pool.remove(client)
+            should_stop.set()
+            loop = asyncio.get_running_loop()
+            drain_timeout = min(_rotation_drain_timeout, self._conn_options.final_response_timeout)
+            deadline = loop.time() + drain_timeout
+            try:
+                timed_out = False
+                while True:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    try:
+                        resp = await asyncio.wait_for(anext(responses), remaining)
+                    except StopAsyncIteration:
+                        break
+                    except asyncio.TimeoutError:
+                        timed_out = True
+                        break
+                    except GoogleAPICallError as e:
+                        # the stream is being retired and its results so far were delivered
+                        logger.debug("Google STT retiring stream failed; reconnecting", exc_info=e)
+                        break
+                    handle_response(resp)
+                if timed_out:
+                    logger.debug(
+                        "Google STT retiring stream did not finish; reconnecting",
+                        extra={"drain_timeout_s": drain_timeout},
+                    )
+            finally:
+                if self._speaking:
+                    self._event_ch.send_nowait(
+                        stt.SpeechEvent(
+                            type=stt.SpeechEventType.END_OF_SPEECH,
+                            alternatives=[last_final]
+                            if last_final is not None
+                            and last_final.end_time > self.start_time_offset
+                            else [],
+                        )
+                    )
+                    self._speaking = False
+                    self._on_end_of_speech()
+                self._reconnect_event.set()
+
         while True:
             audio_pushed = False
             try:
@@ -1057,13 +1127,14 @@ class SpeechStream(stt.SpeechStream):
                     try:
                         reconnect = await self._run_connection_tasks(
                             input_done,
-                            asyncio.create_task(process_stream(client, stream)),
+                            asyncio.create_task(process_stream(client, stream, should_stop)),
                             reconnect=self._reconnect_event,
                         )
                         if not reconnect:
                             break
                         self._reconnect_event.clear()
                     finally:
+                        self._draining_rotation = False
                         should_stop.set()
                         # Release the SDK-owned request iterator and the streaming RPC.
                         with contextlib.suppress(Exception):

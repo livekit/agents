@@ -4,11 +4,12 @@ import gc
 from types import SimpleNamespace
 
 import pytest
-from google.api_core.exceptions import Conflict
+from google.api_core.exceptions import Conflict, ServiceUnavailable
 from google.cloud.speech_v1.types import cloud_speech as cloud_speech_v1
 from google.cloud.speech_v2.types import cloud_speech as cloud_speech_v2
 from google.protobuf.duration_pb2 import Duration
 
+from livekit import rtc
 from livekit.agents import APIConnectionError, APIConnectOptions, LanguageCode
 from livekit.agents.stt import SpeechData, SpeechEvent, SpeechEventType
 from livekit.agents.types import TimedString
@@ -835,6 +836,8 @@ async def test_internal_reconnect_reanchors_audio_clock(monkeypatch, version, re
                     self.audio.append(request)
             finally:
                 await self.requests.aclose()
+            # like Google, end the RPC once the client closes its write side
+            self.responses.put_nowait(None)
 
         def cancel(self):
             self.sender.cancel()
@@ -843,7 +846,10 @@ async def test_internal_reconnect_reanchors_audio_clock(monkeypatch, version, re
             return self
 
         async def __anext__(self):
-            return await self.responses.get()
+            response = await self.responses.get()
+            if response is None:
+                raise StopAsyncIteration
+            return response
 
     async def recognize(*, requests):
         call = Call(requests)
@@ -880,9 +886,255 @@ async def test_internal_reconnect_reanchors_audio_clock(monkeypatch, version, re
             )
         await wait_until(lambda: len(calls) == 2)
         await clock.push(stream, captured_at=1010.0)
-        assert calls[0].sender.done()
+        await wait_until(calls[0].sender.done)
         assert stream.start_time_offset == pytest.approx(17.0)
         assert len(calls[0].audio) == 2  # configuration and only the first connection's audio
+    finally:
+        await stream.aclose()
+        for call in calls:
+            call.cancel()
+        await asyncio.gather(*(call.sender for call in calls), return_exceptions=True)
+
+
+class _GoogleCall:
+    """A streaming RPC that behaves like Google's for a retiring connection.
+
+    After the client closes its write side the server flushes the results for the audio it
+    already received (`tail`), then ends the RPC. Cancelling the RPC discards them. The tail is
+    held until `release_tail` is set, so a test controls when the server finishes.
+    """
+
+    def __init__(self, requests, *, tail=()):
+        self.requests = requests
+        self.tail = list(tail)
+        self.audio = []
+        self.responses = asyncio.Queue()
+        self.write_side_closed = asyncio.Event()
+        self.release_tail = asyncio.Event()
+        self.sender = asyncio.create_task(self._send())
+
+    async def _send(self):
+        try:
+            async for request in self.requests:
+                self.audio.append(request)
+        finally:
+            await self.requests.aclose()
+        self.write_side_closed.set()
+        await self.release_tail.wait()
+        for response in self.tail:
+            self.responses.put_nowait(response)
+        self.responses.put_nowait(None)
+
+    def cancel(self):
+        self.sender.cancel()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        response = await self.responses.get()
+        if response is None:
+            raise StopAsyncIteration
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+def _final_response(api, text):
+    return api.StreamingRecognizeResponse(
+        results=[
+            api.StreamingRecognitionResult(
+                is_final=True,
+                alternatives=[api.SpeechRecognitionAlternative(transcript=text)],
+            )
+        ]
+    )
+
+
+def _billed_response(api, seconds):
+    # the last response of a stream carries the billed duration
+    duration = Duration(seconds=int(seconds), nanos=round(seconds % 1 * 1e9))
+    if api is cloud_speech_v2:
+        return api.StreamingRecognizeResponse(
+            metadata=api.RecognitionResponseMetadata(total_billed_duration=duration)
+        )
+    return api.StreamingRecognizeResponse(total_billed_time=duration)
+
+
+def _rotation_stream(version, recognize):
+    options = _default_stt_options()
+    options.model = "chirp_3" if version == 2 else "default"
+    return SpeechStream(
+        stt=_FakeSTT(),
+        conn_options=APIConnectOptions(max_retry=0),
+        pool=_FakeConnectionPool(SimpleNamespace(streaming_recognize=recognize)),
+        recognizer_cb=lambda _client: "",
+        config=options,
+    )
+
+
+def _push_audio(stream):
+    stream.push_frame(rtc.AudioFrame.create(16000, 1, 1600))
+
+
+def _record_events(stream, log):
+    """Append every event to `log` as it is emitted, so a test can order it against other steps."""
+    send_nowait = stream._event_ch.send_nowait
+
+    def record(event):
+        log.append(event)
+        send_nowait(event)
+
+    stream._event_ch.send_nowait = record
+
+
+def _kinds(log):
+    return [item.type if isinstance(item, SpeechEvent) else item for item in log]
+
+
+@pytest.mark.no_concurrent
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("pending_keywords", [False, True])
+async def test_rotation_drains_pending_results_before_switching(
+    monkeypatch, version, pending_keywords
+):
+    from livekit.plugins.google import stt as google_stt
+
+    from .stt_reconnect import wait_until
+
+    monkeypatch.setattr(google_stt, "_max_session_duration", -1)
+    api = cloud_speech_v2 if version == 2 else cloud_speech_v1
+    begin = api.StreamingRecognizeResponse.SpeechEventType.SPEECH_ACTIVITY_BEGIN
+    end = api.StreamingRecognizeResponse.SpeechEventType.SPEECH_ACTIVITY_END
+    log = []
+    calls = []
+
+    async def recognize(*, requests):
+        if calls:
+            log.append("replacement connected")
+            call = _GoogleCall(requests)
+        else:
+            # results still in flight when the first final arrives
+            tail = [_final_response(api, "apartment five"), _billed_response(api, 1.0)]
+            call = _GoogleCall(requests, tail=tail)
+        calls.append(call)
+        return call
+
+    stream = _rotation_stream(version, recognize)
+    _record_events(stream, log)
+    # The old RPC's read and stop signal can complete in the same event-loop turn.
+    monkeypatch.setattr(stream._pool, "remove", lambda _client: _push_audio(stream))
+    try:
+        _push_audio(stream)
+        await wait_until(lambda: len(calls) == 1 and len(calls[0].audio) == 2)
+        calls[0].responses.put_nowait(api.StreamingRecognizeResponse(speech_event_type=begin))
+        if pending_keywords:
+            stream._pending_keywords = [("apartment", 2.0)]
+        calls[0].responses.put_nowait(_final_response(api, "Deliver it to"))
+
+        # the write side is closed, but the connection is not replaced until the RPC finishes
+        await wait_until(lambda: calls[0].write_side_closed.is_set())
+        assert len(calls) == 1
+        assert len(calls[0].audio) == 3
+
+        # Audio pushed after the half-close is kept for the replacement.
+        _push_audio(stream)
+        if pending_keywords:
+            calls[0].responses.put_nowait(api.StreamingRecognizeResponse(speech_event_type=end))
+            await wait_until(lambda: stream._pending_keywords is None)
+            assert not stream._reconnect_event.is_set()
+            assert len(calls) == 1
+
+        calls[0].release_tail.set()
+        await wait_until(lambda: len(calls) == 2 and len(calls[1].audio) == 2)
+
+        T = SpeechEventType
+        assert _kinds(log) == [
+            T.START_OF_SPEECH,
+            T.FINAL_TRANSCRIPT,
+            *([T.END_OF_SPEECH] if pending_keywords else []),
+            T.FINAL_TRANSCRIPT,
+            T.RECOGNITION_USAGE,
+            *([] if pending_keywords else [T.END_OF_SPEECH]),
+            "replacement connected",
+        ]
+        finals = [e.alternatives[0].text for e in log if _kinds([e]) == [T.FINAL_TRANSCRIPT]]
+        assert finals == ["Deliver it to", "apartment five"]
+        (usage,) = [e for e in log if _kinds([e]) == [T.RECOGNITION_USAGE]]
+        assert usage.recognition_usage.audio_duration == pytest.approx(1.0)
+    finally:
+        await stream.aclose()
+        for call in calls:
+            call.cancel()
+        await asyncio.gather(*(call.sender for call in calls), return_exceptions=True)
+
+
+@pytest.mark.no_concurrent
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("version", [1, 2])
+async def test_rotation_does_not_wait_forever_for_a_stalled_stream(monkeypatch, version):
+    from livekit.plugins.google import stt as google_stt
+
+    from .stt_reconnect import wait_until
+
+    monkeypatch.setattr(google_stt, "_max_session_duration", -1)
+    monkeypatch.setattr(google_stt, "_rotation_drain_timeout", 0.01)
+    api = cloud_speech_v2 if version == 2 else cloud_speech_v1
+    calls = []
+
+    async def recognize(*, requests):
+        # the first RPC never finishes after its write side closes
+        call = _GoogleCall(requests)
+        calls.append(call)
+        return call
+
+    stream = _rotation_stream(version, recognize)
+    try:
+        _push_audio(stream)
+        await wait_until(lambda: len(calls) == 1 and len(calls[0].audio) == 2)
+        calls[0].responses.put_nowait(_final_response(api, "Deliver it to"))
+        await wait_until(lambda: calls[0].write_side_closed.is_set())
+        _push_audio(stream)
+        await wait_until(lambda: len(calls) == 2 and len(calls[1].audio) == 2)
+        assert not stream._task.done()
+    finally:
+        await stream.aclose()
+        for call in calls:
+            call.cancel()
+        await asyncio.gather(*(call.sender for call in calls), return_exceptions=True)
+
+
+@pytest.mark.no_concurrent
+@pytest.mark.parametrize("version", [1, 2])
+async def test_rotation_continues_when_the_retiring_stream_fails(monkeypatch, version):
+    from livekit.plugins.google import stt as google_stt
+
+    from .stt_reconnect import wait_until
+
+    monkeypatch.setattr(google_stt, "_max_session_duration", -1)
+    api = cloud_speech_v2 if version == 2 else cloud_speech_v1
+    log = []
+    calls = []
+
+    async def recognize(*, requests):
+        tail = [] if calls else [_final_response(api, "apartment five"), ServiceUnavailable("gone")]
+        call = _GoogleCall(requests, tail=tail)
+        call.release_tail.set()
+        calls.append(call)
+        return call
+
+    stream = _rotation_stream(version, recognize)
+    _record_events(stream, log)
+    try:
+        _push_audio(stream)
+        await wait_until(lambda: len(calls) == 1 and len(calls[0].audio) == 2)
+        calls[0].responses.put_nowait(_final_response(api, "Deliver it to"))
+        await wait_until(lambda: calls[0].write_side_closed.is_set())
+        _push_audio(stream)
+        await wait_until(lambda: len(calls) == 2 and len(calls[1].audio) == 2)
+        # what the retiring stream delivered before failing is kept, and the failure is not raised
+        assert _kinds(log) == [SpeechEventType.FINAL_TRANSCRIPT, SpeechEventType.FINAL_TRANSCRIPT]
+        assert not stream._task.done()
     finally:
         await stream.aclose()
         for call in calls:
