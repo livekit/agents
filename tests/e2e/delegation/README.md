@@ -22,7 +22,7 @@ The run ends with a `delegation scenarios` table of file, case ID, name, result 
 
 ## Read a failure
 
-A failed scenario prints the test's `timeline` of every event in seconds since the test began (what the person said, heard, typed and read; model requests, `asked:` with their last item, and replies; backend tool steps; each message a task received, with its number and ID; kills, restarts, pauses and skips), then each agent's last log lines. Read it from the end: the assertion says what the test waited for (each wait is bounded at 20 s and ends at once when an actor failed). `replies [] (no rule fits)` marks a model request no default rule fits, which is often where a framework finding starts; a `FAILED:` line from the script service means a request a real provider would refuse.
+A failed scenario prints the test's `timeline` of every event in seconds since the test began (what the person said, heard, typed and read; model requests, `asked:` with their last item, and replies; backend tool steps; each message a task received, with its number and ID; kills, restarts, pauses and skips), then each agent's last log lines. Read it from the end: the assertion says what the test waited for (each wait is bounded at 20 s and ends at once when an actor failed). `replies [] (no rule fits)` marks a model request no default rule fits, which is often where a framework finding starts; `replied with a call to a request that allowed no tool call` marks a call the model could not make there; a `FAILED:` line from the script service means a request a real provider would refuse.
 
 Each agent's `started, logs in <dir>` line names its directory: `app-N.log` for each start and a backend's SQLite store under `threads/`; `E2E_LOG_LEVEL=debug` adds the SDK's debug lines.
 

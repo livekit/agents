@@ -160,6 +160,8 @@ class Script(Generic[P]):
             return web.json_response({"error": str(failure)})
         unfit = "" if parts or scripted else " (no rule fits)"
         self.timeline.add(actor, "replies " + json.dumps(parts) + unfit)
+        if body["tool_choice"] == "none" and not all(isinstance(part, str) for part in parts):
+            self.timeline.add(actor, "replied with a call to a request that allowed no tool call")
         await asyncio.sleep(max(0.0, received + self.first_token[role] - time.monotonic()))
         return web.json_response({"parts": parts, "seconds_per_token": self.seconds_per_token})
 
