@@ -69,6 +69,8 @@ class SpeechHandle:
         self._scheduled_at: float | None = None
         self._authorized_at: float | None = None
         self._interrupt_source: InterruptionSource | None = None  # first interrupt's cause
+        self._played_texts: list[str] = []
+        self._playback_position = 0.0
 
         self._interrupt_timeout_handle: asyncio.TimerHandle | None = None
 
@@ -182,6 +184,28 @@ class SpeechHandle:
     @property
     def chat_items(self) -> list[llm.ChatItem]:
         return self._chat_items
+
+    @property
+    def played_text(self) -> str:
+        """The text of this speech that reached the user, including speech that isn't added
+        to the chat context (``say(..., add_to_chat_ctx=False)``).
+
+        If the speech was interrupted, this is the transcript synchronized with the audio up
+        to the interruption when transcription sync is enabled, otherwise the text forwarded
+        so far. The text of each step of a multi-step reply is joined with a space.
+        It is final once the speech is done.
+        """
+        return " ".join(self._played_texts)
+
+    @property
+    def playback_position(self) -> float:
+        """How many seconds of this speech's audio played out, summed over its steps.
+
+        ``0.0`` if none of it played or the session has no audio output. With
+        ``interrupted``, it tells how far the user got before cutting in.
+        It is final once the speech is done.
+        """
+        return self._playback_position
 
     def done(self) -> bool:
         return self._done_fut.done()
@@ -315,6 +339,14 @@ class SpeechHandle:
     def _remove_item_added_callback(self, callback: Callable[[llm.ChatItem], Any]) -> None:
         """Stop notifying the callback when this speech records a chat item."""
         self._item_added_callbacks.discard(callback)
+
+    def _played_out(self, text: str, playback_position: float) -> None:
+        from ..tts._provider_format import strip_all_markup
+
+        # the text keeps expressive markup for the chat context, the user doesn't hear it
+        if text := strip_all_markup(text):
+            self._played_texts.append(text)
+        self._playback_position += playback_position
 
     def _item_added(self, items: Sequence[llm.ChatItem]) -> None:
         for item in items:
