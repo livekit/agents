@@ -292,6 +292,35 @@ async def test_horizontal_rule(text: str, expected: str):
     assert await _outputs(filter_markdown, text) == {expected}
 
 
+# --- inline code ---
+#
+# A code span loses its backticks and nothing else: what looks like markdown
+# inside it is literal. Emphasis around a span is still stripped.
+
+CODE_SPAN_CASES = [
+    ("Override `__init__` in your class.", "Override __init__ in your class."),
+    ("Call self.`__init__`() first.", "Call self.__init__() first."),
+    ("Run `ls *.py *.txt` now.", "Run ls *.py *.txt now."),
+    ("Use `_private_` names.", "Use _private_ names."),
+    ("if `__name__ == '__main__'`:", "if __name__ == '__main__':"),
+    ("Type `**kwargs` or `*args`.", "Type **kwargs or *args."),
+    ("Index with `a[i](x)` here.", "Index with a[i](x) here."),
+    ("Write **`__init__`** and _`*args`_ now.", "Write __init__ and *args now."),
+    ("See [`__init__`](https://example.com) first.", "See __init__ first."),
+    ("Removed ~~`__init__`~~ entirely.", "Removed  entirely."),
+    ('[docs](https://example.com "A ` tutorial") then try `help`.', "docs then try help."),
+    (
+        r"Use \` for **inline code** and `printf` to print it.",
+        r"Use \` for inline code and printf to print it.",
+    ),
+]
+
+
+@pytest.mark.parametrize("text,expected", CODE_SPAN_CASES)
+async def test_code_span_content_is_literal(text: str, expected: str):
+    assert await _outputs(filter_markdown, text) == {expected}
+
+
 # Emoji test data
 EMOJI_INPUT = """Hello! 😀 Welcome to our app! 🎉
 
