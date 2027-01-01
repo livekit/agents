@@ -140,6 +140,7 @@ struct FakeLlm {
     /// `None` leaves the trait default (`"unknown"`).
     model: Option<String>,
     seen: Mutex<Vec<ApiConnectOptions>>,
+    options: Option<ApiConnectOptions>,
     /// `None` means `chat()` itself raises.
     chunks: Option<Vec<LlmChunk>>,
     /// The stream dies after the scripted chunks instead of ending cleanly.
@@ -156,7 +157,15 @@ impl FakeLlm {
         fail_after: bool,
     ) -> Arc<Self> {
         let (label, model, seen) = (label.into(), model.map(Into::into), Mutex::new(vec![]));
-        Arc::new(FakeLlm { label, model, seen, chunks, fail_after, outages: AtomicUsize::new(0) })
+        Arc::new(FakeLlm {
+            label,
+            model,
+            seen,
+            options: None,
+            chunks,
+            fail_after,
+            outages: AtomicUsize::new(0),
+        })
     }
     fn new(label: &str, chunks: Option<Vec<LlmChunk>>) -> Arc<Self> {
         Self::build(label, None, chunks, false)
@@ -189,6 +198,10 @@ impl StreamOutput<LlmChunk> for VecStream {
 impl lk_agents_abi::utils::stream::ProviderStream<LlmChunk> for VecStream {}
 
 impl Llm for FakeLlm {
+    fn conn_options(&self) -> Option<ApiConnectOptions> {
+        self.options
+    }
+
     fn label(&self) -> String {
         self.label.clone()
     }
@@ -301,6 +314,49 @@ fn chunk(text: &str) -> LlmChunk {
         delta: Some(ChoiceDelta { content: Some(text.into()), ..Default::default() }),
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn a_fallback_caps_each_members_own_limits_for_attempts_and_probes() {
+    let mut primary = FakeLlm::new("primary", None);
+    Arc::get_mut(&mut primary).unwrap().options = Some(ApiConnectOptions {
+        read_timeout: Some(90.0),
+        write_timeout: None,
+        total_timeout: Some(100.0),
+        ..Default::default()
+    });
+    let mut backup = FakeLlm::new("backup", Some(vec![chunk("ok")]));
+    Arc::get_mut(&mut backup).unwrap().options =
+        Some(ApiConnectOptions { read_timeout: Some(45.0), ..Default::default() });
+    let (clock, spawner, obs) = parts();
+    let policy = ChainPolicy { attempt_timeout: Some(60.0), ..ChainPolicy::llm_defaults() };
+    let fb = FallbackLlm::new(
+        vec![primary.clone(), backup.clone()],
+        policy,
+        clock.clone(),
+        spawner,
+        obs,
+    )
+    .unwrap();
+    let mut stream = crate::llm::chat(
+        Arc::new(fb),
+        &crate::telemetry::Cx::NONE,
+        &ChatRequest::default(),
+        clock,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(drain_llm(&mut stream).await, vec![chunk("ok")]);
+    until("the recovery probe", || primary.seen.lock().len() == 2).await;
+    for attempt in primary.seen.lock().iter() {
+        assert_eq!(attempt.read_timeout, Some(60.0));
+        assert_eq!(attempt.write_timeout, Some(60.0));
+        assert_eq!(attempt.max_retry, 0);
+        assert_eq!(attempt.total_timeout, None);
+    }
+    assert_eq!(backup.seen.lock()[0].read_timeout, Some(45.0));
+    stream.close(NO_DEADLINE).await;
 }
 
 // Catches: the chain forwarding the caller's `conn_options` unchanged (N x M retries).

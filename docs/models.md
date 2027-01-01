@@ -240,6 +240,11 @@ A fallback adapter's `attempt_timeout` caps each limit of a backend attempt;
 it does not limit the duration of a healthy stream. The operation's
 `total_timeout` still bounds retries and fallback together.
 
+For `llm.FallbackAdapter`, each attempt and recovery probe uses the selected model's
+pool, connect, write and read limits unless the call or voice session supplies options.
+The adapter applies `attempt_timeout` after selecting those limits. It controls retries
+and the overall deadline, so a member's `max_retry` and `total_timeout` do not apply.
+
 ## Errors and streams
 
 `APIError`, `APIStatusError`, `APIConnectionError`, `APITimeoutError` and

@@ -1,5 +1,5 @@
 use lk_agents_abi::llm::fallback::{HostChatContext, HostTools};
-use lk_agents_abi::{ChatContext, Extra};
+use lk_agents_abi::{ApiConnectOptions, ChatContext, Extra};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -27,6 +27,7 @@ use lk_agents_net::env::ProcessEnv;
 
 pub struct LlmBackend {
     inner: Arc<dyn Llm>,
+    defaults: Option<ApiConnectOptions>,
     clock: Arc<dyn Clock>,
 }
 
@@ -36,8 +37,13 @@ impl LlmBackend {
         &self.inner
     }
 
-    pub fn new(inner: Arc<dyn Llm>, clock: Arc<dyn Clock>) -> Arc<Self> {
-        Arc::new(LlmBackend { inner, clock })
+    pub fn new(inner: Arc<dyn Llm>, clock: Arc<dyn Clock>, policy: &ChainPolicy) -> Arc<Self> {
+        // Only phase limits belong to the member. The chain owns retries and the total deadline.
+        let defaults = inner.conn_options().map(|options| ApiConnectOptions {
+            total_timeout: None,
+            ..super::conn_options_for_attempt(&options, policy)
+        });
+        Arc::new(LlmBackend { inner, defaults, clock })
     }
 
     /// One request of this entry: an `llm_request` under the adapter's span, a recovery probe's
@@ -48,7 +54,10 @@ impl LlmBackend {
         conn: &lk_agents_abi::ApiConnectOptions,
         recovery: bool,
     ) -> Result<LlmStream, ProviderError> {
-        // `dataclasses.replace(self._conn_options, ...)`, on a clone of the request.
+        let conn = match req.req.conn_options {
+            None => self.defaults.as_ref().unwrap_or(conn),
+            Some(_) => conn,
+        };
         let mut attempt = req.req.clone();
         attempt.conn_options = Some(*conn);
         let llm = self.inner.with_conn_options(conn).unwrap_or_else(|| self.inner.clone());
@@ -131,7 +140,7 @@ impl FallbackLlm {
         observer: Arc<dyn ChainObserver>,
     ) -> Result<Self, Invalid> {
         let entries =
-            llms.into_iter().map(|llm| LlmBackend::new(llm, Arc::clone(&clock))).collect();
+            llms.into_iter().map(|llm| LlmBackend::new(llm, Arc::clone(&clock), &policy)).collect();
         let chain = FallbackChain::new(entries, policy, clock, spawner, observer)?;
         Ok(FallbackLlm { chain: Arc::new(chain), label: NativeLabel::LlmFallback.as_str().into() })
     }
@@ -234,7 +243,7 @@ impl lk_agents_abi::llm::fallback::FallbackLlm for FallbackLlm {
             chat_ctx_host: Some(chat_ctx.host),
             tools,
             tools_host,
-            conn_options: Some(conn_options.unwrap_or_else(crate::fallback::caller_default)),
+            conn_options,
             parallel_tool_calls,
             tool_choice: tool_choice.as_ref().and_then(ToolChoice::from_host_json),
             extra: extra_kwargs,

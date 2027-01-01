@@ -29,8 +29,13 @@ pub async fn chat(
             error.to_string(),
         )
     })?;
-    let (given, options) = crate::retry::owner(llm.retries_itself(), options);
-    let attempt = lk_agents_abi::ChatRequest { conn_options: Some(given), ..req.clone() };
+    let retries_itself = llm.retries_itself();
+    let (given, options) = crate::retry::owner(retries_itself, options);
+    // A chain resolves omitted limits after it selects a member.
+    let mut attempt = req.clone();
+    if !retries_itself {
+        attempt.conn_options = Some(given);
+    }
     let provider = llm.with_conn_options(&given).unwrap_or_else(|| llm.clone());
     let cx = cx.clone();
     let open = std::sync::Arc::new(move || {

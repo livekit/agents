@@ -76,6 +76,37 @@ async def test_a_voice_reply_runs_under_the_sessions_options_else_the_llms_own(
     assert model.read_timeouts == [applied]
 
 
+@pytest.mark.parametrize(
+    ("surface", "override", "applied"),
+    [
+        ("chat", None, 90.0),
+        ("chat", DEFAULT_API_CONNECT_OPTIONS, 10.0),
+        ("voice", None, 90.0),
+        ("voice", SESSION, 30.0),
+        ("node", None, 90.0),
+    ],
+)
+async def test_fallback_uses_the_members_timeout_unless_overridden(
+    surface: str, override: APIConnectOptions | None, applied: float
+) -> None:
+    model = RecordingLLM(["Hello."], conn_options=SLOW)
+    async with llm.FallbackAdapter([model], attempt_timeout=120) as adapter:
+        if surface == "chat":
+            ctx = llm.ChatContext.empty()
+            if override is None:
+                await adapter.chat(chat_ctx=ctx).collect()
+            else:
+                await adapter.chat(chat_ctx=ctx, conn_options=override).collect()
+        else:
+            conn = SessionConnectOptions(llm_conn_options=override)
+            async with VoiceSession(llm=adapter, vad=None, conn_options=conn) as session:
+                if surface == "node":
+                    session.llm_node(session.default.llm_node)
+                await session.start(Agent(instructions="Help."))
+                await session.generate_reply(user_input="Hi")
+    assert model.read_timeouts == [applied]
+
+
 # Catches: a slow model cut off at 10 s in a text session or run, which take no options.
 @pytest.mark.parametrize("surface", ["text", "run"])
 async def test_a_text_run_keeps_each_llms_own_options(surface: str) -> None:

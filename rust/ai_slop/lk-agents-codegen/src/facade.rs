@@ -888,6 +888,7 @@ impl Module<'_> {
                 .iter()
                 .find(|(a, _)| *a == n)
                 .map_or_else(|| n.clone(), |(_, public)| public.clone());
+            let mut preserve_omission = false;
             let (signature, stored, value) = match (&p.ty, host_default) {
                 (Ty::Optional(inner), None) if stream.provider_default.contains(&n) => {
                     self.runtime.add("..types", "NOT_GIVEN");
@@ -904,6 +905,7 @@ impl Module<'_> {
                     (format!("{n}: {a} = {value}"), a, n.clone())
                 }
                 (Ty::Optional(inner), None) if stream.not_given && defaults_none => {
+                    preserve_omission = stream.base_args.contains(&n);
                     self.runtime.add("..types", "NOT_GIVEN");
                     self.typing.add("..types", "NotGivenOr");
                     self.runtime.add("..utils", "is_given");
@@ -923,7 +925,7 @@ impl Module<'_> {
             };
             let keyword = p.kw_only && !star;
             star |= keyword;
-            out.push(PerCall { name: n, signature, stored, value, keyword });
+            out.push(PerCall { name: n, signature, stored, value, keyword, preserve_omission });
         }
         let renamed = stream.rename.iter().map(|(n, _)| n);
         for n in stream.state.iter().chain(&stream.base_args).chain(&stream.provider_default) {
@@ -1052,14 +1054,21 @@ impl Module<'_> {
             .iter()
             .find(|m| m.rust_name == stream.op)
             .ok_or_else(|| format!("_core.{} has no operation {}", native.name, stream.op))?;
+        let per_call =
+            if stream.method.is_some() { self.per_call(op, stream)? } else { Vec::new() };
         let mut arguments = Vec::new();
         let mut keyword = false;
         for p in op.params.iter().filter(|p| !p.ty.hidden()) {
             let n = p.name.trim_start_matches("r#");
             keyword |= p.kw_only;
+            let attr = if per_call.iter().any(|p| p.name == n && p.preserve_omission) {
+                format!("self._given_{n}")
+            } else {
+                format!("self._{n}")
+            };
             let value = match stream.resolve.iter().find(|(a, _)| a == n) {
-                Some((_, f)) => format!("{}(self._{n})", self.callable(f)?),
-                None => format!("self._{n}"),
+                Some((_, f)) => format!("{}({attr})", self.callable(f)?),
+                None => attr,
             };
             arguments.push(if keyword { format!("{n}={value}") } else { value });
         }
@@ -1081,9 +1090,14 @@ impl Module<'_> {
             params.push(format!("{owner_param}: {owner_class}"));
             let mut base = vec![format!("{owner_param}={owner_param}")];
             let mut kept = String::new();
-            for p in self.per_call(op, stream)? {
+            for p in per_call {
                 params.push(format!("{}: {}", p.name, p.stored));
                 match stream.base_args.contains(&p.name) {
+                    true if p.preserve_omission => {
+                        let n = &p.name;
+                        base.push(format!("{n}={n} if {n} is not None else NOT_GIVEN"));
+                        kept.push_str(&format!("        self._given_{n}: {} = {n}\n", p.stored));
+                    }
                     true => base.push(format!("{0}={0}", p.name)),
                     // Declared, so a checker does not widen a literal it holds.
                     false => {
@@ -1105,6 +1119,8 @@ impl Module<'_> {
 
 /// One per-call parameter of a stream's native operation (`Module::per_call`).
 struct PerCall {
+    /// A base stream may resolve a default. The native operation still needs the caller's value.
+    preserve_omission: bool,
     name: String,
     /// In the provider method's signature.
     signature: String,
