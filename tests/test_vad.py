@@ -5,10 +5,11 @@ from typing import Any, cast
 import numpy as np
 import pytest
 
+from livekit import rtc
 from livekit.agents import vad
 from livekit.agents.inference import VAD as InferenceVAD
 from livekit.local_inference import VAD as NativeVAD, VAD_WINDOW_SAMPLES
-from livekit.plugins.silero import onnx_model
+from livekit.plugins.silero import VAD as SileroVAD, onnx_model
 
 from . import utils
 
@@ -220,3 +221,55 @@ async def test_plugin_checkpoint_matches_inference_vad() -> None:
         windows += 1
 
     assert windows > 100, "test audio too short to be meaningful"
+
+
+async def _collect(
+    v: vad.VAD, first: list[rtc.AudioFrame], second: list[rtc.AudioFrame]
+) -> tuple[list[tuple[vad.VADEventType, int]], list[float]]:
+    """Run two segments with a flush between them; return speech events and probabilities."""
+    stream = v.stream()
+    try:
+        for frame in first:
+            stream.push_frame(frame)
+        stream.flush()
+        for frame in second:
+            stream.push_frame(frame)
+        stream.end_input()
+        events = [ev async for ev in stream]
+    finally:
+        await stream.aclose()
+
+    inference_done = vad.VADEventType.INFERENCE_DONE
+    return (
+        [(ev.type, ev.samples_index) for ev in events if ev.type != inference_done],
+        [ev.probability for ev in events if ev.type == inference_done],
+    )
+
+
+@pytest.mark.parametrize("sample_rate", SAMPLE_RATES)
+async def test_smoothing_matches_silero_plugin(sample_rate: int) -> None:
+    """With the plugin's smoothing factor, both VADs report the same speech, also after a flush."""
+    frames, *_ = await utils.make_test_speech(chunk_duration_ms=10, sample_rate=sample_rate)
+    _, raw_probs = await _collect(InferenceVAD(min_silence_duration=0.55), frames, [])
+    # flush during speech, so a smoothed value carried over the flush would show
+    flush_at = (int(np.argmax(raw_probs)) + 1) * VAD_WINDOW_SAMPLES * 100 // 16000 + 1
+    first, second = frames[:flush_at], frames
+
+    plugin_events, plugin_probs = await _collect(
+        SileroVAD.load(min_silence_duration=0.55), first, second
+    )
+    events, probs = await _collect(
+        InferenceVAD(min_silence_duration=0.55, smoothing=0.35), first, second
+    )
+
+    assert events == plugin_events
+    assert len(events) > 0
+    if sample_rate == 16000:
+        # other rates are resampled with random dither, so their probabilities vary per run
+        np.testing.assert_allclose(probs, plugin_probs, atol=1e-2)
+
+
+@pytest.mark.parametrize("smoothing", [-0.1, 1.0])
+def test_smoothing_rejects_invalid_values(smoothing: float) -> None:
+    with pytest.raises(ValueError, match="smoothing"):
+        InferenceVAD(smoothing=smoothing)
