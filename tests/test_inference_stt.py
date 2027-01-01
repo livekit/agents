@@ -1157,6 +1157,50 @@ async def test_google_session_keyterms_reach_the_gateway(
     ] == [[*configured, "Updated"], configured]
 
 
+@pytest.mark.parametrize(
+    ("model", "key"),
+    [
+        ("assemblyai/assemblyai-stt-3-7-realtime-agent", "keyterms_prompt"),
+        ("deepgram/nova-3", "keyterm"),
+        ("openai/gpt-live-transcribe", "keywords"),
+        ("meta/muse-voice-transcribe-1.0", "keywords"),
+        ("fishaudio/transcribe-stream-2", "keyterms"),
+        ("google/gemini-transcribe-live-1", "custom_vocabulary"),
+    ],
+)
+def test_explicit_none_keyterms_do_not_fail(model: str, key: str) -> None:
+    assert _keyterms_extra_for_model(
+        model,
+        extra_kwargs={key: None},
+        session_keyterms=["LiveKit", "Aura"],
+    ) == {key: ["LiveKit", "Aura"]}
+
+
+def test_speechmatics_explicit_none_additional_vocab_does_not_fail() -> None:
+    merged = _keyterms_extra_for_model(
+        "speechmatics/linden-1",
+        extra_kwargs={"additional_vocab": None},
+        session_keyterms=["LiveKit"],
+    )
+    assert merged == {"additional_vocab": [{"content": "LiveKit"}]}
+
+
+async def test_assemblyai_null_keyterms_prompt_merges_session_keyterms() -> None:
+    gateway = _Gateway(_final_then_hang_up)
+    stt = _gateway_stt(
+        gateway,
+        "assemblyai/assemblyai-stt-3-7-realtime-agent",
+        extra_kwargs={"keyterms_prompt": None},
+    )
+    assert stt.capabilities.keyterms is True
+    stt._update_session_keyterms(["LiveKit", "AssemblyAI"])
+
+    await _run_to_end(stt)
+
+    extra = gateway.messages("session.create")[0]["settings"]["extra"]
+    assert extra["keyterms_prompt"] == ["LiveKit", "AssemblyAI"]
+
+
 @pytest.mark.parametrize("close_code", [1000, 1011])
 async def test_socket_close_after_input_end_is_accepted(close_code: int) -> None:
     async def handler(ws: _GatewaySocket, event: dict[str, Any]) -> None:
