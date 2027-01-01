@@ -235,7 +235,7 @@ class RealtimeModel(llm.RealtimeModel):
             conn_options: Connection timeout and retries.
         """
         access_token = _resolve_access_token(api_key, access_token)
-        _validate_url(url)
+        _validate_url(url, allow_insecure_ws=access_token == _INFERENCE_ACCESS_TOKEN)
         if not model.strip():
             raise ValueError("model must be non-empty")
         if delegation is not None and delegation != "auto" and delegation not in _DELEGATION_TYPES:
@@ -1869,7 +1869,7 @@ def _bare_key(api_key: str) -> str:
     return api_key
 
 
-def _validate_url(url: str) -> None:
+def _validate_url(url: str, *, allow_insecure_ws: bool = False) -> None:
     parsed = urlparse(url)
     if (
         not parsed.hostname
@@ -1877,7 +1877,8 @@ def _validate_url(url: str) -> None:
         or parsed.password is not None
         or parsed.fragment
         or not (
-            parsed.scheme == "wss" or (parsed.scheme == "ws" and parsed.hostname in _LOCAL_HOSTS)
+            parsed.scheme == "wss"
+            or (parsed.scheme == "ws" and (allow_insecure_ws or parsed.hostname in _LOCAL_HOSTS))
         )
     ):
         raise ValueError(
