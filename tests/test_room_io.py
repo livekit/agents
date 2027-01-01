@@ -11,6 +11,7 @@ import pytest
 from livekit import rtc
 from livekit.agents import NOT_GIVEN, Agent, AgentSession, utils
 from livekit.agents.types import TOPIC_CHAT
+from livekit.agents.vad import VAD, VADEvent, VADEventType, VADStream
 from livekit.agents.voice.io import PlaybackFinishedEvent
 from livekit.agents.voice.room_io._input import (
     _ParticipantAudioInputStream,
@@ -230,6 +231,143 @@ def _make_audio_input_stream(
         auto_gain_control=False,
         pre_connect_audio_handler=None,
     )
+
+
+# -- utterance capture -------------------------------------------------------
+
+
+def _capture_input() -> tuple[RoomIO, _ParticipantAudioInputStream, utils.aio.Chan]:
+    room = _FakeRoom()
+    room_io = RoomIO(MagicMock(), room)
+    audio = room_io._audio_input = _make_audio_input_stream(room, noise_cancellation=None)
+    audio.set_participant("test-user")
+    events = utils.aio.Chan()
+    source = MagicMock()
+    source.__aiter__.side_effect = lambda: events
+    source.aclose = AsyncMock(side_effect=events.close)
+    with patch("livekit.rtc.AudioStream.from_track", return_value=source):
+        audio._on_track_available(*_make_track_available_args())
+    return room_io, audio, events
+
+
+def _capture_vad() -> tuple[MagicMock, utils.aio.Chan[VADEvent], asyncio.Event]:
+    vad = MagicMock(spec=VAD)
+    events = utils.aio.Chan[VADEvent]()
+    started = asyncio.Event()
+    detector = vad.stream.return_value = MagicMock(spec=VADStream)
+    detector.__aiter__.side_effect = lambda: events
+    detector.push_frame.side_effect = lambda frame: started.set()
+    return vad, events, started
+
+
+@pytest.mark.asyncio
+async def test_capture_user_utterance_requires_live_input_and_bounded_timeout() -> None:
+    room_io = RoomIO(MagicMock(), _FakeRoom())
+    vad = MagicMock(spec=VAD)
+    assert await room_io.capture_user_utterance(vad=vad) is None
+    for timeout in (0, -1, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="timeout"):
+            await room_io.capture_user_utterance(vad=vad, timeout=timeout)
+    vad.stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_capture_user_utterance_only_observes_live_frames_after_request() -> None:
+    room_io, audio, source = _capture_input()
+    vad, events, started = _capture_vad()
+    before, answer = (rtc.AudioFrame.create(24000, 1, 1200) for _ in range(2))
+    try:
+        source.send_nowait(SimpleNamespace(frame=before))
+        assert await anext(audio) is before
+        capture = asyncio.create_task(room_io.capture_user_utterance(vad=vad))
+        await asyncio.sleep(0)
+        source.send_nowait(SimpleNamespace(frame=answer))
+        assert await anext(audio) is answer
+        await asyncio.wait_for(started.wait(), 1)
+        events.send_nowait(VADEvent(VADEventType.START_OF_SPEECH, 0, 0, 0, 0))
+        speech = VADEvent(VADEventType.END_OF_SPEECH, 1200, 0.05, 0.05, 0, [answer])
+        events.send_nowait(speech)
+        assert await capture is speech
+        vad.stream.return_value.push_frame.assert_called_once_with(answer)
+        vad.stream.return_value.aclose.assert_awaited_once()
+    finally:
+        await audio.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["participant", "track", "detach", "eof", "close"])
+async def test_capture_user_utterance_discards_interrupted_answer(stop: str) -> None:
+    room_io, audio, source = _capture_input()
+    vad, events, started = _capture_vad()
+    frame = rtc.AudioFrame.create(24000, 1, 1200)
+    try:
+        capture = asyncio.create_task(room_io.capture_user_utterance(vad=vad))
+        await asyncio.sleep(0)
+        source.send_nowait(SimpleNamespace(frame=frame))
+        await asyncio.wait_for(started.wait(), 1)
+        events.send_nowait(VADEvent(VADEventType.END_OF_SPEECH, 1200, 0.05, 0.05, 0, [frame]))
+        if stop == "participant":
+            audio.set_participant("other")
+        elif stop == "track":
+            with patch("livekit.rtc.AudioStream.from_track", return_value=_MockAudioStream()):
+                audio._on_track_available(*_make_track_available_args())
+        elif stop == "detach":
+            audio.on_detached()
+            audio.on_attached()
+        elif stop == "eof":
+            source.close()
+        else:
+            await audio.aclose()
+        assert await asyncio.wait_for(capture, 1) is None
+        vad.stream.return_value.aclose.assert_awaited_once()
+    finally:
+        await audio.aclose()
+
+
+@pytest.mark.asyncio
+async def test_capture_user_utterance_detector_failure_keeps_audio_flowing() -> None:
+    room_io, audio, source = _capture_input()
+    vad, _, _ = _capture_vad()
+    vad.stream.return_value.push_frame.side_effect = RuntimeError("detector failed")
+    frame = rtc.AudioFrame.create(24000, 1, 1200)
+    try:
+        capture = asyncio.create_task(room_io.capture_user_utterance(vad=vad))
+        await asyncio.sleep(0)
+        source.send_nowait(SimpleNamespace(frame=frame))
+        with pytest.raises(RuntimeError, match="detector failed"):
+            await capture
+        vad.stream.return_value.aclose.assert_awaited_once()
+        assert await anext(audio) is frame
+        source.send_nowait(SimpleNamespace(frame=frame))
+        assert await anext(audio) is frame
+    finally:
+        await audio.aclose()
+
+
+@pytest.mark.asyncio
+async def test_capture_user_utterance_cancel_and_retry() -> None:
+    room_io, audio, source = _capture_input()
+    vad, _, started = _capture_vad()
+    frame = rtc.AudioFrame.create(24000, 1, 1200)
+    try:
+        capture = asyncio.create_task(room_io.capture_user_utterance(vad=vad))
+        await asyncio.sleep(0)
+        source.send_nowait(SimpleNamespace(frame=frame))
+        await asyncio.wait_for(started.wait(), 1)
+        with pytest.raises(RuntimeError, match="already capturing"):
+            await room_io.capture_user_utterance(vad=vad)
+        capture.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await capture
+        vad.stream.return_value.aclose.assert_awaited_once()
+        retry, _, _ = _capture_vad()
+        assert await room_io.capture_user_utterance(vad=retry, timeout=0.1) is None
+        retry.stream.return_value.aclose.assert_awaited_once()
+        assert await anext(audio) is frame
+        source.send_nowait(SimpleNamespace(frame=frame))
+        assert await anext(audio) is frame
+    finally:
+        await audio.aclose()
 
 
 # -- teardown tests -----------------------------------------------------------
