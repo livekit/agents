@@ -94,7 +94,7 @@ class WordTokenizer(tokenizer.WordTokenizer):
         ]
 
     def stream(self, *, language: str | None = None) -> tokenizer.WordStream:
-        return token_stream.BufferedWordStream(
+        return _BasicWordStream(
             tokenizer=functools.partial(
                 _basic_word.split_words,
                 ignore_punctuation=self._ignore_punctuation,
@@ -102,11 +102,39 @@ class WordTokenizer(tokenizer.WordTokenizer):
                 retain_format=self._retain_format,
                 # a CJK reply has no spaces, so a word stream (e.g. a TTS input) would
                 # otherwise hold all of it until the end
+                stream_boundaries=True,
                 split_cjk_clauses=True,
             ),
             min_token_len=1,
             min_ctx_len=1,  # ignore
         )
+
+
+class _BasicWordStream(token_stream.BufferedWordStream):
+    """Emit complete basic words without re-tokenizing every remaining suffix."""
+
+    def push_text(self, text: str) -> None:
+        self._check_not_closed()
+        if not text:
+            return
+
+        buf = self._in_buf + text
+        words = self._tokenize_fnc(buf)
+        if len(words) < 2:
+            self._in_buf = buf
+            return
+
+        # The final word may continue in the next chunk. Keep its original whitespace
+        # and any skipped punctuation by slicing at the last emitted raw offset.
+        end = 0
+        for i in range(len(words) - 1):
+            item = words[i]
+            assert isinstance(item, tuple)  # split_words always returns offsets
+            word, _, end = item
+            self._event_ch.send_nowait(
+                tokenizer.TokenData(token=word, segment_id=self._current_segment_id)
+            )
+        self._in_buf = buf[end:]
 
 
 def hyphenate_word(word: str) -> list[str]:

@@ -27,6 +27,7 @@ def split_words(
     split_character: bool = False,
     retain_format: bool = False,
     split_cjk_clauses: bool = False,
+    stream_boundaries: bool = False,
 ) -> list[tuple[str, int, int]]:
     """
     Split text into words, supporting both space-separated languages (like English)
@@ -75,6 +76,9 @@ def split_words(
             split_cjk_clauses
             and char in _CJK_CLAUSE_PUNCTUATION
             and pos > 0
+            # Streaming historically re-tokenized the suffix after each emitted
+            # word. A clause mark at that boundary has no preceding character.
+            and not (stream_boundaries and words and words[-1][2] == pos)
             and _CJK_TEXT.match(text[pos - 1])
             # a "，" or "：" inside a full-width number like １，０００ or １０：３０, which a
             # TTS would stop reading as one number once the words are joined with a space

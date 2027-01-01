@@ -914,3 +914,78 @@ def test_basic_sent_retain_format_preserves_line_start_initials(text: str) -> No
         "Preferred provider",
         "J. Smith will handle your request.",
     ]
+
+
+async def test_word_stream_scans_bulk_input_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from livekit.agents.tokenize import _basic_word
+
+    original = _basic_word.split_words
+    scans: list[str] = []
+
+    def counted(text: str, **kwargs: bool) -> list[tuple[str, int, int]]:
+        scans.append(text)
+        return original(text, **kwargs)
+
+    monkeypatch.setattr(_basic_word, "split_words", counted)
+    stream = basic.WordTokenizer(ignore_punctuation=False, retain_format=True).stream()
+    text = "hello  world!\nnext par"
+    stream.push_text(text)
+    assert scans == [text]
+    stream.push_text("t")
+    stream.flush()
+    stream.push_text("second segment")
+    stream.end_input()
+    events = [event async for event in stream]
+    assert [event.token for event in events] == [
+        "hello",
+        "  world!",
+        "\nnext",
+        " part",
+        "second",
+        " segment",
+    ]
+    assert len({event.segment_id for event in events[:4]}) == 1
+    assert events[3].segment_id != events[4].segment_id
+
+
+async def test_word_stream_keeps_context_sensitive_clause_boundaries() -> None:
+    stream = basic.WordTokenizer(ignore_punctuation=False, split_character=True).stream()
+    stream.push_text("中，abc def")
+    stream.end_input()
+    assert [event.token async for event in stream] == ["中", "，abc", "def"]
+
+
+@pytest.mark.parametrize("split_character", [True, False])
+async def test_word_stream_scans_clause_marks_once(
+    monkeypatch: pytest.MonkeyPatch, split_character: bool
+) -> None:
+    from livekit.agents.tokenize import _basic_word
+
+    original = _basic_word.split_words
+    scans = 0
+
+    def counted(text: str, **kwargs: bool) -> list[tuple[str, int, int]]:
+        nonlocal scans
+        scans += 1
+        return original(text, **kwargs)
+
+    monkeypatch.setattr(_basic_word, "split_words", counted)
+    options = {
+        "ignore_punctuation": False,
+        "split_character": split_character,
+        "retain_format": True,
+    }
+    stream = basic.WordTokenizer(**options).stream()
+    reference = token_stream.BufferedWordStream(
+        tokenizer=functools.partial(original, **options, split_cjk_clauses=True),
+        min_token_len=1,
+        min_ctx_len=1,
+    )
+    text = "中，abc def １０：３０、はい。！次の予約です。" * 4
+    stream.push_text(text)
+    assert scans == 1
+    reference.push_text(text)
+    for s in (stream, reference):
+        s.push_text("続き")
+        s.end_input()
+    assert [e.token async for e in stream] == [e.token async for e in reference]
