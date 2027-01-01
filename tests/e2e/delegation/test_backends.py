@@ -151,6 +151,8 @@ async def test_q1_questions_from_three_backends_are_asked_one_per_turn_in_arriva
         assert await call.hear() == f"Breakfast is included. {DEPART}"
         await call.say("Tuesday for the flight", answers=flight)
         assert await call.hear() == CHECK_IN
+        # the car's question waits for the person's next turn
+        await call.hears_nothing(3.0)
         await call.say("Wednesday for the hotel", answers=hotel)
         assert await call.hear() == PICK_UP
         await call.say("Thursday for the car", answers=car)
@@ -174,6 +176,19 @@ async def test_q3_an_answer_naming_its_backend_reaches_only_that_backend(
         assert await hotel.received(now=True) == [TRIP]
         await call.say("Wednesday for the hotel", answers=hotel)
         assert await hotel.received() == [TRIP, "Wednesday for the hotel"]
+
+
+async def test_q3_one_answer_for_two_backends_reaches_each(delegation: Delegation) -> None:
+    """The person has heard a question about the flight and one about the hotel, and says "Tuesday
+    for both". Each backend gets that answer."""
+    flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
+    async with delegation.call() as call:
+        flight, hotel = await trip(call, flights, hotels)
+        await two_questions(call, flight, hotel)
+
+        await call.say("Tuesday for both", answers=(flight, hotel))
+        assert await flight.received() == [TRIP, "Tuesday for both"]
+        assert await hotel.received() == [TRIP, "Tuesday for both"]
 
 
 async def test_q3_an_answer_that_fits_both_backends_questions_is_clarified(

@@ -71,7 +71,7 @@ async def test_two_tasks_at_once_on_one_live_backend_are_each_heard(delegation: 
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=travel)
         flight = await travel.task()
-        # the tool reports and is released: the backend's model is free when the change arrives
+        # the tool reports and is released: the backend's model is free for the next request
         await flight.update("Searching flights to Lisbon.")
         assert await call.hear() == "Searching flights to Lisbon."
 
@@ -219,8 +219,8 @@ async def test_a_task_asking_the_same_words_again_asks_a_new_question(
 async def test_a_question_presented_with_no_words_is_not_offered_again_without_limit(
     delegation: Delegation,
 ) -> None:
-    """The frontend's model stays silent when it should ask the backend's question. It is given the
-    question at most three times in five seconds, not in an endless loop."""
+    """The frontend's model stays silent when it should ask the backend's question. It is asked one
+    to three times in five seconds, not in an endless loop."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -233,7 +233,7 @@ async def test_a_question_presented_with_no_words_is_not_offered_again_without_l
 
         await asyncio.sleep(5.0)
         asked_again = len(delegation.requests(FRONTEND)) - asked
-        assert asked_again <= 3
+        assert 1 <= asked_again <= 3
 
 
 @GROUPED
@@ -301,6 +301,8 @@ async def test_q1_at_most_two_questions_are_asked_before_the_person_speaks(
             await sunday.ask("How many people for Sunday?")
 
         assert await call.hear() == f"Yes, there is parking. {FRIDAY} {SATURDAY}"
+        # the third question waits for the person's next turn
+        await call.hears_nothing(3.0)
         await call.say("Six Friday, four Saturday", answers=(friday, saturday))
         assert await call.hear() == "How many people for Sunday?"
 
@@ -602,8 +604,8 @@ async def test_c1_a_change_reaches_the_running_task(delegation: Delegation) -> N
 async def test_c1_a_change_taken_before_the_tasks_first_result_decides_how_the_task_ends(
     delegation: Delegation,
 ) -> None:
-    """The person changes Friday to Saturday before the backend has said anything. They hear only of
-    the table on Saturday, not of one on Friday."""
+    """The person changes Friday to Saturday before the backend has said anything. The next booking
+    they hear of is the table on Saturday, not one on Friday."""
     restaurant = delegation.backend("restaurant", inbox="live")
     async with delegation.call() as call:
         await call.say("Find a table on Friday for six", starts=restaurant)
@@ -623,7 +625,7 @@ async def test_c1_a_change_to_a_queue_backend_is_the_tasks_next_turn(
     delegation: Delegation,
 ) -> None:
     """The person changes Friday to Saturday on a backend that does one thing at a time. The change
-    waits until the work for Friday ends, and the person hears only of the table on Saturday."""
+    waits until the work for Friday ends, and the next booking they hear of is on Saturday."""
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
         await call.say("Find a table on Friday for six", starts=restaurant)
@@ -734,8 +736,12 @@ async def test_r1_a_result_waits_for_the_person_to_finish_speaking(delegation: D
 
         async with call.speaking("Is breakfast included?", reply="Breakfast is included."):
             await flight.finish("Your flight to Lisbon is booked.")
-        heard = {await call.hear(), await call.hear()}
-        assert heard == {"Breakfast is included.", "Your flight to Lisbon is booked."}
+        # the booking is heard in the answer's reply or after it
+        answer = "Breakfast is included."
+        booked = "Your flight to Lisbon is booked."
+        heard = await call.hear()
+        if heard != f"{answer} {booked}":
+            assert {heard, await call.hear()} == {answer, booked}
         assert call.talked_over() == []
 
 
@@ -835,11 +841,9 @@ async def test_r3_a_cut_off_result_is_not_replayed_whole(delegation: Delegation)
         delegation.override(
             FRONTEND,
             "It leaves at nine. The reference is ABC123.",
-            shown="What time does it leave?",
+            shown='They heard up to: "Your',
         )
         await call.say("What time does it leave?", reply="It leaves at nine.")
-        # what the frontend's model has to tell the missed part from
-        await delegation.told(FRONTEND, 'They heard up to: "Your')
         assert await call.hear() == "It leaves at nine. The reference is ABC123."
         await call.hears_nothing(3.0)
 

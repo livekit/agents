@@ -264,8 +264,8 @@ async def test_a_request_queued_past_the_wait_timeout_fails_lease_timeout(
 async def test_a_request_to_a_backend_that_never_answers_is_not_sent_after_it_recovers(
     delegation: Delegation,
 ) -> None:
-    """The backend hangs until the person's request fails, and they ask again once it is back. Only
-    the second request reaches the backend, so one flight is booked and not two."""
+    """The backend hangs until the person's request fails, and they ask again once it is back. The
+    backend gets one request, not two."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         delegation.pause(flights)
@@ -385,7 +385,7 @@ async def test_a4_one_turn_answers_a_question_and_starts_other_work(delegation: 
 
 async def test_a9_a_result_withdraws_the_progress_it_overtook(delegation: Delegation) -> None:
     """The backend reports progress and then finishes, all while the frontend is talking about
-    breakfast. The person hears only the booking, not the outdated report."""
+    breakfast. The next thing the person hears is the booking, not the outdated report."""
     flights = delegation.backend("flights")
     breakfast = "Breakfast is included every morning, from seven until half past ten."
     async with delegation.call() as call:
