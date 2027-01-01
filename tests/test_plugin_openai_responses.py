@@ -1180,3 +1180,85 @@ async def test_completed_function_call_is_emitted(transport_kind: str, status: s
     assert [(c.name, c.arguments) for c in tool_calls] == [
         ("set_temperature", '{"temperature": 21}')
     ]
+
+
+@pytest.mark.parametrize("status_code", [429, 503])
+async def test_ws_handshake_error_preserves_status_and_retry_after(status_code: int) -> None:
+    """Default WebSocket transport must preserve status and Retry-After on upgrade rejections
+    so FallbackAdapter defers recovery probes instead of probing immediately."""
+    llm_model = ResponsesLLM(model="gpt-4.1", api_key="test-key")
+    assert llm_model._ws is not None
+
+    handshake_error = aiohttp.WSServerHandshakeError(
+        MagicMock(),
+        (),
+        status=status_code,
+        message="Service Unavailable" if status_code == 503 else "Too Many Requests",
+        headers={"Retry-After": "15", "x-request-id": "req-ws-1"},  # type: ignore[arg-type]
+    )
+    session = MagicMock()
+    session.ws_connect = AsyncMock(side_effect=handshake_error)
+    llm_model._ws._ensure_http_session = lambda: session  # type: ignore[method-assign]
+
+    try:
+        with pytest.raises(APIStatusError) as exc_info:
+            await llm_model.chat(
+                chat_ctx=agents_llm.ChatContext.empty(),
+                conn_options=APIConnectOptions(max_retry=0),
+            ).collect()
+
+        err = exc_info.value
+        assert err.status_code == status_code
+        assert err.retry_after == 15.0
+        assert err.request_id == "req-ws-1"
+        assert err.retryable is True
+    finally:
+        await llm_model.aclose()
+
+
+async def test_ws_handshake_499_raises_connection_error() -> None:
+    """HTTP 499 on WebSocket upgrade must surface as a retryable APIConnectionError, not
+    APIStatusError(499), which LLMStream treats as an intentional cancellation and ends
+    silently without retrying or failing over."""
+    llm_model = ResponsesLLM(model="gpt-4.1", api_key="test-key")
+    assert llm_model._ws is not None
+
+    handshake_error = aiohttp.WSServerHandshakeError(
+        MagicMock(),
+        (),
+        status=499,
+        message="Client Closed Request",
+    )
+    session = MagicMock()
+    session.ws_connect = AsyncMock(side_effect=handshake_error)
+    llm_model._ws._ensure_http_session = lambda: session  # type: ignore[method-assign]
+
+    try:
+        with pytest.raises(APIConnectionError) as exc_info:
+            await llm_model.chat(
+                chat_ctx=agents_llm.ChatContext.empty(),
+                conn_options=APIConnectOptions(max_retry=0),
+            ).collect()
+
+        assert exc_info.value.retryable is True
+        assert "499" in exc_info.value.message
+    finally:
+        await llm_model.aclose()
+
+
+async def test_ws_non_handshake_client_error_still_raises_connection_error() -> None:
+    llm_model = ResponsesLLM(model="gpt-4.1", api_key="test-key")
+    assert llm_model._ws is not None
+
+    session = MagicMock()
+    session.ws_connect = AsyncMock(side_effect=aiohttp.ClientError("network unreachable"))
+    llm_model._ws._ensure_http_session = lambda: session  # type: ignore[method-assign]
+
+    try:
+        with pytest.raises(APIConnectionError):
+            await llm_model.chat(
+                chat_ctx=agents_llm.ChatContext.empty(),
+                conn_options=APIConnectOptions(max_retry=0),
+            ).collect()
+    finally:
+        await llm_model.aclose()

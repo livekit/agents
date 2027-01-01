@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from typing import Any, Protocol, cast
 
 import aiohttp
@@ -28,7 +28,13 @@ from openai.types.shared_params import ResponsesModel
 from yarl import URL
 
 from .. import llm, utils
-from .._exceptions import APIConnectionError, APIStatusError, APITimeoutError
+from .._exceptions import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    create_api_error_from_http,
+    retry_after_from_headers,
+)
 from ..inference.llm import drop_unsupported_params
 from ..log import logger
 from ..types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
@@ -94,6 +100,18 @@ class ResponsesWebsocket:
                 ),
                 timeout,
             )
+        except aiohttp.WSServerHandshakeError as e:
+            if e.status == 499:
+                # LLMStream treats APIStatusError(499) as an intentional cancellation and ends
+                # the stream cleanly without retrying or failing over.
+                raise APIConnectionError("Responses WebSocket upgrade failed (HTTP 499)") from e
+            headers: Mapping[str, str] = e.headers or {}
+            raise create_api_error_from_http(
+                e.message,
+                status=e.status,
+                request_id=headers.get("x-request-id") or headers.get("X-Request-Id"),
+                retry_after=retry_after_from_headers(headers, status_code=e.status),
+            ) from e
         except aiohttp.ClientError as e:
             raise APIConnectionError("failed to connect to OpenAI Responses WebSocket") from e
         except asyncio.TimeoutError as e:
@@ -393,6 +411,9 @@ class ResponsesLLMStream(llm.LLMStream):
                     request_id=e.request_id,
                     body=e.body,
                     retryable=retryable,
+                    retry_after=retry_after_from_headers(
+                        e.response.headers, status_code=e.status_code
+                    ),
                 )
             except (APIConnectionError, APIStatusError, APITimeoutError) as e:
                 if not retryable:
