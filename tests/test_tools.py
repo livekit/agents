@@ -903,6 +903,82 @@ class TestNullSentinelForDefaults:
     resolves the sentinel in _prepare_function_arguments. Without the flag,
     defaults are dropped and fields stay required and non-nullable."""
 
+    @pytest.mark.parametrize("source, expected_limit", [("local", 5), ("remote", 20)])
+    def test_nested_union_selects_the_matching_tool_default(self, source: str, expected_limit: int):
+        class LocalSearch(BaseModel):
+            source: Literal["local"] | None
+            limit: int = 5
+
+        class RemoteSearch(BaseModel):
+            source: Literal["remote"] | None
+            limit: int = 20
+
+        @function_tool
+        async def search(query: LocalSearch | RemoteSearch) -> int:
+            """Search the selected source."""
+            return query.limit
+
+        args, _ = prepare_function_arguments(
+            fnc=search, json_arguments={"query": {"source": source, "limit": None}}
+        )
+        assert args[0].limit == expected_limit
+
+    def test_nullable_integer_accepts_whole_number_float_when_matching_defaults(self):
+        class Search(BaseModel):
+            offset: int | None
+            limit: int = 20
+
+        @function_tool
+        async def search(query: Search | None) -> int:
+            """Search from the given offset."""
+            return query.limit if query else 0
+
+        args, _ = prepare_function_arguments(
+            fnc=search, json_arguments='{"query": {"offset": 3.0, "limit": null}}'
+        )
+        assert args[0] == Search(offset=3, limit=20)
+
+    def test_float_variant_supplies_its_own_default_for_integral_float(self):
+        class IntegerSearch(BaseModel):
+            offset: int = Field(le=2)
+            limit: int = 5
+
+        class FloatSearch(BaseModel):
+            offset: float
+            limit: int = 20
+
+        @function_tool
+        async def search(query: IntegerSearch | FloatSearch) -> int:
+            """Search from the given offset."""
+            return query.limit
+
+        args, _ = prepare_function_arguments(
+            fnc=search, json_arguments='{"query": {"offset": 3.0, "limit": null}}'
+        )
+        assert args[0] == FloatSearch(offset=3.0, limit=20)
+
+    @pytest.mark.parametrize("inclusive", [True, False])
+    @pytest.mark.parametrize("offset", [0.0, 2.0, 10.0, 12.0, 15.0])
+    def test_numeric_bounds_select_the_matching_tool_default(self, offset: float, inclusive: bool):
+        class IntegerSearch(BaseModel):
+            offset: int
+            limit: int = Field(default=5, le=10)
+
+        class FloatSearch(BaseModel):
+            offset: float = Field(ge=2, le=12) if inclusive else Field(gt=2, lt=12)
+            limit: int = 20
+
+        @function_tool
+        async def search(query: IntegerSearch | FloatSearch) -> int:
+            """Search from the given offset."""
+            return query.limit
+
+        args, _ = prepare_function_arguments(
+            fnc=search, json_arguments={"query": {"offset": offset, "limit": None}}
+        )
+        in_range = 2 <= offset <= 12 if inclusive else 2 < offset < 12
+        assert args[0].limit == (20 if in_range else 5)
+
     def test_sentinel_flag_advertises_null_for_all_defaulted_shapes(self):
         schema = to_strict_json_schema(_DefaultedFieldsModel, null_sentinel_for_defaults=True)
         for field in ("count", "label", "value", "child"):

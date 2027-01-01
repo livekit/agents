@@ -377,9 +377,13 @@ def _inject_schema_defaults(value: Any, *, schema: dict[str, Any], root: dict[st
     for union_key in ("anyOf", "oneOf"):
         variants = schema.get(union_key)
         if isinstance(variants, list):
-            for variant in variants:
-                if isinstance(variant, dict) and _json_schema_matches(value, variant, root=root):
-                    return _inject_schema_defaults(value, schema=variant, root=root)
+            # Prefer a direct match before treating integral floats as integers.
+            for allow_integral_float in (False, True):
+                for variant in variants:
+                    if isinstance(variant, dict) and _json_schema_matches(
+                        value, variant, root=root, allow_integral_float=allow_integral_float
+                    ):
+                        return _inject_schema_defaults(value, schema=variant, root=root)
 
     if isinstance(value, dict):
         properties = schema.get("properties")
@@ -468,7 +472,9 @@ def _json_schema_allows_null(
     return True
 
 
-def _json_schema_matches(value: Any, schema: dict[str, Any], *, root: dict[str, Any]) -> bool:
+def _json_schema_matches(
+    value: Any, schema: dict[str, Any], *, root: dict[str, Any], allow_integral_float: bool = False
+) -> bool:
     ref = schema.get("$ref")
     if isinstance(ref, str):
         resolved = _strict.resolve_ref(root=root, ref=ref)
@@ -478,16 +484,44 @@ def _json_schema_matches(value: Any, schema: dict[str, Any], *, root: dict[str, 
     if value is None and "default" in schema and not _json_schema_allows_null(schema, root=root):
         return True
 
+    # A nested union (e.g. a nullable literal) can distinguish the outer variants.
+    for union_key in ("anyOf", "oneOf"):
+        variants = schema.get(union_key)
+        if isinstance(variants, list) and not any(
+            isinstance(variant, dict)
+            and _json_schema_matches(
+                value, variant, root=root, allow_integral_float=allow_integral_float
+            )
+            for variant in variants
+        ):
+            return False
+
     if "const" in schema and value != schema["const"]:
         return False
     enum = schema.get("enum")
     if isinstance(enum, list) and value not in enum:
         return False
 
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            return False
+        if "maximum" in schema and value > schema["maximum"]:
+            return False
+        if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
+            return False
+        if "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"]:
+            return False
+
     typ = schema.get("type")
     if isinstance(typ, list):
-        return any(_json_type_matches(value, item) for item in typ if isinstance(item, str))
-    if isinstance(typ, str) and not _json_type_matches(value, typ):
+        return any(
+            _json_type_matches(value, item, allow_integral_float=allow_integral_float)
+            for item in typ
+            if isinstance(item, str)
+        )
+    if isinstance(typ, str) and not _json_type_matches(
+        value, typ, allow_integral_float=allow_integral_float
+    ):
         return False
 
     if isinstance(value, dict):
@@ -507,14 +541,14 @@ def _json_schema_matches(value: Any, schema: dict[str, Any], *, root: dict[str, 
             for key, item in value.items():
                 property_schema = properties.get(key)
                 if isinstance(property_schema, dict) and not _json_schema_matches(
-                    item, property_schema, root=root
+                    item, property_schema, root=root, allow_integral_float=allow_integral_float
                 ):
                     return False
 
     return True
 
 
-def _json_type_matches(value: Any, typ: str) -> bool:
+def _json_type_matches(value: Any, typ: str, *, allow_integral_float: bool = False) -> bool:
     if typ == "null":
         return value is None
     if typ == "object":
@@ -524,6 +558,8 @@ def _json_type_matches(value: Any, typ: str) -> bool:
     if typ == "boolean":
         return isinstance(value, bool)
     if typ == "integer":
+        if isinstance(value, float):
+            return allow_integral_float and value.is_integer()
         return isinstance(value, int) and not isinstance(value, bool)
     if typ == "number":
         return isinstance(value, int | float) and not isinstance(value, bool)
