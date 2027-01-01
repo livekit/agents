@@ -287,6 +287,17 @@ async def test_an_utterance_becomes_events_with_times(server: Server, connect: A
     assert not peer.sent("finalize")
 
 
+def test_the_session_flushes_only_if_the_server_ends_no_utterance() -> None:
+    """Its flush follows the turn detector and may cut in two what the user says next."""
+    vartaloop_stt = STT(api_key="key")
+    assert vartaloop_stt.capabilities.manual_flush is False
+    vartaloop_stt.update_options(endpointing_ms=0)
+    assert vartaloop_stt.capabilities.manual_flush is True
+    vartaloop_stt.update_options(language="en")
+    assert vartaloop_stt.capabilities.manual_flush is True
+    assert STT(api_key="key", endpointing_ms=0).capabilities.manual_flush is True
+
+
 async def test_a_flush_is_answered_even_if_nothing_is_left_to_say(
     server: Server, connect: Any
 ) -> None:

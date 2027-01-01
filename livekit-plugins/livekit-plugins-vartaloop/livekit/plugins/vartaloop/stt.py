@@ -146,8 +146,8 @@ class STT(stt.STT):
             endpointing_ms (int, optional): The pause after which the server ends an utterance and
                 sends its final transcript. Defaults to 160: the text is there early, and the
                 session's turn detection still decides when to answer. Use a longer pause with
-                ``turn_detection="stt"``. 0 leaves it to the session, which flushes the stream at the
-                end of a turn.
+                ``turn_detection="stt"``, and 0 with ``turn_detection="manual"``: the session then
+                flushes the stream at the end of a turn.
             expect (STTExpect | str, optional): What the user is asked for, which decides how numbers
                 are written: ``digits`` (phone numbers, codes), ``amount``, ``date``, ``time`` or
                 ``free`` (default). :meth:`update_options` changes it in the middle of a call.
@@ -162,7 +162,9 @@ class STT(stt.STT):
                 streaming=True,
                 interim_results=interim_results,
                 aligned_transcript="word",
-                manual_flush=True,
+                # A flush comes after the turn detector, when the user may be speaking again, and
+                # would cut that word in two: ask for it only if nothing else ends an utterance.
+                manual_flush=not endpointing_ms,
             )
         )
 
@@ -231,6 +233,7 @@ class STT(stt.STT):
             opts.verbatim = verbatim
         _check_options(opts)
         self._opts = opts
+        self._capabilities.manual_flush = not opts.endpointing_ms
 
         for stream in self._streams:
             # a stream keeps the language it was opened with until another one is given
