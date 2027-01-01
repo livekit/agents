@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import re
+import unicodedata
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -90,6 +90,13 @@ class IVRActivity:
         self._session.off("user_input_transcribed", self._on_user_input_transcribed)
 
 
+def _split_words(text: str) -> list[str]:
+    # not the regex ``\w``, which breaks a word at the vowel signs of scripts such as
+    # Devanagari and Telugu. Split on punctuation (P*) and symbols (S*) instead
+    text = "".join(" " if unicodedata.category(c)[0] in "PS" else c for c in text.lower())
+    return [word for word in text.split() if len(word) > 1]
+
+
 class TfidfLoopDetector:
     """TF-IDF based loop detector.
 
@@ -137,8 +144,7 @@ class TfidfLoopDetector:
         if len(self._transcribed_chunks) < 2:
             return False
 
-        token_pattern = re.compile(r"(?u)\b\w\w+\b")
-        doc_tokens = [token_pattern.findall(chunk.lower()) for chunk in self._transcribed_chunks]
+        doc_tokens = [_split_words(chunk) for chunk in self._transcribed_chunks]
 
         vocab: dict[str, int] = {}
         for tokens in doc_tokens:
