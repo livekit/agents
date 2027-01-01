@@ -2882,3 +2882,39 @@ class TestToolCallEvents:
         assert len(scheduled) == 1
         assert scheduled[0].status == "scheduled"
         assert set(scheduled[0].update_ids) == {"a_final", "b_final"}
+
+
+@pytest.mark.asyncio
+async def test_update_tools_preserves_session_tool_history():
+    from livekit.agents import Agent, AgentSession
+    from livekit.agents.llm import FunctionCall, FunctionCallOutput
+
+    from .fake_llm import FakeLLM
+
+    @function_tool
+    async def session_tool() -> str:
+        """Session-scoped tool."""
+        return "ok"
+
+    @function_tool
+    async def agent_tool() -> str:
+        """Agent-scoped tool."""
+        return "ok"
+
+    session = AgentSession(llm=FakeLLM(), tools=[session_tool])
+    agent = Agent(instructions="test")
+    await session.start(agent)
+    try:
+        agent._chat_ctx.insert(FunctionCall(call_id="c1", name="session_tool", arguments="{}"))
+        agent._chat_ctx.insert(
+            FunctionCallOutput(call_id="c1", name="session_tool", output="ok", is_error=False)
+        )
+        await agent.update_tools([agent_tool])
+        names = [
+            item.name
+            for item in agent.chat_ctx.items
+            if item.type in ("function_call", "function_call_output")
+        ]
+        assert names == ["session_tool", "session_tool"]
+    finally:
+        await session.aclose()
