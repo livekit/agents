@@ -25,12 +25,6 @@ from livekit.plugins.mistralai import STT as MistralSTT
             "fr",
             ["fr", "en"],
             id="mistralai-default",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason="https://github.com/livekit/agents/pull/8054 reproduces: "
-                "Mistral persists the per-call language override",
-            ),
         ),
         pytest.param(
             "mistralai",
@@ -38,12 +32,6 @@ from livekit.plugins.mistralai import STT as MistralSTT
             "fr",
             ["fr", None],
             id="mistralai-auto",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason="https://github.com/livekit/agents/pull/8054 reproduces: "
-                "Mistral persists the override and disables later segment timestamps",
-            ),
         ),
     ],
 )
@@ -92,9 +80,11 @@ async def test_language_override_does_not_change_later_requests(
         else:
             client = Mistral(api_key="test", server_url=url)
             model = (
-                MistralSTT(client=client, language=default_language)
+                MistralSTT(
+                    client=client, model="voxtral-mini-transcribe-3", language=default_language
+                )
                 if default_language is not None
-                else MistralSTT(client=client)
+                else MistralSTT(client=client, model="voxtral-mini-transcribe-3")
             )
         try:
             first = await model.recognize(frame, language=override, conn_options=options)
