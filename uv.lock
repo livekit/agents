@@ -91,6 +91,7 @@ members = [
     "livekit-plugins-ultravox",
     "livekit-plugins-upliftai",
     "livekit-plugins-vakyam",
+    "livekit-plugins-vartaloop",
     "livekit-plugins-vlmrun",
     "livekit-plugins-xai",
     "livekit-plugins-zoom-ai",
@@ -2338,6 +2339,9 @@ upliftai = [
 vakyam = [
     { name = "livekit-plugins-vakyam" },
 ]
+vartaloop = [
+    { name = "livekit-plugins-vartaloop" },
+]
 vlmrun = [
     { name = "livekit-plugins-vlmrun" },
 ]
@@ -2429,6 +2433,7 @@ requires-dist = [
     { name = "livekit-plugins-ultravox", marker = "extra == 'ultravox'", editable = "python/livekit-plugins/livekit-plugins-ultravox" },
     { name = "livekit-plugins-upliftai", marker = "extra == 'upliftai'", editable = "python/livekit-plugins/livekit-plugins-upliftai" },
     { name = "livekit-plugins-vakyam", marker = "extra == 'vakyam'", editable = "python/livekit-plugins/livekit-plugins-vakyam" },
+    { name = "livekit-plugins-vartaloop", marker = "extra == 'vartaloop'", editable = "python/livekit-plugins/livekit-plugins-vartaloop" },
     { name = "livekit-plugins-vlmrun", marker = "extra == 'vlmrun'", editable = "python/livekit-plugins/livekit-plugins-vlmrun" },
     { name = "livekit-plugins-xai", marker = "extra == 'xai'", editable = "python/livekit-plugins/livekit-plugins-xai" },
     { name = "livekit-plugins-zoom-ai", marker = "extra == 'zoom-ai'", editable = "python/livekit-plugins/livekit-plugins-zoom-ai" },
@@ -2441,7 +2446,7 @@ requires-dist = [
     { name = "starlette", specifier = ">=0.40" },
     { name = "typing-extensions", specifier = ">=4.12" },
 ]
-provides-extras = ["anam", "anthropic", "assemblyai", "asyncai", "avatario", "avatartalk", "aws", "azure", "baseten", "bey", "bithuman", "bland", "boson-avatar", "cambai", "cartesia", "cerebras", "clova", "deepgram", "elevenlabs", "fal", "fishaudio", "fireworksai", "gladia", "gnani", "google", "groq", "hume", "inworld", "keyframe", "langchain", "lemonslice", "liveavatar", "lmnt", "meta", "microsoft-ai", "minimax", "mistralai", "murf", "nabrah", "neuphonic", "nltk", "nvidia", "openai", "palabra", "perplexity", "protoface", "resemble", "respeecher", "rime", "runway", "rtzr", "sarvam", "silero", "simli", "smallestai", "simplismart", "soniox", "speechify", "speechmatics", "spatius", "spitch", "synthesia", "tavus", "typesafe", "ultravox", "upliftai", "vakyam", "gradium", "vlmrun", "xai", "phonic", "did", "zoom-ai"]
+provides-extras = ["anam", "anthropic", "assemblyai", "asyncai", "avatario", "avatartalk", "aws", "azure", "baseten", "bey", "bithuman", "bland", "boson-avatar", "cambai", "cartesia", "cerebras", "clova", "deepgram", "elevenlabs", "fal", "fishaudio", "fireworksai", "gladia", "gnani", "google", "groq", "hume", "inworld", "keyframe", "langchain", "lemonslice", "liveavatar", "lmnt", "meta", "microsoft-ai", "minimax", "mistralai", "murf", "nabrah", "neuphonic", "nltk", "nvidia", "openai", "palabra", "perplexity", "protoface", "resemble", "respeecher", "rime", "runway", "rtzr", "sarvam", "silero", "simli", "smallestai", "simplismart", "soniox", "speechify", "speechmatics", "spatius", "spitch", "synthesia", "tavus", "typesafe", "ultravox", "upliftai", "vakyam", "vartaloop", "gradium", "vlmrun", "xai", "phonic", "did", "zoom-ai"]
 
 [[package]]
 name = "livekit-api"
@@ -3482,6 +3487,16 @@ requires-dist = [{ name = "livekit-agents", editable = "python/livekit-agents" }
 [[package]]
 name = "livekit-plugins-vakyam"
 source = { editable = "python/livekit-plugins/livekit-plugins-vakyam" }
+dependencies = [
+    { name = "livekit-agents" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "livekit-agents", editable = "python/livekit-agents" }]
+
+[[package]]
+name = "livekit-plugins-vartaloop"
+source = { editable = "python/livekit-plugins/livekit-plugins-vartaloop" }
 dependencies = [
     { name = "livekit-agents" },
 ]

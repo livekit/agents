@@ -28,6 +28,7 @@ from livekit.plugins import (
     sarvam,
     soniox,
     vakyam,
+    vartaloop,
 )
 from livekit.plugins.azure import tts as azure_tts
 from tests.fakes import FakeAudioOutput, FakeSentenceTokenizer, FakeTTS
@@ -182,6 +183,11 @@ _REFUSALS: list[tuple[str, Callable[[], tts.TTS[Any]], Refusal]] = [
     (
         "vakyam",
         lambda: vakyam.TTS(api_key="test"),
+        lambda t, tok, pacer: t.update_options(speed=99.0, sentence_tokenizer=tok, pacing=pacer),
+    ),
+    (
+        "vartaloop",
+        lambda: vartaloop.TTS(api_key="test"),
         lambda t, tok, pacer: t.update_options(speed=99.0, sentence_tokenizer=tok, pacing=pacer),
     ),
 ]
