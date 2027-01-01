@@ -235,6 +235,8 @@ class ChunkedStream(tts.ChunkedStream):
             num_channels=NUM_CHANNELS,
             mime_type="audio/pcm",
         )
+        if not pieces:
+            return
         for piece, tracking_id in zip(pieces, tracking_ids, strict=True):
             await self._synthesize(piece, tracking_id, output_emitter)
         output_emitter.flush()

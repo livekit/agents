@@ -179,6 +179,13 @@ async def test_long_text_is_split_across_requests(server, http) -> None:
     assert len(ids) == 2  # one tracking ID per request
 
 
+@pytest.mark.parametrize("text", ["", "  \n"])
+async def test_blank_text_is_silent_without_a_request(server, http, text: str) -> None:
+    fake, base = server
+    assert await synthesize(make_tts(http, base), text) == b""
+    assert fake.requests == []
+
+
 async def test_unsupported_voice_reports_zoom_reason_without_retry(server, http) -> None:
     fake, base = server
 
