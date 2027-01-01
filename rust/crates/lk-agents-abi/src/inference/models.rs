@@ -108,6 +108,8 @@ pub enum SttAssemblyAiModel {
 pub enum SttXaiModel {
     #[host(rename = "xai/stt-1")]
     Stt1,
+    #[host(rename = "xai/stt-2")]
+    Stt2,
 }
 
 #[crate::host(record(

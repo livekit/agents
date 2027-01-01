@@ -24,6 +24,7 @@ const WORD_ALIGNED_MODELS: &[&str] = &[
     "assemblyai/universal-3-6-pro",
     "assemblyai/assemblyai-stt-3-7-realtime-agent",
     "xai/stt-1",
+    "xai/stt-2",
 ];
 
 /// Models that natively carry `agent_context` (the AssemblyAI U3 Pro family).

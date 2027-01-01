@@ -47,6 +47,7 @@ fn auto_and_unknown_models_are_not_word_aligned() {
     assert!(aligned_transcript_for_model(Some("deepgram/nova-3")));
     assert!(aligned_transcript_for_model(Some("assemblyai/universal-3-6-pro")));
     assert!(aligned_transcript_for_model(Some("assemblyai/assemblyai-stt-3-7-realtime-agent")));
+    assert!(aligned_transcript_for_model(Some("xai/stt-2")));
     assert!(!aligned_transcript_for_model(Some("speechmatics/linden-1")));
     assert!(!aligned_transcript_for_model(Some("auto")));
     assert!(!aligned_transcript_for_model(Some("inworld/inworld-stt-1")));
