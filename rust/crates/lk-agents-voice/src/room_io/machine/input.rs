@@ -55,7 +55,8 @@ pub struct ParticipantInput {
     reading: Option<TrackSid>,
     generation: u64,
     attachment: u64,
-    attached: bool,
+    // Frames pass before the first attachment callback.
+    attached: Option<bool>,
     closed: bool,
     readers: usize,
     cleanup: Closed,
@@ -70,7 +71,7 @@ impl ParticipantInput {
             reading: None,
             generation: 0,
             attachment: 0,
-            attached: true,
+            attached: None,
             closed: false,
             readers: 0,
             cleanup: Closed::Clean,
@@ -162,7 +163,7 @@ impl ParticipantInput {
     pub fn admit(&self, generation: u64) -> Admit {
         if !self.producing(generation) {
             Admit::Stop
-        } else if !self.attached {
+        } else if self.attached == Some(false) {
             Admit::Drop
         } else {
             Admit::Deliver
@@ -178,11 +179,16 @@ impl ParticipantInput {
         InputIdentity { selection: self.generation, attachment: self.attachment }
     }
 
-    pub fn set_attached(&mut self, attached: bool) {
-        if !self.closed && self.attached != attached {
-            self.attached = attached;
+    /// Reports the first callback and subsequent changes. Only a change flushes queued frames.
+    pub fn set_attached(&mut self, attached: bool) -> bool {
+        if self.closed || self.attached == Some(attached) {
+            return false;
+        }
+        if self.attached.unwrap_or(true) != attached {
             self.attachment += 1;
         }
+        self.attached = Some(attached);
+        true
     }
 
     /// The track ended (EOF, error or a failed open): production stops, accepted frames stay.
@@ -325,9 +331,13 @@ mod tests {
         readers.link(Some(user.clone()), None, &[]);
         let track = reading(&mut readers, &user, "mic");
         let previous = readers.source();
-        readers.set_attached(false);
+        assert!(readers.set_attached(true));
+        assert!(!readers.set_attached(true));
+        assert_eq!(readers.source(), previous);
+        assert!(readers.set_attached(false));
+        assert!(!readers.set_attached(false));
         assert_eq!(readers.admit(track), Admit::Drop);
-        readers.set_attached(true);
+        assert!(readers.set_attached(true));
         assert_eq!(readers.admit(track), Admit::Deliver);
         assert_ne!(readers.source(), previous);
     }

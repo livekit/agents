@@ -66,8 +66,8 @@ async def main() -> None:
     assert fields["reason"] == "done ✓"
     assert fields["job_id"] == "AJ_logging"
     assert fields["room_id"] == "RM_logging"
-    assert fields["lk.pii.room_name"] == "logging"
-    assert "room" not in fields
+    assert fields["room_name"] == "logging"
+    assert "lk.pii.room_name" not in fields
     await runner.aclose()
 
 

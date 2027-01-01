@@ -170,6 +170,17 @@ impl AudioRecognition {
         self.pending_commit.is_some()
     }
 
+    pub(crate) fn warn_on_commit_timeout(&self) {
+        if let Some(commit) = &self.pending_commit
+            && !self.interim_transcript.trim().is_empty()
+            && !matches!(self.pending_final, Some(FinalTranscriptWait::Expired { .. }))
+            && !matches!(self.phase, Phase::Committed { .. })
+        {
+            log::warn!(target: lk_agents_abi::LOG_TARGET,
+                transcript_timeout = commit.timeout.as_secs_f64(); "final transcript not received after timeout");
+        }
+    }
+
     pub(crate) fn take_pending_commit(&mut self) -> Option<PendingCommit> {
         self.pending_commit.take()
     }

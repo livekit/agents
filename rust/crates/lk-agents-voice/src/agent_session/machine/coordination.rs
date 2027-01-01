@@ -425,8 +425,8 @@ impl VoiceDriver {
             | SessionEvent::AgentFalseInterruption { .. }
             | SessionEvent::UserTurnCompleted(_)
             | SessionEvent::SpeechCreated { .. }
-            | SessionEvent::FunctionToolsExecuted(_)
             | SessionEvent::ToolExecutionUpdated(_)
+            | SessionEvent::FunctionToolsExecuted(_)
             | SessionEvent::HistoryReloaded { .. }
             | SessionEvent::SpeechDone { .. }
             | SessionEvent::FloorChanged { .. }
@@ -435,8 +435,12 @@ impl VoiceDriver {
             | SessionEvent::RunRefused { .. }
             | SessionEvent::RunSettled { .. }
             | SessionEvent::ContextCarried { .. }
-            | SessionEvent::InputPresented { .. }
-            | SessionEvent::Close { .. } => {}
+            | SessionEvent::InputPresented { .. } => {}
+            SessionEvent::Close { reason, error } => {
+                log::debug!(target: lk_agents_abi::LOG_TARGET, reason = reason.as_str(),
+                    (crate::telemetry::log_keys::ERROR) = error.as_ref().map(|e| e.error.to_string()).as_deref();
+                    "session closed");
+            }
             SessionEvent::ConversationItemAdded { item, .. } => {
                 self.forward_chat_context(item);
                 if self.session.keyterms.is_some() {

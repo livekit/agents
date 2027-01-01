@@ -202,6 +202,7 @@ pub mod log_keys {
     pub const CHANNEL: &str = "lk.channel";
     /// The job a log line belongs to.
     pub const JOB_ID: &str = "job_id";
+    pub const USER_TRANSCRIPT: &str = "lk.pii.user_transcript";
     pub const USER_INPUT: &str = "lk.pii.user_input";
     pub const RAW_ARGUMENTS: &str = "lk.pii.raw_arguments";
     pub const REPAIRED: &str = "lk.pii.repaired";

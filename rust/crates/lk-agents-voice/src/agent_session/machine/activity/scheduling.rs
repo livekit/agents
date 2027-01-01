@@ -1083,9 +1083,13 @@ impl VoiceDriver {
                 if let Some(state) = self.activity.speech_scheduler.speech_mut(speech) {
                     state.mark_scheduled();
                 }
-                if let Some(turn) = self.activity.speech_scheduler.agent_turn(speech) {
+                let turn = self.activity.speech_scheduler.agent_turn(speech);
+                let lead = turn.map(|turn| {
                     turn.scheduled(now);
-                }
+                    now.saturating_duration_since(turn.started_at()).as_secs_f64()
+                });
+                log::debug!(target: lk_agents_abi::LOG_TARGET, speech_id:% = speech,
+                    preemptive_lead_time = lead; "using preemptive generation");
                 self.record_trace(TurnStep::PreemptiveReconciled { speech, verdict });
                 Some(speech)
             }

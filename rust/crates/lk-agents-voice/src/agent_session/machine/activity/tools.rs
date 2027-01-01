@@ -311,7 +311,7 @@ impl VoiceDriver {
         }
         self.record_trace(TraceToolStep::CallEnded { speech, call_id: call_id.clone(), end });
         // Ending the wrong call leaves one the close would answer twice.
-        let Some(item_id) = self.activity.tools.end(speech, call, end.is_none()) else {
+        let Some(item_id) = self.activity.tools.end(speech, call, end) else {
             return;
         };
         let status = match end {
@@ -426,6 +426,7 @@ impl VoiceDriver {
                 )
                 .is_some()
             {
+                r.log_end(status);
                 self.publish_tool_end(
                     now,
                     r.call.id.clone(),
@@ -458,6 +459,7 @@ impl VoiceDriver {
             return;
         }
         for r in running {
+            r.log_end(ToolEndStatus::Cancelled);
             self.close_body_inputs(&r.output_id);
             let call_id = r.call.call_id.clone();
             let id = if r.detached() { format!("{}_final", r.call.id) } else { r.call.id.clone() };
@@ -566,6 +568,7 @@ impl VoiceDriver {
                     _ => None,
                 };
                 if let Some(status) = silent {
+                    running.log_end(status);
                     self.publish_event(tool_ended(id, call_id, None, status));
                     return self.try_deliver_tool_reply();
                 }
@@ -576,6 +579,7 @@ impl VoiceDriver {
                         ToolEndStatus::Done
                     }
                 };
+                running.log_end(status);
                 self.publish_event(tool_ended(
                     id.clone(),
                     call_id,

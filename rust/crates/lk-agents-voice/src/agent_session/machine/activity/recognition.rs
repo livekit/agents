@@ -129,7 +129,45 @@ impl super::AgentActivity {
     }
 }
 
+// A manual commit can publish an interim as final. Only log provider receipts.
+fn log_transcript(ev: &SpeechEvent, now: Ts, last_speaking: Option<Ts>) {
+    let message = match ev.kind {
+        SpeechEventType::FinalTranscript => "received user transcript",
+        SpeechEventType::PreflightTranscript => "received user preflight transcript",
+        _ => return,
+    };
+    let Some(data) = ev.best_alternative().filter(|a| !a.text.is_empty()) else { return };
+    log::debug!(target: lk_agents_abi::LOG_TARGET,
+        (telemetry::log_keys::USER_TRANSCRIPT) = data.text.as_str(), language:% = data.language,
+        source = "stt", transcript_delay = last_speaking.map(|at| now.saturating_duration_since(at).as_secs_f64());
+        "{message}");
+}
+
 impl VoiceDriver {
+    pub(super) fn log_realtime_transcript(
+        &self,
+        t: &lk_agents_abi::llm::realtime::InputTranscription,
+    ) {
+        use lk_agents_core::markup::ChatMessageExt;
+
+        if t.is_final
+            && !t.transcript.is_empty()
+            && log::log_enabled!(target: lk_agents_abi::LOG_TARGET, log::Level::Debug)
+            && self
+                .session
+                .chat_ctx
+                .entry(&t.item_id)
+                .and_then(|entry| entry.item.as_message())
+                .and_then(|message| message.text_content())
+                .as_deref()
+                != Some(t.transcript.as_str())
+        {
+            log::debug!(target: lk_agents_abi::LOG_TARGET, source = "realtime", item_id = t.item_id.as_str(),
+                (telemetry::log_keys::USER_TRANSCRIPT) = t.transcript.as_str();
+                "received user transcript");
+        }
+    }
+
     /// `input_started_at` is stamped on the first recogniser event after a frame was seen;
     /// `wall_anchor` pairs wall and monotonic clocks so server onsets map without reading a clock.
     pub(crate) fn anchor_stt_stream(&mut self, now: Ts) {
@@ -220,6 +258,7 @@ impl VoiceDriver {
         self.record_effect(crate::agent_session::effects::VoiceEffect::Tap(
             crate::agent_session::SystemTap::Stt(ev.clone()),
         ));
+        log_transcript(&ev, now, self.activity.audio_recognition.turn_last_speaking_time());
         if self.hear_promoted(now, stream, &ev) {
             return;
         }
@@ -625,6 +664,18 @@ impl VoiceDriver {
             verdict: decision.verdict,
             committed: decision.committed,
         });
+        if decision.verdict.replies() {
+            use crate::audio_recognition::TurnDetectionMode;
+            let source = match if info.manual { TurnDetectionMode::Manual } else { info.owner } {
+                TurnDetectionMode::Manual => "manual",
+                TurnDetectionMode::Stt => "stt",
+                TurnDetectionMode::Vad => "vad",
+                TurnDetectionMode::RealtimeLlm => "realtime_llm",
+            };
+            log::debug!(target: lk_agents_abi::LOG_TARGET,
+                turn_id = info.turn_id.0, source, skip_reply = info.skip_reply;
+                "user turn committed");
+        }
         let span = self.decide_user_turn(&info, decision.verdict);
         // Told to the host before the verdict, unconditionally: AMD's release gate waits on it.
         self.publish_event(crate::events::SessionEvent::UserTurnCompleted(
@@ -965,6 +1016,7 @@ impl VoiceDriver {
         // A final within the last 0.5 s is fresh: commit at once, no flush, no wait.
         let fresh = self.activity.audio_recognition.final_is_fresh(now);
         self.activity.audio_recognition.set_pending_commit(PendingCommit {
+            timeout: transcript_timeout,
             skip_reply,
             call,
             close,
@@ -976,6 +1028,11 @@ impl VoiceDriver {
         self.set_deadline(Timer::Commit, now.saturating_add(transcript_timeout));
         // Every awaited commit flushes: it is what makes the last final arrive.
         self.flush_stt_with_silence(stt_flush_duration.as_secs_f64());
+    }
+
+    pub(crate) fn commit_timed_out(&mut self, now: Ts) {
+        self.activity.audio_recognition.warn_on_commit_timeout();
+        self.perform_pending_commit(now);
     }
 
     pub(crate) fn perform_pending_commit(&mut self, now: Ts) {

@@ -477,7 +477,7 @@ impl TransferRun {
         let caller_room = caller
             .name()
             .map_err(|error| TransferFailed::Host(HostError::new(error.to_string())))?;
-        log::debug!(target: lk_agents_abi::LOG_TARGET, ("lk.pii.room_name"):% = caller_room; "moving the human agent to the caller room");
+        log::debug!(target: lk_agents_abi::LOG_TARGET, caller_room_name:% = caller_room; "moving the human agent to the caller room");
         let moved = api
             .move_participant(
                 human_agent_room_name(&caller_room),
@@ -498,7 +498,7 @@ impl TransferRun {
                     MergedCall::Continues => {}
                     MergedCall::Unfollowed => return,
                     MergedCall::Ends { identity } => {
-                        log::info!(target: lk_agents_abi::LOG_TARGET, ("lk.pii.participant_identity"):% = identity; "participant disconnected from caller room, closing");
+                        log::info!(target: lk_agents_abi::LOG_TARGET, participant_identity:% = identity; "participant disconnected from caller room, closing");
                         if let Err(err) = api.delete_room(caller_room).await {
                             log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = err; "failed to delete the caller's room");
                         }

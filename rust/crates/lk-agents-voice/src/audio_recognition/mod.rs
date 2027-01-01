@@ -25,6 +25,7 @@ pub(super) struct TurnEdits {
 }
 
 pub(super) struct PendingCommit {
+    pub(super) timeout: Duration,
     pub(super) skip_reply: bool,
     pub(super) call: Option<crate::agent_session::RequestId>,
     pub(super) close: bool,
@@ -365,6 +366,7 @@ impl Phase {
 /// The machine's half; the driver adds the peer half and runs [`decide_commit`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct EndOfTurnInfo {
+    pub manual: bool,
     pub turn_id: TurnId,
     pub owner: TurnDetectionMode,
     /// As the machine believes it.

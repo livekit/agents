@@ -13,6 +13,7 @@ fn at(secs: u64) -> Now {
 fn turn(onset: u64, transcript: &str) -> EndOfTurnInfo {
     EndOfTurnInfo {
         turn_id: TurnId(1),
+        manual: false,
         owner: TurnDetectionMode::Vad,
         stt_enabled: true,
         skip_reply: false,

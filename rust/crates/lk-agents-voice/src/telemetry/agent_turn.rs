@@ -176,6 +176,10 @@ impl AgentTurnSpan {
         self.progress.scheduled.get_or_insert(now);
     }
 
+    pub(crate) fn started_at(&self) -> Ts {
+        self.started
+    }
+
     /// The speech was first authorized to play (`_authorize_generation`).
     pub(crate) fn authorized(&mut self, now: Ts) {
         self.progress.authorized.get_or_insert(now);

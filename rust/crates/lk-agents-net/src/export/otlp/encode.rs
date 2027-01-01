@@ -33,7 +33,17 @@ pub(crate) fn stamp(attributes: &mut KeyValues, stamp: &KeyValues) {
     }
 }
 
-/// A job's identity: the room name is content, which the caller keeps off resources.
+/// Only the SDK's job stamp uses the log spelling. Keep caller-supplied PII markers intact.
+pub(crate) fn log_stamp(mut stamp: KeyValues) -> KeyValues {
+    for (key, _) in &mut stamp {
+        if key.as_ref() == lk_agents_abi::telemetry::semconv::protocol::LK_PII_ROOM_NAME {
+            *key = Cow::Borrowed("room_name");
+        }
+    }
+    stamp
+}
+
+/// The room name stays off resources.
 fn identity(process: &ProcessIdentity, job: &SessionIdentity) -> common::SessionIdentity {
     common::SessionIdentity {
         lk_room_id: job.room_id.clone(),

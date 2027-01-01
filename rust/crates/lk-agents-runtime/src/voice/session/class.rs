@@ -203,13 +203,18 @@ impl lk_agents_abi::voice::session::VoiceSession for VoiceSession {
             args.stt_context.as_ref().and_then(|cfg| cfg.forward_chat_context).unwrap_or(true);
         builder.keyterms = keyterms;
         builder.vad = args.vad;
-        builder.audio_in = host_audio_input.or_else(|| room_io.audio_input());
+        builder.audio_in =
+            host_audio_input.or_else(|| room_io.audio_input().inspect(|input| input.on_attached()));
         // Only with the driver's sampler; a custom callable keeps frames host-side.
         builder.video_in = if args.host_video_sampler {
             None
         } else {
-            args.host_video_input
-                .or_else(|| room_io.video_input().map(|v| v as Arc<dyn VideoInput>))
+            args.host_video_input.or_else(|| {
+                room_io
+                    .video_input()
+                    .map(|v| v as Arc<dyn VideoInput>)
+                    .inspect(|input| input.on_attached())
+            })
         };
         builder.audio_out = outputs.audio.clone();
         builder.text_out = outputs.text.clone();

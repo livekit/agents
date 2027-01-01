@@ -184,12 +184,14 @@ impl VoiceDriver {
                     };
                     // the call ends now, though the history may still wait for another step
                     let ended = answer(&running.call, outcome.clone().into(), self.step.wall());
+                    let status = ended.end.unwrap_or(ToolEndStatus::Done);
+                    running.log_end(status);
                     self.publish_tool_end(
                         now,
                         format!("{}_final", running.call.id),
                         running.call.call_id.clone(),
                         Some(ended.output.output),
-                        ended.end.unwrap_or(ToolEndStatus::Done),
+                        status,
                     );
                     self.close_body_inputs(&output_id);
                     self.session.experts.outcome(&output_id, outcome.clone());

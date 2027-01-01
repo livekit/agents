@@ -726,6 +726,7 @@ async fn process_logs_follow_each_destination_and_reports_stay_on_cloud() {
             severity_number: 17,
             severity_text: "ERROR".into(),
             attributes: vec![
+                ("participant_identity".into(), "caller".into()),
                 ("lk.pii.error".into(), "secret".into()),
                 ("exception.stacktrace".into(), "secret".into()),
                 ("exception.message".into(), "secret".into()),
@@ -740,6 +741,9 @@ async fn process_logs_follow_each_destination_and_reports_stay_on_cloud() {
         let check = |request: &Received, private: bool| {
             let logs: ExportLogsServiceRequest = request.decode();
             let record = &logs.resource_logs[0].scope_logs[0].log_records[0];
+            assert_eq!(attr(&record.attributes, "room_name").cloned(), string("private-room"));
+            assert_eq!(attr(&record.attributes, "lk.pii.room_name"), None);
+            assert_eq!(attr(&record.attributes, "participant_identity").cloned(), string("caller"));
             assert_eq!(attr(&record.attributes, "status_code"), Some(&Any::IntValue(429)));
             assert_eq!(attr(&record.attributes, "lk.pii.error").is_some(), !private);
             assert_eq!(attr(&record.attributes, "exception.stacktrace").is_some(), !private);

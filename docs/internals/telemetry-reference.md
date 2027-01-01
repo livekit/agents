@@ -201,10 +201,10 @@ Events, each with its own timestamp and no attributes: `job_received`,
 | `job_shutdown` | `job_entrypoint` | `lk.shutdown.reason` (string, the first reason given), `lk.shutdown.cause` (`application`, `simulation_completed`, `session_closed`, `room_disconnected`, `entrypoint_crashed`, `process_shutdown`; the application's end wins over the session close it causes), `lk.shutdown.user_initiated` (true only for `application`) |
 | `on_session_end` | `job_shutdown` | `lk.callback.name` (string); only when a callback is registered |
 | `session_end_upload` | `job_shutdown` | none |
-| `room_disconnect` | `job_shutdown` | none |
+| `room_disconnect` (kind `CLIENT`) | `job_shutdown` | none |
 | `shutdown_callback` | `job_shutdown` | `lk.callback.name`; one per application callback |
-| `room_connect` | `session_start`, else `job_entrypoint` | `lk.pii.room_name`, `lk.room_id`, `lk.room.auto_subscribe` (`subscribe_all`, `subscribe_none`, `audio_only`, `video_only`), `lk.room.e2ee` (bool); after connecting `lk.participant_id`, `lk.pii.participant_identity`, `lk.room.remote_participant_count` (int) |
-| `wait_for_participant` | `session_start`, else `job_entrypoint` | `lk.room_io.participant_filter` (bool); when found, the participant attributes |
+| `room_connect` (kind `CLIENT`) | `session_start`, else `job_entrypoint` | `lk.pii.room_name`, `lk.room_id`, `lk.room.auto_subscribe` (`subscribe_all`, `subscribe_none`, `audio_only`, `video_only`), `lk.room.e2ee` (bool); after connecting `lk.participant_id`, `lk.pii.participant_identity`, `lk.room.remote_participant_count` (int) |
+| `wait_for_participant` | `session_start`, else `job_entrypoint` | `lk.room_io.participant_filter` (`identity` for an explicit target, otherwise `kind`); when found, the participant attributes |
 | `wait_for_audio_track` | `session_start`, else `agent_session` | `lk.pii.participant_identity`; `lk.first_frame_delay` (s) at the first frame; events `track_subscribed` (`lk.track_id`, `lk.track_sid`, `lk.track_source`), `pre_connect_audio` (`lk.pre_connect_audio.duration`), `first_frame` |
 | `publish_audio_output` | `session_start` | `lk.track_id` (also `lk.track_sid`) after publishing |
 

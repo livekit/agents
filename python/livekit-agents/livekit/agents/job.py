@@ -179,7 +179,7 @@ class _JobLogHandler(logging.Handler):
             )
             if record.exc_info and (error := record.exc_info[1]) is not None:
                 normalized.fields["exception.message"] = str(error)
-            normalized.fields.pop("room", None)  # The exporter stamps lk.pii.room_name.
+            normalized.fields.pop("room", None)  # The exporter stamps room_name.
             self.ctx._run.record_log(normalized, telemetry._current())
         except Exception:
             self.handleError(record)

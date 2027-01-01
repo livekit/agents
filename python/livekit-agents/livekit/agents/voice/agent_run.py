@@ -757,6 +757,11 @@ def _classified(call: FunctionCall, output: Any, exc: BaseException | None) -> T
             exc_info=exc,
             extra={"function": call.name, "call_id": call.call_id},
         )
+    elif isinstance(exc, ToolError):
+        logger.warning(
+            "ToolError while executing tool",
+            extra={"function": call.name, "call_id": call.call_id, "lk.pii.error": exc.message},
+        )
     elif isinstance(report.outcome, ToolOutcomeInvalid):
         logger.error(
             f"tool `{call.name}` returned an invalid output",

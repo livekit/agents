@@ -938,6 +938,7 @@ impl AudioRecognition {
         let confidences = std::mem::take(&mut self.final_confidences);
         self.committed_words.insert(turn_id, (words.clone(), confidences));
         let info = EndOfTurnInfo {
+            manual: run.manual,
             turn_id,
             owner: self.cfg.turn_detection_mode,
             stt_enabled: self.cfg.stt_enabled,

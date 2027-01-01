@@ -46,8 +46,8 @@ pub(crate) use lk_agents_abi::telemetry::spans::inference::{
     RealtimeResponse, RealtimeUsage, RequestSpan, TtsRequestRun, UtcInstant,
 };
 pub(crate) use lk_agents_abi::telemetry::spans::job::{
-    FirstFrame, PreConnectAudio, PublishAudioOutput, PublishAudioOutputEnd, TrackSubscribed,
-    WaitForAudioTrack, WaitForAudioTrackEnd, WaitForParticipant,
+    FirstFrame, ParticipantFilter, PreConnectAudio, PublishAudioOutput, PublishAudioOutputEnd,
+    TrackSubscribed, WaitForAudioTrack, WaitForAudioTrackEnd, WaitForParticipant,
 };
 pub(crate) use lk_agents_abi::telemetry::spans::session::{
     AgentSession, Amd, KeytermDetection, RpcCall, RpcEnd, RpcHandler, SessionStart, SetupToolsets,

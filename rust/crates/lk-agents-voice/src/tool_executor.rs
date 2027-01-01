@@ -141,15 +141,15 @@ impl Tools {
         &mut self,
         speech: SpeechId,
         call: Option<CallId>,
-        detached: bool,
+        end: Option<ToolEndStatus>,
     ) -> Option<String> {
         let call = call?;
         let i = self.running.iter().position(|r| r.speech == speech && r.run_call == Some(call))?;
         let item_id = self.running[i].call.id.clone();
-        if detached {
-            self.running[i].updates = 1;
+        if let Some(status) = end {
+            self.running.remove(i).log_end(status);
         } else {
-            self.running.remove(i);
+            self.running[i].updates = 1;
         }
         Some(item_id)
     }
@@ -272,6 +272,19 @@ impl Tools {
 }
 
 impl Running {
+    pub(crate) fn log_end(&self, status: ToolEndStatus) {
+        if !self.executing {
+            return;
+        }
+        let message = match status {
+            ToolEndStatus::Done => "tool execution completed",
+            ToolEndStatus::Cancelled => "tool cancelled",
+            ToolEndStatus::Error => "tool execution failed",
+        };
+        log::debug!(target: lk_agents_abi::LOG_TARGET, function = self.call.name.as_str(),
+            call_id = self.call.call_id.as_str(), speech_id:% = self.speech; "{message}");
+    }
+
     fn owns_update(&self, invocation_id: &str, operation: u64, call_id: &str) -> bool {
         self.call.call_id == call_id
             && self.hosted.invocation.invocation_id == invocation_id

@@ -858,7 +858,7 @@ groups:
         parents: [update_agent]
   - id: span.room_connect
     type: span
-    span_kind: internal
+    span_kind: client
     stability: development
     brief: Connecting the job to its room.
     attributes:
@@ -881,7 +881,7 @@ groups:
           - lk.room.remote_participant_count
   - id: span.room_disconnect
     type: span
-    span_kind: internal
+    span_kind: client
     stability: development
     brief: Disconnecting from the room.
     annotations:
@@ -1030,7 +1030,7 @@ groups:
         parents: [session_start, update_agent]
   - id: span.tts_fallback_adapter
     type: span
-    span_kind: client
+    span_kind: internal
     stability: development
     brief: >-
       A request to a TTS fallback adapter, in place of its `tts_request`; under each
@@ -1115,7 +1115,7 @@ groups:
           - lk.provider_request_ids
   - id: span.tts_stream_adapter
     type: span
-    span_kind: client
+    span_kind: internal
     stability: development
     brief: >-
       A request to a stream adapter around a non-streaming TTS, in place of its

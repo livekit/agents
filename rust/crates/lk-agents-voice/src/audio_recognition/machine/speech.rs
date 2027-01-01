@@ -341,6 +341,8 @@ impl AudioRecognition {
         else {
             return Vec::new();
         };
+        log::warn!(target: lk_agents_abi::LOG_TARGET,
+            transcript_timeout = self.cfg.final_transcript_timeout.as_secs_f64(); "final transcript not received after timeout");
         self.pending_final = Some(FinalTranscriptWait::Expired { utterance });
         match self.cfg.turn_detection_mode {
             TurnDetectionMode::Manual | TurnDetectionMode::RealtimeLlm => Vec::new(),

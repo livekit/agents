@@ -1064,6 +1064,7 @@ impl VoiceDriver {
         t: lk_agents_abi::llm::realtime::InputTranscription,
         started_at: Option<f64>,
     ) {
+        self.log_realtime_transcript(&t);
         let speech = ServerSpeech::Transcription {
             has_onset: started_at.is_some(),
             text: t.transcript.clone(),

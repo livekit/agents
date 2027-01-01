@@ -260,7 +260,13 @@ groups:
         brief: The room's subscription mode.
       - {id: lk.room.e2ee, type: boolean, stability: development, brief: End-to-end encryption is on.}
       - {id: lk.room.remote_participant_count, type: int, stability: development, brief: Remote participants in the room once connected.}
-      - {id: lk.room_io.participant_filter, type: boolean, stability: development, brief: The room input filters participants by identity or kind.}
+      - id: lk.room_io.participant_filter
+        type:
+          members:
+            - {id: identity, value: identity, brief: identity, stability: development}
+            - {id: kind, value: kind, brief: kind, stability: development}
+        stability: development
+        brief: The room input filters participants by identity or kind.
       - id: lk.shutdown.cause
         type:
           members:

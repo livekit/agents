@@ -216,7 +216,7 @@ pub struct TtsRequestRun {
 
 /// A request to a TTS fallback adapter, in place of its `tts_request`; under each attempt, one
 /// `tts_request` per instance tried.
-#[span(name = "tts_fallback_adapter", parent = Current, kind = Client, end = TtsRequestEnd)]
+#[span(name = "tts_fallback_adapter", parent = Current, end = TtsRequestEnd)]
 #[derive(Attrs)]
 pub struct TtsFallbackAdapter {
     #[attrs]
@@ -224,7 +224,7 @@ pub struct TtsFallbackAdapter {
 }
 
 /// A request to a stream adapter around a non-streaming TTS, in place of its `tts_request`.
-#[span(name = "tts_stream_adapter", parent = Current, kind = Client, end = TtsRequestEnd)]
+#[span(name = "tts_stream_adapter", parent = Current, end = TtsRequestEnd)]
 #[derive(Attrs)]
 pub struct TtsStreamAdapter {
     #[attrs]
