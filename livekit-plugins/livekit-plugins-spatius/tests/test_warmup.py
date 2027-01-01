@@ -62,9 +62,10 @@ def test_prewarm_forwards_region_and_endpoints() -> None:
         ),
         _patch_sdk_prewarm() as sdk_prewarm,
     ):
-        warmup.prewarm(proc, prefetch_session_token=False)
+        warmup.prewarm(proc, model="spectrum", prefetch_session_token=False)
 
     kwargs = sdk_prewarm.await_args.kwargs
+    assert kwargs["model"] == "spectrum"
     assert kwargs["region"] == "us-west"
     assert kwargs["console_endpoint_url"] == "https://console.example.com"
     assert kwargs["ingress_endpoint_url"] == "wss://api.example.com"
