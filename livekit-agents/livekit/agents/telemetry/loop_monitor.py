@@ -593,7 +593,7 @@ class EventLoopMonitor:
             # thread is what it is taking it from. Its wake-ups also measure host starvation,
             # so it must never wait on a file. StackSummary.extract() is not used: even with
             # lookup_lines=False it adds a linecache entry per file and stats cached files.
-            walked: Iterator[tuple[FrameType, int]] = traceback.walk_stack(frame)
+            walked: Iterator[tuple[FrameType, int]] = _walk_stack(frame)
             limit = getattr(sys, "tracebacklimit", None)
             if limit is not None:
                 walked = itertools.islice(walked, max(limit, 0))
@@ -652,13 +652,24 @@ def _is_import_machinery(frame: traceback.FrameSummary) -> bool:
     return (frame.filename or "").startswith("<frozen importlib")
 
 
+def _walk_stack(frame: Any) -> Iterator[tuple[FrameType, int]]:
+    """``traceback.walk_stack`` for another thread's stack.
+
+    Read from the watchdog thread, ``f_back`` of the loop thread's frame can be stale on
+    CPython 3.11 and return a code object instead of a frame: the walk stops there."""
+    f = frame
+    while isinstance(f, FrameType):
+        yield f, f.f_lineno
+        f = f.f_back
+
+
 def _module_being_imported(frame: Any) -> str | None:
     """The innermost module the import system is loading in this frame stack, if any.
 
     ``importlib._bootstrap._find_and_load(name, import_)`` is on the stack for every module
     being imported; nested imports stack these, innermost last."""
     f = frame
-    while f is not None:
+    while isinstance(f, FrameType):
         if f.f_code.co_name == "_find_and_load" and f.f_code.co_filename.startswith(
             "<frozen importlib"
         ):
