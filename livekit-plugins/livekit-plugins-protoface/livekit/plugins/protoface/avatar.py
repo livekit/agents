@@ -15,7 +15,7 @@ from livekit.agents import (
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 
-from .api import ProtofaceAPI
+from .api import ProtofaceAPI, VideoQuality
 from .errors import ProtofaceException
 from .log import logger
 
@@ -35,6 +35,7 @@ class AvatarSession(BaseAvatarSession):
         api_url: NotGivenOr[str | None] = NOT_GIVEN,
         api_key: NotGivenOr[str | None] = NOT_GIVEN,
         max_duration_seconds: NotGivenOr[int | None] = NOT_GIVEN,
+        quality: NotGivenOr[VideoQuality | None] = NOT_GIVEN,
         avatar_participant_identity: NotGivenOr[str | None] = NOT_GIVEN,
         avatar_participant_name: NotGivenOr[str | None] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
@@ -49,6 +50,8 @@ class AvatarSession(BaseAvatarSession):
             api_key: Protoface API key. Defaults to `PROTOFACE_API_KEY`.
             max_duration_seconds: Optional maximum session duration. Protoface
                 applies the lower of this value and the account plan limit.
+            quality: Video quality. Omit or pass None for "standard" (SD).
+                Use "high" for up to 1080p on Launch, Scale, or Enterprise plans.
             avatar_participant_identity: LiveKit participant identity for the
                 avatar worker.
             avatar_participant_name: Display name for the avatar participant.
@@ -60,6 +63,7 @@ class AvatarSession(BaseAvatarSession):
         super().__init__()
         self._avatar_id = avatar_id
         self._max_duration_seconds = max_duration_seconds
+        self._quality = quality
         self._avatar_participant_identity = _resolve_optional_string(
             avatar_participant_identity,
             _AVATAR_AGENT_IDENTITY,
@@ -145,6 +149,7 @@ class AvatarSession(BaseAvatarSession):
                 "audio_source": "data_stream",
             },
             max_duration_seconds=self._max_duration_seconds,
+            quality=self._quality,
         )
         session_id = session.get("id")
         if not isinstance(session_id, str):

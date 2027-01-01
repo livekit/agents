@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from typing import Any
+from typing import Any, Literal
 
 import aiohttp
 
@@ -20,6 +20,8 @@ from livekit.agents import (
 from .errors import ProtofaceException
 from .log import logger
 from .version import __version__
+
+VideoQuality = Literal["standard", "high"]
 
 DEFAULT_API_URL = "https://api.protoface.com"
 _USER_AGENT = f"livekit-plugins-protoface/{__version__}"
@@ -69,6 +71,7 @@ class ProtofaceAPI:
         avatar_id: str,
         transport: dict[str, Any],
         max_duration_seconds: NotGivenOr[int | None] = NOT_GIVEN,
+        quality: NotGivenOr[VideoQuality | None] = NOT_GIVEN,
     ) -> dict[str, Any]:
         """Create a hosted Protoface avatar session.
 
@@ -78,6 +81,8 @@ class ProtofaceAPI:
                 plugin uses `audio_source="data_stream"`.
             max_duration_seconds: Optional maximum session duration. Protoface
                 applies the lower of this value and the account plan limit.
+            quality: Video quality. Omit or pass None for "standard" (SD).
+                Use "high" for up to 1080p on Launch, Scale, or Enterprise plans.
 
         Returns:
             The decoded Protoface session object.
@@ -90,6 +95,9 @@ class ProtofaceAPI:
         body: dict[str, Any] = {"avatar_id": avatar_id, "transport": transport}
         if utils.is_given(max_duration_seconds) and max_duration_seconds is not None:
             body["max_duration_seconds"] = max_duration_seconds
+
+        if utils.is_given(quality) and quality is not None:
+            body["quality"] = quality
 
         return await self._json("POST", "/v1/sessions", json=body)
 
