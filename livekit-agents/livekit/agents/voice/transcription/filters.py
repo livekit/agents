@@ -2,9 +2,10 @@ import re
 from collections.abc import AsyncIterable
 
 # Scripts that put an emphasis delimiter flush against a word character: CJK,
-# kana and Thai take no spaces at all, Korean attaches particles to the closing
-# run. A neighbour from one of these ranges is still a valid boundary.
+# kana and Thai take no spaces at all, Korean and Indic scripts attach particles
+# to the closing run. A neighbour from one of these ranges is still a valid boundary.
 _FLUSH_EMPHASIS_SCRIPTS = (
+    r"\u0900-\u0dff"  # indic, devanagari to sinhala
     r"\u0e00-\u0e7f"  # thai
     r"\u1100-\u11ff"  # hangul jamo
     r"\u3040-\u30ff"  # hiragana, katakana
@@ -15,14 +16,18 @@ _FLUSH_EMPHASIS_SCRIPTS = (
     r"\uf900-\ufaff"  # cjk compatibility ideographs
     r"\uff66-\uff9d"  # halfwidth katakana
 )
-# a word character that would make emphasis intra-word: ``\w`` less those scripts
-_INTRAWORD = rf"[^\W{_FLUSH_EMPHASIS_SCRIPTS}]"
+# a word character that would make emphasis intra-word: ``\w`` less those scripts,
+# whose digits still count, as in ``५*३*२``. Thai has no
+# spaces, so its digits can sit next to emphasis, as in ``**ข้อ**๑``
+_INTRAWORD = rf"(?:(?![\u0e00-\u0e7f])\d|[^\W{_FLUSH_EMPHASIS_SCRIPTS}])"
+# ... unless the asterisk is between two digits: ``๕*๓*๒``
+_NOT_THAI_ARITHMETIC = r"(?!(?<=[\u0e50-\u0e59])\*{1,3}\d)"
 
 # emphasis *text*, **text**, ***text***: the closing run has to match the
 # opening one. Asterisks are also arithmetic, exponents and globs, so each side
 # needs a boundary that is neither intra-word nor another asterisk.
 _ASTERISK_EMPHASIS = re.compile(
-    rf"(?<!{_INTRAWORD})(?<!\*)"  # opening boundary
+    rf"(?<!{_INTRAWORD})(?<!\*){_NOT_THAI_ARITHMETIC}"  # opening boundary
     r"(\*{1,3})(?!\s)"  # opening delimiter run
     r"([^*\n]+?)"  # body
     r"(?<!\s)\1"  # closing run, same width
@@ -86,7 +91,7 @@ INLINE_SPLIT_TOKENS = " ,.?!;，。？！；"
 INLINE_MARKERS = re.compile(r"[*_`~\[]")
 
 # a run that could still open emphasis; ``5 * 3`` or ``a_b@x.com`` never can
-_ASTERISK_OPENER = re.compile(rf"(?<!{_INTRAWORD})(?<!\*)\*{{1,3}}(?![\s*])")
+_ASTERISK_OPENER = re.compile(rf"(?<!{_INTRAWORD})(?<!\*){_NOT_THAI_ARITHMETIC}\*{{1,3}}(?![\s*])")
 _UNDERSCORE_OPENER = re.compile(r"(?<!\w)_{1,3}(?![\s_])")
 
 # a link or image still being written; ``[1]`` followed by text is not one
