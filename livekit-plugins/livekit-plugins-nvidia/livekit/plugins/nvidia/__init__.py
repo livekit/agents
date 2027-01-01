@@ -39,6 +39,7 @@ def __getattr__(name: str) -> typing.Any:
 
 
 from .stt import STT, EndpointingConfig, SpeechStream  # noqa: E402
+from .transcribe_stt import TranscribeSTT  # noqa: E402
 from .tts import TTS, SynthesizeStream  # noqa: E402
 from .version import __version__  # noqa: E402
 
@@ -46,6 +47,7 @@ __all__ = [
     "STT",
     "EndpointingConfig",
     "SpeechStream",
+    "TranscribeSTT",
     "TTS",
     "SynthesizeStream",
     "realtime",
