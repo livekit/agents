@@ -111,9 +111,12 @@ class WebSocketMonitor:
                     continue
 
                 if self._loop.time() - self._last_received >= self._liveness_timeout:
-                    raise aiohttp.ServerTimeoutError(
+                    cause = aiohttp.ServerTimeoutError(
                         f"No WebSocket messages received for {self._liveness_timeout} seconds"
                     )
+                    raise APIConnectionError(
+                        "WebSocket connection lost", timeout_phase="transport_liveness"
+                    ) from cause
                 self._ping_sent = True
                 ping = asyncio.create_task(self._ws.ping())
         except (

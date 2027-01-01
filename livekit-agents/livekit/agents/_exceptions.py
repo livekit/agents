@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from typing import Literal
+
+TimeoutPhase = Literal["connect", "transport_liveness", "final_response", "unknown"]
+
 
 class UnexpectedModelBehavior(RuntimeError):
     """Raised when the model behaves in a way the run cannot recover from,
@@ -109,8 +113,12 @@ class APIStatusError(APIError):
 class APIConnectionError(APIError):
     """Raised when an API request failed due to a connection error."""
 
-    def __init__(self, message: str = "Connection error.", *, retryable: bool = True) -> None:
+    def __init__(
+        self, message: str = "Connection error.", *, retryable: bool = True,
+        timeout_phase: TimeoutPhase | None = None,
+    ) -> None:
         super().__init__(message, body=None, retryable=retryable)
+        self.timeout_phase = timeout_phase
 
     def __str__(self) -> str:
         # `raise ... from e` sets __cause__ after __init__, so the chain is unreachable at
@@ -158,8 +166,11 @@ class APIConnectionError(APIError):
 class APITimeoutError(APIConnectionError):
     """Raised when an API request timed out."""
 
-    def __init__(self, message: str = "Request timed out.", *, retryable: bool = True) -> None:
-        super().__init__(message, retryable=retryable)
+    def __init__(
+        self, message: str = "Request timed out.", *, retryable: bool = True,
+        timeout_phase: TimeoutPhase | None = "unknown",
+    ) -> None:
+        super().__init__(message, retryable=retryable, timeout_phase=timeout_phase)
 
 
 class CLIError(Exception):
