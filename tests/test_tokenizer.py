@@ -423,6 +423,8 @@ def test_hyphenate_word():
         ("ভারত", ["ভা", "রত"]),
         ("বাংলাদেশ", ["বাং", "লা", "দেশ"]),
         ("তথ্য", ["ত", "থ্য"]),
+        ("রেডিও", ["রে", "ডি", "ও"]),
+        ("বই", ["বই"]),
         ("মানুহ", ["মা", "নুহ"]),
         ("ভাৰত", ["ভা", "ৰত"]),
         # Punjabi, a final consonant loses its vowel
@@ -439,6 +441,8 @@ def test_hyphenate_word():
         ('"తెలుగు",', ['"తె', "లు", 'గు",']),
         ("పాట-మాట", ["పా", "ట-", "మా", "ట"]),
         ("windowలో", ["win", "dow", "లో"]),
+        ("తెలుగు-English", ["తె", "లు", "గు-", "Eng", "lish"]),
+        ("don'tలు", ["don't", "లు"]),
     ],
 )
 def test_hyphenate_indic_word(word: str, expected: list[str]):

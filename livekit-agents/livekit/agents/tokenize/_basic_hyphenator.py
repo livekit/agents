@@ -29,11 +29,11 @@ def _syllable_start(
 _INDIC_SYLLABLE_START = re.compile(
     "|".join(
         [
-            # Bengali and Assamese: "ভারত" is "bha-rot"
+            # Bengali and Assamese: "ভারত" is "bha-rot", but a final "ও" is spoken
             _syllable_start(
                 "\u0985-\u09b9\u09dc-\u09e1\u09f0\u09f1",
                 "\u09cd",
-                silent_end="\u0985-\u09b9\u09dc-\u09df\u09f0\u09f1",
+                silent_end="\u0985-\u0992\u0994-\u09b9\u09dc-\u09df\u09f0\u09f1",
             ),
             # Punjabi (Gurmukhi): "ਪੰਜਾਬ" is "pan-jaab"
             _syllable_start(
@@ -50,6 +50,11 @@ _INDIC_SYLLABLE_START = re.compile(
             _syllable_start("\u0d85-\u0dc6", "\u0dca"),  # Sinhala
         ]
     )
+)
+
+# An English part of a mixed word starts at its first letter, "తెలుగు-English"
+_MIXED_WORD_SPLIT = re.compile(
+    rf"{_INDIC_SYLLABLE_START.pattern}|(?<![^\W\d_\u0980-\u0dff])(?<!['’])(?=[A-Za-z])"
 )
 
 
@@ -89,13 +94,20 @@ class Hyphenator:
         """Given a word, returns a list of pieces, broken at the possible
         hyphenation points.
         """
-        if not word.isascii():
-            first, *rest = _INDIC_SYLLABLE_START.split(word)
-            if rest:
-                if any(c.isalnum() for c in first):
-                    return self.hyphenate_word(first) + rest
+        if not word.isascii() and _INDIC_SYLLABLE_START.search(word):
+            first, *parts = _MIXED_WORD_SPLIT.split(word)
+            if any(c.isalnum() for c in first):
+                parts.insert(0, first)
+            else:
                 # Keep opening punctuation with the first syllable.
-                return [first + rest[0], *rest[1:]]
+                parts[0] = first + parts[0]
+            pieces = []
+            for part in parts:
+                if _INDIC_SYLLABLE_START.search(part):
+                    pieces.append(part)
+                else:
+                    pieces.extend(self.hyphenate_word(part))
+            return pieces
         # Short words aren't hyphenated.
         if len(word) <= 4:
             return [word]
