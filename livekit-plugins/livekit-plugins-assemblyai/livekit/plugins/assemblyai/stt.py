@@ -123,6 +123,41 @@ _DEPRECATED_MODELS = (
 _MAX_LANGUAGE_CODES = 10
 
 
+# Codes and names that LanguageCode leaves unmapped or folds into the wrong
+# AssemblyAI language code. Hong Kong and Macau Chinese ("zh-HK", "zh-MO",
+# "zh-Hant-HK") map to Cantonese ("yue") rather than Mandarin ("zh"); explicit
+# "cmn*" stays Mandarin ("zh"); Bokmål ("nb", "nob") maps to "no", Nynorsk
+# ("nno") to "nn", and legacy Hebrew ("iw") to "he".
+_LANGUAGE_CODE_ALIASES = {
+    "zh-HK": "yue",
+    "zh-MO": "yue",
+    "cantonese": "yue",
+    "mandarin": "zh",
+    "nb": "no",
+    "nob": "no",
+    "nno": "nn",
+    "iw": "he",
+}
+
+
+def _normalize_language_code(raw: str) -> str:
+    """Normalize a single language tag or name to AssemblyAI's ISO 639-1 code."""
+    # A tag that names the variety: "zh-yue" is Cantonese and "cmn-HK" is
+    # Mandarin, whatever the region says (LanguageCode reads "cmn" as "zh",
+    # keeping the region).
+    subtags = raw.strip().lower().replace("_", "-").split("-")[:2]
+    if "yue" in subtags:
+        return "yue"
+    if "cmn" in subtags:
+        return "zh"
+    code = LanguageCode(raw)
+    return (
+        _LANGUAGE_CODE_ALIASES.get(code.iso)
+        or _LANGUAGE_CODE_ALIASES.get(code.language)
+        or code.language
+    )
+
+
 def _normalize_language_codes(language_codes: str | list[str], model: str = "") -> list[str]:
     """Normalize code(s) to bare ISO 639-1 and dedup preserving order.
 
@@ -135,7 +170,7 @@ def _normalize_language_codes(language_codes: str | list[str], model: str = "") 
         # single choke point for every input path) keeps a stray string from
         # being iterated per-character. "" means "no codes", like [].
         language_codes = [language_codes] if language_codes else []
-    normalized = list(dict.fromkeys(LanguageCode(code).language for code in language_codes))
+    normalized = list(dict.fromkeys(_normalize_language_code(code) for code in language_codes))
     if len(normalized) > _MAX_LANGUAGE_CODES:
         raise ValueError(
             f"language_codes accepts at most {_MAX_LANGUAGE_CODES} codes "
