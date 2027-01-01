@@ -26,7 +26,6 @@ from livekit.agents.storage import SQLiteStorage
 from tests.fakes import FakeLLM, tool_call
 
 from .resources import REQUEST_SECONDS, STARTUP_SECONDS, serving
-from .sfu import KEY, SECRET
 
 
 @dataclass
@@ -50,7 +49,7 @@ def seen_by_the_app(scope: Request | WebSocket) -> dict[str, object]:
     }
 
 
-def add_public_routes(endpoint: Endpoint) -> None:
+def add_routes(endpoint: Endpoint) -> None:
     http = endpoint.server.http
 
     @http.get("/hello", public=True)
@@ -129,10 +128,7 @@ def add_public_routes(endpoint: Endpoint) -> None:
     async def refused(websocket: WebSocket) -> None:
         await websocket.close()
 
-
-def add_private_routes(endpoint: Endpoint) -> None:
-    http = endpoint.server.http
-
+    # non-public: the node admits only a caller holding the endpoint call grant
     @http.get("/private")
     async def private(request: Request) -> Response:
         return JSONResponse(seen_by_the_app(request))
@@ -151,37 +147,26 @@ async def _entrypoint(ctx: JobContext) -> None:
 
 @pytest.fixture
 async def endpoint(
-    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    live_credentials: tuple[str, str, str], tmp_path: Path
 ) -> AsyncIterator[Endpoint]:
-    """Run the private routes on both the local node and the configured Cloud project."""
-    cloud = getattr(request, "param", "local") == "cloud"
-    if cloud:
-        url, key, secret = request.getfixturevalue("live_credentials")
-    else:
-        # Anonymous requests need a node that can resolve a single project without a token.
-        url, key, secret = request.getfixturevalue("sfu"), KEY, SECRET
-        monkeypatch.setenv("LIVEKIT_WORKER_INSECURE", "1")  # the local node's self-signed identity
+    """A worker registered with the configured project, serving both public and private routes."""
+    url, key, secret = live_credentials
     name = "e2e-endpoints-" + uuid.uuid4().hex[:8]
+    parts = urlsplit(url)
+    scheme = "https" if parts.scheme in ("https", "wss") else "http"
     server = AgentServer(
-        ws_url=url,
-        api_key=key,
-        api_secret=secret,
         agent_name=name,
         storage=SQLiteStorage(directory=tmp_path),
         listeners={"health": {"port": 0}, "public": {"host": "127.0.0.1", "port": 0}},
         num_idle_processes=0,
     )
-    parts = urlsplit(url)
-    scheme = "https" if parts.scheme in ("https", "wss") else "http"
     endpoint = Endpoint(
         f"{scheme}://{parts.netloc}/agents/{name}/_",
         server,
         token=Credentials(key, secret).project_token(ttl_seconds=120),
         room_token=api.AccessToken(key, secret).with_identity("caller").to_jwt(),
     )
-    if not cloud:
-        add_public_routes(endpoint)
-    add_private_routes(endpoint)
+    add_routes(endpoint)
     # A server serves at least one door; a voice door adds no endpoint route.
     server.rtc_session()(_entrypoint)
     run = asyncio.create_task(server._run(devmode=False))
@@ -366,7 +351,10 @@ async def test_concurrent_websockets_each_get_their_own_echoes(
 async def test_a_vanished_websocket_client_is_an_abnormal_disconnect(endpoint: Endpoint) -> None:
     """A client whose socket is aborted after the upgrade reaches the app as close code 1006."""
     parts = urlsplit(endpoint.base)
-    reader, writer = await asyncio.open_connection(parts.hostname, parts.port or 80)
+    secure = parts.scheme == "https"
+    reader, writer = await asyncio.open_connection(
+        parts.hostname, parts.port or (443 if secure else 80), ssl=secure
+    )
     writer.write(
         f"GET {parts.path}/ws HTTP/1.1\r\nHost: {parts.netloc}\r\nUpgrade: websocket\r\n"
         "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
@@ -424,7 +412,6 @@ async def test_stopping_mid_stream_is_never_a_clean_body(
 # -- authentication
 
 
-@pytest.mark.parametrize("endpoint", ["local", "cloud"], indirect=True)
 async def test_a_private_route_refuses_a_caller_without_the_call_grant(
     endpoint: Endpoint, http: aiohttp.ClientSession
 ) -> None:
@@ -444,7 +431,6 @@ async def test_a_private_route_refuses_a_caller_without_the_call_grant(
     assert ungranted.status == denied.value.status == 403
 
 
-@pytest.mark.parametrize("endpoint", ["local", "cloud"], indirect=True)
 async def test_a_private_route_receives_the_callers_bearer_token(
     endpoint: Endpoint, http: aiohttp.ClientSession
 ) -> None:
@@ -462,7 +448,6 @@ async def test_a_private_route_receives_the_callers_bearer_token(
     assert over_http == over_ws == forwarded
 
 
-@pytest.mark.parametrize("endpoint", ["local", "cloud"], indirect=True)
 async def test_a_private_route_receives_a_token_in_the_query(
     endpoint: Endpoint, http: aiohttp.ClientSession
 ) -> None:
