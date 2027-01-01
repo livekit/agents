@@ -201,6 +201,8 @@ class FakeSocket:
     script: str = "ok"
     # "late_final": the final that arrives while leave.room is acknowledged; None: none does
     late_text: str | None = None
+    # "slow_ack": seconds until leave.room is acknowledged
+    ack_delay: float = 0.0
 
     def __init__(self, **kwargs):
         self.handlers = {}
@@ -209,6 +211,7 @@ class FakeSocket:
         self.url = None
         self.transports = None
         self.pcm_chunks = 0
+        self.leave_acknowledged = False
         # the Engine.IO client: no read loop, as if the transport stayed open
         self.eio = SimpleNamespace(read_loop_task=None, ws=None)
         FakeSocket.instances.append(self)
@@ -248,7 +251,7 @@ class FakeSocket:
             if FakeSocket.script == "garbled" and self.pcm_chunks == 2:
                 self._fire("solo.transcript", {"originalText": '{"segments": [SECRET-WORDS'})
             elif (
-                FakeSocket.script in ("late_final", "dropped_while_leaving")
+                FakeSocket.script in ("late_final", "slow_ack", "dropped_while_leaving")
                 and self.pcm_chunks == 2
             ):
                 self._transcript(
@@ -287,6 +290,15 @@ class FakeSocket:
                     [{"start": 0.0, "end": 0.9, "text": FakeSocket.late_text, "completed": True}]
                 )
             )
+        elif FakeSocket.script == "slow_ack":
+            await asyncio.sleep(FakeSocket.ack_delay)
+            # past the deadline: these words have been reported already
+            await self.handlers["solo.transcript"](
+                self._payload(
+                    [{"start": 0.0, "end": 0.9, "text": "Set a timer", "completed": True}]
+                )
+            )
+            self.leave_acknowledged = True
         elif FakeSocket.script == "dropped_while_leaving":
             self.connected = False
             await self.handlers["disconnect"]("transport error")
@@ -301,6 +313,7 @@ def fake_socket(monkeypatch):
     FakeSocket.instances = []
     FakeSocket.script = "ok"
     FakeSocket.late_text = None
+    FakeSocket.ack_delay = 0.0
     monkeypatch.setattr(klassifier_stt.socketio, "AsyncClient", FakeSocket)
     return FakeSocket
 
@@ -426,6 +439,43 @@ async def test_final_while_leaving_replaces_the_pending_words(fake_socket, late_
         (EV.START_OF_SPEECH, None),
         (EV.INTERIM_TRANSCRIPT, "Set a timer"),
         (EV.FINAL_TRANSCRIPT, expected),
+        (EV.END_OF_SPEECH, None),
+    ]
+
+
+async def test_slow_leave_acknowledgement_does_not_delay_the_final(fake_socket):
+    # regression: the acknowledgement got a fresh timeout after the drain had used up
+    # final_response_timeout, so the pending words were reported late
+    fake_socket.script = "slow_ack"
+    fake_socket.ack_delay = 1.0
+    stream = klassifier.STT(api_key="secret", final_timeout=5.0).stream(
+        conn_options=APIConnectOptions(
+            max_retry=0, retry_interval=0, timeout=5, final_response_timeout=0.3
+        )
+    )
+    events = []
+    acknowledged_at_final = []
+
+    async def collect() -> None:
+        async for ev in stream:
+            events.append(ev)
+            if ev.type == EV.FINAL_TRANSCRIPT:
+                acknowledged_at_final.append(fake_socket.instances[0].leave_acknowledged)
+
+    collector = asyncio.create_task(collect())
+    for _ in range(4):
+        stream.push_frame(make_frame(0.1, 48000))
+        await asyncio.sleep(0.01)
+    stream.end_input()
+    await asyncio.wait_for(collector, 5)
+    await stream.aclose()
+
+    assert acknowledged_at_final == [False]  # once, without waiting for the acknowledgement
+    assert fake_socket.instances[0].leave_acknowledged  # the room is still left cleanly
+    assert _speech(events) == [
+        (EV.START_OF_SPEECH, None),
+        (EV.INTERIM_TRANSCRIPT, "Set a timer"),
+        (EV.FINAL_TRANSCRIPT, "Set a timer"),
         (EV.END_OF_SPEECH, None),
     ]
 

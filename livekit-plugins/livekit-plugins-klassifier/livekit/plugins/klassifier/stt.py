@@ -562,7 +562,13 @@ class SpeechStream(stt.RecognizeStream):
         tracker = _SegmentTracker()
         # closing: we end the session, so losing the room or connection is not a failure
         # accepting: transcripts still count; also while leave.room awaits its acknowledgement
-        state: dict[str, Any] = {"closing": False, "accepting": True, "room_id": ""}
+        # deadline: when the final response is due, counted from the last audio sent
+        state: dict[str, Any] = {
+            "closing": False,
+            "accepting": True,
+            "room_id": "",
+            "deadline": None,
+        }
 
         def end(exc: Exception | None) -> None:
             if ended.done():
@@ -671,6 +677,7 @@ class SpeechStream(stt.RecognizeStream):
                 # (at most final_timeout) for the words in progress to be completed.
                 async def drain() -> None:
                     await input_ended.wait()
+                    state["deadline"] = loop.time() + self._conn_options.final_response_timeout
                     try:
                         await asyncio.wait_for(drained.wait(), opts.final_timeout)
                     except asyncio.TimeoutError:
@@ -692,11 +699,23 @@ class SpeechStream(stt.RecognizeStream):
                 require_completion=False,
             )
             # the final of the words in progress may still arrive, and may add words, while
-            # leave.room is acknowledged: only what is pending after that is promoted
+            # leave.room is acknowledged: only what is pending after that is promoted. The
+            # drain already used part of the response budget, so wait for the remainder
+            # only: a slow acknowledgement must not delay the final transcript.
             state["closing"] = leaving = True
-            await self._leave_room(sio, room_id)
-            state["accepting"] = False
-            self._finish_pending(tracker, opts.language, room_id)
+            deadline = state["deadline"]
+            if deadline is None:  # reconnecting: the input goes on
+                deadline = loop.time() + self._conn_options.final_response_timeout
+            leave_task = asyncio.create_task(self._leave_room(sio, room_id))
+            try:
+                await asyncio.wait({leave_task}, timeout=max(0.0, deadline - loop.time()))
+                state["accepting"] = False
+                self._finish_pending(tracker, opts.language, room_id)
+                await leave_task
+            finally:
+                if not leave_task.done():
+                    leave_task.cancel()
+                    await asyncio.gather(leave_task, return_exceptions=True)
             return reconnect
         finally:
             state["closing"] = True
