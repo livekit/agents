@@ -2262,3 +2262,77 @@ async def test_standard_close_code_keeps_retry_policy(monkeypatch):
     assert exc_info.value.close_code == 1011
     assert exc_info.value.body == "internal error"
     assert exc_info.value.retryable
+
+
+async def test_update_options_syncs_max_turn_silence_on_u3_pro():
+    ws = _FakeWS()
+    stream = _live_stream(ws)
+    try:
+        stream._stt.update_options(min_turn_silence=250)
+        await _wait_until(
+            lambda: any(
+                isinstance(m, dict) and m.get("type") == "UpdateConfiguration" for m in ws.sent
+            )
+        )
+        msgs = [
+            m for m in ws.sent if isinstance(m, dict) and m.get("type") == "UpdateConfiguration"
+        ]
+        assert msgs == [
+            {"type": "UpdateConfiguration", "min_turn_silence": 250, "max_turn_silence": 250}
+        ]
+    finally:
+        await stream.aclose()
+
+
+async def test_update_options_preserves_explicit_max_turn_silence():
+    ws = _FakeWS()
+    stream = _live_stream(ws, max_turn_silence=500)
+    try:
+        stream._stt.update_options(min_turn_silence=250)
+        await _wait_until(
+            lambda: any(
+                isinstance(m, dict) and m.get("type") == "UpdateConfiguration" for m in ws.sent
+            )
+        )
+        msgs = [
+            m for m in ws.sent if isinstance(m, dict) and m.get("type") == "UpdateConfiguration"
+        ]
+        assert msgs == [{"type": "UpdateConfiguration", "min_turn_silence": 250}]
+    finally:
+        await stream.aclose()
+
+
+async def test_update_options_does_not_sync_max_turn_silence_in_manual_mode():
+    ws = _FakeWS()
+    stream = _live_stream(ws, mode="manual")
+    try:
+        stream._stt.update_options(min_turn_silence=250)
+        await _wait_until(
+            lambda: any(
+                isinstance(m, dict) and m.get("type") == "UpdateConfiguration" for m in ws.sent
+            )
+        )
+        msgs = [
+            m for m in ws.sent if isinstance(m, dict) and m.get("type") == "UpdateConfiguration"
+        ]
+        assert msgs == [{"type": "UpdateConfiguration", "min_turn_silence": 250}]
+    finally:
+        await stream.aclose()
+
+
+async def test_update_options_does_not_sync_max_turn_silence_on_universal_streaming():
+    ws = _FakeWS()
+    stream = _live_stream(ws, model="universal-streaming-english")
+    try:
+        stream._stt.update_options(min_turn_silence=250)
+        await _wait_until(
+            lambda: any(
+                isinstance(m, dict) and m.get("type") == "UpdateConfiguration" for m in ws.sent
+            )
+        )
+        msgs = [
+            m for m in ws.sent if isinstance(m, dict) and m.get("type") == "UpdateConfiguration"
+        ]
+        assert msgs == [{"type": "UpdateConfiguration", "min_turn_silence": 250}]
+    finally:
+        await stream.aclose()
