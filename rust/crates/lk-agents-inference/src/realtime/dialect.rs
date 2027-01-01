@@ -12,13 +12,17 @@ pub use lk_agents_abi::llm::realtime::{NUM_CHANNELS, SAMPLE_RATE};
 
 /// `_FATAL_ERROR_CODES`: the socket reconnects but every generation fails, so these stop the
 /// reconnect loop.
-pub const FATAL_ERROR_CODES: &[&str] =
-    &["insufficient_quota", "invalid_api_key", "account_deactivated", "billing_hard_limit_reached"];
+pub const FATAL_ERROR_CODES: &[&str] = &[
+    "insufficient_quota",
+    "credit_balance_exhausted",
+    "invalid_api_key",
+    "account_deactivated",
+    "billing_hard_limit_reached",
+];
 
-/// `_is_fatal_error`: `code`, falling back to `type`.
+/// OpenAI can change the code while keeping the same terminal error type.
 pub fn is_fatal_error(code: Option<&str>, type_: Option<&str>) -> bool {
-    let c = code.or(type_);
-    c.is_some_and(|c| FATAL_ERROR_CODES.contains(&c))
+    OPENAI.is_fatal(code, type_)
 }
 
 /// `_server_turn_taking_enabled`: detects turns and answers them. `create_response is not
@@ -317,8 +321,9 @@ impl Dialect {
 impl Dialect {
     /// `_is_fatal_error`, with this provider's own terminal codes.
     pub fn is_fatal(&self, code: Option<&str>, type_: Option<&str>) -> bool {
-        is_fatal_error(code, type_)
-            || code.or(type_).is_some_and(|c| self.extra_fatal_codes.contains(&c))
+        code.into_iter().chain(type_).any(|value| {
+            FATAL_ERROR_CODES.contains(&value) || self.extra_fatal_codes.contains(&value)
+        })
     }
 
     /// The dialect a `base_url` speaks: xAI's host is xAI's protocol, anything else OpenAI's.
@@ -422,6 +427,11 @@ mod tests {
     fn a_fatal_code_is_recognised_in_either_field() {
         assert!(is_fatal_error(Some("insufficient_quota"), None));
         assert!(is_fatal_error(None, Some("invalid_api_key")));
+        assert!(is_fatal_error(Some("credit_balance_exhausted"), Some("invalid_request_error")));
+        assert!(is_fatal_error(Some("new_code"), Some("insufficient_quota")));
+        assert!(is_fatal_error(Some(""), Some("insufficient_quota")));
+        assert!(INFERENCE.is_fatal(Some("new_code"), Some("unsupported_audio_format")));
+        assert!(!OPENAI.is_fatal(Some("new_code"), Some("unsupported_audio_format")));
         assert!(!is_fatal_error(Some("server_error"), Some("invalid_request_error")));
         assert!(!is_fatal_error(None, None));
     }

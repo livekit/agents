@@ -67,6 +67,7 @@ _ASK_BARE = f"Reply to the caller now. {_SPEAK_NOW}"
 # error codes that end the session; any other error event is recoverable
 _ERROR_KINDS: dict[str, ErrorKind] = {
     "insufficient_quota": "quota",
+    "credit_balance_exhausted": "quota",
     "invalid_api_key": "auth",
     "account_deactivated": "auth",
     "billing_hard_limit_reached": "quota",
@@ -862,10 +863,15 @@ class GPTVoiceSession(
     _error_kinds = _ERROR_KINDS
 
     def _handle_error(self, body: types.ErrorBody | None) -> None:
-        code = (body.get("code") or body.get("type") or "") if body is not None else ""
+        kind: ErrorKind = "server"
+        if body is not None:
+            for value in (body.get("code"), body.get("type")):
+                if isinstance(value, str) and value in self._error_kinds:
+                    kind = self._error_kinds[value]
+                    break
         error = APIError(
             "GPT-Live returned an error",
-            kind=self._error_kinds.get(code, "server"),
+            kind=kind,
             detail=json.dumps(body),
         )
         if not error.retryable:

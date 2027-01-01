@@ -20,6 +20,7 @@ from livekit.agents import (
     NOT_GIVEN,
     Agent,
     APIConnectOptions,
+    APIError,
     ErrorEvent,
     NotGivenOr,
     VoiceSession,
@@ -865,16 +866,34 @@ def test_gateway_cannot_restrict_in_session_decisions_to_a_region(
         inference.DuplexModel("openai/gpt-live-1", extra_kwargs=options, region_restrictions="eu")
 
 
-async def test_gateway_rejects_an_invalid_trigger_without_reconnecting() -> None:
+@pytest.mark.parametrize(
+    ("gateway", "code", "error_type", "kind"),
+    [
+        (True, "invalid_triggers", None, "invalid_request"),
+        (True, "credit_balance_exhausted", "invalid_request_error", "quota"),
+        (True, "new_code", "insufficient_quota", "quota"),
+        (True, "new_code", "invalid_triggers", "invalid_request"),
+        (False, "new_code", "invalid_triggers", "server"),
+        (False, "credit_balance_exhausted", None, "quota"),
+        (False, "new_code", "invalid_api_key", "auth"),
+        (False, "server_error", "server_error", "server"),
+    ],
+)
+async def test_live_classifies_errors_by_code_and_type(
+    gateway: bool, code: str, error_type: str | None, kind: str
+) -> None:
+    """A new code must not hide a terminal error type. https://github.com/livekit/agents/pull/7819"""
     peer = _Peer()
     app = web.Application()
     app.router.add_get("/v1/live/sessions", peer.handle)
     async with TestServer(app) as server, http.open():
-        model = inference.DuplexModel(
-            "openai/gpt-live-1",
-            base_url=str(server.make_url("/v1")),
-            api_key="key",
-            api_secret="secret",
+        url = str(server.make_url("/v1"))
+        model = (
+            inference.DuplexModel(
+                "openai/gpt-live-1", base_url=url, api_key="key", api_secret="secret"
+            )
+            if gateway
+            else GPTLiveModel(base_url=url, api_key="key")
         )
         live = model.session()
         errors: list[llm.RealtimeModelError] = []
@@ -882,9 +901,13 @@ async def test_gateway_rejects_an_invalid_trigger_without_reconnecting() -> None
         try:
             await live._update_session()
             await until(lambda: live.session_id, "no session")
-            await peer.socket.send_json({"type": "error", "error": {"code": "invalid_triggers"}})
+            await peer.socket.send_json(
+                {"type": "error", "error": {"code": code, "type": error_type}}
+            )
             await until(lambda: errors, "missing error")
-            assert not errors[0].recoverable
+            assert isinstance(errors[0].error, APIError)
+            assert errors[0].error.kind == kind
+            assert errors[0].recoverable == (kind == "server")
         finally:
             await live.aclose()
             await model.aclose()
