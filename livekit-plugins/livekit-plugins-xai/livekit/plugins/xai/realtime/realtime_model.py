@@ -32,6 +32,7 @@ from openai.types.realtime.realtime_audio_input_turn_detection import ServerVad
 from openai.types.realtime.session_update_event import SessionUpdateEvent
 
 from livekit.agents import llm, utils
+from livekit.agents.llm._realtime.openai_utils import _ItemIdMap
 from livekit.agents.metrics import RealtimeModelMetrics
 from livekit.agents.metrics.base import Metadata
 from livekit.agents.types import (
@@ -169,6 +170,18 @@ class RealtimeModel(openai.realtime.RealtimeModel):
         return sess
 
 
+class _UnshortenedItemIds(_ItemIdMap):
+    """Sends item ids unchanged on xAI Realtime.
+
+    xAI issues 36-character server item ids and does not enforce OpenAI's
+    32-character limit, so shortening ids breaks truncate and delete requests
+    referring to server-created items.
+    """
+
+    def shorten(self, event: dict[str, Any]) -> None:
+        return
+
+
 class RealtimeSession(openai.realtime.RealtimeSession):
     """xAI Realtime Session that supports xAI built-in tools and force_message say()."""
 
@@ -180,6 +193,7 @@ class RealtimeSession(openai.realtime.RealtimeSession):
 
     def __init__(self, realtime_model: RealtimeModel) -> None:
         super().__init__(realtime_model)
+        self._item_ids = _UnshortenedItemIds()
         self._xai_model: RealtimeModel = realtime_model
         self._session_connected_at: float = 0.0
         self._pending_say_event_ids = deque()

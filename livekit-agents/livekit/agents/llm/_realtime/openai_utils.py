@@ -145,13 +145,18 @@ def _shorten_id(id: str) -> str:
 
 class _ItemIdMap:
     """Shortens over-long item ids in client events and restores them in server events, so the
-    session keeps the ids the agent chose while the wire stays within the API's limit."""
+    session keeps the ids the agent chose while the wire stays within the API's limit.
+
+    Ids minted by the server (seen in server events without a client-side mapping) are recorded
+    and sent back unchanged so providers that issue >32-character ids (such as xAI's 36-char
+    ids) still recognize them on truncate/delete."""
 
     def __init__(self) -> None:
         self._original: dict[str, str] = {}
+        self._server_ids: set[str] = set()
 
     def _shorten(self, id: Any) -> Any:
-        if not isinstance(id, str) or len(id) <= _MAX_ID_LEN:
+        if not isinstance(id, str) or len(id) <= _MAX_ID_LEN or id in self._server_ids:
             return id
         short = _shorten_id(id)
         self._original[short] = id
@@ -168,15 +173,22 @@ class _ItemIdMap:
             if key in event:
                 event[key] = self._shorten(event[key])
 
+    def _restore_or_record(self, id: Any) -> Any:
+        if not isinstance(id, str):
+            return id
+        if id in self._original:
+            return self._original[id]
+        if len(id) > _MAX_ID_LEN:
+            self._server_ids.add(id)
+        return id
+
     def restore(self, event: dict[str, Any]) -> None:
-        if not self._original:
-            return
         item = event.get("item")
-        if isinstance(item, dict) and (id := item.get("id")) in self._original:
-            item["id"] = self._original[id]
+        if isinstance(item, dict) and "id" in item:
+            item["id"] = self._restore_or_record(item["id"])
         for key in ("previous_item_id", "item_id"):
-            if (id := event.get(key)) in self._original:
-                event[key] = self._original[id]
+            if key in event:
+                event[key] = self._restore_or_record(event[key])
 
 
 def livekit_item_to_openai_item(item: llm.ChatItem) -> realtime.ConversationItem:

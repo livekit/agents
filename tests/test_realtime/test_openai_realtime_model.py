@@ -1445,6 +1445,35 @@ def test_item_id_map_shortens_every_reference_to_a_long_id() -> None:
     }
 
 
+def test_item_id_map_preserves_server_issued_long_ids() -> None:
+    from livekit.agents.llm._realtime.openai_utils import _ItemIdMap
+
+    ids = _ItemIdMap()
+    server_id = "123e4567-e89b-12d3-a456-426614174000"  # 36 chars (e.g. xAI server id)
+    server_event = {
+        "type": "conversation.item.added",
+        "item": {"id": server_id, "type": "message"},
+    }
+    ids.restore(server_event)
+    assert server_event["item"]["id"] == server_id
+
+    truncate = {"type": "conversation.item.truncate", "item_id": server_id, "audio_end_ms": 500}
+    delete = {"type": "conversation.item.delete", "item_id": server_id}
+    create = {
+        "type": "conversation.item.create",
+        "previous_item_id": server_id,
+        "item": {"id": _LONG_PREFIXED, "type": "message"},
+    }
+    for event in (truncate, delete, create):
+        ids.shorten(event)
+
+    # Server-issued id stays untouched; client-created over-long id is still shortened.
+    assert truncate["item_id"] == server_id
+    assert delete["item_id"] == server_id
+    assert create["previous_item_id"] == server_id
+    assert len(create["item"]["id"]) == 32 and create["item"]["id"] != _LONG_PREFIXED
+
+
 # --------------------------------------------------------------------------- #
 # chat context sync and truncation, on a session with no connection
 # --------------------------------------------------------------------------- #
