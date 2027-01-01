@@ -454,6 +454,7 @@ class _RealtimeOptions:
     labels: NotGivenOr[dict[str, str]] = NOT_GIVEN
     avatar_config: NotGivenOr[types.AvatarConfig] = NOT_GIVEN
     credentials: google.auth.credentials.Credentials | None = None
+    generate_reply_timeout: float = 5.0
 
 
 @dataclass
@@ -569,6 +570,7 @@ class RealtimeModel(llm.RealtimeModel):
         labels: NotGivenOr[dict[str, str]] = NOT_GIVEN,
         avatar_config: NotGivenOr[types.AvatarConfig] = NOT_GIVEN,
         credentials: google.auth.credentials.Credentials | None = None,
+        generate_reply_timeout: float = 5.0,
     ) -> None:
         """
         Initializes a RealtimeModel instance for interacting with Google's Realtime API.
@@ -618,6 +620,7 @@ class RealtimeModel(llm.RealtimeModel):
                 VertexAI). The model renders a talking-head video along with its speech, and
                 modalities default to ["VIDEO"]. Publish it with `AvatarSession`.
             conn_options (APIConnectOptions, optional): The configuration for the API connection. Defaults to DEFAULT_API_CONNECT_OPTIONS.
+            generate_reply_timeout (float, optional): Seconds `generate_reply()` waits for the model to start a generation before failing with a RealtimeError. Raise it for long instructions or large chat contexts. Defaults to 5.0.
 
         Raises:
             ValueError: If the API key or VertexAI project is missing, thinking_level is unsupported, thinking_budget is set on gemini-live-1, tool_behavior is BLOCKING on gemini-4-live or gemini-live-1 above MINIMAL thinking, or avatar_config and the VIDEO modality are not set together.
@@ -792,6 +795,7 @@ class RealtimeModel(llm.RealtimeModel):
             labels=labels,
             avatar_config=avatar_config,
             credentials=credentials,
+            generate_reply_timeout=generate_reply_timeout,
         )
 
         self._sessions = weakref.WeakSet[RealtimeSession]()
@@ -1647,7 +1651,9 @@ class RealtimeSession(llm.RealtimeSession):
                 if self._pending_generation_fut is fut:
                     self._pending_generation_fut = None
 
-        timeout_handle = asyncio.get_event_loop().call_later(5.0, _on_timeout)
+        timeout_handle = asyncio.get_event_loop().call_later(
+            self._opts.generate_reply_timeout, _on_timeout
+        )
 
         def _on_fut_done(f: asyncio.Future[llm.GenerationCreatedEvent]) -> None:
             timeout_handle.cancel()
