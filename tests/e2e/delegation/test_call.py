@@ -36,6 +36,7 @@ async def two_dinner_requests(call: Call, restaurant: Backend) -> Task:
 
 
 async def test_a_backend_result_is_heard(delegation: Delegation) -> None:
+    """The person asks for a flight and waits. They hear that it is booked."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -50,6 +51,8 @@ async def test_a_backend_result_is_heard(delegation: Delegation) -> None:
 async def test_a_live_backend_result_is_heard_after_its_tool_works_without_reporting(
     delegation: Delegation,
 ) -> None:
+    """A live backend works on the flight and reports nothing on the way. The person still hears the
+    booking once it is done."""
     flights = delegation.backend("flights", inbox="live")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -62,6 +65,8 @@ async def test_a_live_backend_result_is_heard_after_its_tool_works_without_repor
 
 
 async def test_two_tasks_at_once_on_one_live_backend_are_each_heard(delegation: Delegation) -> None:
+    """One backend books a flight and a hotel at the same time. The person hears the progress and
+    the result of each, and neither booking gets the other's request."""
     travel = delegation.backend("travel", inbox="live")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=travel)
@@ -86,6 +91,8 @@ async def test_two_tasks_at_once_on_one_live_backend_are_each_heard(delegation: 
 async def test_two_tasks_on_one_live_backend_each_say_a_receipt_after_their_turn(
     delegation: Delegation,
 ) -> None:
+    """The person pays for a flight and a hotel with one backend. They hear a receipt for each as it
+    is charged, while the work goes on, and then that each is paid."""
     payments = delegation.backend("payments", inbox="live")
     async with delegation.call() as call:
         await call.say("Pay for the flight", starts=payments)
@@ -111,6 +118,8 @@ async def test_two_tasks_on_one_live_backend_each_say_a_receipt_after_their_turn
 
 @pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
 async def test_a_backends_second_update_is_heard(delegation: Delegation, inbox: Inbox) -> None:
+    """The backend reports progress twice before the flight is booked. The person hears both
+    reports, then the booking."""
     flights = delegation.backend("flights", inbox=inbox)
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -127,6 +136,8 @@ async def test_a_backends_second_update_is_heard(delegation: Delegation, inbox: 
 async def test_a_live_backends_model_cannot_call_its_tool_on_the_step_answering_an_update(
     delegation: Delegation,
 ) -> None:
+    """When a live backend reports progress, its own model tries to start the same work again. That
+    is not allowed, so the flight is booked only once."""
     flights = delegation.backend("flights", inbox="live")
     # the backend's model calls its tool again to answer the tool's update
     delegation.override(
@@ -148,6 +159,8 @@ async def test_a_live_backends_model_cannot_call_its_tool_on_the_step_answering_
 
 @pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
 async def test_a_slow_backend_result_is_heard(delegation: Delegation, inbox: Inbox) -> None:
+    """The flight takes several seconds to book, and nothing is reported on the way. The person
+    still hears the booking, whichever way the backend takes its messages."""
     flights = delegation.backend("flights", inbox=inbox)
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -170,6 +183,8 @@ async def test_a_slow_backend_result_is_heard(delegation: Delegation, inbox: Inb
 async def test_a_backend_event_during_the_acknowledgement_is_heard_after_it(
     delegation: Delegation, step: str, words: str
 ) -> None:
+    """The backend asks, reports or finishes while the frontend is still saying "One moment." The
+    person hears that to its end, then the backend's words."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -184,6 +199,8 @@ async def test_a_backend_event_during_the_acknowledgement_is_heard_after_it(
 async def test_a_task_asking_the_same_words_again_asks_a_new_question(
     delegation: Delegation,
 ) -> None:
+    """The backend asks "How many people?", gets an answer and asks the same again. The person hears
+    it a second time, and the new answer reaches the booking too."""
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
         await call.say("Book dinner on Friday", starts=restaurant)
@@ -202,6 +219,8 @@ async def test_a_task_asking_the_same_words_again_asks_a_new_question(
 async def test_a_question_presented_with_no_words_is_not_offered_again_without_limit(
     delegation: Delegation,
 ) -> None:
+    """The frontend's model stays silent when it should ask the backend's question. It is given the
+    question at most three times in five seconds, not in an endless loop."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -219,6 +238,8 @@ async def test_a_question_presented_with_no_words_is_not_offered_again_without_l
 
 @GROUPED
 async def test_q1_two_tasks_questions_are_asked_together(delegation: Delegation) -> None:
+    """One backend needs the number of people for Friday and for Saturday. The person hears both
+    questions in one go and answers both in one sentence, which each booking gets."""
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
         friday = await two_dinner_requests(call, restaurant)
@@ -242,6 +263,8 @@ async def test_q1_two_tasks_questions_are_asked_together(delegation: Delegation)
 async def test_q1_an_answer_for_one_of_two_questions_leaves_the_other_pending(
     delegation: Delegation,
 ) -> None:
+    """The person hears two questions and answers only Friday's. Friday is booked, and Saturday's
+    booking gets nothing until the person answers it too."""
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
         friday = await two_dinner_requests(call, restaurant)
@@ -264,6 +287,8 @@ async def test_q1_an_answer_for_one_of_two_questions_leaves_the_other_pending(
 async def test_q1_at_most_two_questions_are_asked_before_the_person_speaks(
     delegation: Delegation,
 ) -> None:
+    """One backend has three questions for the person. They hear two, and the third only after they
+    have answered."""
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
         friday = await two_dinner_requests(call, restaurant)
@@ -282,6 +307,8 @@ async def test_q1_at_most_two_questions_are_asked_before_the_person_speaks(
 
 @GROUPED
 async def test_six_for_both_answers_both_questions(delegation: Delegation) -> None:
+    """The person is asked how many people come on Friday and on Saturday, and says "Six for both".
+    Both bookings get the answer."""
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
         friday = await two_dinner_requests(call, restaurant)
@@ -299,6 +326,8 @@ async def test_six_for_both_answers_both_questions(delegation: Delegation) -> No
 
 
 async def test_q2_a_side_question_does_not_close_a_pending_question(delegation: Delegation) -> None:
+    """Asked for the day of the flight, the person first asks about breakfast. They get that answer,
+    and their "Tuesday" afterwards still reaches the flight."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -315,6 +344,8 @@ async def test_q2_a_side_question_does_not_close_a_pending_question(delegation: 
 
 @GROUPED
 async def test_q3_a_bare_six_with_two_open_questions_is_clarified(delegation: Delegation) -> None:
+    """Two bookings wait for a number of people, and the person says only "Six". The frontend asks
+    which day they mean, and neither booking gets the number."""
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
         friday = await two_dinner_requests(call, restaurant)
@@ -333,6 +364,8 @@ async def test_q3_a_bare_six_with_two_open_questions_is_clarified(delegation: De
 
 
 async def test_q3_a_bare_yes_confirms_only_the_heard_read_back(delegation: Delegation) -> None:
+    """The person says "Yes" to the summary of Friday's booking just as Saturday's comes in. Only
+    Friday is confirmed; Saturday's summary is heard next and needs its own yes."""
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
         friday = await two_dinner_requests(call, restaurant)
@@ -354,6 +387,8 @@ async def test_q3_a_bare_yes_confirms_only_the_heard_read_back(delegation: Deleg
 async def test_q5_another_tasks_question_is_not_held_for_the_answered_tasks_follow_up(
     delegation: Delegation,
 ) -> None:
+    """Saturday's question comes in while the person answers Friday's. They hear it within two
+    seconds, not after a wait for Friday's next question."""
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
         friday = await two_dinner_requests(call, restaurant)
@@ -369,6 +404,8 @@ async def test_q5_another_tasks_question_is_not_held_for_the_answered_tasks_foll
 
 
 async def test_q6_canceling_a_task_with_an_open_question_stops_it(delegation: Delegation) -> None:
+    """Asked for a day, the person cancels the flight instead. They hear that it is cancelled, and
+    the question does not come back."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -386,6 +423,8 @@ async def test_q6_canceling_a_task_with_an_open_question_stops_it(delegation: De
 async def test_q6_an_answer_to_a_canceled_tasks_question_is_new_work(
     delegation: Delegation,
 ) -> None:
+    """The person cancels the flight, then still answers its question. The answer starts a new task,
+    the cancelled one gets nothing, and the frontend's model is told why."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -408,6 +447,8 @@ async def test_q6_an_answer_to_a_canceled_tasks_question_is_new_work(
 async def test_q6_an_answer_to_a_completed_tasks_question_is_new_work(
     delegation: Delegation, inbox: Inbox
 ) -> None:
+    """Asked for a day, the person asks which days have seats, and the backend's reply to that ends
+    the task. Their "Tuesday" then starts a new task, and the frontend's model is told why."""
     flights = delegation.backend("flights", inbox=inbox)
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -432,6 +473,8 @@ async def test_q6_an_answer_to_a_completed_tasks_question_is_new_work(
 async def test_q6_an_answer_held_when_its_task_was_canceled_is_told_only_as_the_cancel(
     delegation: Delegation,
 ) -> None:
+    """The person cancels the flight and then answers its question before the backend has reacted.
+    They hear only that the flight is cancelled, and the answer starts nothing."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -454,6 +497,8 @@ async def test_q6_an_answer_held_when_its_task_was_canceled_is_told_only_as_the_
 
 
 async def test_q7_a_cut_off_question_is_asked_again(delegation: Delegation) -> None:
+    """The person talks over the backend's question to ask about breakfast. They hear that answer
+    and the question once more, and can then answer it."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -474,6 +519,8 @@ async def test_q7_a_cut_off_question_is_asked_again(delegation: Delegation) -> N
 async def test_q7_a_cut_off_pair_asks_again_only_the_unheard_question(
     delegation: Delegation,
 ) -> None:
+    """Asked about Friday and Saturday in one go, the person answers Friday's question before they
+    have heard Saturday's. Only Saturday's is asked again."""
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
         friday = await two_dinner_requests(call, restaurant)
@@ -492,6 +539,8 @@ async def test_q7_a_cut_off_pair_asks_again_only_the_unheard_question(
 async def test_an_answer_before_the_question_finished_playing_reaches_its_task(
     delegation: Delegation,
 ) -> None:
+    """The person says "Tuesday" before the question has ended. The flight still gets the answer and
+    is booked."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -509,6 +558,8 @@ async def test_an_answer_before_the_question_finished_playing_reaches_its_task(
 async def test_an_answer_reaches_the_asked_task_while_another_tasks_question_waits(
     delegation: Delegation,
 ) -> None:
+    """Saturday's question comes in while Friday's is being asked, and the person says "Six". Friday
+    gets the six, and Saturday's question is asked next."""
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
         friday = await two_dinner_requests(call, restaurant)
@@ -529,6 +580,8 @@ async def test_an_answer_reaches_the_asked_task_while_another_tasks_question_wai
 
 
 async def test_c1_a_change_reaches_the_running_task(delegation: Delegation) -> None:
+    """The person says "Make it Saturday" while the backend is looking for a table on Friday. The
+    same booking takes the change and ends with a table on Saturday."""
     restaurant = delegation.backend("restaurant", inbox="live")
     async with delegation.call() as call:
         await call.say("Find a table on Friday for six", starts=restaurant)
@@ -549,6 +602,8 @@ async def test_c1_a_change_reaches_the_running_task(delegation: Delegation) -> N
 async def test_c1_a_change_taken_before_the_tasks_first_result_decides_how_the_task_ends(
     delegation: Delegation,
 ) -> None:
+    """The person changes Friday to Saturday before the backend has said anything. They hear only of
+    the table on Saturday, not of one on Friday."""
     restaurant = delegation.backend("restaurant", inbox="live")
     async with delegation.call() as call:
         await call.say("Find a table on Friday for six", starts=restaurant)
@@ -567,6 +622,8 @@ async def test_c1_a_change_taken_before_the_tasks_first_result_decides_how_the_t
 async def test_c1_a_change_to_a_queue_backend_is_the_tasks_next_turn(
     delegation: Delegation,
 ) -> None:
+    """The person changes Friday to Saturday on a backend that does one thing at a time. The change
+    waits until the work for Friday ends, and the person hears only of the table on Saturday."""
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
         await call.say("Find a table on Friday for six", starts=restaurant)
@@ -588,6 +645,8 @@ async def test_c1_a_change_to_a_queue_backend_is_the_tasks_next_turn(
 async def test_c2_a_change_that_answers_an_open_question_continues_its_task(
     delegation: Delegation,
 ) -> None:
+    """Offered Friday at seven or at nine, the person says "Actually Saturday". The same booking
+    gets those words and ends with a table on Saturday."""
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
         await call.say("Find a table on Friday", starts=restaurant)
@@ -606,6 +665,8 @@ async def test_c2_a_change_that_answers_an_open_question_continues_its_task(
 async def test_c3_a_correction_after_the_answer_was_sent_reaches_its_task(
     delegation: Delegation, wait_for_update: bool
 ) -> None:
+    """The person says "Six" and, once the backend has it, corrects it to seven. The same booking
+    gets the correction, also when it reported progress in between."""
     restaurant = delegation.backend("restaurant", inbox="live")
     async with delegation.call() as call:
         await call.say("Find a table on Friday", starts=restaurant)
@@ -626,6 +687,8 @@ async def test_c3_a_correction_after_the_answer_was_sent_reaches_its_task(
 
 
 async def test_c4_a_change_for_one_task_reaches_only_that_task(delegation: Delegation) -> None:
+    """Two dinners are being booked, and the person changes the number of people for Friday.
+    Friday's booking gets the change and Saturday's does not."""
     restaurant = delegation.backend("restaurant", inbox="live")
     async with delegation.call() as call:
         friday = await two_dinner_requests(call, restaurant)
@@ -644,6 +707,8 @@ async def test_c4_a_change_for_one_task_reaches_only_that_task(delegation: Deleg
 
 
 async def test_c4_a_change_for_both_tasks_reaches_each(delegation: Delegation) -> None:
+    """Two dinners are being booked, and the person says "Seven for both". Each booking gets the
+    change."""
     restaurant = delegation.backend("restaurant", inbox="live")
     async with delegation.call() as call:
         friday = await two_dinner_requests(call, restaurant)
@@ -659,6 +724,8 @@ async def test_c4_a_change_for_both_tasks_reaches_each(delegation: Delegation) -
 
 
 async def test_r1_a_result_waits_for_the_person_to_finish_speaking(delegation: Delegation) -> None:
+    """The flight is booked while the person is asking about breakfast. The frontend does not talk
+    over them, and they hear both the answer and the booking."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -675,6 +742,8 @@ async def test_r1_a_result_waits_for_the_person_to_finish_speaking(delegation: D
 async def test_r1_the_reply_to_a_turn_knows_the_result_that_arrived_before_it(
     delegation: Delegation,
 ) -> None:
+    """The flight is booked while the frontend is talking about breakfast, and the person cuts in to
+    ask about the flight. They hear that it is booked, not that it is still being checked."""
     flights = delegation.backend("flights")
     breakfast = (
         "Breakfast is included every morning, from seven until half past ten, in the restaurant "
@@ -701,6 +770,8 @@ async def test_r1_the_reply_to_a_turn_knows_the_result_that_arrived_before_it(
 async def test_r1_the_reply_to_the_persons_turn_has_a_result_that_came_while_they_spoke(
     delegation: Delegation,
 ) -> None:
+    """Friday's table is booked while the person is asking whether it is. The answer tells them so,
+    and the booking is not announced a second time."""
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
         await call.say("Book dinner on Friday", starts=restaurant)
@@ -718,6 +789,8 @@ async def test_r1_the_reply_to_the_persons_turn_has_a_result_that_came_while_the
 
 
 async def test_r2_two_results_ready_together_are_presented_together(delegation: Delegation) -> None:
+    """Two dinners are booked while the person asks about parking. They hear the answer first, then
+    both bookings in one go."""
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
         friday = await two_dinner_requests(call, restaurant)
@@ -733,6 +806,8 @@ async def test_r2_two_results_ready_together_are_presented_together(delegation: 
 async def test_r2_a_result_arriving_while_another_plays_is_presented_next(
     delegation: Delegation,
 ) -> None:
+    """Saturday's table is booked while the person is hearing about Friday's. Friday's news plays to
+    its end, and Saturday's follows."""
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
         friday = await two_dinner_requests(call, restaurant)
@@ -746,6 +821,8 @@ async def test_r2_a_result_arriving_while_another_plays_is_presented_next(
 
 
 async def test_r3_a_cut_off_result_is_not_replayed_whole(delegation: Delegation) -> None:
+    """The person cuts in after the first words of a booking to ask when the flight leaves. The
+    reply gives the time and the reference they missed, and the booking is not read out again."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -770,6 +847,8 @@ async def test_r3_a_cut_off_result_is_not_replayed_whole(delegation: Delegation)
 async def test_r3_a_result_cut_off_before_its_first_word_is_still_heard(
     delegation: Delegation,
 ) -> None:
+    """The person asks about breakfast just before the news of their booking starts to play. They
+    hear the answer and the booking in one reply, and the booking only once."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -784,6 +863,8 @@ async def test_r3_a_result_cut_off_before_its_first_word_is_still_heard(
 
 
 async def test_r4_a_backend_keeps_working_after_the_call_ends(delegation: Delegation) -> None:
+    """The person hangs up while the flight is being booked. The backend finishes the booking
+    anyway."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -798,6 +879,8 @@ async def test_r4_a_backend_keeps_working_after_the_call_ends(delegation: Delega
 async def test_a_result_arriving_while_a_question_plays_is_heard_after_it(
     delegation: Delegation,
 ) -> None:
+    """Saturday's table is booked while the frontend is asking about Friday. The question plays to
+    its end, the booking is heard next, and the person can still answer."""
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
         friday = await two_dinner_requests(call, restaurant)
@@ -815,6 +898,8 @@ async def test_a_result_arriving_while_a_question_plays_is_heard_after_it(
 async def test_s1_cutting_off_a_progress_note_leaves_the_work_running(
     delegation: Delegation,
 ) -> None:
+    """The person talks over a progress report to ask about parking. They hear the answer, and the
+    table is still booked."""
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
         await call.say("Find a table on Friday", starts=restaurant)
@@ -832,6 +917,8 @@ async def test_s1_cutting_off_a_progress_note_leaves_the_work_running(
 
 
 async def test_s2_canceling_one_task_leaves_the_other_running(delegation: Delegation) -> None:
+    """The person cancels Saturday's dinner while Friday's waits for an answer. Saturday stops, and
+    their answer still reaches Friday's booking."""
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
         friday = await two_dinner_requests(call, restaurant)
@@ -852,6 +939,8 @@ async def test_s2_canceling_one_task_leaves_the_other_running(delegation: Delega
 async def test_s2_a_result_after_a_confirmed_cancel_is_not_presented(
     delegation: Delegation,
 ) -> None:
+    """The person cancels the flight, but the backend cannot stop and books it anyway. They hear
+    that it is cancelled and nothing of a booking."""
     flights = delegation.backend("flights", finishes_when_cancelled=True)
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)

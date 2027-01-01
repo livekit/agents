@@ -49,6 +49,8 @@ async def charged_flight(call: Call, flights: Backend, payments: Backend) -> tup
 
 
 async def test_a_request_for_two_backends_in_one_turn_reaches_each(delegation: Delegation) -> None:
+    """The person asks for a flight and a hotel in one sentence. Each backend gets the whole
+    request, and the person hears both bookings."""
     flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         flight, hotel = await trip(call, flights, hotels)
@@ -63,6 +65,8 @@ async def test_a_request_for_two_backends_in_one_turn_reaches_each(delegation: D
 async def test_requests_for_two_backends_in_two_turns_each_return_their_result(
     delegation: Delegation,
 ) -> None:
+    """The person asks for a flight, then for a hotel while the flight is still being booked. The
+    hotel is ready first and is heard first; the flight follows."""
     flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -81,6 +85,8 @@ async def test_requests_for_two_backends_in_two_turns_each_return_their_result(
 async def test_the_reply_to_a_backends_result_can_start_work_on_another_backend(
     delegation: Delegation,
 ) -> None:
+    """A trip needs a flight and a hotel. When the flight's result arrives, the frontend's reply
+    books the hotel without the person asking again."""
     flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -100,6 +106,8 @@ async def test_the_reply_to_a_backends_result_can_start_work_on_another_backend(
 async def test_q1_questions_from_two_backends_are_asked_one_per_turn(
     delegation: Delegation,
 ) -> None:
+    """Flights and hotels each come up with a question while the person asks about breakfast. The
+    person is asked about the flight, and about the hotel only once they have answered."""
     flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         flight, hotel = await trip(call, flights, hotels)
@@ -122,6 +130,8 @@ async def test_q1_questions_from_two_backends_are_asked_one_per_turn(
 async def test_q1_questions_from_three_backends_are_asked_one_per_turn_in_arrival_order(
     delegation: Delegation,
 ) -> None:
+    """Three backends each come up with a question while the person is speaking. The person is asked
+    one per turn, the oldest first, and each answer goes to the booking it is about."""
     flights, hotels, cars = (
         delegation.backend("flights"),
         delegation.backend("hotels"),
@@ -152,6 +162,8 @@ async def test_q1_questions_from_three_backends_are_asked_one_per_turn_in_arriva
 async def test_q3_an_answer_naming_its_backend_reaches_only_that_backend(
     delegation: Delegation,
 ) -> None:
+    """The person has heard a question about the flight and one about the hotel, and answers the
+    flight's by name. Only the flight gets that answer, and the hotel gets its own later."""
     flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         flight, hotel = await trip(call, flights, hotels)
@@ -167,6 +179,8 @@ async def test_q3_an_answer_naming_its_backend_reaches_only_that_backend(
 async def test_q3_an_answer_that_fits_both_backends_questions_is_clarified(
     delegation: Delegation,
 ) -> None:
+    """The person has heard two questions about a day and says only "Tuesday". The frontend asks
+    which one they mean, and neither booking gets the word."""
     flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         flight, hotel = await trip(call, flights, hotels)
@@ -181,6 +195,8 @@ async def test_q3_an_answer_that_fits_both_backends_questions_is_clarified(
 async def test_q5_another_backends_question_is_not_held_for_the_answered_backends_follow_up(
     delegation: Delegation,
 ) -> None:
+    """The hotel's question comes in while the person answers the flight's. They hear it within two
+    seconds, not after a wait for the flight's next question."""
     flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         flight, hotel = await trip(call, flights, hotels)
@@ -197,6 +213,8 @@ async def test_q5_another_backends_question_is_not_held_for_the_answered_backend
 async def test_r2_results_from_two_backends_ready_together_are_presented_together(
     delegation: Delegation,
 ) -> None:
+    """The flight and the hotel are both booked while the person asks about breakfast. They hear the
+    answer first, then both bookings in one go."""
     flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         flight, hotel = await trip(call, flights, hotels)
@@ -215,6 +233,8 @@ async def test_r2_results_from_two_backends_ready_together_are_presented_togethe
 async def test_a_result_from_one_backend_while_the_others_question_plays_is_heard_after_it(
     delegation: Delegation,
 ) -> None:
+    """The flight is booked while the frontend is asking about the hotel. The question plays to its
+    end, the booking is heard next, and the person can still answer."""
     flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         flight, hotel = await trip(call, flights, hotels)
@@ -231,6 +251,8 @@ async def test_a_result_from_one_backend_while_the_others_question_plays_is_hear
 async def test_c4_a_change_for_one_backends_task_leaves_the_other_backend_working(
     delegation: Delegation,
 ) -> None:
+    """The person changes the flight while a hotel is also being booked. Only the flight's backend
+    hears of the change, and both bookings still finish."""
     flights, hotels = delegation.backend("flights", inbox="live"), delegation.backend("hotels")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -253,6 +275,8 @@ async def test_c4_a_change_for_one_backends_task_leaves_the_other_backend_workin
 async def test_s2_canceling_one_backends_task_leaves_the_other_backend_working(
     delegation: Delegation,
 ) -> None:
+    """The person cancels the flight of a trip with a flight and a hotel. They hear that it is
+    cancelled, and the hotel is still booked."""
     flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         flight, hotel = await trip(call, flights, hotels)
@@ -269,6 +293,9 @@ async def test_s2_canceling_one_backends_task_leaves_the_other_backend_working(
 async def test_a_nested_backends_question_is_answered_through_the_middle_backend(
     delegation: Delegation,
 ) -> None:
+    """The flights backend hands the payment to a payments backend, which needs to know the card.
+    The person hears that question, and their answer reaches the payment through the flights
+    backend."""
     payments = delegation.backend("payments")
     flights = delegation.backend("flights", calls=[payments])
     async with delegation.call() as call:
@@ -287,6 +314,8 @@ async def test_a_nested_backends_question_is_answered_through_the_middle_backend
 async def test_two_backends_using_a_shared_nested_backend_at_once_each_get_their_result(
     delegation: Delegation, inbox: Inbox
 ) -> None:
+    """The flight and the hotel are paid through the same payments backend at the same time. The
+    person hears both charges."""
     payments = delegation.backend("payments", inbox=inbox)
     flights = delegation.backend("flights", calls=[payments])
     hotels = delegation.backend("hotels", calls=[payments])
@@ -310,6 +339,8 @@ async def test_two_backends_using_a_shared_nested_backend_at_once_each_get_their
 
 
 async def test_a_nested_backends_failure_reaches_the_person(delegation: Delegation) -> None:
+    """The payments backend behind the flights backend finds that the card was declined. The person
+    hears that reason."""
     payments = delegation.backend("payments")
     flights = delegation.backend("flights", calls=[payments])
     async with delegation.call() as call:
@@ -323,6 +354,8 @@ async def test_a_nested_backends_failure_reaches_the_person(delegation: Delegati
 async def test_canceling_the_top_task_cancels_its_nested_backends_task(
     delegation: Delegation,
 ) -> None:
+    """The person cancels the flight while another backend is taking the payment for it. The payment
+    stops too, and the frontend's model is told that the flight is cancelled."""
     payments = delegation.backend("payments")
     flights = delegation.backend("flights", calls=[payments])
     async with delegation.call() as call:
@@ -338,6 +371,8 @@ async def test_canceling_the_top_task_cancels_its_nested_backends_task(
 async def test_a_backend_in_the_frontends_process_asks_and_returns_its_result_on_a_call(
     delegation: Delegation,
 ) -> None:
+    """The flights backend runs inside the frontend's own process. On a call the person still hears
+    its question, answers it and hears the booking."""
     flights = delegation.backend("flights", worker=FRONTEND)
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -355,6 +390,8 @@ async def test_a_backend_in_the_frontends_process_asks_and_returns_its_result_on
 async def test_a_backend_in_the_frontends_process_asks_and_returns_its_result_in_text(
     delegation: Delegation,
 ) -> None:
+    """The flights backend runs inside the frontend's own process. In a chat the person still reads
+    its question, answers it and reads the booking."""
     flights = delegation.backend("flights", worker=FRONTEND)
     async with delegation.chat() as chat:
         await chat.send("Book a flight to Lisbon", starts=flights)

@@ -32,6 +32,8 @@ A scenario takes the `delegation` fixture, declares the backends, starts a call 
 
 ```python
 async def test_q7_a_cut_off_question_is_asked_again(delegation: Delegation) -> None:
+    """The person talks over the backend's question to ask about breakfast. They hear that answer
+    and the question once more, and can then answer it."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
@@ -51,6 +53,8 @@ async def test_q7_a_cut_off_question_is_asked_again(delegation: Delegation) -> N
 
 ```python
 async def test_a_backends_question_is_answered_in_text(delegation: Delegation) -> None:
+    """The backend asks for a day, and the person types "Tuesday". The same booking gets the answer,
+    and the person reads that it is done."""
     flights = delegation.backend("flights")
     async with delegation.chat() as chat:
         await chat.send("Book a flight to Lisbon", starts=flights)
@@ -64,7 +68,7 @@ async def test_a_backends_question_is_answered_in_text(delegation: Delegation) -
         assert await chat.read() == "Your flight to Lisbon is booked."
 ```
 
-Name the test `test_<case>_<behavior>` for a doc case (`test_q7_…`, `test_a12_…`) and `test_<behavior>` otherwise; the result table reads the case ID from the name.
+Name the test `test_<case>_<behavior>` for a doc case (`test_q7_…`, `test_a12_…`) and `test_<behavior>` otherwise; the result table reads the case ID from the name. Give it a docstring of at most two short sentences: the situation as the person lives it, then what must happen.
 
 `Delegation`:
 

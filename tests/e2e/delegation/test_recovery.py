@@ -56,6 +56,8 @@ async def proposed_charge(call: Call, payments: Backend) -> Task:
 async def test_a12_a_backend_that_crashed_mid_task_settles_it_after_its_restart(
     delegation: Delegation,
 ) -> None:
+    """The backend crashes while it books the flight, and starts again. The task ends as failed, the
+    frontend's model is told why, and the request is not sent a second time."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
@@ -73,6 +75,8 @@ async def test_a12_a_backend_that_crashed_mid_task_settles_it_after_its_restart(
 async def test_a12_a_live_backend_that_crashed_after_its_progress_settles_the_task(
     delegation: Delegation,
 ) -> None:
+    """The person has heard that the search is running when the backend crashes. After its restart
+    the task ends as failed, and the frontend's model is told why."""
     flights = delegation.backend("flights", inbox="live")
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
@@ -90,6 +94,8 @@ async def test_a12_a_live_backend_that_crashed_after_its_progress_settles_the_ta
 async def test_a12_a_nested_backend_crash_reaches_the_frontend_through_the_middle_backend(
     delegation: Delegation,
 ) -> None:
+    """The payments backend behind the flights backend crashes during a charge. The charge ends as
+    failed and is not tried again, and the frontend's model is told why."""
     payments = delegation.backend("payments")
     flights = delegation.backend("flights", calls=[payments])
     async with delegation.call() as call:
@@ -110,6 +116,8 @@ async def test_a12_a_nested_backend_crash_reaches_the_frontend_through_the_middl
 async def test_a12_a_backend_shutting_down_finishes_its_running_task(
     delegation: Delegation,
 ) -> None:
+    """The backend is told to shut down while it books a flight. It finishes the booking first, and
+    the person hears it."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
@@ -125,6 +133,8 @@ async def test_a12_a_backend_shutting_down_finishes_its_running_task(
 async def test_a12_a_backend_that_lost_its_lease_stops_its_turn_and_the_frontend_is_told(
     delegation: Delegation,
 ) -> None:
+    """The backend freezes for longer than it may hold the conversation. When it wakes up it stops
+    the booking, the task ends as failed, and the frontend's model is told why."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
@@ -141,6 +151,8 @@ async def test_a12_a_backend_that_lost_its_lease_stops_its_turn_and_the_frontend
 
 
 async def test_a12_a_hung_up_task_is_continued_on_the_redialed_call(delegation: Delegation) -> None:
+    """The person hangs up while a flight is being booked, then calls again. The same booking gets
+    the day they now give."""
     flights = delegation.backend("flights")
     thread = await delegation.thread()
     async with delegation.call(thread=thread) as call:
@@ -161,6 +173,8 @@ async def test_a12_a_hung_up_task_is_continued_on_the_redialed_call(delegation: 
 async def test_a12_a_frontend_restart_leaves_the_running_task_continuable(
     delegation: Delegation,
 ) -> None:
+    """The frontend crashes and restarts while a flight is being booked. The person writes again,
+    and the same booking gets their message."""
     flights = delegation.backend("flights")
     thread = await delegation.thread()
     async with delegation.chat(thread=thread) as chat:
@@ -183,6 +197,8 @@ async def test_a12_a_frontend_restart_leaves_the_running_task_continuable(
 async def test_a7_an_answer_the_backend_admitted_before_the_frontend_died_is_not_sent_again(
     delegation: Delegation,
 ) -> None:
+    """The person's "Tuesday" has reached the backend when the frontend crashes. After the restart
+    the backend does not get it again, and the booking goes on with their next message."""
     flights = delegation.backend("flights")
     thread = await delegation.thread()
     async with delegation.chat(thread=thread) as chat:
@@ -206,6 +222,8 @@ async def test_a7_an_answer_the_backend_admitted_before_the_frontend_died_is_not
 async def test_a14_a_stalled_backend_does_not_hold_another_backends_question(
     delegation: Delegation,
 ) -> None:
+    """The flights backend hangs while the hotels backend has a question. The person can complete
+    the hotel booking, and hears of the flight once its backend is back."""
     flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.call() as call:
         await call.say(TRIP, starts=(flights, hotels))
@@ -228,6 +246,8 @@ async def test_a14_a_stalled_backend_does_not_hold_another_backends_question(
 async def test_a_request_queued_past_the_wait_timeout_fails_lease_timeout(
     delegation: Delegation,
 ) -> None:
+    """A second flight waits behind the first until its time runs out. The person hears that it
+    failed, and the first flight is still booked."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
@@ -244,6 +264,8 @@ async def test_a_request_queued_past_the_wait_timeout_fails_lease_timeout(
 async def test_a_request_to_a_backend_that_never_answers_is_not_sent_after_it_recovers(
     delegation: Delegation,
 ) -> None:
+    """The backend hangs until the person's request fails, and they ask again once it is back. Only
+    the second request reaches the backend, so one flight is booked and not two."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         delegation.pause(flights)
@@ -263,6 +285,8 @@ async def test_a_request_to_a_backend_that_never_answers_is_not_sent_after_it_re
 async def test_c1_a_tool_called_twice_for_one_request_starts_one_task(
     delegation: Delegation,
 ) -> None:
+    """The frontend's model sends the same flight request twice at once. Only one booking starts,
+    and the person hears its result."""
     flights = delegation.backend("flights")
     request: Start = {"start": "flights", "request": BOOK_FLIGHT}
     delegation.override(FRONTEND, request, request)
@@ -276,6 +300,7 @@ async def test_c1_a_tool_called_twice_for_one_request_starts_one_task(
 
 
 async def test_a_backends_failure_is_read(delegation: Delegation) -> None:
+    """No seats are left, so the booking fails. The person reads that reason in the chat."""
     flights = delegation.backend("flights")
     async with delegation.chat() as chat:
         flight = await flight_in_chat(chat, flights)
@@ -286,6 +311,8 @@ async def test_a_backends_failure_is_read(delegation: Delegation) -> None:
 
 
 async def test_a1_two_answers_to_one_question_reach_its_task_once(delegation: Delegation) -> None:
+    """The person gives the same answer on the call and in the chat at the same moment. The flight
+    gets it once."""
     flights = delegation.backend("flights")
     thread = await delegation.thread()
     async with delegation.call(thread=thread) as call, delegation.chat(thread=thread) as chat:
@@ -304,6 +331,8 @@ async def test_a1_two_answers_to_one_question_reach_its_task_once(delegation: De
 async def test_a3_an_invalid_routing_choice_keeps_the_question_pending(
     delegation: Delegation,
 ) -> None:
+    """The routing model matches the person's answer to a question that does not exist. The frontend
+    asks what they meant, and their next answer reaches the flight."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
@@ -324,6 +353,8 @@ async def test_a3_an_invalid_routing_choice_keeps_the_question_pending(
 async def test_an_answer_the_model_sends_without_its_task_id_reaches_the_asking_task(
     delegation: Delegation,
 ) -> None:
+    """The person answers the flight's question, but the frontend's model sends the answer as if it
+    were a new request. It still reaches the flight that asked, and no second booking starts."""
     flights = delegation.backend("flights")
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
@@ -337,6 +368,8 @@ async def test_an_answer_the_model_sends_without_its_task_id_reaches_the_asking_
 
 
 async def test_a4_one_turn_answers_a_question_and_starts_other_work(delegation: Delegation) -> None:
+    """In one sentence the person answers the flight's question and asks for a taxi. The flight gets
+    its answer, and the taxi request starts as well."""
     flights, taxis = delegation.backend("flights"), delegation.backend("taxis")
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
@@ -351,6 +384,8 @@ async def test_a4_one_turn_answers_a_question_and_starts_other_work(delegation: 
 
 
 async def test_a9_a_result_withdraws_the_progress_it_overtook(delegation: Delegation) -> None:
+    """The backend reports progress and then finishes, all while the frontend is talking about
+    breakfast. The person hears only the booking, not the outdated report."""
     flights = delegation.backend("flights")
     breakfast = "Breakfast is included every morning, from seven until half past ten."
     async with delegation.call() as call:
@@ -365,6 +400,8 @@ async def test_a9_a_result_withdraws_the_progress_it_overtook(delegation: Delega
 
 
 async def test_a10_a_yes_to_the_read_back_runs_the_action_once(delegation: Delegation) -> None:
+    """The person hears what will be charged and says yes. The card is charged once, and they hear
+    that."""
     payments = delegation.backend("payments")
     async with delegation.call() as call:
         charge = await proposed_charge(call, payments)
@@ -377,6 +414,7 @@ async def test_a10_a_yes_to_the_read_back_runs_the_action_once(delegation: Deleg
 
 
 async def test_a10_a_no_to_the_read_back_runs_nothing(delegation: Delegation) -> None:
+    """The person hears what will be charged and says no. Nothing is charged, and they hear that."""
     payments = delegation.backend("payments")
     async with delegation.call() as call:
         charge = await proposed_charge(call, payments)
@@ -391,6 +429,8 @@ async def test_a10_a_no_to_the_read_back_runs_nothing(delegation: Delegation) ->
 async def test_a10_a_side_question_leaves_the_read_back_open_and_runs_nothing(
     delegation: Delegation,
 ) -> None:
+    """Asked to confirm a charge, the person first asks whether the fare is refundable. Nothing is
+    charged until they say yes, and then it is charged once."""
     payments = delegation.backend("payments")
     async with delegation.call() as call:
         charge = await proposed_charge(call, payments)
@@ -408,6 +448,8 @@ async def test_a10_a_side_question_leaves_the_read_back_open_and_runs_nothing(
 async def test_a10_a_yes_does_not_approve_the_action_with_changed_arguments(
     delegation: Delegation,
 ) -> None:
+    """The person approves 240 euros, but the backend's model then tries to charge 260. They are
+    asked again, and nothing is charged until they approve the new amount."""
     payments = delegation.backend("payments")
     changed = "Charge 260 euros to the card ending 4242"
     async with delegation.call() as call:
@@ -428,6 +470,9 @@ async def test_a10_a_yes_does_not_approve_the_action_with_changed_arguments(
 async def test_a11_only_a_known_ended_task_can_start_a_fresh_follow_up(
     delegation: Delegation, named: str
 ) -> None:
+    """The person adds a late checkout, and the frontend's model sends it under an unknown task,
+    another backend's or the hotel booking that has ended. Only the ended one starts new work; the
+    others are refused."""
     flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
     async with delegation.chat() as chat:
         await chat.send("Book a hotel in Lisbon", starts=hotels)
