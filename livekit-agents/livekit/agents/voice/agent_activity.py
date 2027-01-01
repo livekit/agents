@@ -1978,6 +1978,7 @@ class AgentActivity(RecognitionHooks):
         *,
         user_message: NotGivenOr[llm.ChatMessage | None] = NOT_GIVEN,
         chat_ctx: NotGivenOr[llm.ChatContext | None] = NOT_GIVEN,
+        left_out_ids: set[str] | None = None,
         instructions: NotGivenOr[str | Instructions] = NOT_GIVEN,
         tool_choice: NotGivenOr[llm.ToolChoice] = NOT_GIVEN,
         tools: NotGivenOr[list[str]] = NOT_GIVEN,
@@ -1991,6 +1992,9 @@ class AgentActivity(RecognitionHooks):
         """Create and schedule a reply.
 
         Args:
+            left_out_ids: Items of the agent's history that ``chat_ctx`` leaves out on
+                purpose, so a tool reply doesn't bring them back. By default, all that are
+                missing from it when the reply starts.
             check_user_turn: Run the guardrail's ``on_user_turn`` checks on
                 ``user_message`` before replying. Audio turns are checked in
                 ``_user_turn_completed_impl`` instead.
@@ -2079,6 +2083,7 @@ class AgentActivity(RecognitionHooks):
                 self._pipeline_reply_task(
                     speech_handle=handle,
                     chat_ctx=chat_ctx or self._agent._chat_ctx,
+                    left_out_ids=left_out_ids,
                     tools=resolved_tools if is_given(resolved_tools) else all_tools,
                     new_message=user_message if is_given(user_message) else None,
                     instructions=instructions or None,
@@ -3520,6 +3525,7 @@ class AgentActivity(RecognitionHooks):
         # the user can edit it for the current generation, but changes will not be kept inside the
         # Agent.chat_ctx
         temp_mutable_chat_ctx = self._agent.chat_ctx.copy()
+        history_ids = {item.id for item in temp_mutable_chat_ctx.items}
         start_time = time.perf_counter()
         # user code that gates the reply; without a span a slow hook is an unexplained gap
         with tracer.start_as_current_span(
@@ -3689,6 +3695,8 @@ class AgentActivity(RecognitionHooks):
             speech_handle = self._generate_reply(
                 user_message=user_message,
                 chat_ctx=temp_mutable_chat_ctx,
+                # items added to the agent's history during the hook weren't left out by it
+                left_out_ids=history_ids - {item.id for item in temp_mutable_chat_ctx.items},
                 instructions=reply_instructions,
                 tool_choice=steer_tool_choice,
                 direct_tool_calls=steer_tool_calls,
@@ -4272,6 +4280,7 @@ class AgentActivity(RecognitionHooks):
         chat_ctx: llm.ChatContext,
         tools: list[llm.Tool | llm.Toolset],
         model_settings: ModelSettings,
+        left_out_ids: set[str] | None = None,
         new_message: llm.ChatMessage | None = None,
         instructions: str | Instructions | None = None,
         direct_tool_calls: Mapping[str, Mapping[str, Any]] | None = None,
@@ -4289,6 +4298,7 @@ class AgentActivity(RecognitionHooks):
                 chat_ctx=chat_ctx,
                 tools=tools,
                 model_settings=model_settings,
+                left_out_ids=left_out_ids,
                 new_message=new_message,
                 instructions=instructions,
                 direct_tool_calls=direct_tool_calls,
@@ -4304,6 +4314,7 @@ class AgentActivity(RecognitionHooks):
         chat_ctx: llm.ChatContext,
         tools: list[llm.Tool | llm.Toolset],
         model_settings: ModelSettings,
+        left_out_ids: set[str] | None = None,
         new_message: llm.ChatMessage | None = None,
         instructions: str | Instructions | None = None,
         direct_tool_calls: Mapping[str, Mapping[str, Any]] | None = None,
@@ -4314,6 +4325,7 @@ class AgentActivity(RecognitionHooks):
         """Run one step of a pipeline reply, then schedule the step that answers its tool calls.
 
         Args:
+            left_out_ids: See :meth:`_generate_reply`.
             direct_tool_calls: Make this step call these tools instead of asking the LLM.
                 ``model_settings.tool_choice`` then applies to the step that answers them.
             direct_tool_calls_reply: See :meth:`_generate_reply`.
@@ -4325,8 +4337,9 @@ class AgentActivity(RecognitionHooks):
 
         # history the caller left out of this reply's context, through generate_reply(chat_ctx=)
         # or on_user_turn_completed; the refresh for a tool reply below must not bring it back
-        given_ids = {item.id for item in chat_ctx.items}
-        left_out_ids = {i.id for i in self._agent._chat_ctx.items if i.id not in given_ids}
+        if left_out_ids is None:
+            given_ids = {item.id for item in chat_ctx.items}
+            left_out_ids = {i.id for i in self._agent._chat_ctx.items if i.id not in given_ids}
 
         steer: str | None = None
         if (
@@ -5115,6 +5128,7 @@ class AgentActivity(RecognitionHooks):
                     self._pipeline_reply_task(
                         speech_handle=speech_handle,
                         chat_ctx=chat_ctx,
+                        left_out_ids=left_out_ids,
                         tools=tools,
                         model_settings=ModelSettings(tool_choice=next_tool_choice),
                         # the tool reply answers whatever user turn is still unanswered: this

@@ -537,6 +537,32 @@ async def test_tool_reply_keeps_the_edits_of_on_user_turn_completed() -> None:
     assert [_texts(request) for request in requests[-3:]] == [["new question"]] * 3
 
 
+async def test_tool_reply_sees_what_was_said_in_on_user_turn_completed() -> None:
+    class _SayingAgent(_LookupAgent):
+        async def on_user_turn_completed(
+            self, turn_ctx: ChatContext, new_message: llm.ChatMessage
+        ) -> None:
+            await self.session.say("one moment")
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 1.5, "new question")
+    actions.add_tts(0.5, input="one moment")
+    actions.add_tts(0.5, input="new answer")
+    session = create_session(actions, turn_handling={"preemptive_generation": {"enabled": False}})
+    requests: list[ChatContext] = []
+    session._llm = _lookup_llm(requests)
+
+    await asyncio.wait_for(run_session(session, _SayingAgent()), timeout=SESSION_TIMEOUT)
+
+    # the turn's context was copied before the hook spoke, the tool replies catch up
+    history = ["old question", "old answer", "new question"]
+    assert [_texts(request) for request in requests] == [
+        history,
+        [*history, "one moment"],
+        [*history, "one moment"],
+    ]
+
+
 async def test_tool_reply_sees_what_was_said_in_an_agent_task() -> None:
     requests: list[ChatContext] = []
 
