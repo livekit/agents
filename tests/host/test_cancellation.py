@@ -28,6 +28,7 @@ from livekit.agents.llm import ChatContext, Toolset
 from livekit.agents.storage import ContextStore
 from livekit.agents.types import FlushSentinel
 from livekit.agents.utils import aio
+from livekit.agents.voice.io import PlaybackSegment
 from livekit.agents.voice.run_result import StreamEvent
 from tests.fakes import FakeAudioOutput, FakeLLM, FakeTTS, Hang, audio_frame, tool_call, until
 
@@ -557,6 +558,29 @@ async def test_a_session_close_cancels_the_reply_and_runs_its_done_callbacks() -
 
     assert done == [True]
     assert hang.ended.is_set()
+
+
+async def test_a_frame_in_flight_at_interrupt_does_not_block_the_next_playback() -> None:
+    output = FakeAudioOutput()
+    finished: list[PlaybackSegment | None] = []
+    output.on("playback_finished", lambda event: finished.append(event.segment))
+    first = PlaybackSegment(attachment=1, segment=1)
+    second = PlaybackSegment(attachment=1, segment=2)
+
+    output.begin_segment(first)
+    await output.capture_frame(audio_frame())
+    # The core flushes the tracker before the loop delivers the last frame and the flush.
+    output._tracker.note_flush()
+    await output.capture_frame(audio_frame())
+    assert output.playback_segment == first
+    output.flush()
+    output.clear_buffer()
+
+    output.begin_segment(second)
+    await output.capture_frame(audio_frame())
+    output.flush()
+    output.clear_buffer()
+    assert finished == [first, second]
 
 
 async def test_cancelling_a_playout_waiter_does_not_cancel_the_playout() -> None:
