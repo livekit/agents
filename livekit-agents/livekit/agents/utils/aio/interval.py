@@ -14,34 +14,46 @@ def _finish_fut(fut: asyncio.Future[Any]) -> None:
 class Interval:
     def __init__(self, interval: float) -> None:
         self._interval = interval
-        self._last_sleep = 0.0
+        # None means "never ticked" — a clock reading of 0.0 is a valid time and
+        # must not be mistaken for the unset sentinel (virtual clocks start at 0).
+        self._last_sleep: float | None = None
         self._i = 0
         self._handler: asyncio.TimerHandle | None = None
         self._fut: asyncio.Future[Any] | None = None
+        self._ticking = False
 
     def reset(self) -> None:
-        if self._fut and self._handler and not self._handler.cancelled():
-            self._handler.cancel()
+        fut, handler = self._fut, self._handler
+        if fut is not None and not fut.done() and handler is not None and not handler.cancelled():
+            handler.cancel()
             loop = asyncio.get_event_loop()
-            self._handler = loop.call_later(self._interval, _finish_fut, self._fut)
-        else:
-            self._last_sleep = 0
+            self._handler = loop.call_later(self._interval, _finish_fut, fut)
+            return
+        self._last_sleep = None
 
     async def tick(self) -> int:
-        loop = asyncio.get_event_loop()
+        if self._ticking:
+            raise RuntimeError("concurrent tick() calls are not supported")
+        self._ticking = True
+        try:
+            loop = asyncio.get_event_loop()
 
-        if self._last_sleep:
-            self._fut = loop.create_future()
-            delay = self._last_sleep - loop.time() + self._interval
-            self._handler = loop.call_later(delay, _finish_fut, self._fut)
-            try:
-                await self._fut
-            finally:
-                self._handler.cancel()
-            self._i += 1
+            if self._last_sleep is not None:
+                self._fut = fut = loop.create_future()
+                delay = self._last_sleep - loop.time() + self._interval
+                self._handler = handler = loop.call_later(delay, _finish_fut, fut)
+                try:
+                    await fut
+                finally:
+                    handler.cancel()
+                    self._fut = None
+                    self._handler = None
+                self._i += 1
 
-        self._last_sleep = loop.time()
-        return self._i
+            self._last_sleep = loop.time()
+            return self._i
+        finally:
+            self._ticking = False
 
     def __aiter__(self) -> Interval:
         return self

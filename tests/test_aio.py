@@ -105,13 +105,43 @@ async def test_closed_channel_is_freed_without_the_cyclic_gc(waiter) -> None:
 
 
 async def test_interval() -> None:
-    # real time: Interval treats a loop clock of 0.0 (a fresh virtual loop) as "never ticked"
     loop = asyncio.get_running_loop()
     started = loop.time()
     async for i in aio.interval(0.01):
         if i == 3:
             break
     assert loop.time() - started >= 0.03
+
+
+@pytest.mark.virtual_time
+async def test_interval_zero_clock() -> None:
+    # the virtual clock starts at 0.0, which used to be mistaken for "never ticked"
+    loop = asyncio.get_running_loop()
+    interval = aio.interval(1)
+    assert await interval.tick() == 0
+    started = loop.time()
+    assert await interval.tick() == 1
+    assert loop.time() - started == pytest.approx(1.0, abs=0.01)
+
+
+@pytest.mark.virtual_time
+async def test_interval_overlapping_tick_rejected() -> None:
+    # overlapping ticks used to clobber the shared pending state, stranding a waiter
+    interval = aio.interval(10)
+    await interval.tick()
+    pending = asyncio.create_task(interval.tick())
+    await asyncio.sleep(0)
+    with pytest.raises(RuntimeError, match="concurrent tick"):
+        await interval.tick()
+    assert await pending == 1
+
+
+@pytest.mark.virtual_time
+async def test_interval_reset_between_ticks() -> None:
+    interval = aio.interval(10)
+    await interval.tick()
+    interval.reset()  # no tick pending; must not raise
+    assert await interval.tick() == 0
 
 
 @pytest.mark.virtual_time
