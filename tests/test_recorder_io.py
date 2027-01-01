@@ -302,6 +302,30 @@ async def test_finishing_output_marks_its_recorder_run_ended() -> None:
     recorder._end_run.assert_called_once_with(channel=1)
 
 
+async def test_a_segment_already_playing_when_recording_starts_is_left_out() -> None:
+    """Its playback offsets count from audio the recorder never saw, so it would misplace it."""
+    recorder = MagicMock(recording=False)
+    placed: list[tuple[float, rtc.AudioFrame]] = []
+    output = RecorderAudioOutput(
+        recording_io=recorder,
+        audio_output=None,
+        on_played=lambda started_at, frame: placed.append((started_at, frame)),
+    )
+
+    await output.capture_frame(_tone(0.5))
+    recorder.recording = True
+    await output.capture_frame(_tone(0.5))
+    output.on_playback_progressed(started_at=100.0, offset=0.0, duration=1.0)
+    output.on_playback_finished(playback_position=1.0, interrupted=False)
+    assert placed == []
+
+    # the next segment starts with the recorder running and is placed as usual
+    await output.capture_frame(_tone(0.5))
+    output.on_playback_progressed(started_at=102.0, offset=0.0, duration=0.5)
+    output.on_playback_finished(playback_position=0.5, interrupted=False)
+    assert [(t, round(f.duration, 3)) for t, f in placed] == [(102.0, 0.5)]
+
+
 # ---------------------------------------------------------------------------
 # _Track: the absolute timeline
 # ---------------------------------------------------------------------------
