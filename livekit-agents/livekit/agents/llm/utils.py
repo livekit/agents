@@ -486,8 +486,9 @@ def _json_schema_matches(value: Any, schema: dict[str, Any], *, root: dict[str, 
 
     typ = schema.get("type")
     if isinstance(typ, list):
-        return any(_json_type_matches(value, item) for item in typ if isinstance(item, str))
-    if isinstance(typ, str) and not _json_type_matches(value, typ):
+        if not any(_json_type_matches(value, item) for item in typ if isinstance(item, str)):
+            return False
+    elif isinstance(typ, str) and not _json_type_matches(value, typ):
         return False
 
     if isinstance(value, dict):
