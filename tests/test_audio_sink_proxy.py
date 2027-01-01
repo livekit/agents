@@ -644,3 +644,126 @@ def test_swap_while_detached_does_not_fire_lifecycle_hooks() -> None:
 
     assert sink_a.detached_calls == 0
     assert sink_b.attached_calls == 0
+
+
+# ---------- mid-capture swap followed by empty flush (no frames to new sink) ----------
+
+
+async def test_swap_mid_capture_then_empty_flush_finishes_at_old_played_position() -> None:
+    """Swapping after the last frame is captured but before flush must still finish the segment."""
+    leaf_a, leaf_b = _ReportingSink(played=0.4), FakeAudioOutput()
+    wrapper = _PassthroughWrapper(next_in_chain=leaf_a)
+    proxy = wrapper.next_in_chain
+    assert isinstance(proxy, _AudioSinkProxy)
+
+    received: list[PlaybackFinishedEvent] = []
+    wrapper.on("playback_finished", received.append)
+
+    await wrapper.capture_frame(_silence(duration_s=1.0))
+    proxy.set_next_in_chain(leaf_b)
+    wrapper.flush()
+
+    ev = await asyncio.wait_for(wrapper.wait_for_playout(), timeout=0.2)
+    assert ev.interrupted is True
+    assert ev.playback_position == pytest.approx(0.4)
+    assert len(received) == 1
+
+    # Next segment plays normally on the new sink
+    await wrapper.capture_frame(_silence(duration_s=0.01))
+    wrapper.flush()
+    ev2 = await asyncio.wait_for(wrapper.wait_for_playout(), timeout=0.5)
+    assert ev2.interrupted is False
+    assert len(received) == 2
+
+
+async def test_swap_mid_capture_clear_buffer_then_empty_flush_finishes_once() -> None:
+    leaf_a, leaf_b = _ReportingSink(played=0.3), FakeAudioOutput()
+    wrapper = _PassthroughWrapper(next_in_chain=leaf_a)
+    proxy = wrapper.next_in_chain
+    assert isinstance(proxy, _AudioSinkProxy)
+
+    received: list[PlaybackFinishedEvent] = []
+    wrapper.on("playback_finished", received.append)
+
+    await wrapper.capture_frame(_silence(duration_s=1.0))
+    proxy.set_next_in_chain(leaf_b)
+    wrapper.clear_buffer()
+    wrapper.flush()
+
+    ev = await asyncio.wait_for(wrapper.wait_for_playout(), timeout=0.2)
+    assert ev.interrupted is True
+    assert ev.playback_position == pytest.approx(0.3)
+    assert len(received) == 1
+
+
+async def test_consecutive_swaps_without_frames_keep_first_sink_played_position() -> None:
+    leaf_a = _ReportingSink(played=0.4)
+    leaf_b = FakeAudioOutput()
+    leaf_c = FakeAudioOutput()
+    wrapper = _PassthroughWrapper(next_in_chain=leaf_a)
+    proxy = wrapper.next_in_chain
+    assert isinstance(proxy, _AudioSinkProxy)
+
+    received: list[PlaybackFinishedEvent] = []
+    wrapper.on("playback_finished", received.append)
+
+    await wrapper.capture_frame(_silence(duration_s=1.0))
+    proxy.set_next_in_chain(leaf_b)
+    proxy.set_next_in_chain(leaf_c)
+    wrapper.flush()
+
+    ev = await asyncio.wait_for(wrapper.wait_for_playout(), timeout=0.2)
+    assert ev.interrupted is True
+    assert ev.playback_position == pytest.approx(0.4)
+    assert len(received) == 1
+
+
+async def test_consecutive_swaps_with_frames_on_second_sink_finish_at_second_played_position() -> (
+    None
+):
+    leaf_a = _ReportingSink(played=0.4)
+    leaf_b = _ReportingSink(played=0.2)
+    leaf_c = FakeAudioOutput()
+    wrapper = _PassthroughWrapper(next_in_chain=leaf_a)
+    proxy = wrapper.next_in_chain
+    assert isinstance(proxy, _AudioSinkProxy)
+
+    received: list[PlaybackFinishedEvent] = []
+    wrapper.on("playback_finished", received.append)
+
+    await wrapper.capture_frame(_silence(duration_s=1.0))
+    proxy.set_next_in_chain(leaf_b)
+    await wrapper.capture_frame(_silence(duration_s=0.5))
+    proxy.set_next_in_chain(leaf_c)
+    wrapper.flush()
+
+    ev = await asyncio.wait_for(wrapper.wait_for_playout(), timeout=0.2)
+    assert ev.interrupted is True
+    assert ev.playback_position == pytest.approx(1.2)
+    assert len(received) == 1
+
+
+async def test_swap_mid_capture_empty_flush_does_not_double_finish_if_new_sink_reports() -> None:
+    class _EagerFlushSink(_TrackingSink):
+        def flush(self) -> None:
+            super().flush()
+            self.emit(
+                "playback_finished",
+                PlaybackFinishedEvent(playback_position=0.0, interrupted=True),
+            )
+
+    leaf_a, leaf_b = _ReportingSink(played=0.4), _EagerFlushSink()
+    wrapper = _PassthroughWrapper(next_in_chain=leaf_a)
+    proxy = wrapper.next_in_chain
+    assert isinstance(proxy, _AudioSinkProxy)
+
+    received: list[PlaybackFinishedEvent] = []
+    wrapper.on("playback_finished", received.append)
+
+    await wrapper.capture_frame(_silence(duration_s=1.0))
+    proxy.set_next_in_chain(leaf_b)
+    wrapper.flush()
+
+    ev = await asyncio.wait_for(wrapper.wait_for_playout(), timeout=0.2)
+    assert ev.interrupted is True
+    assert len(received) == 1

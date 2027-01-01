@@ -373,9 +373,12 @@ class _AudioSinkProxy(AudioOutput):
         self._pushed_duration: float = 0.0
         # the current sink counts from its own zero; these place its runs in the segment
         self._offset_base: float = 0.0
+        # last known played position across prior sinks in this segment, for empty-flush completion
+        self._swapped_played: float = 0.0
         # how far the current sink said it played, None while it has reported nothing
         self._sink_played: float | None = None
         self._sink_started_at: float | None = None
+        self._sink_has_frames = False
 
         self.set_next_in_chain(next_in_chain)
 
@@ -405,7 +408,7 @@ class _AudioSinkProxy(AudioOutput):
             # a clear can finish a segment that is not over, and that call is the proxy's
             old.off("playback_finished", self._dispatch_playback_finished)
             old.off("playback_started", self._forward_next_playback_started)
-            if self._pending_playback_count > 0:
+            if self._pending_playback_count > 0 and self._sink_has_frames:
                 # a sink ends a segment when it is flushed, and nothing flushes this one
                 # once it is detached, so a clear alone leaves it open and holding audio
                 if self._capturing:
@@ -432,10 +435,13 @@ class _AudioSinkProxy(AudioOutput):
                     self._report_run(played)
 
             if self._capturing:
+                if self._sink_has_frames and played > 0.0:
+                    self._swapped_played = self._offset_base + played
                 # the new sink counts from its own zero, this far into the segment
                 self._offset_base = self._pushed_duration
                 self._sink_played = None
                 self._sink_started_at = None
+                self._sink_has_frames = False
 
             if self._attached:
                 old.on_detached()
@@ -495,18 +501,32 @@ class _AudioSinkProxy(AudioOutput):
             self._capturing = True
             self._pushed_duration = 0.0
             self._offset_base = 0.0
+            self._swapped_played = 0.0
             self._sink_played = None
             self._sink_started_at = None
+            self._sink_has_frames = False
 
         await super().capture_frame(frame)
         # counted before the handover, so a swap during it keeps the frame on the old sink
         self._pushed_duration += frame.duration
+        self._sink_has_frames = True
         await self.next_in_chain.capture_frame(frame)
 
     def flush(self) -> None:
         super().flush()
-        self.next_in_chain.flush()
+        pending_before = self._pending_playback_count
+        swapped_without_frames = self._capturing and not self._sink_has_frames
         self._capturing = False
+        self.next_in_chain.flush()
+        if (
+            swapped_without_frames
+            and self._pending_playback_count > 0
+            and self._pending_playback_count == pending_before
+        ):
+            self.on_playback_finished(
+                playback_position=self._swapped_played,
+                interrupted=True,
+            )
 
     def clear_buffer(self) -> None:
         self.next_in_chain.clear_buffer()
