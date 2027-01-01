@@ -75,6 +75,8 @@ def _clean_to_orig(clean_pos: int, tag_spans: list[tuple[int, int]]) -> int:
 
 def _xml_wrap_tokenizer(
     tokenize_fnc: TokenizeCallable,
+    *,
+    retain_format: bool = False,
 ) -> TokenizeCallable:
     """Wrap a tokenizer so XML tags don't interfere with sentence splitting.
 
@@ -122,13 +124,17 @@ def _xml_wrap_tokenizer(
         start = 0
         for clean_end in clean_ends:
             orig_end = _clean_to_orig(clean_end, tag_spans)
-            sentence = text[start:orig_end].strip()
+            sentence = text[start:orig_end]
+            if not retain_format:
+                sentence = sentence.strip()
             if sentence:
                 result.append((sentence, start, orig_end))
             start = orig_end
 
         if start < len(text):
-            sentence = text[start:].strip()
+            sentence = text[start:]
+            if not retain_format:
+                sentence = sentence.strip()
             if sentence:
                 result.append((sentence, start, len(text)))
 
@@ -138,7 +144,10 @@ def _xml_wrap_tokenizer(
             for sent_text, s_start, s_end in result[1:]:
                 prev_text, prev_start, _ = merged[-1]
                 if _has_unclosed_xml_tags(prev_text) or _is_xml_only(prev_text):
-                    merged[-1] = (text[prev_start:s_end].strip(), prev_start, s_end)
+                    sentence = text[prev_start:s_end]
+                    if not retain_format:
+                        sentence = sentence.strip()
+                    merged[-1] = (sentence, prev_start, s_end)
                 else:
                     merged.append((sent_text, s_start, s_end))
             result = merged
@@ -161,17 +170,23 @@ class BufferedTokenStream:
     ) -> None:
         """
         Args:
+            retain_format: preserve whitespace when joining tokens instead of adding spaces.
             xml_aware: treat XML markup as atomic — never split a tag across tokens
                 and merge tag-only/unclosed spans forward. Only enable when the input
                 actually carries markup (e.g. expressive TTS): a stray "<" in plain
                 text can otherwise hold back streaming until flush.
         """
         self._event_ch = aio.Chan[TokenData]()
-        self._tokenize_fnc = _xml_wrap_tokenizer(tokenize_fnc) if xml_aware else tokenize_fnc
+        self._tokenize_fnc = (
+            _xml_wrap_tokenizer(tokenize_fnc, retain_format=retain_format)
+            if xml_aware
+            else tokenize_fnc
+        )
         self._min_ctx_len = min_ctx_len
         self._min_token_len = min_token_len
         self._max_token_len = max_token_len
         self._retain_format = retain_format
+        self._separator = "" if retain_format else " "
         self._xml_aware = xml_aware
         self._current_segment_id = shortuuid()
 
@@ -207,7 +222,7 @@ class BufferedTokenStream:
             if (
                 self._max_token_len
                 and self._out_buf
-                and len(self._out_buf) + 1 + len(tok_text) > self._max_token_len
+                and len(self._out_buf) + len(self._separator) + len(tok_text) > self._max_token_len
             ):
                 self._event_ch.send_nowait(
                     TokenData(token=self._out_buf, segment_id=self._current_segment_id)
@@ -215,7 +230,7 @@ class BufferedTokenStream:
                 self._out_buf = ""
 
             if self._out_buf:
-                self._out_buf += " "
+                self._out_buf += self._separator
 
             self._out_buf += tok_text
             if len(self._out_buf) >= self._min_token_len:
@@ -229,7 +244,9 @@ class BufferedTokenStream:
                 self._in_buf = self._in_buf[tok[2] :]
             else:
                 tok_i = max(self._in_buf.find(tok), 0)
-                self._in_buf = self._in_buf[tok_i + len(tok) :].lstrip()
+                self._in_buf = self._in_buf[tok_i + len(tok) :]
+                if not self._retain_format:
+                    self._in_buf = self._in_buf.lstrip()
 
     @typing.no_type_check
     def flush(self) -> None:
@@ -246,7 +263,8 @@ class BufferedTokenStream:
                 if (
                     self._max_token_len
                     and self._out_buf
-                    and len(self._out_buf) + 1 + len(tok_text) > self._max_token_len
+                    and len(self._out_buf) + len(self._separator) + len(tok_text)
+                    > self._max_token_len
                 ):
                     self._event_ch.send_nowait(
                         TokenData(token=self._out_buf, segment_id=self._current_segment_id)
@@ -254,7 +272,7 @@ class BufferedTokenStream:
                     self._out_buf = ""
 
                 if self._out_buf:
-                    self._out_buf += " "
+                    self._out_buf += self._separator
                 self._out_buf += tok_text
 
             if self._out_buf:
@@ -294,6 +312,7 @@ class BufferedSentenceStream(BufferedTokenStream, SentenceStream):
         min_ctx_len: int,
         max_token_len: int | None = None,
         xml_aware: bool = False,
+        retain_format: bool = False,
     ) -> None:
         super().__init__(
             tokenize_fnc=tokenizer,
@@ -301,6 +320,7 @@ class BufferedSentenceStream(BufferedTokenStream, SentenceStream):
             min_ctx_len=min_ctx_len,
             max_token_len=max_token_len,
             xml_aware=xml_aware,
+            retain_format=retain_format,
         )
 
 

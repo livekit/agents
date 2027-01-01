@@ -66,6 +66,7 @@ class SentenceTokenizer(tokenizer.SentenceTokenizer):
             ),
             min_token_len=self._config.min_sentence_len,
             min_ctx_len=self._config.stream_context_len,
+            retain_format=self._config.retain_format,
         )
 
 
