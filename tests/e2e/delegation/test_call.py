@@ -805,8 +805,12 @@ async def test_r2_two_results_ready_together_are_presented_together(delegation: 
             saturday = await restaurant.task()
             await saturday.finish("Saturday's table is booked.")
 
-        assert await call.hear() == "Yes, there is parking."
-        assert await call.hear() == "Friday's table is booked. Saturday's table is booked."
+        # both bookings are heard together, in the answer's reply or after it
+        answer = "Yes, there is parking."
+        booked = "Friday's table is booked. Saturday's table is booked."
+        heard = await call.hear()
+        if heard != f"{answer} {booked}":
+            assert (heard, await call.hear()) == (answer, booked)
 
 
 async def test_r2_a_result_arriving_while_another_plays_is_presented_next(

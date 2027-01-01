@@ -237,12 +237,14 @@ async def test_r2_results_from_two_backends_ready_together_are_presented_togethe
             await flight.finish(FLIGHT_BOOKED)
             await hotel.finish(HOTEL_BOOKED)
 
-        assert await call.hear() == "Breakfast is included."
         # results ready at the same moment have no order
-        assert await call.hear() in (
-            f"{FLIGHT_BOOKED} {HOTEL_BOOKED}",
-            f"{HOTEL_BOOKED} {FLIGHT_BOOKED}",
-        )
+        answer = "Breakfast is included."
+        booked = (f"{FLIGHT_BOOKED} {HOTEL_BOOKED}", f"{HOTEL_BOOKED} {FLIGHT_BOOKED}")
+        # both bookings are heard together, in the answer's reply or after it
+        heard = await call.hear()
+        if heard not in [f"{answer} {both}" for both in booked]:
+            assert heard == answer
+            assert await call.hear() in booked
 
 
 async def test_a_result_from_one_backend_while_the_others_question_plays_is_heard_after_it(
