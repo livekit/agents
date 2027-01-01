@@ -100,6 +100,7 @@ from .openai_utils import (
     AZURE_DEFAULT_TURN_DETECTION,
     DEFAULT_MAX_RESPONSE_OUTPUT_TOKENS,
     DEFAULT_MAX_SESSION_DURATION,
+    _downmix_to_mono,
     _ItemIdMap,
     calculate_confidence_from_logprobs,
     livekit_item_to_openai_item,
@@ -1973,14 +1974,17 @@ class RealtimeSession(
             logger.warning("discarded in-progress generation", extra={"reason": reason})
 
     def _resample_audio(self, frame: rtc.AudioFrame) -> Iterator[rtc.AudioFrame]:
+        if frame.num_channels != NUM_CHANNELS:
+            # rtc.AudioResampler preserves channel layout rather than downmixing, so stereo
+            # frames pushed into a mono resampler would be treated as interleaved mono PCM.
+            frame = _downmix_to_mono(frame)
+
         if self._input_resampler:
             if frame.sample_rate != self._input_resampler._input_rate:
                 # input audio changed to a different sample rate
                 self._input_resampler = None
 
-        if self._input_resampler is None and (
-            frame.sample_rate != SAMPLE_RATE or frame.num_channels != NUM_CHANNELS
-        ):
+        if self._input_resampler is None and frame.sample_rate != SAMPLE_RATE:
             self._input_resampler = rtc.AudioResampler(
                 input_rate=frame.sample_rate,
                 output_rate=SAMPLE_RATE,
