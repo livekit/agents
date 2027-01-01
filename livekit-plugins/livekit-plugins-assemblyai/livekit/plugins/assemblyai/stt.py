@@ -164,6 +164,18 @@ def _validate_agent_context(agent_context: str) -> None:
         )
 
 
+def _validate_u3_pro_params(model: str, params: dict[str, Any]) -> None:
+    """Reject Universal-3 Pro-only parameters when used with another model."""
+    if model in _U3_PRO_MODELS:
+        return
+    for param_name, param_value in params.items():
+        if is_given(param_value):
+            raise ValueError(
+                f"The {param_name!r} parameter is only supported with the "
+                f"{', '.join(_U3_PRO_MODELS)} models."
+            )
+
+
 def _pad_frame(frame: rtc.AudioFrame, samples_per_channel: int, encoding: str) -> rtc.AudioFrame:
     """Pad a short mono frame with silence up to `samples_per_channel`."""
     if frame.samples_per_channel >= samples_per_channel:
@@ -379,8 +391,9 @@ class STT(stt.STT):
             )
 
         # These parameters are only supported by the Universal-3 Pro family of models.
-        if model not in _U3_PRO_MODELS:
-            _u3_pro_only_params = {
+        _validate_u3_pro_params(
+            model,
+            {
                 "prompt": prompt,
                 "agent_context": agent_context,
                 "previous_context_n_turns": previous_context_n_turns,
@@ -391,13 +404,8 @@ class STT(stt.STT):
                 "mode": mode,
                 "language_code": language_code,
                 "language_codes": language_codes,
-            }
-            for _param_name, _param_value in _u3_pro_only_params.items():
-                if is_given(_param_value):
-                    raise ValueError(
-                        f"The {_param_name!r} parameter is only supported with the "
-                        f"{', '.join(_U3_PRO_MODELS)} models."
-                    )
+            },
+        )
         if mode == "manual":
             if model not in _MANUAL_MODE_MODELS:
                 raise ValueError(
@@ -542,12 +550,17 @@ class STT(stt.STT):
 
         # Validate/normalize before mutating any option so a ValueError from a
         # bad value cannot leave _opts partially updated.
+        _validate_u3_pro_params(
+            self._opts.speech_model,
+            {
+                "prompt": prompt,
+                "agent_context": agent_context,
+                "continuous_partials": continuous_partials,
+                "interruption_delay": interruption_delay,
+                "language_codes": language_codes,
+            },
+        )
         if is_given(language_codes):
-            if self._opts.speech_model not in _U3_PRO_MODELS:
-                raise ValueError(
-                    "The 'language_codes' parameter is only supported with the "
-                    f"{', '.join(_U3_PRO_MODELS)} models."
-                )
             language_codes = _normalize_language_codes(language_codes, self._opts.speech_model)
         if is_given(agent_context):
             _validate_agent_context(agent_context)
@@ -686,12 +699,17 @@ class SpeechStream(stt.SpeechStream):
 
         # Validate/normalize before mutating any option so a ValueError from a
         # bad value cannot leave _opts partially updated.
+        _validate_u3_pro_params(
+            self._opts.speech_model,
+            {
+                "prompt": prompt,
+                "agent_context": agent_context,
+                "continuous_partials": continuous_partials,
+                "interruption_delay": interruption_delay,
+                "language_codes": language_codes,
+            },
+        )
         if is_given(language_codes):
-            if self._opts.speech_model not in _U3_PRO_MODELS:
-                raise ValueError(
-                    "The 'language_codes' parameter is only supported with the "
-                    f"{', '.join(_U3_PRO_MODELS)} models."
-                )
             language_codes = _normalize_language_codes(language_codes, self._opts.speech_model)
         if is_given(agent_context):
             _validate_agent_context(agent_context)

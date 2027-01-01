@@ -1597,6 +1597,53 @@ async def test_agent_context_over_cap_raises_in_stream_update_options():
     assert stream._config_update_queue.empty()
 
 
+@pytest.mark.parametrize(
+    ("param", "value"),
+    [
+        ("prompt", "Transcribe carefully."),
+        ("agent_context", "How can I help?"),
+        ("continuous_partials", True),
+        ("interruption_delay", 250),
+        ("language_codes", ["en"]),
+    ],
+)
+async def test_u3_pro_only_params_raise_in_stt_update_options(param, value):
+    """STT.update_options rejects U3-Pro-only params on non-U3-Pro models without mutating options."""
+    from livekit.plugins.assemblyai import STT
+
+    stt = STT(api_key="test-key", model="universal-streaming-english", vad_threshold=0.5)
+    with pytest.raises(ValueError, match=param):
+        stt.update_options(vad_threshold=0.9, **{param: value})
+
+    assert stt._opts.vad_threshold == 0.5
+    assert getattr(stt._opts, param) is NOT_GIVEN
+
+
+@pytest.mark.parametrize(
+    ("param", "value"),
+    [
+        ("prompt", "Transcribe carefully."),
+        ("agent_context", "How can I help?"),
+        ("continuous_partials", True),
+        ("interruption_delay", 250),
+        ("language_codes", ["en"]),
+    ],
+)
+async def test_u3_pro_only_params_raise_in_stream_update_options(param, value):
+    """SpeechStream.update_options rejects U3-Pro-only params on non-U3-Pro models cleanly."""
+    from livekit.plugins.assemblyai import STT
+
+    stt = STT(api_key="test-key", model="universal-streaming-english", vad_threshold=0.5)
+    stream = _make_stream_for_unit_test(stt)
+
+    with pytest.raises(ValueError, match=param):
+        stream.update_options(vad_threshold=0.9, **{param: value})
+
+    assert stream._opts.vad_threshold == 0.5
+    assert getattr(stream._opts, param) is NOT_GIVEN
+    assert stream._config_update_queue.empty()
+
+
 async def test_carryover_forwards_short_reply_verbatim():
     """_push_conversation_item forwards assistant text within the cap unchanged."""
     from livekit.plugins.assemblyai import STT
