@@ -454,9 +454,17 @@ class RealtimeSession(_RealtimeSession):
 
     def _handle_response_created(self, event: ResponseCreatedEvent) -> None:
         if self._is_xai:
-            self._discard_abandoned_response()
-            self._close_current_generation()
-            self._response_spoke = False
+            client_event_id = (
+                event.response.metadata.get("client_event_id")
+                if isinstance(event.response.metadata, dict)
+                else None
+            )
+            if not (
+                isinstance(client_event_id, str) and client_event_id in self._discarded_event_ids
+            ):
+                self._discard_abandoned_response()
+                self._close_current_generation()
+                self._response_spoke = False
         super()._handle_response_created(event)
 
     def _handle_input_audio_buffer_speech_started(
