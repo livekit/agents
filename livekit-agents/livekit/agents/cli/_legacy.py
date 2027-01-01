@@ -8,6 +8,7 @@ legacy commands here after emitting a deprecation warning.
 
 from __future__ import annotations
 
+import _thread
 import asyncio
 import contextvars
 import datetime
@@ -1448,7 +1449,14 @@ def _audio_mode(c: AgentsConsole, *, input_device: str | None, output_device: st
 
     def _listen_for_keys() -> None:
         while not ctrl_t_e.is_set():
-            ch = readkey()
+            try:
+                ch = readkey()
+            except KeyboardInterrupt:
+                # readkey() raises this for Ctrl+C (on Windows it arrives as a character, not
+                # a signal). Raised here, it would only end this thread, so forward it to the
+                # main thread where the SIGINT handler runs the normal shutdown.
+                _thread.interrupt_main()
+                return
             if ch == key.CTRL_T:
                 ctrl_t_e.set()
                 break
