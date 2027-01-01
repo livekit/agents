@@ -162,3 +162,50 @@ fn a_parked_call_map_uses_chat_order_after_reconstruction_and_defers_new_input_o
         ["{\"reference\":\"first\"}", "{\"reference\":\"second\"}", "{\"reference\":\"third\"}"]
     );
 }
+
+// Catches: a model failure after a tool of the same answer had asked its question, leaving a
+// question without its call in the saved state and every later request refused.
+#[test]
+fn a_question_asked_before_the_model_failed_leaves_a_conversation_that_continues() {
+    let mut cfg = config(false, ChatHistory::Fresh, false);
+    cfg.agents.get_mut("desk").unwrap().agent_tools.clear(); // `book` is a plain local tool
+    let mut first = Driver::new(cfg.clone(), None, "Book a room");
+    let (request, _) = first.request();
+    first.stream("", &[("book", json!({"nights": 2}))]);
+    first.prepare(json!({"nights": 2}));
+    let call = first
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            SessionEffect::Run {
+                effect: agent_run::AgentRunEffect::ToolExecute { call, .. },
+                ..
+            } => Some(*call),
+            _ => None,
+        })
+        .unwrap();
+    let asked = lk_agents_abi::llm::tool_executor::ToolOutcome::InputRequired {
+        question: "Which room?".into(),
+        verbatim: false,
+    };
+    first.run(agent_run::AgentRunEvent::ToolSettled { call, report: asked.into() });
+    first.run(agent_run::AgentRunEvent::LlmFailed {
+        request,
+        error: lk_agents_abi::errors::ApiError::new(
+            lk_agents_abi::errors::ErrorKind::Server,
+            "the provider failed",
+        )
+        .into(),
+    });
+    let state = first.session.state.clone();
+    assert_eq!(state.frames[&state.root_frame_id].input_requests.len(), 1);
+
+    let next = Driver::new(cfg, Some(state), "The blue one");
+
+    let (_, chat_ctx) = next.request();
+    assert!(
+        chat_ctx.items.iter().any(
+            |item| matches!(item, ChatItem::FunctionCallOutput(output) if output.name == "book")
+        )
+    );
+}

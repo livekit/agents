@@ -1,5 +1,6 @@
 use lk_agents_abi::Ts;
 use lk_agents_abi::agent::run::RunError;
+use lk_agents_abi::llm::chat_context::ordering;
 use std::collections::BTreeSet;
 
 use super::{
@@ -70,6 +71,17 @@ impl AgentRun {
     /// Cancels everything in flight; settles once it all reported back, or at the deadline.
     pub(super) fn abort(&mut self, error: RunError, now: Ts, fx: &mut Vec<AgentRunEffect>) {
         let mut owed = Owed::default();
+        // The step will not settle, but its finished calls did their work: they stay in the
+        // history, and so does the call of a question that is retained below.
+        let (mode, at) = (self.input.mode, self.stamp(now));
+        let finished = self.phase.acting().map(|acting| acting.calls.settled_items(mode, at));
+        for item in finished.into_iter().flatten() {
+            if self.reconciliation.is_some() {
+                ordering::commit_by_instant(&mut self.history, item);
+            } else {
+                self.history.push(item);
+            }
+        }
         match std::mem::replace(&mut self.phase, Phase::Idle) {
             Phase::Idle => {}
             Phase::Checkpoint(pending) => {

@@ -280,6 +280,13 @@ impl Driver {
 
     fn reply(&mut self, text: &str, calls: &[(&str, Value)]) {
         let (request, _) = self.request();
+        self.stream(text, calls);
+        self.run(agent_run::AgentRunEvent::LlmEnded { request });
+    }
+
+    /// A part of the answer; the model is still writing.
+    fn stream(&mut self, text: &str, calls: &[(&str, Value)]) {
+        let (request, _) = self.request();
         let id = self.invocation();
         let chunk = LlmChunk {
             id: "chunk".into(),
@@ -303,7 +310,6 @@ impl Driver {
             node_text: false,
         };
         self.run(agent_run::AgentRunEvent::LlmChunk { request, chunk });
-        self.run(agent_run::AgentRunEvent::LlmEnded { request });
     }
 
     fn prepare(&mut self, arguments: Value) {
