@@ -5,8 +5,62 @@ from functools import cache
 from typing import Any
 
 
+def _syllable_start(
+    letters: str, virama: str, *, silent_end: str = "", final_virama_is_vowel: bool = False
+) -> str:
+    """Pattern for the positions where a spoken syllable starts in one Indic script.
+
+    A syllable starts at a letter, unless a virama joins it to the letter before it, or it has no
+    vowel of its own. Such a consonant ends the syllable before it. `silent_end` lists the letters
+    that lose their inherent vowel at the end of a word.
+    """
+    letter = f"[{letters}]"
+    # A ZWJ keeps two consonants joined, a ZWNJ separates them.
+    join = f"{virama}\u200d?"
+    # The nukta sign of each script that has one. It can follow any consonant.
+    nukta = "[\u09bc\u0a3c\u0b3c\u0c3c\u0cbc]?"
+    no_vowel = f"{letter}{nukta}(?:{join}{letter}{nukta})*{virama}"
+    no_vowel += "\u200c" if final_virama_is_vowel else f"(?!\u200d?{letter})"
+    if silent_end:
+        no_vowel += f"|[{silent_end}]{nukta}(?![\u0980-\u0a7f])"
+    return f"(?<!{virama})(?<!{virama}\u200d)(?={letter})(?!{no_vowel})"
+
+
+_INDIC_SYLLABLE_START = re.compile(
+    "|".join(
+        [
+            # Bengali and Assamese: "ভারত" is "bha-rot", but a final "ও" is spoken
+            _syllable_start(
+                "\u0985-\u09b9\u09dc-\u09e1\u09f0\u09f1",
+                "\u09cd",
+                silent_end="\u0985-\u0992\u0994-\u09b9\u09dc-\u09df\u09f0\u09f1",
+            ),
+            # Punjabi (Gurmukhi): "ਪੰਜਾਬ" is "pan-jaab"
+            _syllable_start(
+                "\u0a05-\u0a39\u0a59-\u0a5e\u0a72\u0a73",
+                "\u0a4d",
+                silent_end="\u0a15-\u0a39\u0a59-\u0a5e",
+            ),
+            _syllable_start("\u0b05-\u0b39\u0b5c-\u0b61\u0b71", "\u0b4d"),  # Odia
+            _syllable_start("\u0b85-\u0bb9", "\u0bcd"),  # Tamil
+            _syllable_start("\u0c05-\u0c39\u0c58-\u0c61", "\u0c4d"),  # Telugu
+            _syllable_start("\u0c85-\u0cb9\u0cdc-\u0ce1", "\u0ccd"),  # Kannada
+            # Malayalam: a final virama is a short "u", "അത്" is "a-thu"
+            _syllable_start("\u0d05-\u0d3a\u0d5f-\u0d61", "\u0d4d", final_virama_is_vowel=True),
+            _syllable_start("\u0d85-\u0dc6", "\u0dca"),  # Sinhala
+        ]
+    )
+)
+
+# An English part of a mixed word starts at its first letter, "తెలుగు-English"
+_MIXED_WORD_SPLIT = re.compile(
+    rf"{_INDIC_SYLLABLE_START.pattern}|(?<![^\W_\u0980-\u0dff])(?<!['’])(?=[A-Za-z])"
+)
+
+
 # Frank Liang hyphenator. impl from https://github.com/jfinkels/hyphenate
-# This is English only, it is a good default.
+# The patterns are English only, it is a good default. Most Indic scripts are split by
+# their letters instead.
 # Users that want different languages or more advanced hyphenation should use the livekit-plugins-*
 class Hyphenator:
     def __init__(self, patterns: str, exceptions: str = "") -> None:
@@ -40,6 +94,20 @@ class Hyphenator:
         """Given a word, returns a list of pieces, broken at the possible
         hyphenation points.
         """
+        if not word.isascii() and _INDIC_SYLLABLE_START.search(word):
+            first, *parts = _MIXED_WORD_SPLIT.split(word)
+            if any(c.isalnum() for c in first):
+                parts.insert(0, first)
+            else:
+                # Keep opening punctuation with the first syllable.
+                parts[0] = first + parts[0]
+            pieces = []
+            for part in parts:
+                if _INDIC_SYLLABLE_START.search(part):
+                    pieces.append(part)
+                else:
+                    pieces.extend(self.hyphenate_word(part))
+            return pieces
         # Short words aren't hyphenated.
         if len(word) <= 4:
             return [word]
