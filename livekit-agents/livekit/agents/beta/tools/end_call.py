@@ -23,6 +23,11 @@ Once called, no further interaction is possible with the user.
 Don't generate any other text or response when the tool is called.
 """
 
+# How long to wait for the tool reply to start.
+TOOL_REPLY_TIMEOUT = 5.0
+# How long the tool reply may take to play out, long enough for a full goodbye.
+TOOL_REPLY_PLAYOUT_TIMEOUT = 30.0
+
 
 class EndCallTool(Toolset):
     def __init__(
@@ -105,6 +110,8 @@ class EndCallTool(Toolset):
     async def _delayed_session_shutdown(self, ctx: RunContext) -> None:
         """Shutdown the session after the tool reply is played out"""
         speech_created_fut = asyncio.Future[SpeechHandle]()
+        speech_handle: SpeechHandle | None = None
+        timed_out = False
 
         @ctx.session.once("speech_created")
         def _on_speech_created(ev: SpeechCreatedEvent) -> None:
@@ -112,13 +119,20 @@ class EndCallTool(Toolset):
                 speech_created_fut.set_result(ev.speech_handle)
 
         try:
-            speech_handle = await asyncio.wait_for(speech_created_fut, timeout=5.0)
-            await speech_handle
+            speech_handle = await asyncio.wait_for(speech_created_fut, timeout=TOOL_REPLY_TIMEOUT)
+            await asyncio.wait_for(speech_handle, timeout=TOOL_REPLY_PLAYOUT_TIMEOUT)
         except asyncio.TimeoutError:
             logger.warning("tool reply timed out, shutting down session")
+            timed_out = True
+            # Default shutdown drains and can wait on the same unfinished reply.
+            if speech_handle is not None and not speech_handle.done():
+                speech_handle.interrupt(force=True)
         finally:
             ctx.session.off("speech_created", _on_speech_created)
-            ctx.session.shutdown()
+            if timed_out:
+                ctx.session.shutdown(drain=False)
+            else:
+                ctx.session.shutdown()
 
     def _on_session_close(self, ev: CloseEvent) -> None:
         """Close the job process when AgentSession is closed"""
