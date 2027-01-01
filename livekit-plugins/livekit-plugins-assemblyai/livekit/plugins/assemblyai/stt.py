@@ -164,6 +164,14 @@ def _validate_agent_context(agent_context: str) -> None:
         )
 
 
+def _validate_buffer_size_seconds(buffer_size_seconds: float) -> None:
+    """Reject non-positive or non-finite buffer_size_seconds."""
+    if not math.isfinite(buffer_size_seconds) or buffer_size_seconds <= 0:
+        raise ValueError(
+            f"buffer_size_seconds must be a positive finite number (got {buffer_size_seconds})"
+        )
+
+
 def _pad_frame(frame: rtc.AudioFrame, samples_per_channel: int, encoding: str) -> rtc.AudioFrame:
     """Pad a short mono frame with silence up to `samples_per_channel`."""
     if frame.samples_per_channel >= samples_per_channel:
@@ -329,6 +337,7 @@ class STT(stt.STT):
             language_codes = NOT_GIVEN
         if is_given(agent_context):
             _validate_agent_context(agent_context)
+        _validate_buffer_size_seconds(buffer_size_seconds)
 
         # agent_context carryover is only available on the u3-rt-pro family ("u3-pro" is
         # normalized to "u3-rt-pro" below), where it is on by default; the session's
@@ -551,6 +560,8 @@ class STT(stt.STT):
             language_codes = _normalize_language_codes(language_codes, self._opts.speech_model)
         if is_given(agent_context):
             _validate_agent_context(agent_context)
+        if is_given(buffer_size_seconds):
+            _validate_buffer_size_seconds(buffer_size_seconds)
 
         if is_given(buffer_size_seconds):
             self._opts.buffer_size_seconds = buffer_size_seconds
@@ -695,6 +706,8 @@ class SpeechStream(stt.SpeechStream):
             language_codes = _normalize_language_codes(language_codes, self._opts.speech_model)
         if is_given(agent_context):
             _validate_agent_context(agent_context)
+        if is_given(buffer_size_seconds):
+            _validate_buffer_size_seconds(buffer_size_seconds)
 
         if is_given(buffer_size_seconds):
             self._opts.buffer_size_seconds = buffer_size_seconds
@@ -756,7 +769,9 @@ class SpeechStream(stt.SpeechStream):
         async def send_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             anchored = False
 
-            samples_per_buffer = self._opts.sample_rate // round(1 / self._opts.buffer_size_seconds)
+            samples_per_buffer = max(
+                1, round(self._opts.sample_rate * self._opts.buffer_size_seconds)
+            )
             audio_bstream = utils.audio.AudioByteStream(
                 sample_rate=self._opts.sample_rate,
                 num_channels=1,
@@ -1222,6 +1237,8 @@ class SpeechStream(stt.SpeechStream):
                 )
             )
 
+            self._last_preflight_start_time = 0.0
+
             if self._speech_duration > 0.0:
                 usage_event = stt.SpeechEvent(
                     type=stt.SpeechEventType.RECOGNITION_USAGE,
@@ -1230,4 +1247,3 @@ class SpeechStream(stt.SpeechStream):
                 )
                 self._event_ch.send_nowait(usage_event)
                 self._speech_duration = 0
-                self._last_preflight_start_time = 0.0
