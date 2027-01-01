@@ -30,6 +30,7 @@ warm engine); nothing here waits for a whole utterance.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import weakref
@@ -77,10 +78,12 @@ def _has_speech(text: str) -> bool:
 NUM_CHANNELS = 1
 USER_AGENT = f"livekit-plugins-vartaloop/{__version__}"
 
-# A pooled socket is reopened after this long so one call cannot pin a connection forever.
+# A pooled socket that was not used for this long is reopened.
 _MAX_SESSION_DURATION = 300.0
 # WebSocket protocol pings while the socket idles between turns in the pool.
 _WS_HEARTBEAT = 20.0
+# A dead connection does not answer a close frame.
+_CLOSE_TIMEOUT = 1.0
 # Wall-time ceiling for one REST request (the server's own per-request limit is 120 s).
 _HTTP_TOTAL_TIMEOUT = 120.0
 
@@ -261,8 +264,9 @@ class TTS(tts.TTS):
             connect_cb=self._connect_ws,
             close_cb=self._close_ws,
             max_session_duration=_MAX_SESSION_DURATION,
-            mark_refreshed_on_get=False,
+            mark_refreshed_on_get=True,
         )
+        self._reconnect_tasks = set[asyncio.Task[None]]()
         self._streams = weakref.WeakSet[SynthesizeStream]()
         self._sentence_tokenizer = (
             tokenizer if is_given(tokenizer) else tokenize.basic.SentenceTokenizer()
@@ -303,7 +307,8 @@ class TTS(tts.TTS):
         return ws
 
     async def _close_ws(self, ws: aiohttp.ClientWebSocketResponse) -> None:
-        await ws.close()
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(ws.close(), _CLOSE_TIMEOUT)
 
     def _ensure_session(self) -> aiohttp.ClientSession:
         if not self._session:
@@ -315,6 +320,19 @@ class TTS(tts.TTS):
         """Open the pooled WebSocket ahead of the first turn so the greeting does not pay the
         TCP + TLS handshake."""
         self._pool.prewarm()
+
+    def _reconnect(self) -> None:
+        """After an interruption: close its socket, which is what stops the server, and open the
+        next one, so that the next reply waits for neither."""
+
+        async def _close_and_connect() -> None:
+            with contextlib.suppress(APIError):  # the next reply tries again and reports it
+                async with self._pool.connection(timeout=DEFAULT_API_CONNECT_OPTIONS.timeout):
+                    pass
+
+        task = asyncio.create_task(_close_and_connect())
+        self._reconnect_tasks.add(task)
+        task.add_done_callback(self._reconnect_tasks.discard)
 
     async def list_voices(self) -> list[dict[str, Any]]:
         """``GET /v1/voices``: the voices this key may use, with ``language``, ``gender``,
@@ -402,6 +420,7 @@ class TTS(tts.TTS):
             await stream.aclose()
 
         self._streams.clear()
+        await utils.aio.cancel_and_wait(*self._reconnect_tasks)
         await self._pool.aclose()
 
 
@@ -678,6 +697,9 @@ class SynthesizeStream(tts.SynthesizeStream):
                     await utils.aio.gracefully_cancel(*tasks)
             if utterance_error is not None:
                 raise utterance_error
+        except asyncio.CancelledError:
+            self._tts._reconnect()
+            raise
         except asyncio.TimeoutError:
             raise APITimeoutError() from None
         except aiohttp.ClientResponseError as e:

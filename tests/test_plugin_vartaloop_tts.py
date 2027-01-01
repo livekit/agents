@@ -598,3 +598,56 @@ def test_which_status_codes_are_retried(status: int, retryable: bool):
     from livekit.plugins.vartaloop.tts import _status_error
 
     assert _status_error(status, "error", request_id=None).retryable is retryable
+
+
+async def test_an_interruption_stops_the_server_and_has_the_next_connection_ready():
+    from aiohttp import web
+
+    from livekit.plugins.vartaloop import TTS
+
+    connections: list[web.WebSocketResponse] = []
+
+    async def serve(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        connections.append(ws)
+        async for msg in ws:
+            rid = json.loads(msg.data)["request_id"]
+            await ws.send_str(json.dumps({"type": "start", "request_id": rid}))
+            for _ in range(5):  # an utterance that never ends
+                await ws.send_bytes(b"\x01\x00" * 2400)
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/v1/tts/stream", serve)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = runner.addresses[0][1]
+
+    async with aiohttp.ClientSession() as session:
+        tts = TTS(api_key=SECRET_API_KEY, base_url=f"http://127.0.0.1:{port}", http_session=session)
+        try:
+            stream = tts.stream()
+            stream.push_text("एक लंबा जवाब जो बीच में रुक जाता है। ")
+            stream.flush()
+            await stream.__anext__()
+            await stream.aclose()
+
+            for _ in range(200):
+                if len(connections) == 2 and connections[0].closed:
+                    break
+                await asyncio.sleep(0.01)
+            assert len(connections) == 2 and connections[0].closed
+            assert not connections[1].closed
+
+            stream = tts.stream()
+            stream.push_text("अगला जवाब। ")
+            stream.end_input()
+            await stream.__anext__()
+            assert len(connections) == 2  # it did not have to connect
+            await stream.aclose()
+        finally:
+            await tts.aclose()
+            await runner.cleanup()
