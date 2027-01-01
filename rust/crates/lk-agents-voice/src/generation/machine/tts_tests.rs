@@ -234,3 +234,38 @@ fn adjoining_sentences_keep_their_provider_word_boundaries() {
     assert_eq!(timed(first), [("03/14.".into(), Some(0.0))]);
     assert_eq!(timed(second), [("Before".into(), Some(0.5))]);
 }
+
+// Catches: a voice that times blanks and punctuation apart from their word (Inworld). The blank
+// after "ID" matched the reply's blank tail and released it early, and every stamp after the last
+// word shown added its own text: "user ID for you.\n\nID for you. ".
+#[test]
+fn a_stamp_without_a_word_releases_and_adds_nothing() {
+    let mut said = Visible::of("Is that the user ID for you?", &Vocabulary::LiveKit);
+    said.extend(Visible::of("\n\n", &Vocabulary::LiveKit));
+    let mut state = AlignedTranscript::default();
+    let words = ["Is", "that", "the", "user", "ID", "for", "you"];
+    for (i, word) in words.iter().enumerate() {
+        let at = i as f64;
+        state.word(&stamp(word, at, at + 0.9), &said);
+        assert!(state.words.trim_end_matches('?').ends_with(word), "{:?}", state.words);
+        let mark = if i + 1 == words.len() { "? " } else { " " };
+        assert!(state.word(&stamp(mark, at + 0.9, at + 1.0), &said).is_empty());
+    }
+    state.end(&said);
+    assert_eq!(state.words, "Is that the user ID for you?\n\n");
+}
+
+// Catches: a number the voice times digit by digit: the stamps left once its word was shown added
+// their digits to the transcript.
+#[test]
+fn the_transcript_never_takes_the_voices_text() {
+    let mut said = Visible::of("It is 50698173.", &Vocabulary::LiveKit);
+    said.extend(Visible::of("\n\n", &Vocabulary::LiveKit));
+    let stamps = ["It", "is", "5", "0", "6", "9", "8", "1", "7", "3"];
+    let mut state = AlignedTranscript::default();
+    for (i, word) in stamps.iter().enumerate() {
+        state.word(&stamp(word, i as f64, i as f64 + 1.0), &said);
+    }
+    state.end(&said);
+    assert_eq!(state.words, "It is 50698173.\n\n");
+}

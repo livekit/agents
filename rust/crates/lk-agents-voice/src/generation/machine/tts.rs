@@ -217,8 +217,10 @@ impl AlignedTranscript {
     ) -> Vec<AlignedTranscriptEffect> {
         let said_words: Vec<String> =
             stamp.text.split_whitespace().map(normalized).filter(|w| !w.is_empty()).collect();
-        let reach = said_words.len().saturating_sub(1);
-        let last = said_words.last().map_or_else(|| normalized(&stamp.text), Clone::clone);
+        // A voice may time blanks and punctuation apart from their word (`ID`, `? `): they say no
+        // word, and the transcript shows its own with the word they belong to.
+        let Some(last) = said_words.last().cloned() else { return Vec::new() };
+        let reach = said_words.len() - 1;
         // Sentence chunks need not contain a blank between them. An exact provider word
         // ending at that punctuation keeps its own boundary and timing.
         let pending = self.pending(said, (said_words.len() == 1).then_some(last.as_str()));
@@ -237,13 +239,8 @@ impl AlignedTranscript {
             .map(|(n, _)| n);
         let (from, upto) = match found {
             Some(n) => (words[n.saturating_sub(reach)], words[n]),
-            // the voice is ahead of the transcript it was given: show what it said
-            None if words.is_empty() => {
-                self.stamped = true;
-                self.words.push_str(&stamp.text);
-                self.last_start = stamp.start_time;
-                return vec![AlignedTranscriptEffect::CaptureTimed(stamp.clone())];
-            }
+            // every word is shown: the transcript never takes the voice's text
+            None if words.is_empty() => return Vec::new(),
             None if self.held.len() < LOOKAHEAD || unfinished(words[0]) => {
                 self.held.push(stamp.clone());
                 return Vec::new();
