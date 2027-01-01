@@ -583,23 +583,22 @@ impl ToolCalls {
             if !matches!(call.phase, Phase::Running { .. } | Phase::Settled(_)) {
                 continue;
             }
-            items.extend(call_items(call, mode, created_at));
+            items.push(ChatItem::FunctionCall(call.item.clone()));
+            if let Phase::Settled(settled) = &call.phase {
+                let shape = tool_outcome::shape(&settled.outcome, mode);
+                let mut output = lk_agents_abi::FunctionCallOutput::new(
+                    call.item.output_id(),
+                    &call.item.call_id,
+                    shape.text,
+                    shape.is_error,
+                    created_at,
+                );
+                output.name = call.item.name.clone();
+                output.reply_required = shape.reply_required;
+                items.push(ChatItem::FunctionCallOutput(output));
+            }
         }
         items
-    }
-
-    /// The settled calls, each with its output.
-    pub(crate) fn settled_items(
-        &self,
-        mode: tool_outcome::Mode,
-        created_at: std::time::SystemTime,
-    ) -> Vec<ChatItem> {
-        let settled = |call: &&Call| matches!(call.phase, Phase::Settled(_));
-        self.calls
-            .iter()
-            .filter(settled)
-            .flat_map(|call| call_items(call, mode, created_at))
-            .collect()
     }
 
     pub(crate) fn has_terminal_outcome(&self) -> bool {
@@ -645,6 +644,14 @@ impl ToolCalls {
             }
         }
         Some(items)
+    }
+
+    /// The calls that settled so far, in model order.
+    pub(crate) fn finished(&self) -> impl Iterator<Item = (&FunctionCall, &Settled)> {
+        self.calls.iter().filter_map(|call| match &call.phase {
+            Phase::Settled(settled) => Some((&call.item, settled)),
+            _ => None,
+        })
     }
 
     /// The settled calls in model order.
@@ -968,29 +975,6 @@ fn final_value(
 
 fn value_outcome(text: &str) -> ToolOutcome {
     ToolOutcome::Value { text: text.to_owned(), reply_required: true, verbatim: false, more: None }
-}
-
-/// A call, and its output once it has one.
-fn call_items(
-    call: &Call,
-    mode: tool_outcome::Mode,
-    created_at: std::time::SystemTime,
-) -> Vec<ChatItem> {
-    let mut items = vec![ChatItem::FunctionCall(call.item.clone())];
-    if let Phase::Settled(settled) = &call.phase {
-        let shape = tool_outcome::shape(&settled.outcome, mode);
-        let mut output = lk_agents_abi::FunctionCallOutput::new(
-            call.item.output_id(),
-            &call.item.call_id,
-            shape.text,
-            shape.is_error,
-            created_at,
-        );
-        output.name = call.item.name.clone();
-        output.reply_required = shape.reply_required;
-        items.push(ChatItem::FunctionCallOutput(output));
-    }
-    items
 }
 
 fn settle<E: From<ToolCallEffect>>(

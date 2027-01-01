@@ -1,13 +1,12 @@
 use lk_agents_abi::Ts;
 use lk_agents_abi::agent::run::RunError;
-use lk_agents_abi::llm::chat_context::ordering;
 use std::collections::BTreeSet;
 
 use super::{
     Acting, AgentRun, AgentRunEffect, AgentRunEvent, CallId, CheckpointId, Phase, RenderId,
     RequestId,
 };
-use super::{ValidationId, end_text};
+use super::{ValidationId, end_text, step_outcome::history_items};
 
 /// Cancelled work whose settlement is still owed.
 #[derive(Default)]
@@ -74,13 +73,9 @@ impl AgentRun {
         // The step will not settle, but its finished calls did their work: they stay in the
         // history, and so does the call of a question that is retained below.
         let (mode, at) = (self.input.mode, self.stamp(now));
-        let finished = self.phase.acting().map(|acting| acting.calls.settled_items(mode, at));
-        for item in finished.into_iter().flatten() {
-            if self.reconciliation.is_some() {
-                ordering::commit_by_instant(&mut self.history, item);
-            } else {
-                self.history.push(item);
-            }
+        if let Some(acting) = self.phase.acting() {
+            let items = history_items(acting.calls.finished(), mode, at);
+            self.record_step(items);
         }
         match std::mem::replace(&mut self.phase, Phase::Idle) {
             Phase::Idle => {}
