@@ -840,7 +840,7 @@ class SessionHost:
                     # the silence and let the caller decide what it means.
                     items_list = [encode_chat_item(ev.item) for ev in result.events]
                 except Exception as e:
-                    error = str(e)
+                    error = str(e) or repr(e)
 
             resp = agent_pb.AgentSessionMessage(
                 response=agent_pb.SessionResponse(
@@ -1011,7 +1011,7 @@ class SessionHost:
                         )
                     )
         except Exception as e:
-            sim_error = str(e)
+            sim_error = str(e) or repr(e)
             logger.exception("error while executing the on_simulation_end callback")
 
         resp = agent_pb.AgentSessionMessage(

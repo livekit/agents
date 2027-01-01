@@ -47,7 +47,7 @@ class _ProcClient:
                 self._initialize_fnc(self._init_req, self)
                 send_message(cch, InitializeResponse())
             except Exception as e:
-                send_message(cch, InitializeResponse(error=str(e)))
+                send_message(cch, InitializeResponse(error=str(e) or repr(e)))
                 raise
 
             self._initialized = True

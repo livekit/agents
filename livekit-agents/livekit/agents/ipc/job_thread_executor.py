@@ -272,7 +272,11 @@ class ThreadJobExecutor:
         except Exception as e:
             await channel.asend_message(
                 self._pch,
-                proto.InferenceResponse(request_id=inf_req.request_id, error=str(e)),
+                proto.InferenceResponse(
+                    request_id=inf_req.request_id,
+                    # DuplexClosed, raised once the inference process is gone, has no message
+                    error=str(e) or repr(e),
+                ),
             )
 
     async def _do_create_job_token(self, req: proto.CreateJobTokenRequest) -> None:
@@ -284,7 +288,7 @@ class ThreadJobExecutor:
             res = await self._create_job_token(self._running_job.job.id, req.claims)
             resp.token, resp.expires_at = res.token, res.expires_at
         except Exception as e:
-            resp.error = str(e)
+            resp.error = str(e) or repr(e)
 
         await channel.asend_message(self._pch, resp)
 

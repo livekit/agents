@@ -959,6 +959,26 @@ class TestSessionHostWithoutSession:
         await host.aclose()
 
     @pytest.mark.asyncio
+    async def test_finalize_reports_a_callback_error_without_message(
+        self, transport: InMemoryTransport, simulated_job: MagicMock
+    ) -> None:
+        simulated_job._simulation_end_fnc = MagicMock(side_effect=AssertionError())
+        host = SessionHost(transport)
+        await host.start()
+
+        await host._handle_request_safe(
+            agent_pb.SessionRequest(
+                request_id="req-fin",
+                finalize_simulation=agent_pb.SessionRequest.FinalizeSimulation(
+                    provisional_success=True
+                ),
+            )
+        )
+
+        assert transport.sent[-1].response.error == "AssertionError()"
+        await host.aclose()
+
+    @pytest.mark.asyncio
     async def test_finalize_whose_reply_fails_to_send_still_ends_the_wait(
         self, simulated_job: MagicMock
     ) -> None:
