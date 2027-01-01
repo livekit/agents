@@ -1324,7 +1324,7 @@ class AgentActivity(RecognitionHooks):
             self._turn_detection.on("metrics_collected", self._on_metrics_collected)
 
         # keyterm detection runs its own LLM, surface its usage
-        self._session._keyterm_detector.on("metrics_collected", self._on_metrics_collected)
+        self._session._keyterm_detector.on("metrics_collected", self._on_keyterm_metrics_collected)
 
         if isinstance(self.llm, llm.RealtimeModel):
             rt_reused = reuse_resources is not None and reuse_resources.rt_session is not None
@@ -1727,7 +1727,7 @@ class AgentActivity(RecognitionHooks):
         if isinstance(self._turn_detection, inference.TurnDetector):
             self._turn_detection.off("metrics_collected", self._on_metrics_collected)
 
-        self._session._keyterm_detector.off("metrics_collected", self._on_metrics_collected)
+        self._session._keyterm_detector.off("metrics_collected", self._on_keyterm_metrics_collected)
 
         if self._input_silence_atask is not None:
             await utils.aio.cancel_and_wait(self._input_silence_atask)
@@ -2547,6 +2547,11 @@ class AgentActivity(RecognitionHooks):
             "session_usage_updated",
             SessionUsageUpdatedEvent(usage=self._session.usage),
         )
+
+    def _on_keyterm_metrics_collected(self, ev: LLMMetrics) -> None:
+        # a detection llm that is also this activity's llm already reports through it
+        if self._session._keyterm_detector._llm is not self.llm:
+            self._on_metrics_collected(ev)
 
     def _on_remote_item_added(self, ev: llm.RemoteItemAddedEvent) -> None:
         # add the remote item to the local chat context as a placeholder
