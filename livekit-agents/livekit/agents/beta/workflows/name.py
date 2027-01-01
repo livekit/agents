@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 _BASE_INSTRUCTIONS = """
 You are only a single step in a broader system, responsible solely for capturing the user's name.
-You need to naturally collect the name parts in this order: {name_format}.
+You need to naturally collect the name parts in this order: {name_format}.{middle_name_note}
 {modality_specific}
 {spelling_instructions}Call `update_name` at the first opportunity whenever you form a new hypothesis about the name. (before asking any questions or providing any answers.)
 Don't invent names, stick strictly to what the user said.
@@ -124,6 +124,13 @@ class GetNameTask(AgentTask[GetNameResult]):
             "Call `confirm_name` after the user confirmed the name is correct."
         )
         extra = extra_instructions if extra_instructions else ""
+        # many people have no middle name, so it is never required
+        middle_name_note = (
+            " The middle name is optional: if the user says they don't have one, "
+            "call `update_name` with `no_middle_name` set to true."
+            if middle_name
+            else ""
+        )
 
         # State initialized BEFORE super() so the dynamically-built
         # update_name tool's closures see real attrs at call time.
@@ -135,6 +142,7 @@ class GetNameTask(AgentTask[GetNameResult]):
             instructions=Instructions(
                 audio=_BASE_INSTRUCTIONS.format(
                     name_format=self._name_format,
+                    middle_name_note=middle_name_note,
                     modality_specific=_AUDIO_SPECIFIC,
                     spelling_instructions=spelling_instructions,
                     confirmation_instructions=(
@@ -144,6 +152,7 @@ class GetNameTask(AgentTask[GetNameResult]):
                 ),
                 text=_BASE_INSTRUCTIONS.format(
                     name_format=self._name_format,
+                    middle_name_note=middle_name_note,
                     modality_specific=_TEXT_SPECIFIC,
                     spelling_instructions=spelling_instructions,
                     confirmation_instructions=(
@@ -191,6 +200,7 @@ class GetNameTask(AgentTask[GetNameResult]):
             first_name: str | None = None,
             middle_name: str | None = None,
             last_name: str | None = None,
+            no_middle_name: bool = False,
         ) -> str | None:
             """Update the name provided by the user.
 
@@ -198,8 +208,11 @@ class GetNameTask(AgentTask[GetNameResult]):
                 first_name: The user's first name.
                 middle_name: The user's middle name, if collected.
                 last_name: The user's last name, if collected.
+                no_middle_name: True only when the user said they don't have a middle name.
             """
-            return await self._update_name_impl(ctx, first_name, middle_name, last_name)
+            return await self._update_name_impl(
+                ctx, first_name, middle_name, last_name, no_middle_name=no_middle_name
+            )
 
         return update_name
 
@@ -209,6 +222,8 @@ class GetNameTask(AgentTask[GetNameResult]):
         first_name: str | None = None,
         middle_name: str | None = None,
         last_name: str | None = None,
+        *,
+        no_middle_name: bool = False,
     ) -> str | None:
         first_name, middle_name, last_name = (
             _clean_name_arg(v) for v in (first_name, middle_name, last_name)
@@ -216,8 +231,6 @@ class GetNameTask(AgentTask[GetNameResult]):
         errors: list[str] = []
         if self._collect_first_name and not (first_name and first_name.strip()):
             errors.append("first name is required but was not provided")
-        if self._collect_middle_name and not (middle_name and middle_name.strip()):
-            errors.append("middle name is required but was not provided")
         if self._collect_last_name and not (last_name and last_name.strip()):
             errors.append("last name is required but was not provided")
 
@@ -242,18 +255,41 @@ class GetNameTask(AgentTask[GetNameResult]):
         self._middle_name = middle_name.strip() if middle_name else ""
         self._last_name = last_name.strip() if last_name else ""
 
-        full_name = self._name_format.format(
-            first_name=self._first_name,
-            middle_name=self._middle_name,
-            last_name=self._last_name,
-        ).strip()
+        # split/join drops the double space an empty middle name leaves behind
+        full_name = " ".join(
+            self._name_format.format(
+                first_name=self._first_name,
+                middle_name=self._middle_name,
+                last_name=self._last_name,
+            ).split()
+        )
+
+        # update_name runs on the first hypothesis, so a missing middle name may just not
+        # have been asked yet: only the user saying they have none completes without one.
+        # That answer comes through update_name itself rather than a tool installed here,
+        # since a tool installed mid-turn isn't offered to the model until the next turn.
+        missing_middle_name = (
+            self._collect_middle_name and not self._middle_name and not no_middle_name
+        )
+        middle_name_check = (
+            "If the user hasn't said whether they have a middle name, ask. "
+            "If they have one, call `update_name` again with it; if they don't, call "
+            "`update_name` again with `no_middle_name` set to true."
+            if missing_middle_name
+            else ""
+        )
 
         if not self._confirmation_required(ctx):
+            if missing_middle_name:
+                return f"The name has been updated to {full_name}\n{middle_name_check}"
+
             if not self.done():
                 self.complete(
                     GetNameResult(
                         first_name=self._first_name if self._collect_first_name else None,
-                        middle_name=self._middle_name if self._collect_middle_name else None,
+                        middle_name=(self._middle_name or None)
+                        if self._collect_middle_name
+                        else None,
                         last_name=self._last_name if self._collect_last_name else None,
                     )
                 )
@@ -277,7 +313,8 @@ class GetNameTask(AgentTask[GetNameResult]):
         return (
             f"The name has been updated to {full_name}\n"
             f"{read_back}\n"
-            f"Prompt the user for confirmation, do not call `confirm_name` directly"
+            + (f"{middle_name_check}\n" if middle_name_check else "")
+            + "Prompt the user for confirmation, do not call `confirm_name` directly"
         )
 
     def _build_confirm_tool(
@@ -302,7 +339,9 @@ class GetNameTask(AgentTask[GetNameResult]):
                 self.complete(
                     GetNameResult(
                         first_name=self._first_name if self._collect_first_name else None,
-                        middle_name=self._middle_name if self._collect_middle_name else None,
+                        middle_name=(self._middle_name or None)
+                        if self._collect_middle_name
+                        else None,
                         last_name=self._last_name if self._collect_last_name else None,
                     )
                 )
