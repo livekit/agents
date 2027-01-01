@@ -34,6 +34,7 @@ def monitor(monkeypatch: pytest.MonkeyPatch) -> CGroupV2CPUMonitor:
     monkeypatch.setattr(time, "sleep", lambda _: None)
     monitor = CGroupV2CPUMonitor()
     monkeypatch.setattr(monitor, "_read_cpu_max", lambda: ("max", 100000))
+    monkeypatch.setattr(monitor, "_read_cpuset_cpu_count", lambda: None)
     return monitor
 
 
