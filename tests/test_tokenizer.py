@@ -400,6 +400,51 @@ def test_hyphenate_word():
         assert hyphenated == HYPHENATOR_EXPECTED[i]
 
 
+@pytest.mark.parametrize(
+    "word, expected",
+    [
+        # Telugu
+        ("తెలుగు", ["తె", "లు", "గు"]),
+        ("నమస్కారం", ["న", "మ", "స్కా", "రం"]),  # a virama joins consonants
+        ("కమల", ["క", "మ", "ల"]),  # short words are split too
+        ("బస్", ["బస్"]),  # a final consonant without a vowel is not a syllable
+        ("సాఫ్ట్\u200cవేర్", ["సాఫ్ట్\u200c", "వేర్"]),
+        # Kannada
+        ("ಕನ್ನಡ", ["ಕ", "ನ್ನ", "ಡ"]),
+        ("ನಮಸ್ಕಾರ", ["ನ", "ಮ", "ಸ್ಕಾ", "ರ"]),
+        # Tamil
+        ("தமிழ்", ["த", "மிழ்"]),
+        ("வணக்கம்", ["வ", "ண", "க்கம்"]),
+        # Malayalam, a final virama is a short "u"
+        ("മലയാളം", ["മ", "ല", "യാ", "ളം"]),
+        ("അവൻ", ["അ", "വൻ"]),
+        ("അത്", ["അ", "ത്"]),
+        # Bengali and Assamese, a final consonant loses its vowel
+        ("ভারত", ["ভা", "রত"]),
+        ("বাংলাদেশ", ["বাং", "লা", "দেশ"]),
+        ("তথ্য", ["ত", "থ্য"]),
+        ("মানুহ", ["মা", "নুহ"]),
+        ("ভাৰত", ["ভা", "ৰত"]),
+        # Punjabi, a final consonant loses its vowel
+        ("ਪੰਜਾਬ", ["ਪੰ", "ਜਾਬ"]),
+        ("ਪੰਜਾਬੀ", ["ਪੰ", "ਜਾ", "ਬੀ"]),
+        ("ਕਈ", ["ਕ", "ਈ"]),
+        # Odia, a final consonant keeps its vowel
+        ("ଓଡ଼ିଆ", ["ଓ", "ଡ଼ି", "ଆ"]),
+        ("ଭାରତ", ["ଭା", "ର", "ତ"]),
+        # Sinhala, a ZWJ keeps consonants joined
+        ("ආයුබෝවන්", ["ආ", "යු", "බෝ", "වන්"]),
+        ("ශ්\u200dරී", ["ශ්\u200dරී"]),
+        # punctuation and mixed scripts
+        ('"తెలుగు",', ['"తె', "లు", 'గు",']),
+        ("పాట-మాట", ["పా", "ట-", "మా", "ట"]),
+        ("windowలో", ["win", "dow", "లో"]),
+    ],
+)
+def test_hyphenate_indic_word(word: str, expected: list[str]):
+    assert basic.hyphenate_word(word) == expected
+
+
 REPLACE_TEXT = (
     "This is a test. Hello world, I'm creating this agents..     framework. Once again "
     "framework.  A.B.C"
