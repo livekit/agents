@@ -30,6 +30,8 @@ from livekit.agents import (
     DEFAULT_API_CONNECT_OPTIONS,
     APIConnectionError,
     APIConnectOptions,
+    APIError,
+    APIStatusError,
     APITimeoutError,
     LanguageCode,
     stt,
@@ -299,11 +301,7 @@ class SpeechStream(stt.SpeechStream):
         async def receive() -> None:
             await self._session_stopped_event.wait()
             if self._cancellation_error is not None:
-                details = self._cancellation_error
-                raise APIConnectionError(
-                    f"Azure STT canceled: "
-                    f"{details.error_details or details.reason} ({details.code})"
-                )
+                raise _cancellation_to_api_error(self._cancellation_error)
 
         while True:
             self._session_started_event = asyncio.Event()
@@ -529,6 +527,30 @@ class SpeechStream(stt.SpeechStream):
             self._cancellation_error = evt.cancellation_details
             with contextlib.suppress(RuntimeError):
                 self._loop.call_soon_threadsafe(self._session_stopped_event.set)
+
+
+# Azure reports why it canceled a stream as an error code, not an HTTP status. The codes that
+# are missing here (connection failures, timeouts, SDK errors) stay connection errors.
+_CANCELLATION_STATUS_CODES = {
+    speechsdk.CancellationErrorCode.BadRequest: 400,
+    speechsdk.CancellationErrorCode.AuthenticationFailure: 401,
+    speechsdk.CancellationErrorCode.Forbidden: 403,
+    speechsdk.CancellationErrorCode.TooManyRequests: 429,
+    speechsdk.CancellationErrorCode.ServiceError: 500,
+    speechsdk.CancellationErrorCode.ServiceUnavailable: 503,
+}
+
+
+def _cancellation_to_api_error(details: speechsdk.CancellationDetails) -> APIError:
+    """Convert an Azure error cancellation to the matching API error.
+
+    A rejected key or request becomes a 4xx status error, which the base class does not retry.
+    """
+    message = f"Azure STT canceled: {details.error_details or details.reason} ({details.code})"
+    status_code = _CANCELLATION_STATUS_CODES.get(details.code)
+    if status_code is None:
+        return APIConnectionError(message)
+    return APIStatusError(message, status_code=status_code, body=details.error_details)
 
 
 def _create_speech_recognizer(
