@@ -1,8 +1,8 @@
 # Vartaloop plugin for LiveKit Agents
 
-Support for [Vartaloop](https://vartaloop.ai/)'s Hinglish and Indian-language text-to-speech in LiveKit Agents.
+Support for [Vartaloop](https://vartaloop.ai/)'s Hinglish and Indian-language speech-to-text and text-to-speech in LiveKit Agents.
 
-See the [Vartaloop integration docs](https://docs.livekit.io/agents/models/tts/vartaloop/) for more information, and the [Vartaloop API reference](https://docs.vartaloop.ai) for the API and voices.
+See the Vartaloop integration docs for [STT](https://docs.livekit.io/agents/models/stt/vartaloop/) and [TTS](https://docs.livekit.io/agents/models/tts/vartaloop/) for more information, and the [Vartaloop API reference](https://docs.vartaloop.ai) for the API and voices.
 
 ## Installation
 
@@ -14,11 +14,38 @@ pip install livekit-plugins-vartaloop
 
 You'll need an API key from Vartaloop. It can be set as an environment variable: `VARTALOOP_API_KEY`
 
+Speech-to-text is in alpha and has keys of its own. If you use both, set that one as `VARTALOOP_STT_API_KEY`.
+
 ## Usage
 
 ```python
+from livekit.agents import AgentSession
 from livekit.plugins import vartaloop
 
+session = AgentSession(
+    stt=vartaloop.STT(language="hi"),
+    tts=vartaloop.TTS(voice="saanvi"),
+    # llm, vad, turn handling ...
+)
+```
+
+### Speech-to-text
+
+```python
+stt = vartaloop.STT(language="hi", script="native", endpointing_ms=160)
+```
+
+- `language`: `hi` for Hindi and Hinglish (the default), `en` for English, `auto` for callers who may speak either.
+- `script`: `native` writes Hindi in Devanagari and English in Latin letters, `roman` and `deva` write everything in one of them.
+- `endpointing_ms`: the pause after which a final transcript is sent. At 160 ms it is there before the session's turn detection decides to answer. With `turn_detection="stt"` the same pause ends the turn, so use a longer one.
+- `expect`: `digits`, `amount`, `date` or `time` when that is what the agent has asked for; it decides how numbers are written. Change it during the call with `stt.update_options(expect="digits")`.
+- `verbatim`: keep numbers as words.
+
+Audio is sent at the rate it comes in and is resampled on the server, so nothing waits in a resampler. If the connection breaks, the words that no final transcript has covered yet are sent again on the next one.
+
+### Text-to-speech
+
+```python
 tts = vartaloop.TTS(voice="saanvi", expression="neutral", digits="auto")
 ```
 

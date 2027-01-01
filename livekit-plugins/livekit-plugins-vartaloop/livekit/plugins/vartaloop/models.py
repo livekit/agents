@@ -1,5 +1,15 @@
 from typing import Literal
 
+STTLanguages = Literal["hi", "en", "auto"]
+"""Language of the speech: ``hi`` Hindi and Hinglish, ``en`` English, ``auto`` whichever is spoken."""
+
+STTScripts = Literal["native", "roman", "deva"]
+"""How a transcript is written: ``native`` Hindi in Devanagari and English in Latin letters,
+``roman`` everything in Latin letters, ``deva`` everything in Devanagari."""
+
+STTExpect = Literal["free", "digits", "amount", "date", "time"]
+"""What the user is asked for, which decides how numbers are written."""
+
 TTSVoices = Literal[
     "saanvi",
     "sahil",
