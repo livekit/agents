@@ -94,6 +94,7 @@ from .generation import (
     _strip_running_tool_calls,
     _TextOutput,
     _time_to_first_sentence,
+    _ToolCallHold,
     _TTSGenerationData,
     _UnheardResults,
     forward_generation,
@@ -4502,6 +4503,8 @@ class AgentActivity(RecognitionHooks):
             tts: _TTSGenerationData | None = None  # audio + timed transcript, when enabled
 
         segment_ch = utils.aio.Chan[_SpeechSegment]()
+        # holds the tool calls back while a guardrail checks the sentences before them
+        tool_call_hold = _ToolCallHold()
 
         @utils.log_exceptions(logger=logger)
         async def _produce_segments() -> None:
@@ -4557,7 +4560,10 @@ class AgentActivity(RecognitionHooks):
                     chat_ctx=chat_ctx,
                     speech_id=speech_handle.id,
                     on_block=_on_sentence_blocked,
+                    on_release=tool_call_hold.release,
                 )
+            else:
+                tool_call_hold.release_all()
 
             try:
                 async for chunk in text_source:
@@ -4573,6 +4579,7 @@ class AgentActivity(RecognitionHooks):
                     if tts_text is not None:
                         tts_text.send_nowait(text)
             finally:
+                tool_call_hold.close()
                 if sentence_gate is not None:
                     await sentence_gate.aclose()
                 _end_segment()
@@ -4582,10 +4589,9 @@ class AgentActivity(RecognitionHooks):
 
         async def _on_sentence_blocked(block: BlockResponse) -> None:
             # stop generating: no more text. The sentences already allowed still play, and
-            # only they reach the history. Its replacement is said after the playout, below
-            # TODO: a tool call the LLM emitted before this verdict still runs, and its
-            # output starts a follow-up reply. Hold tool calls until the sentences before
-            # them are released, and drop them on a block
+            # only they reach the history. Its replacement is said after the playout, below.
+            # Tool calls after the blocked sentence are dropped by tool_call_hold; one before
+            # it may already be running, and its output starts a follow-up reply
             nonlocal sentence_block
             sentence_block = block
             llm_task.cancel()
@@ -4739,7 +4745,7 @@ class AgentActivity(RecognitionHooks):
             tool_ctx=tool_ctx,
             # the tool choice is for the LLM: it doesn't stop calls the LLM didn't make
             tool_choice=NOT_GIVEN if direct_tool_calls else model_settings.tool_choice,
-            function_stream=llm_gen_data.function_ch,
+            function_stream=tool_call_hold.filter(llm_gen_data, speech_id=speech_handle.id),
             tool_execution_started_cb=_tool_execution_started_cb,
             tool_execution_completed_cb=_tool_execution_completed_cb,
         )
