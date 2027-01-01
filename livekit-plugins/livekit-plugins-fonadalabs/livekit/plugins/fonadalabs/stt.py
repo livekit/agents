@@ -1,13 +1,15 @@
-"""FonadaLabs STT plugin for LiveKit — Kapture 3.1 REST implementation.
+"""FonadaLabs STT plugin for LiveKit — Komet v4 / Kapture 3.1 REST implementation.
 
 The framework buffers each utterance with VAD and calls ``_recognize_impl``
 with the complete segment, which is sent as a WAV file to:
 
     POST https://api.fonada.ai/v1/speech-to-text
     Authorization: Bearer <api_key>
-    multipart: file=<wav>, model=kapture_v3_1, language=<code|auto>, mode=<native|codemix>
+    multipart: file=<wav>, model=<komet_latest|komet_v4|kapture_v3_1>, language=<code|auto>,
+               mode=<native|codemix>
 
-Docs: https://fonadalabs.ai/docs/speech-to-text/kapture-v3-1
+Docs: https://fonadalabs.ai/docs/speech-to-text/komet-v4
+      https://fonadalabs.ai/docs/speech-to-text/kapture-v3-1
 """
 
 from __future__ import annotations
@@ -35,7 +37,8 @@ from ._utils import parse_error
 from .log import logger
 from .models import (
     CODEMIX_LANGUAGES,
-    KAPTURE_LANGUAGES,
+    KOMET_CODEMIX_LANGUAGES,
+    KOMET_V4_LANGUAGES,
     STTLanguages,
     STTModels,
     STTModes,
@@ -46,22 +49,31 @@ FONADALABS_API_BASE_URL = "https://api.fonada.ai"
 
 _MAX_HOTWORDS = 500
 
+_STT_MODEL_NAMES = {
+    "komet_v4": "Komet v4",
+    "komet_latest": "Komet (latest)",
+    "kapture_v3_1": "Kapture 3.1",
+}
+
 
 class STT(stt.STT):
-    """FonadaLabs Speech-to-Text plugin for LiveKit (Kapture 3.1).
+    """FonadaLabs Speech-to-Text plugin for LiveKit (Komet v4 / Kapture 3.1).
 
     Uses VAD-buffered (non-streaming) recognition: each complete utterance is
     transcribed with a single REST request.
 
     Args:
         api_key:      FonadaLabs API key (or ``FONADALABS_API_KEY`` env var).
-        model:        ``"kapture_v3_1"`` (Kapture 3.1, the default and only model).
+        model:        ``"komet_latest"`` (default: always the newest Komet model, chosen
+                      by the server), ``"komet_v4"`` (pinned to Komet v4) or
+                      ``"kapture_v3_1"`` (Kapture 3.1).
         language:     Language code, display name or tag — ``"hi"``, ``"Tamil"``,
                       ``"hi-IN"``, ... — or ``"auto"`` to detect it.
-                      See :data:`~.models.KAPTURE_LANGUAGES`.
+                      See :data:`~.models.KOMET_V4_LANGUAGES`.
         mode:         ``"native"`` (default): every word in the language's own script.
                       ``"codemix"``: English words stay in Latin script
-                      (Hindi, Tamil, Telugu and ``"auto"`` only).
+                      (every language except English on Komet; Hindi, Tamil, Telugu and
+                      ``"auto"`` only on Kapture 3.1).
         hotwords:     Names or terms to favour when spoken (up to 500). Write them in
                       the script they should appear in.
         hotword_boost: How strongly to favour ``hotwords``, 0–20 (server default 3).
@@ -75,7 +87,7 @@ class STT(stt.STT):
         self,
         *,
         api_key: NotGivenOr[str] = NOT_GIVEN,
-        model: STTModels | str = "kapture_v3_1",
+        model: STTModels | str = "komet_latest",
         language: STTLanguages | str = "hi",
         mode: STTModes | str = "native",
         hotwords: NotGivenOr[list[str]] = NOT_GIVEN,
@@ -101,11 +113,14 @@ class STT(stt.STT):
             )
         self._api_key = fonada_api_key
 
-        if model != "kapture_v3_1":
-            raise ValueError(f"Unsupported STT model {model!r}. Supported: kapture_v3_1")
+        if model not in _STT_MODEL_NAMES:
+            raise ValueError(
+                f"Unsupported STT model {model!r}. Supported: {', '.join(_STT_MODEL_NAMES)}"
+            )
         self._model = model
+        self._served_model: str | None = None  # model the server actually ran
         self._language = _resolve_stt_language(language)
-        self._mode = _validate_mode(mode, self._language)
+        self._mode = _validate_mode(mode, self._language, self._model)
         self._hotwords = _validate_hotwords(hotwords if utils.is_given(hotwords) else None)
         self._hotword_boost = _validate_hotword_boost(
             hotword_boost if utils.is_given(hotword_boost) else None
@@ -118,7 +133,8 @@ class STT(stt.STT):
 
     @property
     def model(self) -> str:
-        return self._model
+        # komet_latest resolves on the server; report the model that actually ran.
+        return self._served_model or self._model
 
     @property
     def provider(self) -> str:
@@ -137,7 +153,7 @@ class STT(stt.STT):
         new_language = _resolve_stt_language(language) if utils.is_given(language) else None
         new_mode = mode if utils.is_given(mode) else self._mode
         lang = new_language or self._language
-        self._mode = _validate_mode(new_mode, lang)
+        self._mode = _validate_mode(new_mode, lang, self._model)
         self._language = lang
         if utils.is_given(hotwords):
             self._hotwords = _validate_hotwords(hotwords)
@@ -159,8 +175,8 @@ class STT(stt.STT):
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> stt.SpeechEvent:
         lang = _resolve_stt_language(language) if utils.is_given(language) else self._language
-        # Code-mix is only valid for some languages; fall back to native for the rest.
-        mode = self._mode if self._mode == "native" or lang in CODEMIX_LANGUAGES else "native"
+        # Code-mix isn't available for every language; fall back to native for the rest.
+        mode = self._mode if _codemix_supported(lang, self._model) else "native"
 
         combined = rtc.combine_audio_frames(buffer)
         wav_bytes = combined.to_wav_bytes()
@@ -210,12 +226,14 @@ class STT(stt.STT):
         except aiohttp.ClientError as e:
             raise APIConnectionError(f"FonadaLabs STT connection failed: {e}") from e
 
+        self._served_model = data.get("model") or self._served_model
         text = (data.get("text") or "").strip()
         detected = data.get("language") or ("" if lang == "auto" else lang)
         # Never log the transcript itself: it is user speech.
         logger.debug(
             "STT transcript received",
             extra={
+                "model": data.get("model"),
                 "text_chars": len(text),
                 "language": detected,
                 "language_source": data.get("language_source"),
@@ -239,11 +257,11 @@ class STT(stt.STT):
 def _resolve_stt_language(language: str) -> LanguageCode:
     if language.strip().lower() == "auto":
         return LanguageCode("auto")
-    code = resolve_language(language, KAPTURE_LANGUAGES)
+    code = resolve_language(language, KOMET_V4_LANGUAGES)
     if code is None:
         raise ValueError(
-            f"Language {language!r} is not supported by Kapture 3.1. Supported: auto, "
-            f"{', '.join(f'{c} ({n})' for c, n in KAPTURE_LANGUAGES.items())}"
+            f"Language {language!r} is not supported by FonadaLabs STT. Supported: auto, "
+            f"{', '.join(f'{c} ({n})' for c, n in KOMET_V4_LANGUAGES.items())}"
         )
     return code
 
@@ -263,12 +281,21 @@ def _validate_hotword_boost(boost: float | None) -> float | None:
     return boost
 
 
-def _validate_mode(mode: str, language: str) -> str:
+def _codemix_languages(model: str) -> frozenset[str]:
+    return CODEMIX_LANGUAGES if model == "kapture_v3_1" else KOMET_CODEMIX_LANGUAGES
+
+
+def _codemix_supported(language: str, model: str) -> bool:
+    return language in _codemix_languages(model)
+
+
+def _validate_mode(mode: str, language: str, model: str) -> str:
     if mode not in ("native", "codemix"):
         raise ValueError(f"Unsupported STT mode {mode!r}. Supported: native, codemix")
-    if mode == "codemix" and language not in CODEMIX_LANGUAGES:
+    if mode == "codemix" and not _codemix_supported(language, model):
         raise ValueError(
-            f"mode='codemix' supports {', '.join(sorted(CODEMIX_LANGUAGES))}; got {language!r}"
+            f"mode='codemix' on {_STT_MODEL_NAMES[model]} supports "
+            f"{', '.join(sorted(_codemix_languages(model)))}; got {language!r}"
         )
     return mode
 
