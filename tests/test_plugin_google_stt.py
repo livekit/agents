@@ -924,3 +924,58 @@ async def test_stream_conflicts_obey_retry_limit(processing):
         assert len(attempts) == (3 if processing else 1)
     finally:
         await stream.aclose()
+
+
+@pytest.mark.parametrize("word_offsets", [True, False])
+async def test_word_time_offsets_follow_model_switch(mock_google_adc, word_offsets):
+    """chirp_3 can't stream word timestamps, so an open stream must stop asking for them when it
+    switches to chirp_3, and go back to the user's choice when it switches away."""
+    from livekit.plugins.google import STT
+
+    stt = STT(model="chirp_2", enable_word_time_offsets=word_offsets)
+    stt._pool = _FakeConnectionPool(_FakeSpeechClient())  # type: ignore[assignment]
+    stream = stt.stream(conn_options=APIConnectOptions(max_retry=0, timeout=0.1))
+
+    def requested() -> bool:
+        return stream._build_streaming_config().config.features.enable_word_time_offsets
+
+    try:
+        assert requested() is word_offsets
+
+        stt.update_options(model="chirp_3")
+        assert requested() is False
+        assert stt.capabilities.aligned_transcript is False
+
+        stt.update_options(model="chirp_2")
+        assert requested() is word_offsets
+        assert stt.capabilities.aligned_transcript == ("word" if word_offsets else False)
+    finally:
+        await stream.aclose()
+
+
+async def test_word_time_offsets_enabled_when_switching_from_chirp_3(mock_google_adc):
+    """Starting on chirp_3 must not leave word timestamps off for a later model."""
+    from livekit.plugins.google import STT
+
+    stt = STT(model="chirp_3")
+    assert stt.capabilities.aligned_transcript is False
+
+    stt.update_options(model="chirp_2")
+    assert stt._config.streaming_word_time_offsets is True
+    assert stt.capabilities.aligned_transcript == "word"
+
+
+@pytest.mark.parametrize("initial_model", ["chirp_2", "chirp_3"])
+@pytest.mark.parametrize("word_offsets", [True, False])
+async def test_word_time_offsets_kept_for_non_streaming_chirp_3(
+    mock_google_adc, initial_model, word_offsets
+):
+    """Only streaming chirp_3 lacks word timestamps; recognize() keeps the user's choice."""
+    from livekit.plugins.google import STT
+
+    stt = STT(model=initial_model, enable_word_time_offsets=word_offsets, use_streaming=False)
+    stt.update_options(model="chirp_3")
+
+    config = stt._build_recognition_config(sample_rate=16000, num_channels=1)
+    assert config.features.enable_word_time_offsets is word_offsets
+    assert stt.capabilities.aligned_transcript is False
