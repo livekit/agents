@@ -21,7 +21,7 @@ member and runs in the root `.venv`. Its README covers running, evals and deploy
 
 ## Running them
 
-Follow the [Getting started](../README.md#getting-started): install from PyPI, set the staging
+Follow the [Getting started](../README.md#getting-started): install from PyPI, set your beta
 project's keys, then run `lk agent dev` in an example's directory. Use `lk agent console`
 for a terminal conversation or an [A2A client](../docs/clients.md) for text.
 
@@ -91,7 +91,7 @@ no provider calls are needed:
 uv run pytest tests/smoke/test_examples.py
 ```
 
-For a manual conversation, use the same staging credentials as above and run from
+For a manual conversation, use the same project credentials as above and run from
 `examples/frontdesk`. These commands each start their own agent:
 
 ```sh
