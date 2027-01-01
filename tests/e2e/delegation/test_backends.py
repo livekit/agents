@@ -17,9 +17,9 @@ HOTEL_BOOKED = "Your hotel in Lisbon is booked."
 FLIGHT_CHARGE = "Charge 240 euros for the Lisbon flight"
 CANCELLED = "The task is cancelled; it has stopped."
 TRIP = "Book a flight and a hotel in Lisbon"
-GROUPED = pytest.mark.choice(
-    "Q1: the frontend can merge related questions into one prompt; asking them one at a time is "
-    "also allowed"
+ONE_PER_TURN = pytest.mark.choice(
+    "Q1: the frontend can merge related questions, also from two backends, into one prompt; this "
+    "scenario expects it to ask each backend's question in a turn of its own"
 )
 
 
@@ -96,8 +96,8 @@ async def test_the_reply_to_a_backends_result_can_start_work_on_another_backend(
         assert await hotel.received() == ["Book a hotel in Lisbon"]
 
 
-@GROUPED
-async def test_q1_related_questions_from_two_backends_are_asked_together(
+@ONE_PER_TURN
+async def test_q1_questions_from_two_backends_are_asked_one_per_turn(
     delegation: Delegation,
 ) -> None:
     flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
@@ -108,14 +108,18 @@ async def test_q1_related_questions_from_two_backends_are_asked_together(
             await hotel.work(0.3)
             await hotel.ask(CHECK_IN)
 
-        assert await call.hear() == f"Breakfast is included. {DEPART} {CHECK_IN}"
-        await call.say("Tuesday for both", answers=(flight, hotel))
-        assert await flight.received() == [TRIP, "Tuesday for both"]
-        assert await hotel.received() == [TRIP, "Tuesday for both"]
+        assert await call.hear() == f"Breakfast is included. {DEPART}"
+        # the hotel's question waits for the person's next turn
+        await call.hears_nothing(3.0)
+        await call.say("Tuesday for the flight", answers=flight)
+        assert await call.hear() == CHECK_IN
+        await call.say("Wednesday for the hotel", answers=hotel)
+        assert await hotel.received() == [TRIP, "Wednesday for the hotel"]
+        assert await flight.received() == [TRIP, "Tuesday for the flight"]
 
 
-@GROUPED
-async def test_q1_a_third_backends_question_waits_for_the_persons_next_turn(
+@ONE_PER_TURN
+async def test_q1_questions_from_three_backends_are_asked_one_per_turn_in_arrival_order(
     delegation: Delegation,
 ) -> None:
     flights, hotels, cars = (
@@ -134,11 +138,15 @@ async def test_q1_a_third_backends_question_waits_for_the_persons_next_turn(
             await car.work(0.3)
             await car.ask(PICK_UP)
 
-        assert await call.hear() == f"Breakfast is included. {DEPART} {CHECK_IN}"
-        await call.say("Tuesday for both", answers=(flight, hotel))
+        assert await call.hear() == f"Breakfast is included. {DEPART}"
+        await call.say("Tuesday for the flight", answers=flight)
+        assert await call.hear() == CHECK_IN
+        await call.say("Wednesday for the hotel", answers=hotel)
         assert await call.hear() == PICK_UP
-        await call.say("Wednesday", answers=car)
-        assert await car.received() == ["Rent a car in Lisbon", "Wednesday"]
+        await call.say("Thursday for the car", answers=car)
+        assert await car.received() == ["Rent a car in Lisbon", "Thursday for the car"]
+        assert await hotel.received() == [TRIP, "Wednesday for the hotel"]
+        assert await flight.received() == [TRIP, "Tuesday for the flight"]
 
 
 async def test_q3_an_answer_naming_its_backend_reaches_only_that_backend(
