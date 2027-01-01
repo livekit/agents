@@ -15,6 +15,7 @@ from livekit.rtc._proto.track_pb2 import AudioTrackFeature
 
 from ...log import logger
 from ...telemetry import trace_types, tracer
+from ...types import USERDATA_SYNTHETIC_SILENCE
 from ...utils import aio, log_exceptions
 from ...utils.audio import downmix_to_mono, silence_frame
 from ..io import AudioInput, VideoInput
@@ -487,7 +488,9 @@ class _ParticipantAudioInputStream(_ParticipantInputStream[rtc.AudioFrame], Audi
 
         await super()._forward_task(None, stream, track, publication, participant)
         if self._attached:
-            await self._data_ch.send(silence_frame(0.5, self._sample_rate, self._num_channels))
+            silence = silence_frame(0.5, self._sample_rate, self._num_channels)
+            silence.userdata[USERDATA_SYNTHETIC_SILENCE] = True
+            await self._data_ch.send(silence)
 
     def _resample_frames(self, frames: Iterable[rtc.AudioFrame]) -> Iterable[rtc.AudioFrame]:
         resampler: rtc.AudioResampler | None = None

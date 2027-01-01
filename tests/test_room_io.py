@@ -10,7 +10,7 @@ import pytest
 
 from livekit import rtc
 from livekit.agents import NOT_GIVEN, Agent, AgentSession, utils
-from livekit.agents.types import TOPIC_CHAT
+from livekit.agents.types import TOPIC_CHAT, USERDATA_SYNTHETIC_SILENCE
 from livekit.agents.voice.io import PlaybackFinishedEvent
 from livekit.agents.voice.room_io._input import (
     _ParticipantAudioInputStream,
@@ -1080,6 +1080,7 @@ async def test_audio_input_trailing_silence_includes_all_channels() -> None:
     assert frame.num_channels == 2
     assert frame.samples_per_channel == expected_samples
     assert len(frame.data) == expected_samples * frame.num_channels  # int16 samples
+    assert USERDATA_SYNTHETIC_SILENCE in frame.userdata
 
 
 @pytest.mark.asyncio
