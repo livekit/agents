@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 from collections.abc import AsyncIterator, Callable
@@ -10,7 +11,7 @@ from typing import Literal, ParamSpec, TypedDict
 
 import openai
 import pytest
-from aiohttp import web
+from aiohttp import ClientWebSocketResponse, web
 from aiohttp.test_utils import TestServer
 from openai.types import Reasoning
 from pydantic import JsonValue
@@ -20,6 +21,7 @@ from livekit.agents import (
     Agent,
     APIConnectOptions,
     APIError,
+    APITimeoutError,
     NotGivenOr,
     http,
     llm,
@@ -573,6 +575,32 @@ async def test_a_gateway_socket_url_keeps_its_query_and_names_the_model() -> Non
             await model.aclose()
 
     assert peer.queries == [{"model": "routed", "tenant": "a"}]
+
+
+async def test_pooled_socket_uses_each_requests_write_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    send = ClientWebSocketResponse.send_str
+
+    async def pending(ws: ClientWebSocketResponse, data: str) -> None:
+        await asyncio.sleep(0)  # a zero write timeout expires at the first wait
+        await send(ws, data)
+
+    monkeypatch.setattr(ClientWebSocketResponse, "send_str", pending)
+    peer = _Peer()
+    async with _serve(peer) as url:
+        async with responses.LLM(
+            api_key="test",
+            base_url=f"{url}/responses",
+            conn_options=APIConnectOptions(write_timeout=0, max_retry=0),
+        ) as model:
+            model.prewarm()
+            await until(lambda: peer.connections, "the prewarm reached the server")
+            await _reply(model, _hi(), APIConnectOptions(write_timeout=None, max_retry=0))
+            with pytest.raises(APITimeoutError) as error:
+                await model.chat(chat_ctx=_hi()).collect()
+            assert error.value.timeout == "write"
+            assert len(peer.connections) == len(peer.requests) == 1
 
 
 @pytest.mark.parametrize("transport", ["websocket", "http"])

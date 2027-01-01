@@ -352,8 +352,9 @@ class WebSocket:
             detail=self._close_reason or None,
         )
 
-    async def send_str(self, data: str) -> None:
-        await self._send(self._ws.send_str(data))
+    async def send_str(self, data: str, *, conn_options: APIConnectOptions | None = None) -> None:
+        """Use the request's write limit when sending on a pooled connection."""
+        await self._send(self._ws.send_str(data), conn_options)
 
     async def send_bytes(self, data: bytes) -> None:
         await self._send(self._ws.send_bytes(data))
@@ -390,9 +391,12 @@ class WebSocket:
     async def close(self, code: int = 1000, message: bytes = b"") -> None:
         await self._ws.close(code=code, message=message)
 
-    async def _send(self, send: Awaitable[None]) -> None:
+    async def _send(
+        self, send: Awaitable[None], conn_options: APIConnectOptions | None = None
+    ) -> None:
+        timeout = self._write_timeout if conn_options is None else conn_options.write_timeout
         try:
-            async with asyncio.timeout(self._write_timeout):
+            async with asyncio.timeout(timeout):
                 await send
         except TimeoutError as e:
             raise APITimeoutError("write timed out", timeout="write") from e

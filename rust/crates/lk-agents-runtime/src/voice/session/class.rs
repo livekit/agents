@@ -589,6 +589,7 @@ impl lk_agents_abi::voice::session::VoiceSession for VoiceSession {
                 .prompt
                 .unwrap_or_else(|| lk_agents_abi::voice::amd::AMD_PROMPT.to_owned()),
             llm: llm_leg(llm, self.conn.llm),
+            llm_conn_options: self.conn.llm,
             tools_host: tools,
             stt: stt.map(|s| {
                 let conn = self.conn.stt.or_else(|| s.conn_options()).unwrap_or_default();

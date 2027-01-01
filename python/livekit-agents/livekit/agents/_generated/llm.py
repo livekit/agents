@@ -116,7 +116,8 @@ class LLM(
     """A language model.
 
     Plugins implement ``chat()``, returning an ``LLMStream`` whose ``_run`` sends the provider's
-    chunks.
+    chunks. To support model defaults, use ``conn_options: NotGivenOr[APIConnectOptions] =
+    NOT_GIVEN`` in ``chat()`` and pass it through to ``LLMStream``.
     """
 
     def __init__(self, *, conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN) -> None:
@@ -312,8 +313,10 @@ class LLMStream(ABC):
         *,
         chat_ctx: ChatContext,
         tools: list[Tool] | None,
-        conn_options: APIConnectOptions,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
+        if not is_given(conn_options):
+            conn_options = llm._core_conn_options() or DEFAULT_API_CONNECT_OPTIONS
         self._llm = llm
         self._chat_ctx = chat_ctx
         self._tools = tools or []

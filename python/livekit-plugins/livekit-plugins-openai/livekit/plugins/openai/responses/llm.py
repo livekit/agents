@@ -176,7 +176,7 @@ class _ResponsesWebsocket:
     """Sockets for the Responses API's WebSocket mode, each carrying one response at a time."""
 
     def __init__(
-        self, api_key: str, timeout: float | None, model: str, base_url: str | None = None
+        self, api_key: str, conn_options: APIConnectOptions, model: str, base_url: str | None = None
     ) -> None:
         self._api_key = api_key
         url = URL(base_url if base_url else OPENAI_RESPONSES_WS_URL)
@@ -193,11 +193,7 @@ class _ResponsesWebsocket:
             connect_cb=self._connect,
             close_cb=self._close,
             max_session_duration=3600,
-            conn_options=APIConnectOptions(
-                connect_timeout=(
-                    timeout if timeout is not None else DEFAULT_API_CONNECT_OPTIONS.connect_timeout
-                )
-            ),
+            conn_options=conn_options,
         )
 
     async def _connect(self, conn_options: APIConnectOptions) -> http.WebSocket:
@@ -227,7 +223,7 @@ class _ResponsesWebsocket:
         exits (the response completed), closed when it raises."""
         ws = await self._open_socket(conn_options)
         try:
-            await ws.send_str(request)
+            await ws.send_str(request, conn_options=conn_options)
             yield ws
         except BaseException:
             self._pool.remove(ws)
@@ -395,9 +391,15 @@ class LLM(llm.LLM):
                     "OpenAI API key is required, either as argument or set"
                     " OPENAI_API_KEY environment variable"
                 )
+            if is_given(conn_options):
+                prewarm = conn_options
+            elif timeout is not None and timeout.connect is not None:
+                prewarm = APIConnectOptions(connect_timeout=timeout.connect)
+            else:
+                prewarm = DEFAULT_API_CONNECT_OPTIONS
             self._ws = _ResponsesWebsocket(
                 api_key=resolved_api_key,
-                timeout=timeout.connect if timeout is not None else None,
+                conn_options=prewarm,
                 model=str(model),
                 base_url=base_url if is_given(base_url) else None,
             )
@@ -451,8 +453,6 @@ class LLM(llm.LLM):
         tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
         extra_kwargs: NotGivenOr[dict[str, object]] = NOT_GIVEN,
     ) -> LLMStream:
-        if not is_given(conn_options):
-            conn_options = self._core_conn_options() or DEFAULT_API_CONNECT_OPTIONS
         opts = self._opts
         # the caller's own fields; an option this model sets replaces one of the same name
         extra: dict[str, object] = dict(extra_kwargs) if is_given(extra_kwargs) else {}
@@ -535,7 +535,7 @@ class LLMStream(llm.LLMStream):
         client: openai.AsyncClient | None,
         chat_ctx: llm.ChatContext,
         tools: list[Tool],
-        conn_options: APIConnectOptions,
+        conn_options: NotGivenOr[APIConnectOptions],
         params: response_create_params.ResponseCreateParamsBase,
         extra: dict[str, object],
         previous: tuple[str, list[dict[str, object]]] | None,

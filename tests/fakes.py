@@ -229,7 +229,7 @@ class FakeLLM(llm.LLM):
         *,
         chat_ctx: llm.ChatContext,
         tools: list[llm.Tool] | None = None,
-        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         **kwargs: object,
     ) -> llm.LLMStream:
         return _LLMStream(self, chat_ctx=chat_ctx, tools=tools or [], conn_options=conn_options)

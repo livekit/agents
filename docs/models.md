@@ -206,11 +206,16 @@ silent for longer than 10 seconds:
 llm = openai.responses.LLM(model="gpt-5.1", conn_options=APIConnectOptions(read_timeout=90))
 ```
 
-`inference.LLM` and the OpenAI plugin's `LLM` and `responses.LLM` take `conn_options`; a plugin's
-own LLM class passes them to `llm.LLM.__init__`. A request runs under the options of the call
+`inference.LLM` and the OpenAI plugin's `LLM` and `responses.LLM` take `conn_options`.
+A request runs under the options of the call
 (`chat(conn_options=)`), else a voice session's `llm_conn_options`, else the LLM's own, else the
 defaults. A `TextSession`, an `Agent.run()` and an agent tool's child have no options of their
 own, so each LLM keeps its own there.
+
+For a Python plugin, pass the model's options to `super().__init__(conn_options=conn_options)`.
+In `chat()`, declare `conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN` and forward it
+unchanged to `LLMStream`. The stream uses the model's options when the caller omits the
+argument. Passing `DEFAULT_API_CONNECT_OPTIONS` explicitly overrides the model's options.
 
 Durations are seconds. Each timeout accepts a finite nonnegative number or
 `None` to disable that limit; invalid values raise `ValueError` before I/O.
@@ -464,6 +469,9 @@ it in `timeout`: `pool` while waiting for a connection, `connect` for DNS, TCP a
 TLS, `write` while a request body or frame waits for the transport, `read` while
 a response or handshake is expected and when `receive(timeout=)` expires. A
 non-2xx response is returned, so the plugin can read its body.
+
+On a pooled WebSocket, `await ws.send_str(data, conn_options=options)` applies the current
+request's `write_timeout` to that send. Omitting `conn_options` keeps the socket's original limit.
 
 Every client in the process trusts the same CA certificates: `run_app` exports
 the system's paths, or certifi's bundle when there are none, as

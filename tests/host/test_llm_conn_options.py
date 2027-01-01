@@ -11,12 +11,15 @@ from aiohttp.test_utils import TestServer
 from pydantic import BaseModel
 
 from livekit.agents import (
+    AMD,
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
     Agent,
+    APIConnectionError,
     APIConnectOptions,
     APIError,
     DelegationOptions,
+    NotGivenOr,
     TextSession,
     VoiceSession,
     inference,
@@ -25,7 +28,7 @@ from livekit.agents import (
 from livekit.agents.a2a import RemoteAgent
 from livekit.agents.storage import ContextStore
 from livekit.agents.voice.agent_session import SessionConnectOptions
-from tests.fakes import FakeLLM, tool_call, until
+from tests.fakes import FakeAudioInput, FakeLLM, FakeSTT, FakeVAD, tool_call, until
 
 from .a2a_peer import Peer
 from .test_delegation_tasks import clarification_route, routing_input, waiting_task
@@ -50,8 +53,9 @@ class RecordingLLM(FakeLLM):
         self.read_timeouts: list[float | None] = []
 
     def chat(
-        self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS, **kwargs: Any
+        self, *, conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN, **kwargs: Any
     ) -> llm.LLMStream:
+        assert isinstance(conn_options, APIConnectOptions), "the runtime must supply the policy"
         self.read_timeouts.append(conn_options.read_timeout)
         return super().chat(conn_options=conn_options, **kwargs)
 
@@ -155,8 +159,31 @@ async def test_a_routing_model_runs_under_the_sessions_options_else_its_own(
     assert router.read_timeouts == [applied] * len(routed)
 
 
-@pytest.mark.parametrize("surface", ["voice", "run", "chat"])
-async def test_an_inference_llm_retries_under_its_own_options(surface: str) -> None:
+async def test_direct_plugin_chat_uses_the_models_options_unless_overridden() -> None:
+    model = FakeLLM(
+        [APIConnectionError("busy"), APIConnectionError("busy"), "Hello."],
+        conn_options=APIConnectOptions(max_retry=0),
+    )
+    ctx = llm.ChatContext.empty()
+    with pytest.raises(APIConnectionError):
+        await model.chat(chat_ctx=ctx).collect()
+    reply = await model.chat(chat_ctx=ctx, conn_options=DEFAULT_API_CONNECT_OPTIONS).collect()
+    assert reply.text == "Hello."
+
+
+@pytest.mark.parametrize(
+    ("surface", "session_options", "expected"),
+    [
+        ("voice", None, 2),
+        ("run", None, 2),
+        ("chat", None, 2),
+        ("amd", None, 2),
+        ("amd", APIConnectOptions(max_retry=0), 1),
+    ],
+)
+async def test_inference_llm_retries_follow_the_session_or_model(
+    surface: str, session_options: APIConnectOptions | None, expected: int
+) -> None:
     requests = 0
 
     async def refuse(_: web.Request) -> web.Response:
@@ -181,6 +208,22 @@ async def test_an_inference_llm_retries_under_its_own_options(surface: str) -> N
                 await session.start(Agent(instructions="Help."))
                 session.generate_reply(user_input="Hi")
                 await until(lambda: any(not e.recoverable for e in failures), "no final error")
+        elif surface == "amd":
+            conn = SessionConnectOptions(llm_conn_options=session_options)
+            audio = FakeAudioInput()
+            async with VoiceSession(
+                vad=FakeVAD(),
+                stt=FakeSTT(["Hello"]),
+                llm=FakeLLM(["Hi"]),
+                conn_options=conn,
+                aec_warmup_duration=None,
+            ) as session:
+                session.input.audio = audio
+                await session.start(Agent(instructions="Help."))
+                async with AMD(session, llm=model, stt=None) as detector:
+                    await until(lambda: detector.started, "AMD did not start")
+                    audio.speak()
+                    await until(lambda: any(not e.recoverable for e in failures), "no final error")
         elif surface == "run":
             with pytest.raises(APIError):
                 await Agent(instructions="Help.", llm=model).run("Hi")
@@ -188,4 +231,4 @@ async def test_an_inference_llm_retries_under_its_own_options(surface: str) -> N
             with pytest.raises(APIError):
                 await model.chat(chat_ctx=llm.ChatContext.empty()).collect()
         await model.aclose()
-    assert requests == 2
+    assert requests == expected

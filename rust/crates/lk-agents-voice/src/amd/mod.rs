@@ -17,6 +17,7 @@ pub struct AmdSetup {
     pub prompt: String,
     /// The classifier LLM: `AMD(llm=..)`, else the session's own (`detector.AMD._resolve_classifier`).
     pub llm: Arc<dyn Llm>,
+    pub llm_conn_options: Option<lk_agents_abi::ApiConnectOptions>,
     pub tools_host: Option<HostRef>,
     /// `AMD(stt=..)`: AMD's own recogniser; `None` reads the session's finals.
     pub stt: Option<Arc<dyn Stt>>,
