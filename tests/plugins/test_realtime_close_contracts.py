@@ -17,9 +17,10 @@ from aiohttp import web
 from livekit.agents import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions, _core, llm
 from livekit.agents.metrics import RealtimeModelMetrics
 from livekit.plugins import phonic, ultravox
+from livekit.plugins.fishaudio.realtime import ConverseModel
 from livekit.plugins.nvidia.experimental import realtime as personaplex
 from livekit.plugins.openai.realtime import GPTLiveModel
-from tests.fakes import until
+from tests.fakes import FakeLLM, until
 
 if TYPE_CHECKING:
     from tests.plugins.conftest import Connection, Frame, LivePeer, WsPeer
@@ -38,6 +39,7 @@ MODELS: dict[str, Callable[[WsPeer], llm.RealtimeModel]] = {
     "ultravox": _ultravox,
     "phonic": lambda peer: phonic.realtime.RealtimeModel(api_key="key", base_url=peer.ws_url),
     "nvidia": lambda peer: personaplex.RealtimeModel(base_url=peer.ws_url),
+    "fishaudio": lambda peer: ConverseModel(llm=FakeLLM(), api_key="key", base_url=peer.url),
 }
 
 
@@ -160,11 +162,14 @@ NEVER_READY: dict[str, Callable[[WsPeer, APIConnectOptions], llm.RealtimeModel]]
     "nvidia": lambda peer, options: personaplex.RealtimeModel(
         base_url=peer.ws_url, conn_options=options
     ),
+    "fishaudio": lambda peer, options: ConverseModel(
+        llm=FakeLLM(), api_key="key", base_url=peer.url, conn_options=options
+    ),
 }
 
 
 # Catches: a provider that accepts the socket but never says it is ready (Phonic's
-# ready_to_start_conversation, PersonaPlex's handshake) leaving the session connected and silent
+# ready_to_start_conversation, PersonaPlex's handshake, Fish Audio's session.started) leaving the session connected and silent
 # forever, its replies and audio waiting on nothing.
 @pytest.mark.parametrize("name", NEVER_READY)
 async def test_a_provider_that_never_becomes_ready_fails_the_session_with_a_timeout(
