@@ -1,10 +1,13 @@
 import base64
+import pickle
 import random
 import tracemalloc
+import weakref
 from typing import Any
 
 import pytest
 
+from livekit import rtc
 from livekit.agents.llm import (
     AgentHandoff,
     ChatContext,
@@ -27,6 +30,60 @@ from .fake_llm import FakeLLM, FakeLLMResponse
 pytestmark = [pytest.mark.unit, pytest.mark.concurrent]
 
 _IMAGE_BYTES = b"fake image bytes"
+
+
+@pytest.mark.parametrize(
+    "fmt", ["openai", "openai.responses", "anthropic", "aws", "google", "mistralai"]
+)
+def test_image_cache_tracks_replaced_content(fmt: str) -> None:
+    image = ImageContent(id="first", image="data:image/png;base64,QQ==")
+    ctx = ChatContext.empty()
+    ctx.add_message(role="user", content=[image])
+    original, _ = ctx.to_provider_format(fmt)
+
+    replacement = image.model_copy(update={"id": "second", "image": "data:image/png;base64,Qg=="})
+    ctx = ChatContext.empty()
+    ctx.add_message(role="user", content=[replacement])
+    result, _ = ctx.to_provider_format(fmt)
+    expected_ctx = ChatContext.empty()
+    expected_ctx.add_message(
+        role="user", content=[ImageContent(id="second", image=replacement.image)]
+    )
+    assert result == expected_ctx.to_provider_format(fmt)[0]
+    assert result != original
+    assert utils.serialize_image(image).data_bytes == b"A"
+
+
+def test_image_cache_tracks_options_and_does_not_retain_frames() -> None:
+    frame = rtc.VideoFrame(16, 16, rtc.VideoBufferType.RGBA, bytearray(16 * 16 * 4))
+    frame_ref = weakref.ref(frame)
+    image = ImageContent(image=frame)
+    ctx = ChatContext.empty()
+    ctx.add_message(role="user", content=[image])
+    original = ctx.to_provider_format("openai")[0][0]["content"][0]["image_url"]
+    first = utils.serialize_image(image)
+    restored = pickle.loads(pickle.dumps(image))
+    assert utils.serialize_image(restored).data_bytes == first.data_bytes
+    assert utils.serialize_image(image) is first
+    image.inference_detail = "high"
+    assert utils.serialize_image(image, use_cache=False).inference_detail == "high"
+    image.inference_detail = "auto"
+    assert utils.serialize_image(image) is first
+    image.inference_detail = "high"
+    assert utils.serialize_image(image).inference_detail == "high"
+    image.inference_width = image.inference_height = 8
+    resized = utils.serialize_image(image)
+    assert resized.data_bytes != first.data_bytes
+    updated = ctx.to_provider_format("openai")[0][0]["content"][0]["image_url"]
+    assert updated["detail"] == "high"
+    assert updated["url"] != original["url"]
+    assert utils.serialize_image(image) is resized
+    assert utils.serialize_image(image, use_cache=False) is not resized
+    assert utils.serialize_image(image) is resized
+    image.image = "https://example.com/new.png"
+    del frame
+    assert frame_ref() is None
+    assert utils.serialize_image(image).external_url == image.image
 
 
 @pytest.mark.parametrize(

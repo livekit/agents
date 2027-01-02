@@ -241,6 +241,12 @@ class ImageContent(BaseModel):
     """
     _cache: dict[Any, Any] = PrivateAttr(default_factory=dict)
 
+    def __getstate__(self) -> dict[Any, Any]:
+        state = super().__getstate__()
+        # The cache is transient and may contain a weak reference to a frame.
+        state["__pydantic_private__"] = {**state["__pydantic_private__"], "_cache": {}}
+        return state
+
 
 class AudioContent(BaseModel):
     type: Literal["audio_content"] = Field(default="audio_content")

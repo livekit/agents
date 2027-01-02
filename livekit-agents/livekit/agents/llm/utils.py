@@ -7,6 +7,7 @@ import copy
 import inspect
 import json
 import re
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import (
@@ -187,9 +188,21 @@ class SerializedImage:
 
 
 def serialize_image(image: ImageContent, *, use_cache: bool = True) -> SerializedImage:
-    cache_key = "serialized_image"  # TODO(long): use hash of encoding options if available
-    if use_cache and cache_key in image._cache:
-        return cast(SerializedImage, image._cache[cache_key])
+    cache_key = "serialized_image"
+    # Do not keep replaced video frames alive through the cache.
+    source = weakref.ref(image.image) if isinstance(image.image, rtc.VideoFrame) else image.image
+    inputs = (
+        image.id,
+        source,
+        image.inference_width,
+        image.inference_height,
+        image.inference_detail,
+        image.mime_type,
+    )
+    if use_cache and (cached := image._cache.get(cache_key)) is not None:
+        cached_inputs, cached_image = cast(tuple[tuple, SerializedImage], cached)
+        if cached_inputs == inputs:
+            return cached_image
 
     serialized_image: SerializedImage
     if isinstance(image.image, str):
@@ -242,7 +255,7 @@ def serialize_image(image: ImageContent, *, use_cache: bool = True) -> Serialize
         raise ValueError("Unsupported image type")
 
     if use_cache:
-        image._cache[cache_key] = serialized_image
+        image._cache[cache_key] = (inputs, serialized_image)
     return serialized_image
 
 
