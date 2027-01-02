@@ -906,8 +906,9 @@ presentation with speech, interruption and VoiceTask scheduling. Progress, quest
 results use presentation-only replies with business tools withheld. A result is written on the
 task's newest call when it arrives and told in the deferred reply that local tool results get,
 which may be empty when an earlier reply already told it. That reply's instructions also
-carry the text of a result, local or a backend's, that has newer items after it, since a model can
-miss it further up. For a realtime model they carry every result, since its server may not hold it.
+carry the text of a final result, local or a backend's, that has newer items after it, since a model
+can miss it further up. For a realtime model they carry every update, since its server may not hold
+it.
 Presentations do not resume an unresolved parent tool loop or mark its work complete. Normal
 human turns and held-response wake-ups retain their ordinary planning tools.
 

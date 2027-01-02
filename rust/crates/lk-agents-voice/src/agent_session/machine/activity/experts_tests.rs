@@ -220,6 +220,16 @@ fn a_newer_result_does_not_hide_that_the_agent_spoke_after_an_older_one() {
     }
 }
 
+/// The items as an application edits them: no output names the time.
+fn hidden(mut items: Vec<ChatItem>) -> Vec<ChatItem> {
+    for item in &mut items {
+        if let ChatItem::FunctionCallOutput(output) = item {
+            output.output = "Table at [hidden].".into();
+        }
+    }
+    items
+}
+
 /// The instructions repeat a result as the application edited it, never as it arrived.
 #[test]
 fn a_maybe_covered_result_is_repeated_as_the_application_edited_it() {
@@ -227,18 +237,70 @@ fn a_maybe_covered_result_is_repeated_as_the_application_edited_it() {
     driver.claim_user_turn(Ts::ZERO);
     finish(&mut driver, "a", value("Table at seven.", false));
     say(&mut driver, "after", "One moment.");
-    let mut items = driver.session.chat_ctx.agent_chat_ctx().items;
-    for item in &mut items {
-        if let ChatItem::FunctionCallOutput(output) = item {
-            output.output = "Table at [hidden].".into();
-        }
-    }
+    let items = hidden(driver.session.chat_ctx.agent_chat_ctx().items);
     let agent = driver.activity.agent.clone();
     driver.replace_history(items, &agent);
     driver.release_user_turn(Ts::ZERO);
     let requests = replies(&mut driver);
     let [request] = requests.as_slice() else { panic!("one reply: {requests:?}") };
     assert!(request.matches("Table at [hidden].").count() == 2 && !request.contains("seven"));
+}
+
+/// Progress is never repeated: it can be out of date, beside the final result that followed it.
+#[test]
+fn progress_is_not_repeated_beside_the_final_result() {
+    let mut driver = delegating(&[]);
+    let mut local = running("local", 1);
+    local.updates = 1;
+    driver.activity.tools.running.push(local);
+    driver.claim_user_turn(Ts::ZERO);
+    let (message, raw) = ("Still checking.".to_owned(), "Still checking.".to_owned());
+    let update = ToolUpdate::Progress { message, raw, reply_required: true };
+    driver.on_tool_update(Ts::ZERO, "local".into(), 1, "reused".into(), update);
+    let (role, now) = (lk_agents_abi::Role::Assistant, driver.step.wall());
+    let between = ChatMessage::text("between", role, "One moment.", now);
+    driver.commit_item(between.into(), Source::HostCtx, Visibility::Both);
+    let update = ToolUpdate::Final { report: value("Request denied.", false).into() };
+    driver.on_tool_update(Ts::ZERO, "local".into(), 1, "reused".into(), update);
+    driver.release_user_turn(Ts::ZERO);
+    let requests = replies(&mut driver);
+    let [request] = requests.as_slice() else { panic!("one reply: {requests:?}") };
+    let times = ["Still checking.", "Request denied."].map(|r| request.matches(r).count());
+    assert_eq!(times, [1, 1], "{request}");
+}
+
+/// A result that a new agent's context lacks is at the end of its request: once, and as the
+/// application edited it.
+#[test]
+fn a_result_after_a_handoff_is_in_the_request_once_and_as_edited() {
+    for edited in [false, true] {
+        let mut driver = delegating(&[]);
+        let mut local = running("local", 1);
+        local.updates = 1;
+        driver.activity.note_speech_agent(local.speech, SpeechKind::GenerateReply);
+        driver.activity.tools.running.push(local);
+        driver.claim_user_turn(Ts::ZERO);
+        let update = ToolUpdate::Final { report: value("Table at seven.", false).into() };
+        let billing = crate::agent_session::tests::agent_update("billing", None);
+        if edited {
+            driver.on_tool_update(Ts::ZERO, "local".into(), 1, "reused".into(), update);
+            let agent = driver.activity.agent.clone();
+            let items = hidden(driver.session.chat_ctx.agent_chat_ctx().items);
+            driver.replace_history(items, &agent);
+            driver.update_agent(Ts::ZERO, billing);
+            say(&mut driver, "hello", "Billing here.");
+        } else {
+            driver.update_agent(Ts::ZERO, billing);
+            say(&mut driver, "hello", "Billing here.");
+            driver.on_tool_update(Ts::ZERO, "local".into(), 1, "reused".into(), update);
+        }
+        driver.release_user_turn(Ts::ZERO);
+        let requests = replies(&mut driver);
+        let [request] = requests.as_slice() else { panic!("one reply: {requests:?}") };
+        let text = if edited { "Table at [hidden]." } else { "Table at seven." };
+        let times = ["Table at", text].map(|text| request.matches(text).count());
+        assert_eq!(times, [1, 1], "edited: {edited}: {request}");
+    }
 }
 
 /// A result that comes before its call's first output is told once that output is recorded.

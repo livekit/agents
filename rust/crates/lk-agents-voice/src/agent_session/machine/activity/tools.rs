@@ -798,17 +798,31 @@ impl VoiceDriver {
         self.schedule_tool_reply(now, batch, at_tail, text);
     }
 
-    fn schedule_tool_reply(&mut self, now: Ts, batch: Batch, at_tail: bool, mut text: String) {
+    fn schedule_tool_reply(&mut self, now: Ts, mut batch: Batch, at_tail: bool, mut text: String) {
         let update_ids = batch.update_ids();
         let presents = batch.0.iter().all(|pending| pending.progress);
         let record = &self.session.chat_ctx;
+        // The application can have edited an item since it arrived.
+        for item in batch.0.iter_mut().flat_map(|pending| &mut pending.items) {
+            if let Some(entry) = record.entry(item.id()) {
+                *item = entry.item.clone();
+            }
+        }
+        let held = |item: &ChatItem| {
+            record
+                .entry(item.id())
+                .is_some_and(|e| e.agent == record.agent() && e.visibility.model())
+        };
         // A realtime server may not hold a result, or may keep the output its call first had. Any
         // model can miss a result that has newer items after it, and answer from those instead.
+        // Progress is not repeated, since it can be out of date.
         let realtime = self.activity.realtime().is_some();
         let told: Vec<&str> =
             batch.0.iter().flat_map(|pending| &pending.items).map(ChatItem::id).collect();
-        let overtaken = |pending: &&Pending| {
-            record.agent_items_after(pending.tail.as_deref()).any(|id| !told.contains(&id))
+        let overtaken = |pending: &Pending| {
+            !pending.progress
+                && pending.items.iter().all(held)
+                && record.agent_items_after(pending.tail.as_deref()).any(|id| !told.contains(&id))
         };
         let results: Vec<_> = batch
             .0
@@ -817,11 +831,6 @@ impl VoiceDriver {
             .filter_map(|pending| match pending.items.as_slice() {
                 // The server never saw the call of an answer the session sent itself.
                 [ChatItem::FunctionCall(call), ChatItem::FunctionCallOutput(o)] => {
-                    // the application can have edited the result since
-                    let o = match record.entry(&o.id).map(|entry| &entry.item) {
-                        Some(ChatItem::FunctionCallOutput(now)) => now,
-                        _ => o,
-                    };
                     let mut result = json!({
                         "tool": o.name, "call_id": o.call_id, "is_error": o.is_error,
                         "output": o.output,
@@ -839,11 +848,6 @@ impl VoiceDriver {
             text = format!("{text}\n{JSON_IS_DATA}{}", json!(results));
         }
         // What the active agent's context lacks, as after a hand-off, is added for this request.
-        let held = |item: &ChatItem| {
-            record
-                .entry(item.id())
-                .is_some_and(|e| e.agent == record.agent() && e.visibility.model())
-        };
         let items = batch.0.into_iter().flat_map(|pending| pending.items);
         let missing: Vec<ChatItem> = items.filter(|item| !held(item)).collect();
         let chat_ctx = (!missing.is_empty()).then(|| {
