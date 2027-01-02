@@ -41,11 +41,21 @@ def drop_unsupported_params(
     matching against known model prefixes.
     """
     effort = params.get("reasoning_effort")
+    reasoning_param = params.get("reasoning")
+    if isinstance(reasoning_param, dict):
+        reasoning_effort = reasoning_param.get("effort")
+    else:
+        reasoning_effort = getattr(reasoning_param, "effort", None)
+    extra_body = params.get("extra_body")
+    eb_model = extra_body.get("model") if isinstance(extra_body, dict) else None
+    eb_effort = extra_body.get("reasoning_effort") if isinstance(extra_body, dict) else None
     drop = _core.llm_unsupported_params(
         model,
         has_tools=bool(tools),
         reasoning_effort=effort if isinstance(effort, str) else None,
-        reasoning=getattr(params.get("reasoning"), "effort", None),
+        reasoning=reasoning_effort if isinstance(reasoning_effort, str) else None,
+        extra_body_model=eb_model if isinstance(eb_model, str) else None,
+        extra_body_reasoning_effort=eb_effort if isinstance(eb_effort, str) else None,
     )
     return {k: v for k, v in params.items() if k not in drop}
 

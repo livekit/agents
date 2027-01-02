@@ -14,7 +14,7 @@ LiveKit Inference model string: `"provider/model"`, with an optional
 `livekit.agents.inference`; an `llm=` string naming a realtime model is its
 realtime model. Construct the class directly for its other options. Provider
 plugins (`livekit.plugins.<provider>`) supply the same interfaces.
-The OpenAI plugin defaults to `gpt-6-luna` for both `openai.LLM()` and
+The OpenAI plugin defaults to `gpt-5.4` for both `openai.LLM()` and
 `openai.responses.LLM()`. Set `model=` to select a different model.
 
 ```python

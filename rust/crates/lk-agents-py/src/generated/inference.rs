@@ -309,16 +309,18 @@ pub fn amd_is_evaluated_model(
 }
 
 /// The parameters the given model refuses. `has_tools` is `bool(tools)`; `reasoning_effort`
-/// is the request's `reasoning_effort` and `reasoning` the effort of its Responses
-/// `reasoning`.
+/// is the request's `reasoning_effort`, `reasoning` the effort of its Responses `reasoning`,
+/// and `extra_body_*` are any `"model"` / `"reasoning_effort"` overrides in `extra_body`.
 #[pyfunction]
-#[pyo3(signature = (model, *, has_tools = false, reasoning_effort = None, reasoning = None))]
+#[pyo3(signature = (model, *, has_tools = false, reasoning_effort = None, reasoning = None, extra_body_model = None, extra_body_reasoning_effort = None))]
 pub fn llm_unsupported_params(
     py: Python<'_>,
     model: ::std::string::String,
     has_tools: bool,
     reasoning_effort: ::std::option::Option<::std::string::String>,
     reasoning: ::std::option::Option<::std::string::String>,
+    extra_body_model: ::std::option::Option<::std::string::String>,
+    extra_body_reasoning_effort: ::std::option::Option<::std::string::String>,
 ) -> PyResult<InferenceModelsLlmUnsupportedParamsOutput> {
     let out = crate::py_calls::detached(py, || {
         <InferenceModelsImpl as ::lk_agents_abi::inference::InferenceModels>::llm_unsupported_params(
@@ -326,6 +328,8 @@ pub fn llm_unsupported_params(
             has_tools,
             reasoning_effort,
             reasoning,
+            extra_body_model,
+            extra_body_reasoning_effort,
         )
     });
     ::pyo3::PyResult::Ok(out)

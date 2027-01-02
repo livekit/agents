@@ -130,14 +130,16 @@ pub trait InferenceModels {
     fn amd_is_evaluated_model(model: String, kind: String) -> Result<bool, Invalid>;
 
     /// The parameters the given model refuses. `has_tools` is `bool(tools)`; `reasoning_effort`
-    /// is the request's `reasoning_effort` and `reasoning` the effort of its Responses
-    /// `reasoning`.
+    /// is the request's `reasoning_effort`, `reasoning` the effort of its Responses `reasoning`,
+    /// and `extra_body_*` are any `"model"` / `"reasoning_effort"` overrides in `extra_body`.
     #[host(function)]
     fn llm_unsupported_params(
         model: String,
         #[host(kw, default = false)] has_tools: bool,
         #[host(default = None)] reasoning_effort: Option<String>,
         #[host(default = None)] reasoning: Option<String>,
+        #[host(default = None)] extra_body_model: Option<String>,
+        #[host(default = None)] extra_body_reasoning_effort: Option<String>,
     ) -> Vec<String>;
 
     /// The turn detector a host constructs.

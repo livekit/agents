@@ -44,5 +44,5 @@ LLMModels: TypeAlias = (
 RealtimeModels: TypeAlias = OpenAIRealtimeModels | XAIRealtimeModels
 
 
-OPENAI_DEFAULT_MODEL: Final = "gpt-6-luna"
+OPENAI_DEFAULT_MODEL: Final = "gpt-5.4"
 """Default for OpenAI Chat Completions and Responses when the caller omits the model."""

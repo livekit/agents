@@ -82,6 +82,19 @@ pub fn unsupported_params(
     reasoning_effort: Option<&str>,
     reasoning: Option<&str>,
 ) -> Vec<&'static str> {
+    unsupported_params_with_extra_body(model, has_tools, reasoning_effort, reasoning, None, None)
+}
+
+/// Like [`unsupported_params`], also accounting for `"model"` and `"reasoning_effort"` overrides in
+/// Chat Completions `extra_body`.
+pub fn unsupported_params_with_extra_body(
+    model: &str,
+    has_tools: bool,
+    reasoning_effort: Option<&str>,
+    reasoning: Option<&str>,
+    extra_body_model: Option<&str>,
+    extra_body_reasoning_effort: Option<&str>,
+) -> Vec<&'static str> {
     let name = bare_model_name(model);
     let mut out = Vec::new();
     let drops_effort = has_tools
@@ -94,9 +107,19 @@ pub fn unsupported_params(
         UNSUPPORTED_PARAMS.iter().find(|(prefix, _)| name.starts_with(prefix))
     {
         // OpenAI accepts temperature/top_p on gpt-5.1+ only at effort "none", the model's
-        // lowest; a model missing from MIN_REASONING_EFFORT keeps them stripped.
-        let effort_none =
-            (!drops_effort && reasoning_effort == Some("none")) || reasoning == Some("none");
+        // lowest; a model missing from MIN_REASONING_EFFORT keeps them stripped. On gpt-5.4 with
+        // tools, dropping `reasoning_effort` leaves the server-side default ("none") unless
+        // `extra_body` overrides the model or effort away from `"none"`.
+        let effective_effort =
+            if drops_effort { None } else { extra_body_reasoning_effort.or(reasoning_effort) };
+        let implicit_gpt54_tool_none = drops_effort
+            && name == "gpt-5.4"
+            && reasoning.is_none()
+            && extra_body_model.is_none_or(|m| bare_model_name(m) == "gpt-5.4")
+            && extra_body_reasoning_effort.is_none_or(|e| e == "none");
+        let effort_none = effective_effort == Some("none")
+            || reasoning == Some("none")
+            || implicit_gpt54_tool_none;
         let keeps_sampling = std::ptr::eq(*unsupported, REASONING_UNSUPPORTED_PARAMS)
             && min_reasoning_effort(name) == Some("none")
             && effort_none;
@@ -111,11 +134,14 @@ pub fn drop_unsupported_params(
     params: &mut serde_json::Map<String, serde_json::Value>,
     has_tools: bool,
 ) {
-    let drop = unsupported_params(
+    let extra_body = params.get("extra_body").and_then(serde_json::Value::as_object);
+    let drop = unsupported_params_with_extra_body(
         model,
         has_tools,
         params.get("reasoning_effort").and_then(serde_json::Value::as_str),
         params.get("reasoning").and_then(|r| r.get("effort")).and_then(serde_json::Value::as_str),
+        extra_body.and_then(|b| b.get("model")).and_then(serde_json::Value::as_str),
+        extra_body.and_then(|b| b.get("reasoning_effort")).and_then(serde_json::Value::as_str),
     );
     params.retain(|k, _| !drop.contains(&k.as_str()));
 }
@@ -245,6 +271,41 @@ mod tests {
                 "n"
             ]
         );
+    }
+
+    #[test]
+    fn gpt54_keeps_sampling_params_at_implicit_none_effort_with_tools() {
+        let mut p = params(&["temperature", "top_p", "reasoning_effort", "presence_penalty"]);
+        p.insert("reasoning_effort".into(), json!("none"));
+        drop_unsupported_params("gpt-5.4", &mut p, true);
+        assert_eq!(keys(&p), ["temperature", "top_p"]);
+
+        // An explicit `extra_body` reasoning effort or model override disables the implicit none
+        // guarantee and strips sampling params again.
+        let mut p = params(&["temperature", "top_p", "reasoning_effort"]);
+        p.insert("reasoning_effort".into(), json!("none"));
+        p.insert("extra_body".into(), json!({"reasoning_effort": "medium"}));
+        drop_unsupported_params("openai/gpt-5.4", &mut p, true);
+        assert_eq!(keys(&p), ["extra_body"]);
+
+        let mut p = params(&["temperature", "top_p", "reasoning_effort"]);
+        p.insert("reasoning_effort".into(), json!("none"));
+        p.insert("extra_body".into(), json!({"model": "openai/gpt-5.2"}));
+        drop_unsupported_params("gpt-5.4", &mut p, true);
+        assert_eq!(keys(&p), ["extra_body"]);
+
+        // Without tools, `extra_body.reasoning_effort` overrides top-level `reasoning_effort`.
+        let mut p = params(&["temperature", "top_p", "reasoning_effort"]);
+        p.insert("reasoning_effort".into(), json!("none"));
+        p.insert("extra_body".into(), json!({"reasoning_effort": "low"}));
+        drop_unsupported_params("gpt-5.4", &mut p, false);
+        assert_eq!(keys(&p), ["reasoning_effort", "extra_body"]);
+
+        // Sibling models like gpt-5.4-mini still drop sampling params when tools remove effort.
+        let mut p = params(&["temperature", "reasoning_effort"]);
+        p.insert("reasoning_effort".into(), json!("none"));
+        drop_unsupported_params("gpt-5.4-mini", &mut p, true);
+        assert!(p.is_empty());
     }
 
     // Catches: turning MIN_REASONING_EFFORT into a prefix match.
