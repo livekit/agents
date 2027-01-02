@@ -313,10 +313,51 @@ async fn tasks_browse_in_insertion_order_by_lane(backend: Backend) {
     fx.cleanup(&[&s]).await;
 }
 
+/// Application SQL has sqlite-vec's scalar functions on either backend, and no `vec0` index: an
+/// embedding stored with `vec_f32` is found by distance, and the index is an invalid statement.
+async fn application_sql_searches_vectors_without_a_vec0_index(backend: Backend) {
+    use crate::sql::SqlValue;
+    let fx = backend.fixture(None).await;
+    let s = fx.thread().await;
+    s.apply_once(vec![
+        Statement::raw("CREATE TABLE memories (id INTEGER PRIMARY KEY, embedding BLOB)"),
+        Statement::raw(
+            "INSERT INTO memories VALUES (1, vec_f32('[1, 0]')), (2, vec_f32('[0.6, 0.8]')), \
+             (3, vec_f32('[0, 1]'))",
+        ),
+    ])
+    .await
+    .unwrap();
+    let nearest = Statement::raw(
+        "SELECT id FROM memories ORDER BY vec_distance_cosine(embedding, vec_f32(?1)) LIMIT 2",
+    )
+    .with(vec![SqlValue::Text("[0.1, 1]".into())]);
+    assert_eq!(
+        s.query(nearest).await.unwrap(),
+        vec![vec![SqlValue::Int(3)], vec![SqlValue::Int(2)]]
+    );
+    let measured = Statement::raw(
+        "SELECT vec_distance_l2(vec_f32('[0, 0]'), vec_f32('[3, 4]')), vec_length(embedding) \
+         FROM memories WHERE id = 1",
+    );
+    assert_eq!(
+        s.query(measured).await.unwrap(),
+        vec![vec![SqlValue::Double(5.0), SqlValue::Int(2)]]
+    );
+    let index = s
+        .apply_once(vec![Statement::raw(
+            "CREATE VIRTUAL TABLE near USING vec0(embedding float[2])",
+        )])
+        .await;
+    assert!(matches!(index, Err(StorageError::Invalid(_))), "{index:?}");
+    fx.cleanup(&[&s]).await;
+}
+
 crate::contract!(
     items_page_by_position_with_a_filter_bound_cursor,
     tasks_page_by_last_update_with_a_filter_bound_token,
     tasks_browse_in_insertion_order_by_lane,
+    application_sql_searches_vectors_without_a_vec0_index,
 );
 
 /// Catches: a request refused unapplied resent with no wait, a fixed pause every client shares,
