@@ -261,7 +261,7 @@ fn turn_step(
         state.place = Place::Closed;
         return Some(Step::Hid(end.len()));
     }
-    let opens: Vec<&str> = turns.opens.iter().map(|t| t.open).collect();
+    let opens: Vec<&str> = turns.opens.iter().map(|t| t.open).chain(turns.channel).collect();
     match &mut state.place {
         Place::Plain | Place::Content { said: true, .. } | Place::Header { .. } => None,
         Place::Content { said: false, .. } => {

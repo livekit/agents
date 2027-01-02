@@ -273,3 +273,25 @@ fn a_final_channel_with_more_header_after_it_is_said() {
         assert_eq!(run(HARMONY, &[&reply]), "Hi", "{reply:?}");
     }
 }
+
+#[test]
+fn a_stripped_start_channel_after_an_end_or_non_final_channel_is_said_however_chunked() {
+    for reply in [
+        "<|channel|>analysis<|message|>plan<|end|>\n<|channel|>final<|message|>Hello<|return|>",
+        "<|channel|>analysis<|message|>plan<|channel|>final<|message|>Hello<|return|>",
+    ] {
+        assert_eq!(run(HARMONY, &[reply]), "Hello", "{reply:?}");
+        let chars: Vec<String> = reply.chars().map(String::from).collect();
+        let chars: Vec<&str> = chars.iter().map(String::as_str).collect();
+        assert_eq!(run(HARMONY, &chars), "Hello", "{reply:?} one character at a time");
+        for (cut, _) in reply.char_indices() {
+            assert_eq!(
+                run(HARMONY, &[&reply[..cut], &reply[cut..]]),
+                "Hello",
+                "{reply:?} split at {cut}"
+            );
+            let prefix = run(HARMONY, &[&reply[..cut]]);
+            assert!("Hello".starts_with(&prefix), "{:?}: {prefix:?}", &reply[..cut]);
+        }
+    }
+}
