@@ -124,6 +124,8 @@ class DelegationDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
             prompt: The question asked about each turn.
             max_items: How many of the newest conversation items the model reads.
         """
+        if max_items < 1:
+            raise ValueError("max_items must be at least 1")
         super().__init__()
         # a model made from a name is the detector's own, so aclose closes it
         self._owned_model: LLM | None = None

@@ -85,6 +85,12 @@ def test_an_audio_only_decision_model_is_rejected() -> None:
         DelegationDetector(model)
 
 
+@pytest.mark.parametrize("max_items", [0, -1, -5])
+def test_non_positive_max_items_is_rejected(max_items: int) -> None:
+    with pytest.raises(ValueError, match="max_items must be at least 1"):
+        DelegationDetector(_Decided(0.5), max_items=max_items)
+
+
 async def test_a_turn_said_over_the_agent_is_marked_and_the_backend_told() -> None:
     check = _check()
     # the caller started while the agent's reply was still playing
