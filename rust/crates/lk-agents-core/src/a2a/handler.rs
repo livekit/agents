@@ -41,6 +41,7 @@ impl lk_agents_abi::a2a::turn::HandlerOutcomes for HandlerOutcomes {
                 output.input_required = Some(question);
             }
             HandlerOutcome::Failed(error) => {
+                output.status = Some(TaskState::Failed);
                 output.error = Some(error);
                 output.output = None;
             }

@@ -193,6 +193,29 @@ fn a_result_is_maybe_covered_once_the_agent_spoke_after_it() {
     }
 }
 
+/// A failure announced only as "new results" makes the model report a success. The reply may be
+/// empty for a failure the user knows, but not when it also has another call's result.
+#[test]
+fn a_reply_names_the_calls_that_failed() {
+    let failed = || ToolOutcome::ToolError("No table.".into());
+    let done = || value("Taxi at six.", false);
+    for (a, b, names, may_be_empty) in [
+        (done(), done(), false, false),
+        (failed(), failed(), true, true),
+        (done(), failed(), true, false),
+    ] {
+        let mut driver = delegating(&["a", "b"]);
+        driver.claim_user_turn(Ts::ZERO);
+        finish(&mut driver, "a", a);
+        finish(&mut driver, "b", b);
+        driver.release_user_turn(Ts::ZERO);
+        let requests = replies(&mut driver);
+        let [request] = requests.as_slice() else { panic!("one reply: {requests:?}") };
+        assert_eq!(request.contains("These calls failed"), names, "{request}");
+        assert_eq!(request.contains("empty response"), may_be_empty, "{request}");
+    }
+}
+
 /// A result that comes before its call's first output is told once that output is recorded.
 #[test]
 fn a_result_before_its_calls_first_output_is_told_after_it() {

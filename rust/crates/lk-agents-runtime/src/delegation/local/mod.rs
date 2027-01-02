@@ -232,6 +232,11 @@ impl Delegate {
                 Err(error) => return ToolOutcome::Failed(error),
             };
             let step = agent_tool::settle(&result, output.as_ref());
+            if let Err(error) = &result
+                && *error != RunError::Cancelled
+            {
+                log::error!(target: lk_agents_abi::LOG_TARGET, agent = self.child.definition.name.as_str(); "the agent called as a tool failed: {error}");
+            }
             let matched = result
                 .as_ref()
                 .ok()

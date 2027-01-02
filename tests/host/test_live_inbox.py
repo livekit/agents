@@ -567,7 +567,7 @@ async def test_a_waiting_handler_gets_the_tasks_saved_outcome(
             await returns.wait()
         return result
 
-    outcome = "RuntimeError: the change failed" if answer is None else f"completed: {answer}"
+    outcome = "An internal error occurred" if answer is None else f"completed: {answer}"
     async with (
         a2a_door(handler, inbox="live") as door,
         streaming(door, send("Reserve a room.", "m-booking")) as booking,
@@ -1092,7 +1092,7 @@ async def test_every_handler_of_a_live_task_gets_the_way_it_ended(
         await door.post("/v1", json=send("When is check-in?", "m-side", context_id=thread))
 
     assert stored == []
-    expected = "no such reservation" if ending == "failed" else "CancelledError"
+    expected = "An internal error occurred" if ending == "failed" else "CancelledError"
     assert len(raised) == 1 and expected in raised[0], raised
 
 

@@ -794,7 +794,9 @@ impl VoiceDriver {
             self.activity.tools.pending.splice(0..0, batch.0);
             return;
         }
-        let text = text.unwrap_or_else(|| default_reply_instructions(&batch.call_ids(), at_tail));
+        let mut text =
+            text.unwrap_or_else(|| default_reply_instructions(&batch.call_ids(), at_tail));
+        text.extend(batch.failure_notice());
         self.schedule_tool_reply(now, batch, at_tail, text);
     }
 
