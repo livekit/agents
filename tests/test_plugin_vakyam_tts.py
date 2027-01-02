@@ -387,6 +387,54 @@ async def test_barge_in_drains_and_reuses_websocket(monkeypatch: pytest.MonkeyPa
     await synth.aclose()
 
 
+async def test_update_options_closes_replaced_settings_sockets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, str]] = []
+    release_first = asyncio.Event()
+
+    async def fake_connect(self: AsyncStreamingTTSSession, *, timeout: float = 10.0) -> None:
+        language = self._config.language
+        gate = None if events else release_first
+
+        class WS(_ScriptedWS):
+            async def recv(self) -> bytes | str:
+                if gate is not None:
+                    await gate.wait()
+                return await super().recv()
+
+            async def close(self) -> None:
+                events.append(("close", language))
+
+        self._connection = WS([b"\0" * 2400, _event("end_of_utterance")])
+        events.append(("connect", language))
+
+    async def speak(stream: vakyam_tts.SynthesizeStream) -> None:
+        stream.push_text("Hello.")
+        stream.end_input()
+        assert [event.frame async for event in stream]
+
+    monkeypatch.setattr(AsyncStreamingTTSSession, "connect", fake_connect)
+    synth = TTS(api_key="test-key", language="ta-IN")
+
+    first = asyncio.create_task(speak(synth.stream()))
+    while not events:
+        await asyncio.sleep(0)
+    second = synth.stream()
+    synth.update_options(language="hi-IN")
+    await speak(second)
+    assert events == [("connect", "ta-IN"), ("connect", "ta-IN")]
+    release_first.set()
+    await first
+    assert events[2:] == [("close", "ta-IN"), ("close", "ta-IN")]
+
+    await speak(synth.stream())
+    synth.update_options(language="bn-IN")
+    await speak(synth.stream())
+    assert events[4:] == [("connect", "hi-IN"), ("close", "hi-IN"), ("connect", "bn-IN")]
+    await synth.aclose()
+
+
 async def test_http_stream_accepts_octet_stream_and_uses_read_timeout() -> None:
 
     class FakeContent:
