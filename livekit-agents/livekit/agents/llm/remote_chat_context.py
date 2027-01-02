@@ -10,8 +10,8 @@ __all__ = ["RemoteChatContext"]
 @dataclass
 class _RemoteChatItem:
     item: ChatItem
-    _prev: _RemoteChatItem | None = field(default=None, repr=False)
-    _next: _RemoteChatItem | None = field(default=None, repr=False)
+    _prev: _RemoteChatItem | None = field(default=None, repr=False, compare=False)
+    _next: _RemoteChatItem | None = field(default=None, repr=False, compare=False)
 
 
 class RemoteChatContext:
@@ -84,7 +84,7 @@ class RemoteChatContext:
         prev_node = node._prev
         next_node = node._next
 
-        if self._head == node:
+        if self._head is node:
             self._head = next_node
             if self._head is not None:
                 self._head._prev = None
@@ -92,7 +92,7 @@ class RemoteChatContext:
             if prev_node is not None:
                 prev_node._next = next_node
 
-        if self._tail == node:
+        if self._tail is node:
             self._tail = prev_node
             if self._tail is not None:
                 self._tail._next = None
