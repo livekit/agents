@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from ..llm.tool_context import ReadBack
-    from .tool_context import DuplicateMode, DuplicateScope
+    from .tool_context import DuplicateMode, DuplicateScope, ToolRole
     from .tool_flags import ToolFlag
 
 
@@ -45,6 +45,8 @@ class FunctionToolInfo:
     """``needs_approval=`` as a function: the read-back the person approves."""
     retries: int | None = None
     """``retries=``: this tool's retry budget in place of the agent's ``retries['tools']``."""
+    role: ToolRole | None = None
+    """``role=``: what the tool does for the conversation."""
 
 
 @dataclass
@@ -55,6 +57,7 @@ class RawFunctionToolInfo:
     on_duplicate: DuplicateMode = "allow"
     duplicate_scope: DuplicateScope = "name"
     retries: int | None = None
+    role: ToolRole | None = None
 
 
 InputRequired.__module__ = "livekit.agents.llm.tool_context"

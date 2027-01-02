@@ -142,6 +142,8 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
     _steps: dict[str, Callable[..., Any]]
     _audio_input_options: AudioInputOptions | None
     _tasks: aio.TaskSet
+    # the hints the model was given this session (`agent_run._with_identity_hint`)
+    _hints_given: set[str]
 
     def __init__(
         self,
@@ -185,6 +187,7 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
         """
         super().__init__()
         self._delegation = delegation
+        self._hints_given = set()
         self._adapter = SessionAdapter(self)
         initialize(
             self,
