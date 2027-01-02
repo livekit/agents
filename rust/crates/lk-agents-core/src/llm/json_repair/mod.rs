@@ -333,7 +333,8 @@ impl Parser {
                 && obj.contains_key(&key)
                 && self.repeated_key_opens_object(rollback)
             {
-                self.chars.insert(rollback, '{');
+                // An array cut off by the end of the input leaves the cursor one past it.
+                self.chars.insert(rollback.min(self.chars.len()), '{');
                 self.index = rollback.saturating_sub(1);
                 break;
             }
@@ -505,6 +506,14 @@ pub fn repair(raw: &str) -> Result<Value, NestingTooDeep> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_repeated_key_after_an_array_cut_off_by_the_end_is_repaired() {
+        // The cut-off array leaves the cursor one past the end, where the new object is inserted.
+        for text in [r#"[{"": [1] [2"#, "[{/:()["] {
+            assert!(repair(text).is_ok(), "{text}");
+        }
+        assert_eq!(repair(r#"[{"": [1] [2"#).unwrap(), serde_json::json!([{"": [1, 2]}]));
+    }
     #[test]
     fn malformed_inputs_terminate_without_panicking() {
         let alphabet: Vec<char> = "{}[]():,\"'`/\\ntf01 abc\n“”".chars().collect();
