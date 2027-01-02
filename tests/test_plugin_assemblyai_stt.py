@@ -2262,3 +2262,49 @@ async def test_standard_close_code_keeps_retry_policy(monkeypatch):
     assert exc_info.value.close_code == 1011
     assert exc_info.value.body == "internal error"
     assert exc_info.value.retryable
+
+
+async def test_reconnect_drains_stale_config_queue_messages():
+    """Messages queued against a previous connection must not replay after reconnect."""
+    ws = _FakeWS()
+    stream = _live_stream(ws, model="u3-rt-pro")
+    try:
+        # Simulate items left in the queue before a new _run() connection starts.
+        stream.force_endpoint()
+        stream.update_options(prompt="stale prompt")
+
+        stream.push_frame(_frame(50))
+        await _wait_until(lambda: len(ws.sent) == 1)
+
+        assert ws.sent == [ws.sent[0]]
+        assert isinstance(ws.sent[0], bytes)
+
+        stream.update_options(prompt="fresh prompt")
+        await _wait_until(lambda: len(ws.sent) == 2)
+        assert ws.sent[1] == {"type": "UpdateConfiguration", "prompt": "fresh prompt"}
+    finally:
+        await stream.aclose()
+
+
+async def test_send_config_task_wraps_connection_error():
+    """A socket error while sending config/control frames surfaces as APIConnectionError."""
+    from livekit.agents import APIConnectionError
+
+    class _FailingConfigWS(_FakeWS):
+        async def send_str(self, data: str) -> None:
+            raise ConnectionError("socket closed during config send")
+
+    ws = _FailingConfigWS()
+    stream = _live_stream(ws, model="u3-rt-pro")
+
+    async def _connect_after_drain():
+        # Wait until _run()'s pre-connect drain has run before enqueueing.
+        stream._config_update_queue.put_nowait({"type": "ForceEndpoint"})
+        return ws
+
+    stream._connect_ws = _connect_after_drain
+    try:
+        with pytest.raises(APIConnectionError, match="AssemblyAI connection closed unexpectedly"):
+            await stream._run()
+    finally:
+        await stream.aclose()
