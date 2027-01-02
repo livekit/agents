@@ -209,6 +209,51 @@ fn detached_tool_updates_get_distinct_provider_safe_call_ids() {
     assert!(calls.iter().all(|id| provider_safe(id)), "{calls:?}");
 }
 
+#[test]
+fn a_silent_end_while_rendering_keeps_only_the_other_calls_progress() {
+    use crate::tool_executor::ToolReply;
+
+    let progress = |text: &str| ToolUpdate::Progress {
+        message: text.into(),
+        raw: text.into(),
+        reply_required: true,
+    };
+    for outcome in [ToolOutcome::Nothing, ToolOutcome::StopResponse, ToolOutcome::Cancelled] {
+        let mut driver = crate::agent_session::tests::driver();
+        driver.claim_user_turn(Ts::ZERO);
+        for id in ["a", "b"] {
+            let mut tool = running(id, 1);
+            tool.call.id = id.into();
+            tool.output_id = tool.call.output_id();
+            tool.updates = 1;
+            driver.activity.tools.running.push(tool);
+            driver.on_tool_update(Ts::ZERO, id.into(), 1, "reused".into(), progress(id));
+        }
+        driver.release_user_turn(Ts::ZERO);
+        driver.try_deliver_tool_reply();
+        let Some(ToolReply::Rendering { render, batch, .. }) = &driver.activity.tools.reply else {
+            panic!("expected a shared reply");
+        };
+        assert_eq!(batch.update_ids(), ["a_update_1", "b_update_1"]);
+        let stale = *render;
+        driver.on_tool_update(Ts::ZERO, "a".into(), 1, "reused".into(), progress("more"));
+        let update = ToolUpdate::Final { report: outcome.into() };
+        driver.on_tool_update(Ts::ZERO, "b".into(), 1, "reused".into(), update);
+        driver.tool_reply_rendered(Ts::ZERO, stale, Some("Outdated instructions".into()));
+
+        let Some(ToolReply::Rendering { render, batch, .. }) = &driver.activity.tools.reply else {
+            panic!("expected fresh instructions for the remaining call");
+        };
+        assert_ne!(*render, stale);
+        assert_eq!(batch.update_ids(), ["a_update_1", "a_update_2"]);
+        driver.tool_reply_rendered(Ts::ZERO, *render, None);
+        let Some(ToolReply::Speaking { update_ids, .. }) = &driver.activity.tools.reply else {
+            panic!("expected a reply for the remaining call");
+        };
+        assert_eq!(update_ids, &["a_update_1", "a_update_2"]);
+    }
+}
+
 /// The provider formats group the calls whose ids share the part before `/`, as a call and its
 /// later pairs do. A later pair is still sent where it arrived, not beside its first call.
 #[test]

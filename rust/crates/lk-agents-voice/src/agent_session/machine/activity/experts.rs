@@ -500,6 +500,20 @@ impl VoiceDriver {
         let (facts, rule) = (facts.as_deref(), rule.as_deref());
         let wall = self.step.wall();
         let mut request = spec.plan_pending(&record, &instructions, pending, facts, rule, wall);
+        // A step limit or a draining agent can forbid tools on the follow-up itself.
+        if pipeline
+            && !pending.is_empty()
+            && (matches!(tool_choice, Some(ToolChoice::Forbidden)) || request.tools.is_empty())
+        {
+            let calls = pending
+                .iter()
+                .filter_map(|item| match item {
+                    ChatItem::FunctionCall(call) => Some(call.id.clone()),
+                    _ => None,
+                })
+                .collect();
+            super::tools::mark_reply_outputs(&mut request.chat_ctx, &calls);
+        }
         self.activity.tools.unheard.plan(speech, spec, &mut request, wall);
         request
     }

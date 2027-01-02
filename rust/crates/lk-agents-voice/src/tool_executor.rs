@@ -287,7 +287,8 @@ impl Running {
 pub(crate) struct Pending {
     /// The originating call's output, which names its delegation if it is one.
     pub(crate) output_id: String,
-    /// The recorded call the reply names, and its output.
+    /// The recorded call the reply names and its output. Empty for progress covered
+    /// by the final reply, whose lifecycle events still include this update's ID.
     pub(crate) items: Vec<ChatItem>,
     /// The record's last item when the pair was written.
     pub(crate) tail: Option<String>,

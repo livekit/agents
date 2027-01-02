@@ -26,9 +26,22 @@ use lk_agents_abi::{ChatItem, FunctionCall, Ts};
 use lk_agents_core::agent_run::AgentRunEvent;
 use lk_agents_core::tool_calls::{Admission, admit};
 use serde_json::json;
+use std::collections::BTreeSet;
 
 const FILLER_STOPPED: &str =
     "filler stopped on an error, no further filler will play for this tool call";
+
+/// Some providers strip tool history when the model cannot call tools. Mark the calls
+/// this reply needs on the request copy only, so those providers can send the outputs as text.
+pub(super) fn mark_reply_outputs(ctx: &mut lk_agents_abi::ChatContext, calls: &BTreeSet<String>) {
+    for item in &mut ctx.items {
+        if let ChatItem::FunctionCall(call) = item
+            && calls.contains(&call.id)
+        {
+            call.extra.insert("lk.reply_output_id".into(), call.output_id().into());
+        }
+    }
+}
 
 impl VoiceDriver {
     /// The model made a call. One `tool_choice="none"` forbade is recorded as made and never runs.
@@ -566,10 +579,12 @@ impl VoiceDriver {
                     _ => None,
                 };
                 if let Some(status) = silent {
+                    self.withdraw_tool_progress(&running.output_id, false);
                     self.publish_event(tool_ended(id, call_id, None, status));
                     return self.try_deliver_tool_reply();
                 }
                 let pair = pair_for(&running, &id, report, wall, || self.session.ids.mint("item"));
+                self.withdraw_tool_progress(&running.output_id, pair.output.reply_required);
                 let status = match pair.end {
                     Some(ToolEndStatus::Error) => ToolEndStatus::Error,
                     Some(ToolEndStatus::Done | ToolEndStatus::Cancelled) | None => {
@@ -590,6 +605,30 @@ impl VoiceDriver {
             }
         }
         self.try_deliver_tool_reply();
+    }
+
+    /// A finished call has no progress left to announce, even when its result is silent.
+    fn withdraw_tool_progress(&mut self, output_id: &str, reply_required: bool) {
+        let tools = &mut self.activity.tools;
+        let stale = |p: &Pending| p.progress && p.output_id == output_id;
+        // The template already names the old calls. Invalidate its render and put the
+        // other updates back ahead of any that arrived while it was rendering.
+        let affected = |reply: &mut ToolReply| match reply {
+            ToolReply::Rendering { batch, .. } => batch.0.iter().any(stale),
+            ToolReply::Speaking { .. } => false,
+        };
+        if let Some(ToolReply::Rendering { batch, .. }) = tools.reply.take_if(affected) {
+            tools.pending.splice(0..0, batch.0);
+        }
+        tools.pending.retain_mut(|pending| {
+            if !stale(pending) {
+                return true;
+            }
+            // A final reply covers these update IDs in the host's lifecycle events.
+            // Only the final result should be named in the model's instructions.
+            pending.items.clear();
+            reply_required
+        });
     }
 
     /// Commit the pair to the record at once, so an earlier reply still sees it, deliver what it
@@ -798,39 +837,63 @@ impl VoiceDriver {
         self.schedule_tool_reply(now, batch, at_tail, text);
     }
 
-    fn schedule_tool_reply(&mut self, now: Ts, batch: Batch, at_tail: bool, mut text: String) {
+    fn schedule_tool_reply(&mut self, now: Ts, mut batch: Batch, at_tail: bool, mut text: String) {
         let update_ids = batch.update_ids();
         let presents = batch.0.iter().all(|pending| pending.progress);
-        // A realtime server may not hold a result, or may keep the output its call first had.
-        if self.activity.realtime().is_some() {
-            let results: Vec<_> = batch
-                .0
-                .iter()
-                .filter_map(|pending| match pending.items.as_slice() {
-                    // The server never saw the call of an answer the session sent itself.
-                    [ChatItem::FunctionCall(call), ChatItem::FunctionCallOutput(o)] => {
-                        Some(json!({
-                            "tool": o.name, "arguments": call.arguments, "call_id": o.call_id,
-                            "is_error": o.is_error, "output": o.output,
-                        }))
-                    }
-                    _ => None,
-                })
-                .collect();
-            text = format!("{text}\n{JSON_IS_DATA}{}", json!(results));
-        }
-        // What the active agent's context lacks, as after a hand-off, is added for this request.
         let record = &self.session.chat_ctx;
+        // The application can have edited an item since it arrived.
+        for item in batch.0.iter_mut().flat_map(|pending| &mut pending.items) {
+            if let Some(entry) = record.entry(item.id()) {
+                *item = entry.item.clone();
+            }
+        }
         let held = |item: &ChatItem| {
             record
                 .entry(item.id())
                 .is_some_and(|e| e.agent == record.agent() && e.visibility.model())
         };
+        // A realtime server may not hold a result, or may keep the output its call first had. Any
+        // model can miss a result that has newer items after it, and answer from those instead.
+        // Progress is not repeated, since it can be out of date.
+        let realtime = self.activity.realtime().is_some();
+        let told: Vec<&str> =
+            batch.0.iter().flat_map(|pending| &pending.items).map(ChatItem::id).collect();
+        let overtaken = |pending: &Pending| {
+            !pending.progress
+                && pending.items.iter().all(held)
+                && record.agent_items_after(pending.tail.as_deref()).any(|id| !told.contains(&id))
+        };
+        let mut results = Vec::new();
+        let mut deferred = BTreeSet::new();
+        for pending in &batch.0 {
+            let [ChatItem::FunctionCall(call), ChatItem::FunctionCallOutput(o)] =
+                pending.items.as_slice()
+            else {
+                continue;
+            };
+            if !realtime && !overtaken(pending) {
+                // Providers that strip tool history need the updates absent from the instructions.
+                deferred.insert(call.id.clone());
+                continue;
+            }
+            let mut result = json!({
+                "tool": o.name, "call_id": o.call_id, "is_error": o.is_error, "output": o.output,
+            });
+            if realtime {
+                result["arguments"] = call.arguments.as_str().into();
+            }
+            results.push(result);
+        }
+        if !results.is_empty() {
+            text = format!("{text}\n{JSON_IS_DATA}{}", json!(results));
+        }
+        // What the active agent's context lacks, as after a hand-off, is added for this request.
         let items = batch.0.into_iter().flat_map(|pending| pending.items);
         let missing: Vec<ChatItem> = items.filter(|item| !held(item)).collect();
-        let chat_ctx = (!missing.is_empty()).then(|| {
+        let chat_ctx = (!missing.is_empty() || !deferred.is_empty()).then(|| {
             let mut ctx = record.agent_chat_ctx();
             ctx.items.extend(missing);
+            mark_reply_outputs(&mut ctx, &deferred);
             ctx
         });
         // The summary must not start another round of tool calls.

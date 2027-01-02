@@ -69,6 +69,11 @@ async def test_room_text_drives_replies_transcribed_by_each_new_session(
                         while (delivered := await transcripts.get())[1] != f"{turn} reply":
                             pass
                     assert delivered[0] == ("" if hidden else "agent")
+                    # The room can deliver the transcription before the session publishes history.
+                    await until(
+                        lambda session=session: len(session.history.messages()) >= 2,
+                        "the transcribed reply was never committed",
+                    )
                     said = [
                         (item.role, item.text_content)
                         for item in session.history.items
