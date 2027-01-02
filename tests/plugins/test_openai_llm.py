@@ -87,7 +87,7 @@ async def test_chat_wire_default_model() -> None:
         (None, False, None, 0.7, "none"),
         (None, True, None, 0.7, None),
         (None, True, {"reasoning_effort": "medium"}, None, "medium"),
-        (None, True, {"model": "gpt-5.2"}, None, None),
+        (None, True, {"model": "gpt-5.2"}, 0.7, None),
         ("gpt-5.4-mini", True, None, None, None),
     ],
 )
@@ -153,3 +153,10 @@ def test_drop_unsupported_params_reasoning_and_extra_body() -> None:
         tools=[object()],
     )
     assert with_tools == {"extra_body": {"reasoning_effort": "high"}}
+
+    with_model_override = drop_unsupported_params(
+        "gpt-5.4",
+        {"temperature": 0.7, "reasoning_effort": "none", "extra_body": {"model": "gpt-5.2"}},
+        tools=[object()],
+    )
+    assert with_model_override == {"extra_body": {"model": "gpt-5.2"}}

@@ -129,6 +129,9 @@ pub fn unsupported_params_with_extra_body(
 }
 
 /// Remove the parameters the given model refuses from a request body.
+///
+/// [`super::request::build_body`] keeps `"model"` in `OWNED_KEYS`, so an `extra_body.model`
+/// override never reaches the wire here and must not drop `gpt-5.4` sampling parameters.
 pub fn drop_unsupported_params(
     model: &str,
     params: &mut serde_json::Map<String, serde_json::Value>,
@@ -140,7 +143,7 @@ pub fn drop_unsupported_params(
         has_tools,
         params.get("reasoning_effort").and_then(serde_json::Value::as_str),
         params.get("reasoning").and_then(|r| r.get("effort")).and_then(serde_json::Value::as_str),
-        extra_body.and_then(|b| b.get("model")).and_then(serde_json::Value::as_str),
+        None,
         extra_body.and_then(|b| b.get("reasoning_effort")).and_then(serde_json::Value::as_str),
     );
     params.retain(|k, _| !drop.contains(&k.as_str()));
@@ -280,8 +283,10 @@ mod tests {
         drop_unsupported_params("gpt-5.4", &mut p, true);
         assert_eq!(keys(&p), ["temperature", "top_p"]);
 
-        // An explicit `extra_body` reasoning effort or model override disables the implicit none
-        // guarantee and strips sampling params again.
+        // `extra_body.reasoning_effort` disables the implicit none guarantee and strips sampling
+        // params; `extra_body.model` is ignored by `build_body` (`OWNED_KEYS`) so sampling survives
+        // on the Rust transport, while `unsupported_params_with_extra_body` still honors it for
+        // transports that merge `extra_body.model`.
         let mut p = params(&["temperature", "top_p", "reasoning_effort"]);
         p.insert("reasoning_effort".into(), json!("none"));
         p.insert("extra_body".into(), json!({"reasoning_effort": "medium"}));
@@ -292,7 +297,17 @@ mod tests {
         p.insert("reasoning_effort".into(), json!("none"));
         p.insert("extra_body".into(), json!({"model": "openai/gpt-5.2"}));
         drop_unsupported_params("gpt-5.4", &mut p, true);
-        assert_eq!(keys(&p), ["extra_body"]);
+        assert_eq!(keys(&p), ["temperature", "top_p", "extra_body"]);
+
+        let drop_with_model_override = unsupported_params_with_extra_body(
+            "gpt-5.4",
+            true,
+            Some("none"),
+            None,
+            Some("openai/gpt-5.2"),
+            None,
+        );
+        assert!(drop_with_model_override.contains(&"temperature"));
 
         // Without tools, `extra_body.reasoning_effort` overrides top-level `reasoning_effort`.
         let mut p = params(&["temperature", "top_p", "reasoning_effort"]);
