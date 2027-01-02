@@ -24,7 +24,8 @@ from __future__ import annotations
 import asyncio
 import os
 import weakref
-from contextlib import suppress
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 
 import aiohttp
@@ -158,6 +159,7 @@ class TTS(tts.TTS):
         self._session = http_session
         self._streams = weakref.WeakSet[SynthesizeStream]()
         self._pools: dict[TTSSessionConfig, utils.ConnectionPool[AsyncStreamingTTSSession]] = {}
+        self._pools_in_use: dict[TTSSessionConfig, int] = {}
         self._ws_keepalive_tasks: dict[AsyncStreamingTTSSession, asyncio.Task[None]] = {}
 
     @property
@@ -269,6 +271,37 @@ class TTS(tts.TTS):
         pool_ref = pool
         self._pools[config] = pool
         return pool
+
+    @asynccontextmanager
+    async def _pooled_connection(
+        self, opts: _TTSOptions, timeout: float
+    ) -> AsyncIterator[
+        tuple[utils.ConnectionPool[AsyncStreamingTTSSession], AsyncStreamingTTSSession]
+    ]:
+        """Closes idle pools of replaced settings: each open socket holds a concurrency slot."""
+        config = self._session_config(opts)
+        self._pools_in_use[config] = self._pools_in_use.get(config, 0) + 1
+        try:
+            await self._close_stale_pools()
+            pool = self._pool_for(opts)
+            async with pool.connection(timeout=timeout) as session:
+                yield pool, session
+        finally:
+            remaining = self._pools_in_use[config] - 1
+            if remaining > 0:
+                self._pools_in_use[config] = remaining
+            else:
+                del self._pools_in_use[config]
+            await self._close_stale_pools()
+
+    async def _close_stale_pools(self) -> None:
+        for config in list(self._pools):
+            # options can change while awaiting aclose()
+            if config != self._session_config(self._opts) and config not in self._pools_in_use:
+                pool = self._pools.pop(config, None)
+                if pool is not None:
+                    # already popped, so finish the close even if this task is cancelled
+                    await asyncio.shield(pool.aclose())
 
     async def _close_ws(self, session: AsyncStreamingTTSSession) -> None:
         await self._stop_keepalive(session)
@@ -451,11 +484,13 @@ class SynthesizeStream(tts.SynthesizeStream):
     ) -> None:
         segment_id = utils.shortuuid()
         output_emitter.start_segment(segment_id=segment_id)
-        pool = self._tts._pool_for(self._opts)
         deferred_error: APIStatusError | None = None
         cancelled = False
 
-        async with pool.connection(timeout=self._conn_options.timeout) as session:
+        async with self._tts._pooled_connection(self._opts, self._conn_options.timeout) as (
+            pool,
+            session,
+        ):
             self._acquire_time = pool.last_acquire_time
             self._connection_reused = pool.last_connection_reused
             await self._tts._stop_keepalive(session)
