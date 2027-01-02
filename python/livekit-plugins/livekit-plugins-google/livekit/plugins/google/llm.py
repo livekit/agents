@@ -81,7 +81,11 @@ def _http_client(*, vertexai: bool) -> httpx.AsyncClient:
         await apply_timeouts(request)
 
     return httpx.AsyncClient(
-        verify=context or True, follow_redirects=True, event_hooks={"request": [prepare]}
+        verify=context or True,
+        follow_redirects=True,
+        event_hooks={"request": [prepare]},
+        # Keep the prewarmed connection available across pauses between voice turns.
+        limits=httpx.Limits(max_connections=50, max_keepalive_connections=50, keepalive_expiry=120),
     )
 
 
