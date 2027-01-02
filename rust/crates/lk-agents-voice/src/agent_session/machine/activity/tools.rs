@@ -560,7 +560,6 @@ impl VoiceDriver {
                     .tools
                     .take_update_owner(&invocation_id, operation, &call_id)
                     .expect("exact owner checked above");
-                self.withdraw_tool_progress(&running.output_id);
                 let id = format!("{}_final", running.call.id);
                 // The end is journalled before the away window moves.
                 self.record_trace(TraceToolStep::Updated {
@@ -580,10 +579,12 @@ impl VoiceDriver {
                     _ => None,
                 };
                 if let Some(status) = silent {
+                    self.withdraw_tool_progress(&running.output_id, false);
                     self.publish_event(tool_ended(id, call_id, None, status));
                     return self.try_deliver_tool_reply();
                 }
                 let pair = pair_for(&running, &id, report, wall, || self.session.ids.mint("item"));
+                self.withdraw_tool_progress(&running.output_id, pair.output.reply_required);
                 let status = match pair.end {
                     Some(ToolEndStatus::Error) => ToolEndStatus::Error,
                     Some(ToolEndStatus::Done | ToolEndStatus::Cancelled) | None => {
@@ -607,7 +608,7 @@ impl VoiceDriver {
     }
 
     /// A finished call has no progress left to announce, even when its result is silent.
-    fn withdraw_tool_progress(&mut self, output_id: &str) {
+    fn withdraw_tool_progress(&mut self, output_id: &str, reply_required: bool) {
         let tools = &mut self.activity.tools;
         let stale = |p: &Pending| p.progress && p.output_id == output_id;
         // The template already names the old calls. Invalidate its render and put the
@@ -619,7 +620,15 @@ impl VoiceDriver {
         if let Some(ToolReply::Rendering { batch, .. }) = tools.reply.take_if(affected) {
             tools.pending.splice(0..0, batch.0);
         }
-        tools.pending.retain(|p| !stale(p));
+        tools.pending.retain_mut(|pending| {
+            if !stale(pending) {
+                return true;
+            }
+            // A final reply covers these update IDs in the host's lifecycle events.
+            // Only the final result should be named in the model's instructions.
+            pending.items.clear();
+            reply_required
+        });
     }
 
     /// Commit the pair to the record at once, so an earlier reply still sees it, deliver what it

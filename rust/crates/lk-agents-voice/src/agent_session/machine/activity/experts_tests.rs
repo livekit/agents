@@ -268,6 +268,15 @@ fn progress_is_not_repeated_beside_the_final_result() {
     let update = ToolUpdate::Final { report: value("Request denied.", false).into() };
     driver.on_tool_update(Ts::ZERO, "local".into(), 1, "reused".into(), update);
     driver.release_user_turn(Ts::ZERO);
+    driver.try_deliver_tool_reply();
+    let Some(crate::tool_executor::ToolReply::Rendering { batch, .. }) =
+        &driver.activity.tools.reply
+    else {
+        panic!("expected a deferred reply");
+    };
+    // The host tracks both updates, while the template names only the final call.
+    assert_eq!(batch.update_ids(), ["new-call-item_update_1", "new-call-item_final"]);
+    assert_eq!(batch.call_ids().len(), 1);
     let requests = replies(&mut driver);
     let [request] = requests.as_slice() else { panic!("one reply: {requests:?}") };
     let times = ["Still checking.", "Request denied."].map(|r| request.matches(r).count());

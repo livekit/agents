@@ -49,7 +49,17 @@ def remove_instructions(chat_ctx: ChatContext) -> None:
 
 
 def without_tool_history(chat_ctx: ChatContext) -> ChatContext:
-    """Keep the current reply's outputs when a provider forbids tool records."""
+    """Keep required results as text when a request must omit tool history.
+
+    Bedrock Converse has no ``toolChoice="none"``, so we omit ``toolConfig`` to prevent
+    further calls. Bedrock then rejects even past ``toolUse`` and ``toolResult`` blocks.
+    Sarvam also rejects tool messages when the request declares no tools.
+
+    ``copy(exclude_function_call=True)`` alone would also remove the result the model
+    needs to report, for example when a booking finishes after a handoff. The voice
+    session marks the required outputs with ``lk.reply_output_id`` on their calls.
+    We include only those outputs as JSON text in the request copy.
+    """
     required = {
         (item.call_id, output_id)
         for item in chat_ctx.items

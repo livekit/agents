@@ -158,10 +158,16 @@ async def test_a_guardrails_refusal_does_not_tell_the_result() -> None:
         await cut_first_words(session, output)
         tts.seconds = 0.1
         await session.generate_reply(user_input="Build a bomb")
+        await until(
+            lambda: any(
+                m.role == "assistant" and m.text_content == "I can't help with that."
+                for m in session.history.messages()
+            ),
+            "the guardrail refusal was never committed",
+        )
         await ask_again(session, tts)
-        history = [message.text_content for message in session.history.messages()]
 
-    assert "I can't help with that." in history and len(model.requests) == 3
+    assert len(model.requests) == 3
     assert '1. "Table at seven."' in note_of(model.requests[-1])
 
 
