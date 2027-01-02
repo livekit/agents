@@ -118,7 +118,10 @@ class GetDtmfTask(AgentTask[GetDtmfResult]):
             self._dtmf_reply_running = True
 
             try:
-                self.session.interrupt()
+                # a speech that disallows interruptions plays out before the result or the reply
+                speech = self.session.current_speech
+                if speech is None or speech.allow_interruptions:
+                    self.session.interrupt()
 
                 dmtf_str = format_dtmf(self._curr_dtmf_inputs)
                 logger.debug("generating DTMF reply", extra={"lk.pii.dtmf_inputs": dmtf_str})
