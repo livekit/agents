@@ -785,8 +785,12 @@ class DecisionGuardrail:
                     await on_block(block)
                     return
                 yield sentence
+            # surface any failure from the upstream text stream instead of ending silently
+            await split_task
         finally:
             await aio.cancel_and_wait(split_task, *checks)
+            for task in (split_task, *checks):
+                _retrieve_exception(task)
 
     # endregion
 

@@ -1143,3 +1143,98 @@ async def test_sentence_gate_checks_a_sentence_before_a_boundary_that_is_not_fin
     assert "".join(out) == "Stop! Okay. U.S. refunds are not permitted."
     assert model.inputs == ["Stop!", "Stop! Okay. U.S. refunds are not permitted."]
     await guardrail.aclose()
+
+
+async def test_sentence_gate_propagates_upstream_text_errors() -> None:
+    session = StubSession()
+    guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 0.0))  # type: ignore[arg-type]
+
+    @guardrail.on_agent_sentence(decisions=OFF_POLICY)
+    def during_reply(ev: GuardrailDecisionEvent) -> None:
+        return None
+
+    async def failing_text() -> AsyncIterator[str | FlushSentinel]:
+        yield "First sentence! "
+        yield "Incomplete second"
+        raise RuntimeError("upstream text stream failed")
+
+    out: list[str] = []
+    with pytest.raises(RuntimeError, match="upstream text stream failed"):
+        async for chunk in guardrail._gate_agent_sentences(
+            failing_text(), chat_ctx=ChatContext(), speech_id="s", on_block=_no_block
+        ):
+            if isinstance(chunk, str):
+                out.append(chunk)
+    assert out == ["First sentence!"]
+    await guardrail.aclose()
+
+
+async def test_sentence_gate_propagates_error_before_any_sentence() -> None:
+    session = StubSession()
+    guardrail = DecisionGuardrail(session, model=ScriptedModel(lambda _: 0.0))  # type: ignore[arg-type]
+
+    @guardrail.on_agent_sentence(decisions=OFF_POLICY)
+    def during_reply(ev: GuardrailDecisionEvent) -> None:
+        return None
+
+    async def failing_text() -> AsyncIterator[str | FlushSentinel]:
+        yield "Partial sentence without ending"
+        raise RuntimeError("stream broke immediately")
+
+    out: list[str] = []
+    with pytest.raises(RuntimeError, match="stream broke immediately"):
+        async for chunk in guardrail._gate_agent_sentences(
+            failing_text(), chat_ctx=ChatContext(), speech_id="s", on_block=_no_block
+        ):
+            if isinstance(chunk, str):
+                out.append(chunk)
+    assert out == []
+    await guardrail.aclose()
+
+
+async def test_sentence_gate_block_takes_precedence_over_later_upstream_error() -> None:
+    session = StubSession()
+    check_release = asyncio.Event()
+
+    class GatedModel(ScriptedModel):
+        async def _evaluate_impl(self, **kwargs: Any) -> DecisionResponse:  # type: ignore[override]
+            await check_release.wait()
+            return await super()._evaluate_impl(**kwargs)
+
+    guardrail = DecisionGuardrail(session, model=GatedModel(lambda _: 1.0))  # type: ignore[arg-type]
+
+    @guardrail.on_agent_sentence(decisions=OFF_POLICY)
+    def during_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+        return BlockResponse() if ev.get("off_policy") > 0.5 else None
+
+    failed = asyncio.Event()
+
+    async def failing_text() -> AsyncIterator[str | FlushSentinel]:
+        yield "Blocked sentence! "
+        yield "Next word"
+        failed.set()
+        raise RuntimeError("upstream failed before block finished")
+
+    blocked: list[BlockResponse] = []
+
+    async def on_block(block: BlockResponse) -> None:
+        blocked.append(block)
+
+    out: list[str] = []
+
+    async def consume() -> None:
+        async for chunk in guardrail._gate_agent_sentences(
+            failing_text(), chat_ctx=ChatContext(), speech_id="s", on_block=on_block
+        ):
+            if isinstance(chunk, str):
+                out.append(chunk)
+
+    consumer = asyncio.create_task(consume())
+    await asyncio.wait_for(failed.wait(), timeout=1.0)
+    await asyncio.sleep(0)
+    check_release.set()
+    await consumer
+
+    assert out == []
+    assert blocked == [BlockResponse()]
+    await guardrail.aclose()
