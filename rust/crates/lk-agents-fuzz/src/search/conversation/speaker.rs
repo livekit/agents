@@ -17,7 +17,12 @@ impl Talk {
     /// Whether the person is hearing the agent right now: a segment the speaker reported started
     /// and has not finished.
     pub(super) fn hearing(&self) -> bool {
-        self.run.record.live().of(Kind::Segment).iter().any(|s| self.playback.heard.contains_key(s))
+        self.run.record.live().of(Kind::Segment).iter().any(|s| self.begun(*s))
+    }
+
+    /// Whether the speaker began the segment, and so counts how far it has played.
+    pub(super) fn begun(&self, segment: u32) -> bool {
+        self.playback.heard.contains_key(&segment)
     }
 
     /// Whether the session holds the segment's output paused now: its speaker plays nothing, and
@@ -49,13 +54,7 @@ impl Talk {
         if self.hearing() {
             return Ok(());
         }
-        let next = self
-            .run
-            .record
-            .live()
-            .of(Kind::Segment)
-            .into_iter()
-            .find(|s| !self.playback.heard.contains_key(s));
+        let next = self.run.record.live().of(Kind::Segment).into_iter().find(|s| !self.begun(*s));
         if let Some(segment) = next.filter(|s| !self.held(*s)) {
             self.playback.heard.insert(segment, 0);
             self.send(Input::PlayoutStarted { segment: Ref::new(segment) }).await?;

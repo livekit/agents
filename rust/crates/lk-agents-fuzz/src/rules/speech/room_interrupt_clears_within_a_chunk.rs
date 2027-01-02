@@ -56,10 +56,10 @@ fn played_until(until_ms: u64) -> Recording {
         track: String::new(),
         clears: vec![at(100)],
         heard: vec![
-            HeardFrame { clears_before: 0, until: at(100) },
-            HeardFrame { clears_before: 0, until: at(until_ms) },
+            HeardFrame { clears_before: 0, from: at(0), until: at(100) },
+            HeardFrame { clears_before: 0, from: at(0), until: at(until_ms) },
             // Captured after the clear: the next reply.
-            HeardFrame { clears_before: 1, until: at(900) },
+            HeardFrame { clears_before: 1, from: at(800), until: at(900) },
         ],
     }]);
     r
