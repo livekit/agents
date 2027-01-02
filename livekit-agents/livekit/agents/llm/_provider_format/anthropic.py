@@ -115,10 +115,7 @@ def to_chat_ctx(
 
 
 def _to_image_content(image: llm.ImageContent) -> dict[str, Any]:
-    cache_key = "serialized_image"
-    if cache_key not in image._cache:
-        image._cache[cache_key] = llm.utils.serialize_image(image)
-    img: llm.utils.SerializedImage = image._cache[cache_key]
+    img = llm.utils.serialize_image(image)
 
     if img.external_url:
         return {
