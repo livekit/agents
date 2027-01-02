@@ -59,12 +59,14 @@ impl ErrorCode {
     pub const SQL_ERROR: Self = Self(2002);
     pub const TOO_LARGE: Self = Self(2003);
     pub const NOT_FOUND: Self = Self(2004);
+    /// The database is at its size cap and nothing applied: final until it frees room.
+    pub const DATABASE_FULL: Self = Self(2005);
     /// An invariant broke: the request may have applied.
     pub const INTERNAL: Self = Self(4100);
     pub const PERMISSION_DENIED: Self = Self(6000);
     pub const UNAUTHENTICATED: Self = Self(6001);
 
-    const TABLE: [Declared; 15] = {
+    const TABLE: [Declared; 16] = {
         use StorageOutcome::{Client, Redirect, Server};
         use StorageRetryReason::{Capacity, Moved, SnapshotExpired, Unavailable};
         [
@@ -77,7 +79,7 @@ impl ErrorCode {
                 "snapshot_expired",
                 Some(SnapshotExpired),
                 false,
-                Server,
+                StorageOutcome::Capacity,
             ),
             declared(
                 Self::COMMIT_UNKNOWN_RESULT,
@@ -92,6 +94,7 @@ impl ErrorCode {
             declared(Self::SQL_ERROR, "sql_error", None, false, Client),
             declared(Self::TOO_LARGE, "too_large", None, false, Client),
             declared(Self::NOT_FOUND, "not_found", None, false, Client),
+            declared(Self::DATABASE_FULL, "database_full", None, false, Client),
             declared(Self::INTERNAL, "internal", None, true, Server),
             declared(Self::PERMISSION_DENIED, "permission_denied", None, false, Client),
             declared(Self::UNAUTHENTICATED, "unauthenticated", None, false, Client),
@@ -119,10 +122,10 @@ impl ErrorCode {
         self.declared().and_then(|d| d.retry)
     }
 
-    /// Who owns a request's outcome answered with this code; `Unknown` for a code this build does
+    /// Who owns a request's outcome answered with this code; `Server` for a code this build does
     /// not know.
     pub fn class(self) -> StorageOutcome {
-        self.declared().map_or(StorageOutcome::Unknown, |d| d.class)
+        self.declared().map_or(StorageOutcome::Server, |d| d.class)
     }
 
     /// Whether a request answered with this code may have taken effect; true for a code this
@@ -149,6 +152,19 @@ impl std::fmt::Display for ErrorCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Catches: database_full unknown here (a refused write read as maybe applied), snapshot_expired
+    /// owned by the server, and an unknown code given a class agent-store never answers.
+    #[test]
+    fn codes_read_as_agent_store_answers_them() {
+        let full = ErrorCode::DATABASE_FULL;
+        assert!(full.known() && !full.retryable() && !full.maybe_applied());
+        assert_eq!(full.class(), StorageOutcome::Client);
+        assert_eq!(ErrorCode::SNAPSHOT_EXPIRED.class(), StorageOutcome::Capacity);
+        let unknown = ErrorCode(9999);
+        assert!(!unknown.retryable() && unknown.maybe_applied());
+        assert_eq!(unknown.class(), StorageOutcome::Server);
+    }
 
     #[test]
     fn every_code_is_declared_once_by_number_and_by_name() {
