@@ -197,6 +197,29 @@ fn a_result_is_maybe_covered_once_the_agent_spoke_after_it() {
     }
 }
 
+/// Of two results told together, the instructions repeat only the one that the agent spoke after.
+#[test]
+fn a_newer_result_does_not_hide_that_the_agent_spoke_after_an_older_one() {
+    for (spoke, repeated) in [(false, [1, 1]), (true, [2, 1])] {
+        let mut driver = delegating(&["a"]);
+        let mut local = running("local", 1);
+        local.updates = 1;
+        driver.activity.tools.running.push(local);
+        driver.claim_user_turn(Ts::ZERO);
+        finish(&mut driver, "a", value("Table at seven.", false));
+        if spoke {
+            say(&mut driver, "between", "One moment.");
+        }
+        let update = ToolUpdate::Final { report: value("Rain at noon.", false).into() };
+        driver.on_tool_update(Ts::ZERO, "local".into(), 1, "reused".into(), update);
+        driver.release_user_turn(Ts::ZERO);
+        let requests = replies(&mut driver);
+        let [request] = requests.as_slice() else { panic!("one reply: {requests:?}") };
+        let times = ["Table at seven.", "Rain at noon."].map(|r| request.matches(r).count());
+        assert_eq!(times, repeated, "spoke: {spoke}: {request}");
+    }
+}
+
 /// The instructions repeat a result as the application edited it, never as it arrived.
 #[test]
 fn a_maybe_covered_result_is_repeated_as_the_application_edited_it() {

@@ -523,6 +523,13 @@ impl SessionChatCtx {
             .map(|c| c.item.id())
     }
 
+    /// The ids of the driving agent's items after `id`, or of all of them when it is gone.
+    pub fn agent_items_after<'a>(&'a self, id: Option<&'a str>) -> impl Iterator<Item = &'a str> {
+        let held = |c: &&Committed| c.agent == self.agent && c.visibility.model();
+        let newest_first = self.items.iter().rev().filter(held).map(|c| c.item.id());
+        newest_first.take_while(move |item| Some(*item) != id)
+    }
+
     /// A realtime server's mirror: the agent's view minus items the server created and minus agent
     /// records.
     pub fn for_realtime(&self) -> ChatContext {

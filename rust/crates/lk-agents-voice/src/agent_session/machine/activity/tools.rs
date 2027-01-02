@@ -803,33 +803,39 @@ impl VoiceDriver {
         let presents = batch.0.iter().all(|pending| pending.progress);
         let record = &self.session.chat_ctx;
         // A realtime server may not hold a result, or may keep the output its call first had. Any
-        // model can miss a result that is above later replies, and answer from those instead.
+        // model can miss a result that has newer items after it, and answer from those instead.
         let realtime = self.activity.realtime().is_some();
-        if realtime || !at_tail {
-            let results: Vec<_> = batch
-                .0
-                .iter()
-                .filter_map(|pending| match pending.items.as_slice() {
-                    // The server never saw the call of an answer the session sent itself.
-                    [ChatItem::FunctionCall(call), ChatItem::FunctionCallOutput(o)] => {
-                        // the application can have edited the result since
-                        let o = match record.entry(&o.id).map(|entry| &entry.item) {
-                            Some(ChatItem::FunctionCallOutput(now)) => now,
-                            _ => o,
-                        };
-                        let mut result = json!({
-                            "tool": o.name, "call_id": o.call_id, "is_error": o.is_error,
-                            "output": o.output,
-                        });
-                        // A model that holds the call can take its request for what was done.
-                        if realtime {
-                            result["arguments"] = call.arguments.as_str().into();
-                        }
-                        Some(result)
+        let told: Vec<&str> =
+            batch.0.iter().flat_map(|pending| &pending.items).map(ChatItem::id).collect();
+        let overtaken = |pending: &&Pending| {
+            record.agent_items_after(pending.tail.as_deref()).any(|id| !told.contains(&id))
+        };
+        let results: Vec<_> = batch
+            .0
+            .iter()
+            .filter(|pending| realtime || overtaken(pending))
+            .filter_map(|pending| match pending.items.as_slice() {
+                // The server never saw the call of an answer the session sent itself.
+                [ChatItem::FunctionCall(call), ChatItem::FunctionCallOutput(o)] => {
+                    // the application can have edited the result since
+                    let o = match record.entry(&o.id).map(|entry| &entry.item) {
+                        Some(ChatItem::FunctionCallOutput(now)) => now,
+                        _ => o,
+                    };
+                    let mut result = json!({
+                        "tool": o.name, "call_id": o.call_id, "is_error": o.is_error,
+                        "output": o.output,
+                    });
+                    // A model that holds the call can take its request for what was done.
+                    if realtime {
+                        result["arguments"] = call.arguments.as_str().into();
                     }
-                    _ => None,
-                })
-                .collect();
+                    Some(result)
+                }
+                _ => None,
+            })
+            .collect();
+        if !results.is_empty() {
             text = format!("{text}\n{JSON_IS_DATA}{}", json!(results));
         }
         // What the active agent's context lacks, as after a hand-off, is added for this request.
