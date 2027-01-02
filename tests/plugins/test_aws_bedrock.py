@@ -28,6 +28,7 @@ from livekit.agents import (
     NotGivenOr,
     RunContext,
     TokenUsage,
+    ToolResult,
     VoiceSession,
     llm,
 )
@@ -258,8 +259,7 @@ async def test_tool_history_is_sent_only_with_a_tool_config(
     assert "toolConfig" in request or tool_choice == "none"
 
 
-@pytest.mark.parametrize("scenario", ["deferred", "handoff", "step_limit"])
-async def test_result_survives_forbidden_tools(bedrock: BedrockPeer, scenario: str) -> None:
+def request_booking(bedrock: BedrockPeer) -> None:
     bedrock.events = [
         {
             "contentBlockStart": {
@@ -275,6 +275,11 @@ async def test_result_survives_forbidden_tools(bedrock: BedrockPeer, scenario: s
         },
         {"contentBlockStop": {"contentBlockIndex": 0}},
     ]
+
+
+@pytest.mark.parametrize("scenario", ["deferred", "handoff", "step_limit"])
+async def test_result_survives_forbidden_tools(bedrock: BedrockPeer, scenario: str) -> None:
+    request_booking(bedrock)
     finish = asyncio.Event()
     agent = Agent(instructions="Book a table.")
 
@@ -317,6 +322,46 @@ async def test_result_survives_forbidden_tools(bedrock: BedrockPeer, scenario: s
     assert text.count("Booking declined.") == 1
     assert "private request" not in text
     assert "Checking availability." not in text
+
+
+async def test_silent_completion_withdraws_queued_progress(bedrock: BedrockPeer) -> None:
+    request_booking(bedrock)
+    agent = Agent(instructions="Book a table.")
+    check, release = asyncio.Event(), asyncio.Event()
+
+    @agent.tool
+    async def book(ctx: RunContext, request: str) -> ToolResult:
+        """Book a table."""
+        bedrock.events = PONG
+        await ctx.update("Starting the booking.")
+        await check.wait()
+        await ctx.update("Checking availability.")
+        return ToolResult("Booking declined.", reply_required=False)
+
+    async def hold_floor() -> AsyncIterator[str]:
+        yield "One moment."
+        check.set()
+        await release.wait()
+
+    async with VoiceSession(llm=aws.LLM(), vad=None) as session:
+        await session.start(agent)
+        await session.generate_reply(user_input="Book a table.")
+        before = len(bedrock.requests)
+        speech = session.say(hold_floor())
+        try:
+            await until(
+                lambda: any(
+                    item.type == "function_call_output" and item.output == "Booking declined."
+                    for item in session.history.items
+                ),
+                "the silent final result was not recorded",
+            )
+        finally:
+            release.set()
+        await speech
+        await session.wait_for_idle()
+
+    assert len(bedrock.requests) == before
 
 
 @pytest.mark.xfail(

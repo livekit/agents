@@ -560,6 +560,7 @@ impl VoiceDriver {
                     .tools
                     .take_update_owner(&invocation_id, operation, &call_id)
                     .expect("exact owner checked above");
+                self.withdraw_tool_progress(&running.output_id);
                 let id = format!("{}_final", running.call.id);
                 // The end is journalled before the away window moves.
                 self.record_trace(TraceToolStep::Updated {
@@ -603,6 +604,22 @@ impl VoiceDriver {
             }
         }
         self.try_deliver_tool_reply();
+    }
+
+    /// A finished call has no progress left to announce, even when its result is silent.
+    fn withdraw_tool_progress(&mut self, output_id: &str) {
+        let tools = &mut self.activity.tools;
+        let stale = |p: &Pending| p.progress && p.output_id == output_id;
+        // The template already names the old calls. Invalidate its render and put the
+        // other updates back ahead of any that arrived while it was rendering.
+        let affected = |reply: &mut ToolReply| match reply {
+            ToolReply::Rendering { batch, .. } => batch.0.iter().any(stale),
+            ToolReply::Speaking { .. } => false,
+        };
+        if let Some(ToolReply::Rendering { batch, .. }) = tools.reply.take_if(affected) {
+            tools.pending.splice(0..0, batch.0);
+        }
+        tools.pending.retain(|p| !stale(p));
     }
 
     /// Commit the pair to the record at once, so an earlier reply still sees it, deliver what it
@@ -847,12 +864,7 @@ impl VoiceDriver {
             };
             if !realtime && !overtaken(pending) {
                 // Providers that strip tool history need the updates absent from the instructions.
-                // A final result supersedes progress from the same tool.
-                if !pending.progress
-                    || !batch.0.iter().any(|p| !p.progress && p.output_id == pending.output_id)
-                {
-                    deferred.insert(call.id.clone());
-                }
+                deferred.insert(call.id.clone());
                 continue;
             }
             let mut result = json!({
