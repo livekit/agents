@@ -94,7 +94,7 @@ class TtsStreamAdapter:
         """`tts` synthesizes each chunk of the text pushed."""
     @property
     def capabilities(self) -> TTSCapabilities:
-        """Streaming, with word alignment."""
+        """Streaming, without word alignment."""
     @property
     def sample_rate(self) -> int: ...
     @property

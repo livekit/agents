@@ -31,7 +31,7 @@ pub trait TtsStreamAdapter: Send + Sync + Sized + 'static {
         #[host(kw)] tts: Arc<dyn Tts>,
     ) -> Self;
 
-    /// Streaming, with word alignment.
+    /// Streaming, without word alignment.
     #[host(getter)]
     fn capabilities(&self) -> crate::TtsCapabilities;
     #[host(getter)]

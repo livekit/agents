@@ -11,9 +11,9 @@ use crate::{
     record::{Handle, Recording, Shown, TranscriptSetup},
 };
 
-// The option is the agent's, else the session's. A non-streaming voice is stamped by the stream
-// adapter, one stamp per sentence. A voice that advertises alignment but stamps nothing falls back
-// to the model's text (`text_conservation` judges that). The transcript keeps its own text
+// The option is the agent's, else the session's. A non-streaming voice goes through the stream
+// adapter, which claims no word timings. A voice that advertises alignment but stamps nothing falls
+// back to the model's text (`text_conservation` judges that). The transcript keeps its own text
 // (markdown, emoji) and takes the voice's timings: every forwarded piece starts at a stamp the
 // voice gave, and a piece with a word shows the word the voice said there (case, punctuation and
 // blanks ignored); silent pieces show at the next word's stamp.
@@ -94,8 +94,7 @@ impl Rule for AlignedTranscriptFollowsTts {
                     setup.aligned || start.is_none(),
                     format!("{text:?} was forwarded with the voice's stamp, the option being off"),
                 );
-                // An adapted voice's stamps are the adapter's, one per sentence.
-                let Some(start) = start.filter(|_| !setup.adapted) else { continue };
+                let Some(start) = *start else { continue };
                 let word = normalized(said);
                 check.expect(
                     speech,

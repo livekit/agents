@@ -103,7 +103,7 @@ impl Tts for FakeTts {
         "fake.FakeTTS".into()
     }
     fn capabilities(&self) -> TtsCapabilities {
-        TtsCapabilities { streaming: false, aligned_transcript: false, ..Default::default() }
+        TtsCapabilities { streaming: false, aligned_transcript: true, ..Default::default() }
     }
     fn sample_rate(&self) -> Result<u32, lk_agents_abi::errors::HostError> {
         Ok(24_000)
@@ -259,16 +259,17 @@ async fn a_frame_is_not_held_back_while_more_chunks_may_still_arrive() {
     assert!(rest.last().unwrap().is_final);
 }
 
-// Catches: reporting the adapter's own audio format instead of the wrapped provider's, or
-// `capabilities.streaming` false (a second adapter would wrap this one).
+// Catches: reporting the adapter's own audio format instead of the wrapped provider's,
+// `capabilities.streaming` false (a second adapter would wrap this one), or word timings, which the
+// adapter does not have even if the wrapped provider does.
 #[tokio::test]
 async fn the_adapter_claims_streaming_but_keeps_the_wrapped_providers_audio_format() {
     let tts = FakeTts::new(1);
     let ad = adapter(tts.clone());
     assert_eq!(
         ad.capabilities(),
-        TtsCapabilities { streaming: true, aligned_transcript: true, ..Default::default() },
-        "stream_adapter.py:33 verbatim"
+        TtsCapabilities { streaming: true, aligned_transcript: false, ..Default::default() },
+        "a chunk's start is not a word timing"
     );
     assert_eq!(ad.sample_rate(), tts.sample_rate());
     assert_eq!(ad.num_channels(), tts.num_channels());

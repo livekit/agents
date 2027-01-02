@@ -320,7 +320,7 @@ impl TtsStreamAdapter {
         slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
     }
 
-    /// Streaming, with word alignment.
+    /// Streaming, without word alignment.
     #[getter]
     fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
