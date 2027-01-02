@@ -867,9 +867,18 @@ class SpeechStream(stt.SpeechStream):
 
         async def send_config_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             """Send config updates and control messages immediately, independent of audio."""
-            while True:
-                config_msg = await self._config_update_queue.get()
-                await ws.send_str(json.dumps(config_msg))
+            try:
+                while True:
+                    config_msg = await self._config_update_queue.get()
+                    await ws.send_str(json.dumps(config_msg))
+            except (aiohttp.ClientError, ConnectionError) as e:
+                raise APIConnectionError("AssemblyAI connection closed unexpectedly") from e
+
+        # A reconnect opens a fresh session with self._opts already applied in the
+        # connect URL; drop stale ForceEndpoint/UpdateConfiguration messages queued
+        # against an earlier connection.
+        while not self._config_update_queue.empty():
+            self._config_update_queue.get_nowait()
 
         ws: aiohttp.ClientWebSocketResponse | None = None
         try:
