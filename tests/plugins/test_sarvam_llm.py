@@ -68,9 +68,38 @@ async def test_tool_history_is_stripped_when_the_turn_declares_no_tools() -> Non
         model = sarvam.LLM(api_key="sk_test", base_url=str(server.make_url("/v1")))
         async with model.chat(chat_ctx=chat_ctx) as stream:
             text = "".join([chunk.delta.content or "" async for chunk in stream if chunk.delta])
+        # A provider can reuse a call ID. Only the current output belongs in this reply.
+        chat_ctx.items.append(
+            llm.FunctionCall(
+                id="forecast",
+                call_id="call_1",
+                name="get_weather",
+                arguments="{}",
+                extra={"lk.reply_output_id": "forecast_out"},
+            )
+        )
+        chat_ctx.items.append(
+            llm.FunctionCallOutput(
+                id="forecast_out",
+                call_id="call_1",
+                name="get_weather",
+                output="rainy",
+                is_error=False,
+            )
+        )
+        chat_ctx.add_message(role="system", content="Report call_1.")
+        async with model.chat(chat_ctx=chat_ctx, tool_choice="none") as stream:
+            await stream.collect()
         await model.aclose()
 
     assert text == "Sunny."
     messages = received[0]["messages"]
     assert [m["role"] for m in messages] == ["user"]
     assert "tools" not in received[0]
+    deferred = received[1]
+    assert "messages" in deferred
+    assert "tools" not in deferred
+    assert all(m["role"] != "tool" for m in deferred["messages"])
+    payload = json.dumps(deferred["messages"])
+    assert "sunny" not in payload
+    assert payload.count("rainy") == 1

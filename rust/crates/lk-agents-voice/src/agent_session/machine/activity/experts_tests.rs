@@ -217,6 +217,11 @@ fn a_newer_result_does_not_hide_that_the_agent_spoke_after_an_older_one() {
         let [request] = requests.as_slice() else { panic!("one reply: {requests:?}") };
         let times = ["Table at seven.", "Rain at noon."].map(|r| request.matches(r).count());
         assert_eq!(times, repeated, "spoke: {spoke}: {request}");
+        // Only outputs absent from the instructions need a fallback without tool history.
+        assert_eq!(request.matches("lk.reply_output_id").count(), if spoke { 1 } else { 2 });
+        assert!(!driver.session.chat_ctx.items().any(|item| {
+            matches!(item, ChatItem::FunctionCall(call) if call.extra.contains_key("lk.reply_output_id"))
+        }));
     }
 }
 
@@ -267,6 +272,7 @@ fn progress_is_not_repeated_beside_the_final_result() {
     let [request] = requests.as_slice() else { panic!("one reply: {requests:?}") };
     let times = ["Still checking.", "Request denied."].map(|r| request.matches(r).count());
     assert_eq!(times, [1, 1], "{request}");
+    assert_eq!(request.matches("lk.reply_output_id").count(), 1);
 }
 
 /// A result that a new agent's context lacks is at the end of its request: once, and as the
@@ -300,6 +306,7 @@ fn a_result_after_a_handoff_is_in_the_request_once_and_as_edited() {
         let text = if edited { "Table at [hidden]." } else { "Table at seven." };
         let times = ["Table at", text].map(|text| request.matches(text).count());
         assert_eq!(times, [1, 1], "edited: {edited}: {request}");
+        assert!(request.contains("lk.reply_output_id"), "{request}");
     }
 }
 

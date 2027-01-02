@@ -24,6 +24,7 @@ from livekit.agents.inference import InferenceClass
 from livekit.agents.inference.llm import ChatCompletionOptions, ProviderEndpoint, ReasoningEffort
 from livekit.agents.llm import ChatContext, ToolChoice
 from livekit.agents.llm.chat_context import ImageContent
+from livekit.agents.llm.utils import without_tool_history
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -353,7 +354,7 @@ class LLM(llm.LLM):
         # chat_ctx for the life of the session, so every later turn 400s until restart.
         # Same guard the AWS plugin applies for Bedrock.
         if not effective_tools:
-            chat_ctx = chat_ctx.copy(exclude_function_call=True)
+            chat_ctx = without_tool_history(chat_ctx)
 
         # --- Strip unsupported fields from caller-provided extra_kwargs ---
         merged_extra: dict[str, Any] = {}

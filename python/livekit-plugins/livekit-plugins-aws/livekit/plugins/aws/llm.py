@@ -25,6 +25,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from livekit.agents import APIConnectionError, APIError, APIStatusError, TokenUsage, llm
 from livekit.agents.llm import ChatContext, FunctionToolCall, ToolChoice
+from livekit.agents.llm.utils import without_tool_history
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -253,7 +254,7 @@ class LLM(llm.LLM):
         if tool_config:
             opts["toolConfig"] = tool_config
         else:
-            chat_ctx = chat_ctx.copy(exclude_function_call=True)
+            chat_ctx = without_tool_history(chat_ctx)
         inference_config: dict[str, Any] = {}
         if is_given(self._opts.max_output_tokens):
             inference_config["maxTokens"] = self._opts.max_output_tokens
