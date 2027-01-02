@@ -646,6 +646,14 @@ impl ToolCalls {
         Some(items)
     }
 
+    /// The calls that settled so far, in model order.
+    pub(crate) fn finished(&self) -> impl Iterator<Item = (&FunctionCall, &Settled)> {
+        self.calls.iter().filter_map(|call| match &call.phase {
+            Phase::Settled(settled) => Some((&call.item, settled)),
+            _ => None,
+        })
+    }
+
     /// The settled calls in model order.
     pub fn finish(self) -> Vec<Recorded> {
         self.calls

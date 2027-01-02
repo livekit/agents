@@ -663,3 +663,56 @@ fn a_remote_question_output_names_its_task_for_the_model_but_not_the_question_as
         "the person is asked the question alone"
     );
 }
+
+// Catches: a step whose model failed after its tools finished recording them differently from a
+// step that settles: in another order, or without what the model is told about an exact text or
+// about the remote task that asks.
+#[test]
+fn a_failed_answer_records_its_finished_tools_as_a_settled_step_does() {
+    let history = |model_fails: bool| {
+        let tools = vec![string_tool("hotel", "x"), string_tool("lookup", "x")];
+        let mut d = Driver::new(text_agent(tools), "go", vec![]);
+        let (request, _, _) = d.request();
+        let calls = ["lookup", "hotel"].map(|name| FunctionToolCall {
+            name: name.into(),
+            arguments: json!({"x": "1"}).to_string(),
+            call_id: name.into(),
+            extra: None,
+        });
+        d.send(AgentRunEvent::LlmChunk { request, chunk: chunk(None, calls.into(), None) });
+        let calls = d.prepares();
+        for (call, _) in &calls {
+            d.prepared(*call, json!({"x": "1"}));
+        }
+        let booked = ToolOutcome::Value {
+            text: "Booked.".into(),
+            reply_required: true,
+            verbatim: true,
+            more: Some("The reference is 123.".into()),
+        };
+        d.send(AgentRunEvent::ToolSettled { call: calls[0].0, report: booked.into() });
+        d.send(AgentRunEvent::ToolSettled {
+            call: calls[1].0,
+            report: lk_agents_abi::llm::tool_executor::ToolReport {
+                outcome: ToolOutcome::InputRequired { question: "City?".into(), verbatim: false },
+                input_request: Some(Box::new(remote_input())),
+                transition: None,
+            },
+        });
+        if model_fails {
+            let error = lk_agents_abi::errors::ApiError::new(
+                lk_agents_abi::errors::ErrorKind::Server,
+                "the provider failed",
+            );
+            d.send(AgentRunEvent::LlmFailed { request, error: error.into() });
+        } else {
+            d.send(AgentRunEvent::LlmEnded { request });
+        }
+        transcript(&d.run.progress_history())
+    };
+
+    let settled = history(false);
+    assert!(settled.iter().any(|(_, text)| text.contains("The reference is 123.")));
+    assert!(settled.iter().any(|(_, text)| text.contains("booking")));
+    assert_eq!(history(true), settled);
+}

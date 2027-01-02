@@ -1066,12 +1066,7 @@ impl Session {
             _ => None,
         };
         if let Err(error) = &result {
-            let history =
-                self.phase.invocation().map(|invocation| invocation.run.progress_history());
             let frame = self.active_frame_mut();
-            if let Some(history) = history {
-                frame.history = history;
-            }
             if !frame.completed {
                 if frame.parent.is_none() {
                     frame.output = None;

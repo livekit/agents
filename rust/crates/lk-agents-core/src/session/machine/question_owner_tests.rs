@@ -329,3 +329,43 @@ fn a_remote_question_can_be_answered_on_every_task_it_was_asked_on_and_on_no_oth
         [false, true, false]
     );
 }
+
+/// The task that a tool's remote question was asked on is saved, also when the model failed after
+/// the tool had asked.
+#[test]
+fn a_remote_question_keeps_its_task_when_the_model_fails() {
+    for model_fails in [false, true] {
+        let mut cfg = config(false, ChatHistory::Fresh, false);
+        cfg.agents.get_mut("desk").unwrap().agent_tools.clear(); // `book` is a plain local tool
+        let mut driver = Driver::new(cfg, None, "Find flights");
+        let remote = question(&mut driver.session);
+        let (request, _) = driver.request();
+        driver.stream("", &[("book", json!({"nights": 2}))]);
+        driver.prepare(json!({"nights": 2}));
+        let call = driver.effects.iter().find_map(|effect| match effect {
+            SessionEffect::Run {
+                effect: agent_run::AgentRunEffect::ToolPrepare { call, .. },
+                ..
+            } => Some(*call),
+            _ => None,
+        });
+        let report = lk_agents_abi::llm::tool_executor::ToolReport {
+            outcome: lk_agents_abi::llm::tool_executor::ToolOutcome::InputRequired {
+                question: "Which day?".into(),
+                verbatim: false,
+            },
+            input_request: Some(Box::new(remote.clone())),
+            transition: None,
+        };
+        driver.run(agent_run::AgentRunEvent::ToolSettled { call: call.unwrap(), report });
+        driver.run(if model_fails {
+            let kind = lk_agents_abi::errors::ErrorKind::Server;
+            let error = lk_agents_abi::errors::ApiError::new(kind, "the provider failed");
+            agent_run::AgentRunEvent::LlmFailed { request, error: error.into() }
+        } else {
+            agent_run::AgentRunEvent::LlmEnded { request }
+        });
+        let owners = crate::session::input::asked_by(&driver.session.state, &remote);
+        assert_eq!(owners, BTreeSet::from(["task-42".into()]), "model fails: {model_fails}");
+    }
+}

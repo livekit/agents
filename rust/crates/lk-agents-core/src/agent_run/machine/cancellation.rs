@@ -6,7 +6,7 @@ use super::{
     Acting, AgentRun, AgentRunEffect, AgentRunEvent, CallId, CheckpointId, Phase, RenderId,
     RequestId,
 };
-use super::{ValidationId, end_text};
+use super::{ValidationId, end_text, step_outcome::history_items};
 
 /// Cancelled work whose settlement is still owed.
 #[derive(Default)]
@@ -70,6 +70,13 @@ impl AgentRun {
     /// Cancels everything in flight; settles once it all reported back, or at the deadline.
     pub(super) fn abort(&mut self, error: RunError, now: Ts, fx: &mut Vec<AgentRunEffect>) {
         let mut owed = Owed::default();
+        // The step will not settle, but its finished calls did their work: they stay in the
+        // history, and so does the call of a question that is retained below.
+        let (mode, at) = (self.input.mode, self.stamp(now));
+        if let Some(acting) = self.phase.acting() {
+            let items = history_items(acting.calls.finished(), mode, at);
+            self.record_step(items);
+        }
         match std::mem::replace(&mut self.phase, Phase::Idle) {
             Phase::Idle => {}
             Phase::Checkpoint(pending) => {

@@ -405,6 +405,37 @@ fn interrupted_snapshots_preserve_tool_pairs() {
     }
 }
 
+// Catches: a model failure dropping what a tool of the same answer had already done, so that the
+// next turn charges again.
+#[test]
+fn a_failed_answer_keeps_the_tools_that_finished() {
+    let tools = || vec![string_tool("charge", "x"), string_tool("ship", "x")];
+    let mut d = Driver::new(text_agent(tools()), "order it", vec![]);
+    let (request, _, _) = d.request();
+    let calls = [("charge", "1"), ("ship", "2")].map(|(name, x)| lk_agents_abi::FunctionToolCall {
+        name: name.into(),
+        arguments: json!({"x": x}).to_string(),
+        call_id: name.into(),
+        extra: None,
+    });
+    d.send(AgentRunEvent::LlmChunk { request, chunk: chunk(None, calls.into(), None) });
+    prepare_all(&mut d);
+    let calls: Vec<CallId> = d.executes().iter().map(|(c, ..)| *c).collect();
+    d.send(AgentRunEvent::ToolSettled { call: calls[0], report: (value("charged")).into() });
+    let error = lk_agents_abi::errors::ApiError::new(
+        lk_agents_abi::errors::ErrorKind::Server,
+        "the provider failed",
+    );
+    d.send(AgentRunEvent::LlmFailed { request, error: error.into() });
+    d.send(AgentRunEvent::ToolSettled { call: calls[1], report: (ToolOutcome::Cancelled).into() });
+    assert!(matches!(d.finished(), Some(Err(RunError::Model { .. }))));
+
+    assert_eq!(
+        transcript(&d.run.progress_history())[1..],
+        pairs(&[("call", r#"charge({"x":"1"})"#), ("output", "charged")]),
+    );
+}
+
 #[test]
 fn invocation_progress_excludes_supplied_tool_history_but_keeps_its_unfinished_calls() {
     let call = lk_agents_abi::FunctionCall {
