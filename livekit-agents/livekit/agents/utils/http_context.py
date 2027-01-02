@@ -102,12 +102,12 @@ def _create_session(
     return aiohttp.ClientSession(proxy=http_proxy or None, connector=connector)
 
 
-def _new_session_ctx() -> _ClientFactory:
-    g_session: aiohttp.ClientSession | None = None
+class _SessionCtx:
+    def __init__(self) -> None:
+        self._session: aiohttp.ClientSession | None = None
 
-    def _new_session() -> aiohttp.ClientSession:
-        nonlocal g_session
-        if g_session is None or g_session.closed:
+    def __call__(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
             logger.debug("http_session(): creating a new httpclient ctx")
 
             from ..job import get_job_context
@@ -123,11 +123,18 @@ def _new_session_ctx() -> _ClientFactory:
                 keepalive_timeout=120,  # the default is only 15s
                 ssl=_create_ssl_context(),
             )
-            g_session = _create_session(http_proxy, from_env, connector)
-        return g_session
+            self._session = _create_session(http_proxy, from_env, connector)
+        return self._session
 
-    _ContextVar.set(_new_session)
-    return _new_session
+    async def aclose(self) -> None:
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+
+
+def _new_session_ctx() -> _ClientFactory:
+    ctx = _SessionCtx()
+    _ContextVar.set(ctx)
+    return ctx
 
 
 def http_session() -> aiohttp.ClientSession:
@@ -150,8 +157,13 @@ async def _close_http_ctx() -> None:
     val = _ContextVar.get(None)
     if val is not None:
         logger.debug("http_session(): closing the httpclient ctx")
-        await val().close()
-        _ContextVar.set(None)
+        try:
+            if isinstance(val, _SessionCtx):
+                await val.aclose()
+            else:
+                await val().close()
+        finally:
+            _ContextVar.set(None)
 
 
 @contextlib.asynccontextmanager
