@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -158,7 +158,9 @@ struct PlayoutState {
     keys: BTreeMap<u32, lk_agents_abi::voice::io::PlaybackSegment>,
     /// Segments flushed and not yet reported or cleared, with the position each reports.
     flushed: BTreeMap<u32, Duration>,
-    started: BTreeSet<u32>,
+    /// Segments that began, and when, later by the time the output was held paused since.
+    started: BTreeMap<u32, Ts>,
+    paused_at: Option<Ts>,
     played: BTreeMap<u32, Duration>,
     /// The open segment's frames, by realtime generation (none for other audio).
     frames: Vec<(Option<u32>, Duration)>,
@@ -240,7 +242,7 @@ impl Playout {
             if oldest != Some(segment) || !state.started.is_empty() {
                 return false;
             }
-            state.started.insert(segment);
+            state.started.insert(segment, at);
             state.keys[&segment]
         };
         self.tracker.playback_started(key, at);
@@ -251,7 +253,7 @@ impl Playout {
     pub(super) fn progressed(&self, segment: u32, played: Duration, at: Ts) -> bool {
         let offset = {
             let mut state = self.state.lock().unwrap();
-            if !state.started.contains(&segment) {
+            if !state.started.contains_key(&segment) {
                 return false;
             }
             // A speaker plays no more than the segment holds.
@@ -297,18 +299,20 @@ impl Playout {
         true
     }
 
-    /// This segment played to the end but its finish report was lost. True when it was flushed
-    /// and still owed.
+    /// This segment played to the end but its finish report was lost. True when it was flushed,
+    /// had the time to play and is still owed.
     pub(super) fn lose(&self, segment: u32, at: Ts) -> bool {
-        let (start, rest) = {
+        let rest = {
             let state = self.state.lock().unwrap();
             let Some(position) = state.flushed.get(&segment).copied() else { return false };
-            let played = state.played.get(&segment).copied().unwrap_or_default();
-            (!state.started.contains(&segment), position.saturating_sub(played))
+            // a line that never began, or had no time to play, has not finished
+            let Some(began) = state.started.get(&segment) else { return false };
+            let ran = state.paused_at.unwrap_or(at).saturating_duration_since(*began);
+            if ran.as_millis() < position.as_millis() {
+                return false;
+            }
+            position.saturating_sub(state.played.get(&segment).copied().unwrap_or_default())
         };
-        if start && !self.started(segment, at) {
-            return false;
-        }
         if !rest.is_zero() {
             self.progressed(segment, rest, at);
         }
@@ -484,10 +488,23 @@ impl AudioOutput for FakeAudioOutput {
     }
 
     fn pause(&self) {
+        let now = self.registry.now();
+        self.playout.state.lock().unwrap().paused_at.get_or_insert(now);
         self.registry.record_sink(Sink::Paused { output: self.id });
     }
 
     fn resume(&self) {
+        let now = self.registry.now();
+        {
+            let mut state = self.playout.state.lock().unwrap();
+            // what the output holds began later by the time it was held
+            if let Some(paused_at) = state.paused_at.take() {
+                for began in state.started.values_mut() {
+                    let held = now.saturating_duration_since((*began).max(paused_at));
+                    *began = began.saturating_add(held);
+                }
+            }
+        }
         self.registry.record_sink(Sink::Resumed { output: self.id });
     }
 

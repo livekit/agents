@@ -5,6 +5,41 @@ use crate::input::calibration::llm::{LLM_CHARS_PER_CHUNK, LLM_CHUNK_GAP, LLM_FIR
 use crate::fakes::SttSpeech;
 pub use crate::input::calibration::stt::{STT_MODELS, SttModel};
 
+impl Providers {
+    pub(super) fn draw(seed: u64) -> Self {
+        // A stream per name, so adding a field never moves another's draw.
+        let rng = |name: &str| {
+            let key = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+            });
+            Rng::with_seed(seed ^ key)
+        };
+        // `on` in a hundred runs have the failure at all; those draw its rate from `rate`.
+        let fails = |name: &str, on: u8, rate: RangeInclusive<u8>| {
+            let mut rng = rng(name);
+            if rng.u8(0..100) < on { rng.u8(rate) } else { 0 }
+        };
+        Providers {
+            latency: rng("latency").u64(25..=400),
+            late_finals: rng("late_finals").u8(0..=40),
+            revisions: rng("revisions").u8(0..=60),
+            eot_lost: rng("eot_lost").u8(0..=30),
+            detector_right: rng("detector_right").u8(0..=100),
+            llm_fails: fails("llm_fails", 30, 5..=50),
+            stt_fails: fails("stt_fails", 30, 1..=10),
+            stt_drops: fails("stt_drops", 30, 5..=30),
+            overlap_fails: fails("overlap_fails", 30, 10..=80),
+            socket_drops: fails("socket_drops", 30, 5..=30),
+            realtime_errors: fails("realtime_errors", 30, 5..=30),
+            sink_resets: fails("sink_resets", 20, 1..=10),
+            finish_lost: 2,
+            storage_cuts: 50,
+            voice_down: rng("voice_down").u8(0..100) < 12,
+            aims: fails("aims", 50, 20..=80),
+        }
+    }
+}
+
 /// The model's side: every chat request is answered on the model's own clock, as a real one
 /// answers -- the first chunk after a while, then token-sized pieces a few milliseconds apart,
 /// then the end -- while the person and the developer go on between the chunks.
@@ -165,11 +200,13 @@ impl Talk {
         loop {
             self.plan_chats();
             self.plan_tools();
+            self.plan_hooks();
             let now = self.now_ms();
             let next = self
                 .streams
                 .values()
                 .chain(self.tool_events.values())
+                .chain(self.hook_events.values())
                 .filter_map(|due| due.front().map(|(at, _)| *at))
                 .min();
             let Some(at) = next.filter(|at| *at <= end) else {
@@ -184,6 +221,7 @@ impl Talk {
             }
             self.deliver_due().await?;
             self.deliver_tool_due().await?;
+            self.answer_hooks_due().await?;
         }
     }
 

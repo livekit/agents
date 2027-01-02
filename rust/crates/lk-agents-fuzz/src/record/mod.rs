@@ -19,6 +19,8 @@ use lk_agents_voice::{
 
 use crate::input::Input;
 
+mod person;
+pub use person::PersonView;
 mod probes;
 pub use probes::{Fault, Probe, Site, Wait};
 mod recognition;

@@ -1,5 +1,5 @@
 //! The search campaign over many seeds, reporting what it reached and found; ignored by default.
-//! `cargo test --release -p lk-agents-fuzz --test survey -- --ignored --nocapture`
+//! `cargo test --release -p lk-agents-fuzz --test survey -- --ignored --exact survey --nocapture`
 //! Tuned by `VOICE_SEEDS`, `VOICE_BUDGET`, `VOICE_FIRST_SEED`, `VOICE_SEED`, `VOICE_FAMILY`;
 //! `VOICE_REMOTE=1` keeps only the window's seeds whose frontend delegates to the remote peer.
 
@@ -21,6 +21,19 @@ use lk_agents_fuzz::{
 #[test]
 #[ignore]
 fn survey() {
+    campaign(&window(false));
+}
+
+/// The same campaign over calls to a usual application, where the agent speaks and the person has
+/// several turns.
+#[test]
+#[ignore]
+fn real_calls() {
+    campaign(&window(true));
+}
+
+/// The seeds and settings the environment asks for.
+fn window(real: bool) -> Window {
     let env = |key: &str| std::env::var(key).ok().and_then(|v| v.parse::<u64>().ok());
     let single = env("VOICE_SEED");
     let seeds = if single.is_some() { 1 } else { env("VOICE_SEEDS").unwrap_or(32) };
@@ -28,30 +41,34 @@ fn survey() {
     // `VOICE_FIRST_SEED` moves the window: the same campaign over another set of seeds is how the
     // noise floor is measured, and a change is only a change if it beats that floor.
     let first = single.or(env("VOICE_FIRST_SEED")).unwrap_or(0);
-    let budget = env("VOICE_BUDGET").unwrap_or(BUDGET as u64) as usize;
+    let budget = if real { REAL_BUDGET } else { BUDGET };
+    let budget = env("VOICE_BUDGET").map_or(budget, |inputs| inputs as usize);
     // `VOICE_POLICY=BasicPos` runs every seed under one queue policy instead of its own draw.
     let policy = std::env::var("VOICE_POLICY").ok().map(|name| {
         Policy::named(&name).unwrap_or_else(|| panic!("VOICE_POLICY: no policy {name}"))
     });
-    let window = Window { first, seeds, budget, single: single.is_some(), policy };
-    campaign(&window);
+    Window { first, seeds, budget, single: single.is_some(), policy, real }
 }
 
 const BUDGET: usize = 3000;
 
+/// Enough inputs for a real call to last its length.
+const REAL_BUDGET: usize = 20_000;
+
 /// The one line that reruns a seed alone.
-fn rerun(seed: u64, budget: usize, policy: Policy) -> String {
+fn rerun(seed: u64, budget: usize, policy: Policy, real: bool) -> String {
+    let test = if real { "real_calls" } else { "survey" };
     format!(
         "VOICE_SEED={seed} VOICE_BUDGET={budget} VOICE_POLICY={policy:?} \
          uv run --no-sync cargo test --manifest-path rust/Cargo.toml -q --release \
-         -p lk-agents-fuzz --test survey -- --ignored --nocapture"
+         -p lk-agents-fuzz --test survey -- --ignored --exact {test} --nocapture"
     )
 }
 
 /// One seed, in full: what it was built with and everything it found and reached.
-fn detail(seed: u64, budget: usize, outcome: &Outcome) {
+fn detail(seed: u64, window: &Window, outcome: &Outcome) {
     println!("\nseed {seed}, schedule {}: {:?}", outcome.case.schedule, outcome.case.setup);
-    println!("rerun: {}", rerun(seed, budget, outcome.case.policy));
+    println!("rerun: {}", rerun(seed, window.budget, outcome.case.policy, window.real));
     println!(
         "randomness {:.4}, policy {:?}, {} inputs{}",
         search::randomness(seed),
@@ -159,6 +176,8 @@ struct Window {
     single: bool,
     /// `VOICE_POLICY`.
     policy: Option<Policy>,
+    /// Calls to a usual application only.
+    real: bool,
 }
 
 /// Every seed of the window, run on all cores and returned in seed order, so the report does not
@@ -184,15 +203,16 @@ fn run_all(window: &Window) -> Vec<(u64, Outcome, std::time::Duration)> {
                         // A fresh setup per seed: some journal families exist only under legs
                         // the default setup never builds, and mutating novel cases instead
                         // measured fewer edges and findings.
-                        let setup = search::sample_setup(&mut fastrand::Rng::with_seed(seed));
-                        let began = std::time::Instant::now();
-                        let outcome = match window.policy {
-                            Some(policy) => {
-                                let dials = search::Dials::of(seed);
-                                search::explore_with(setup, seed, window.budget, dials, policy)
-                            }
-                            None => search::explore(setup, seed, window.budget),
+                        let (setup, dials) = if window.real {
+                            (search::real_call_setup(seed), search::Dials::real_call(seed))
+                        } else {
+                            let mut rng = fastrand::Rng::with_seed(seed);
+                            (search::sample_setup(&mut rng), search::Dials::of(seed))
                         };
+                        let policy = window.policy.unwrap_or_else(|| Policy::of(seed));
+                        let began = std::time::Instant::now();
+                        let outcome =
+                            search::explore_with(setup, seed, window.budget, dials, policy);
                         mine.push((seed, outcome, began.elapsed()));
                     }
                 })
@@ -266,7 +286,7 @@ fn campaign(window: &Window) {
         policies.entry(format!("{:?}", outcome.case.policy)).or_default().absorb(&outcome, took);
         reached.extend(outcome.reached.iter().cloned());
         if window.single {
-            detail(seed, budget, &outcome);
+            detail(seed, window, &outcome);
         }
         edges.extend(outcome.edges.iter().cloned());
         for cell in &outcome.cells {
@@ -400,7 +420,7 @@ fn campaign(window: &Window) {
         let (seed, _) = example[contract];
         println!(
             "       seed {seed}: {}",
-            rerun(seed, budget, window.policy.unwrap_or_else(|| Policy::of(seed)))
+            rerun(seed, budget, window.policy.unwrap_or_else(|| Policy::of(seed)), window.real)
         );
         let all: Vec<String> = failing[contract].iter().map(u64::to_string).collect();
         println!("       all: {}", all.join(" "));
@@ -423,7 +443,7 @@ fn campaign(window: &Window) {
         println!("  {contract} on a {kind}: seed {seed}: {what}");
         println!(
             "    rerun: {}",
-            rerun(*seed, budget, window.policy.unwrap_or_else(|| Policy::of(*seed)))
+            rerun(*seed, budget, window.policy.unwrap_or_else(|| Policy::of(*seed)), window.real)
         );
     }
     if first_found.is_empty() {
@@ -465,7 +485,7 @@ fn campaign(window: &Window) {
 #[test]
 fn rerun_preserves_each_policy_and_the_input_budget() {
     for policy in Policy::ALL {
-        let command = rerun(4372, 17, policy);
+        let command = rerun(4372, 17, policy, false);
         assert!(command.contains("VOICE_SEED=4372"), "{command}");
         assert!(command.contains("VOICE_BUDGET=17"), "{command}");
         assert!(command.contains(&format!("VOICE_POLICY={policy:?}")), "{command}");

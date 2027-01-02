@@ -28,11 +28,14 @@ use crate::{
     record::{Detail, Kind, Sink, Tag},
 };
 
+mod acts;
+mod application;
 mod microphone;
 mod providers;
 mod speaker;
 mod tools;
 
+use acts::Acts;
 pub use providers::{STT_MODELS, SttModel};
 use providers::{SttKnobs, recogniser, recogniser_noise};
 
@@ -109,6 +112,12 @@ struct Segment {
     /// Whether this is the end of what the person meant to say -- what the end-of-turn predictor
     /// is asked to tell, and the ground truth its answer is sampled from.
     done: bool,
+}
+
+impl Segment {
+    fn steady(speaking: bool, dur_ms: u64, text: Option<&'static str>, done: bool) -> Self {
+        Segment { speaking, dur_ms, pacing: Pacing::Steady, text, done }
+    }
 }
 
 /// How a segment's frames reach the driver in virtual time. The frames always add up to the
@@ -221,6 +230,8 @@ struct Host {
     /// How often a tool it is waiting on runs a `VoiceTask` (collecting an email, say) before it
     /// returns: nested when the task's own tool does, cancelled when the body ends first.
     voice_tasks: u8,
+    /// How often, per turn of the person, it asks for a keypad entry.
+    keypad: u8,
 }
 
 impl Host {
@@ -236,6 +247,7 @@ impl Host {
             tool_calls: rng.u8(0..=100),
             fillers: rng.u8(0..=100),
             voice_tasks: if rng.u8(0..100) < 50 { rng.u8(5..=40) } else { 0 },
+            keypad: 5,
         }
     }
 }
@@ -271,45 +283,16 @@ struct Providers {
     realtime_errors: u8,
     /// The speaker throws its playback count away mid-playout, as a republished track does.
     sink_resets: u8,
+    /// The speaker's report that a line finished is lost on the way.
+    finish_lost: u8,
+    /// An acquire of the voice partition in flight is cut.
+    storage_cuts: u8,
     /// The voice is down as the call starts: every synthesis fails at the open until it comes
     /// back.
     voice_down: bool,
     /// A wait lands one millisecond before, on, or after a deadline the driver armed, where a
     /// driver's boundary races are and a drawn delay almost never lands.
     aims: u8,
-}
-
-impl Providers {
-    fn draw(seed: u64) -> Self {
-        // A stream per name, so adding a field never moves another's draw.
-        let rng = |name: &str| {
-            let key = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-                (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-            });
-            Rng::with_seed(seed ^ key)
-        };
-        // `on` in a hundred runs have the failure at all; those draw its rate from `rate`.
-        let fails = |name: &str, on: u8, rate: RangeInclusive<u8>| {
-            let mut rng = rng(name);
-            if rng.u8(0..100) < on { rng.u8(rate) } else { 0 }
-        };
-        Providers {
-            latency: rng("latency").u64(25..=400),
-            late_finals: rng("late_finals").u8(0..=40),
-            revisions: rng("revisions").u8(0..=60),
-            eot_lost: rng("eot_lost").u8(0..=30),
-            detector_right: rng("detector_right").u8(0..=100),
-            llm_fails: fails("llm_fails", 30, 5..=50),
-            stt_fails: fails("stt_fails", 30, 1..=10),
-            stt_drops: fails("stt_drops", 30, 5..=30),
-            overlap_fails: fails("overlap_fails", 30, 10..=80),
-            socket_drops: fails("socket_drops", 30, 5..=30),
-            realtime_errors: fails("realtime_errors", 30, 5..=30),
-            sink_resets: fails("sink_resets", 20, 1..=10),
-            voice_down: rng("voice_down").u8(0..100) < 12,
-            aims: fails("aims", 50, 20..=80),
-        }
-    }
 }
 
 /// How random the run is: uniform moves per move the conversation makes, on average. Drawn flat
@@ -372,8 +355,8 @@ const ENDPOINT_MS: Range<u64> = 300..1500;
 /// A model's time to its first token.
 const THINK_MS: Range<u64> = 100..600;
 
-/// How often, in a hundred chances, an acquire of the voice partition in flight is cut.
-const CUT_IN_FLIGHT: u8 = 50;
+/// The longest wait of a real call that lands on a deadline: its speaker plays on meanwhile.
+const AIMED_WAIT_MS: u64 = 1_000;
 
 /// Rounds of answering what the agent's reply owes: the model, then synthesis, then playout.
 const REPLY_ROUNDS: usize = 3;
@@ -408,6 +391,8 @@ pub struct Dials {
     pub randomness: f64,
     /// How long the call lasts before someone ends it, in ms of virtual time.
     pub call_length_ms: f64,
+    /// A call to an application as one is usually written, in place of any use of the API.
+    pub real: bool,
 }
 
 impl Dials {
@@ -421,12 +406,13 @@ impl Dials {
         Dials {
             randomness: randomness(seed),
             call_length_ms: length.clamp(*CALL_LENGTH_MS.start(), *CALL_LENGTH_MS.end()),
+            real: false,
         }
     }
 
     /// A pure conversation nobody hangs up: what the soak and the coherence tests want.
     pub fn conversation() -> Self {
-        Dials { randomness: 0.0, call_length_ms: f64::INFINITY }
+        Dials { randomness: 0.0, call_length_ms: f64::INFINITY, real: false }
     }
 }
 
@@ -488,6 +474,8 @@ struct Talk {
     current_speaker: Option<Speaker>,
     /// Who is on the line this run.
     persona: Persona,
+    /// What they do at chosen moments of the agent's turn.
+    acts: Acts,
     /// The developer's program this run.
     host: Host,
     /// How the models, outputs and room behave this run.
@@ -496,6 +484,10 @@ struct Talk {
     randomness: f64,
     /// How long this call lasts, in ms of virtual time; see [`CALL_LENGTH_MS`].
     call_length_ms: f64,
+    /// See [`Dials::real`].
+    real: bool,
+    /// How many turns the person finished.
+    num_turns: u32,
     /// The call is being ended: no second ending starts inside the first.
     ending: bool,
     /// The `VoiceTask` coins, a stream of their own: a run without tasks draws as it always did.
@@ -505,6 +497,8 @@ struct Talk {
     /// At most one scripted keypad workflow per call; the uniform search still probes misuse.
     keypad_done: bool,
     tool_events: BTreeMap<u32, VecDeque<(u64, Input)>>,
+    /// When a real call's application answers each hook, and what.
+    hook_events: BTreeMap<u32, VecDeque<(u64, Input)>>,
 }
 
 /// Plumbing: how an input reaches the driver, and the small draws.
@@ -518,6 +512,11 @@ impl Talk {
     ) -> Self {
         // A provider delay strays from the measured ones as often as the run makes a uniform move.
         setup.stray = dials.randomness / (1.0 + dials.randomness);
+        let rng = &mut Rng::with_seed(seed ^ 0x0000_0000_486f_7374);
+        let (mut host, mut providers) = (Host::draw(rng), Providers::draw(seed));
+        if dials.real {
+            (host, providers) = (host.usual(rng), providers.usual());
+        }
         Self {
             run: Run::start(&setup, seed, policy).await,
             outcome: Outcome {
@@ -539,15 +538,19 @@ impl Talk {
             // bytes -- so a caller and a program never share a coin, and adding a rate to one never
             // changes the other.
             persona: Persona::draw(&mut Rng::with_seed(seed ^ 0x0050_6572_736f_6e61)),
-            host: Host::draw(&mut Rng::with_seed(seed ^ 0x0000_0000_486f_7374)),
-            providers: Providers::draw(seed),
+            acts: Acts::draw(seed),
+            host,
+            providers,
             randomness: dials.randomness,
             call_length_ms: dials.call_length_ms,
+            real: dials.real,
+            num_turns: 0,
             ending: false,
             tasks: Rng::with_seed(seed ^ 0x0000_0056_5461_736b),
             tool_rng: Rng::with_seed(seed ^ 0x546f_6f6c_426f_6479),
             keypad_done: false,
             tool_events: BTreeMap::new(),
+            hook_events: BTreeMap::new(),
         }
     }
 
@@ -566,7 +569,7 @@ impl Talk {
     /// developer or a barge-in interrupting, or the call ending.
     async fn cut_in_flight(&mut self) -> Result<(), Halt> {
         let in_flight = |talk: &Self| talk.run.registry.storage_in_flight();
-        if self.ending || !in_flight(self) || self.rng.u8(0..100) >= CUT_IN_FLIGHT {
+        if self.ending || !in_flight(self) || self.rng.u8(0..100) >= self.providers.storage_cuts {
             return Ok(());
         }
         for _ in 0..self.rng.u8(0..8) {
@@ -698,6 +701,7 @@ impl Talk {
                 .filter(|row| {
                     hosts(row) && !matches!(row, Input::Drain { .. } | Input::Close { .. })
                 })
+                .filter_map(|row| if self.real { application::as_usual(row) } else { Some(row) })
                 .collect();
             (!offered.is_empty()).then(|| sampler.pick(&offered).clone())
         };
@@ -710,7 +714,11 @@ impl Talk {
     /// A beat of whatever the conversation is doing: the developer may call the API, a camera
     /// delivers frames, a playing speaker may reset.
     async fn beat(&mut self) -> Result<(), Halt> {
-        if !self.ending && self.run.record.now().at_ms as f64 >= self.call_length_ms {
+        if self.over() {
+            return Err(Halt::Ended);
+        }
+        let ends = self.run.record.now().at_ms as f64 >= self.call_length_ms && self.may_end();
+        if !self.ending && ends {
             return self.hang_up().await;
         }
         self.act().await
@@ -882,6 +890,7 @@ impl Talk {
         if refused {
             self.send(Input::Close { drain: false }).await?;
         }
+        self.last_words().await?;
         for _ in 0..CLOSING_BEATS {
             self.advance(BEAT_MS).await?;
             self.act().await?;
@@ -893,7 +902,8 @@ impl Talk {
     fn wait(&mut self, ms: Millis) -> Millis {
         if self.rng.u8(0..100) < self.providers.aims {
             let mut sampler = Sampler::new(&self.run.record, &mut self.rng);
-            return uniform::aim_at_armed_timer(&self.run.record, &mut sampler).unwrap_or(ms);
+            let aimed = uniform::aim_at_armed_timer(&self.run.record, &mut sampler);
+            return aimed.filter(|at| !self.real || at.0 <= AIMED_WAIT_MS).unwrap_or(ms);
         }
         ms
     }
@@ -903,6 +913,9 @@ impl Talk {
         // synthesis the driver opens fails at the open until the provider comes back.
         if self.providers.voice_down {
             self.send(Input::TtsOutage { down: true }).await?;
+        }
+        if self.real {
+            self.greet().await?;
         }
         let mut barged = false;
         loop {
@@ -915,7 +928,10 @@ impl Talk {
                 return Err(Halt::Ended);
             }
             // The person drops off the call and comes back a few seconds later.
-            if self.run.setup.room.is_some() && self.rng.u8(0..100) < self.persona.leaves {
+            if self.run.setup.room.is_some()
+                && self.may_end()
+                && self.rng.u8(0..100) < self.persona.leaves
+            {
                 self.send(Input::Room { event: RoomIn::Unlinked }).await?;
                 let away = Millis(self.rng.u64(500..5_000));
                 self.advance(away.0).await?;
@@ -943,7 +959,7 @@ impl Talk {
                 self.send(Input::Room { event: guest }).await?;
             }
             // On the console, the developer's TUI asks the session things as the call goes.
-            if self.run.setup.console && self.rng.u8(0..100) < self.persona.leaves {
+            if self.run.setup.console && !self.real && self.rng.u8(0..100) < self.persona.leaves {
                 let ask: ConsoleAsk = self.draw();
                 self.send(Input::Console { ask }).await?;
             }
@@ -956,6 +972,11 @@ impl Talk {
                 self.beat().await?;
                 continue;
             };
+            if self.line_left_ms().is_some() {
+                self.acts.aim(false);
+                self.cues().await?;
+            }
+            self.long_silence().await?;
             if self.rng.u8(0..100) < self.host.unprompted {
                 self.stray().await?;
             }
@@ -970,6 +991,7 @@ impl Talk {
             let verdicts = self.verdicts(&speech);
             self.stretch(mic, &speech, verdicts).await?;
             if done {
+                self.num_turns += 1;
                 // The host commits with the public API defaults; boundary timeouts belong to
                 // adversarial exploration rather than the person's ordinary turn.
                 if self.run.setup.turn == TurnMode::Manual {
@@ -984,8 +1006,10 @@ impl Talk {
             } else {
                 // A pause for thought, then more words: the agent should not get a turn here,
                 // and whether it takes one anyway is the endpointing decision under test.
-                let pause = self.segment(false, false);
-                self.stretch(mic, &pause, Vec::new()).await?;
+                if !self.pause_into_reply(mic).await? {
+                    let pause = self.segment(false, false);
+                    self.stretch(mic, &pause, Vec::new()).await?;
+                }
                 barged = false;
             }
         }
@@ -998,6 +1022,8 @@ impl Talk {
     /// the hooks, the playout -- round by round, while the model streams on its own clock. Returns
     /// whether the person is about to talk over a playout still going.
     async fn reply(&mut self) -> Result<bool, Halt> {
+        self.acts.aim(true);
+        self.cues().await?;
         let wait = Millis(self.rng.u64(ENDPOINT_MS) * self.persona.patience / 100);
         let wait = self.wait(wait);
         self.advance(wait.0).await?;
@@ -1053,6 +1079,8 @@ impl Talk {
                     rows.push(Input::TtsFail { tts: Ref::new(tts) });
                 }
             }
+            // a real call's hooks are answered on their own clock
+            let hooks = if self.real { Vec::new() } else { hooks };
             for hook in hooks {
                 let answer = self.draw::<HookAnswer>();
                 let text = self.line();
@@ -1067,6 +1095,7 @@ impl Talk {
             for row in rows {
                 self.send(row).await?;
             }
+            self.cues().await?;
             if self.listen().await? {
                 return Ok(true);
             }

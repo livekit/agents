@@ -46,6 +46,7 @@ impl Rule for SpeechIsHeard {
             waited_on_a_stalled_voice,
             waited_on_a_voice_fed_after_its_open,
             waited_on_its_storage_receipt,
+            waited_on_the_stores_lease,
             waited_on_a_voice_open_never_answered,
             waited_on_its_voices_read_never_answered,
             waited_on_an_output_holding_its_frame,
@@ -350,18 +351,19 @@ fn waits_on(r: &Recording, speech: u64, made: u64, deadline: u64) -> Option<&'st
     if OWED.iter().any(|k| open(*k)) {
         return Some("owed by the case");
     }
-    // Its turn reported, the speech is done once the store's receipt comes (seed 12956).
+    // the speech waits on the store: to let it begin, or for the receipt of its turn's report
     let storage = r.host_view().storage();
     let committing = storage.iter().filter(|(at, _)| before(at)).any(|(_, step)| {
         matches!(step, StorageStep::Requested { speech: id, operation }
             if *id == speech
-                && matches!(operation, StorageOperation::Settle | StorageOperation::Abandon)
+                && matches!(operation, StorageOperation::Acquire
+                    | StorageOperation::Settle | StorageOperation::Abandon)
                 && !storage.iter().any(|(at, answered)| before(at) && matches!(answered,
                     StorageStep::Answered { speech: s, operation: op, .. }
                         if s == id && op == operation)))
     });
     if committing {
-        return Some("its storage receipt");
+        return Some("the store");
     }
     // The text this speech asked its voice to speak before the bound: a stream that produced
     // some of it is the speech's own. A realtime message voiced from its first words on feeds
@@ -663,6 +665,19 @@ fn waited_on_its_storage_receipt() -> Recording {
         .speech(4, Handle::live())
         .later(BOUND_MS - 1)
         .storage(StorageStep::Requested { speech: 4, operation: settle })
+        .later(BOUND_MS * 2)
+        .done()
+}
+
+/// A reply that may not begin: the store has not answered its request for the conversation.
+fn waited_on_the_stores_lease() -> Recording {
+    use lk_agents_voice::agent_session::machine::activity::scheduling::SpeechKind;
+    let acquire = StorageOperation::Acquire;
+    Authored::new()
+        .output(true)
+        .speech_created(4, SpeechKind::GenerateReply)
+        .speech(4, Handle::live())
+        .storage(StorageStep::Requested { speech: 4, operation: acquire })
         .later(BOUND_MS * 2)
         .done()
 }

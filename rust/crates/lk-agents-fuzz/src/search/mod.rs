@@ -1,10 +1,12 @@
 mod conversation;
+mod real_call;
 mod setup;
 mod uniform;
 
 pub use conversation::{
     Dials, STT_MODELS, SttModel, explore, explore_at, explore_with, randomness,
 };
+pub use real_call::real_call_setup;
 pub use setup::sample_setup;
 
 // Search chooses setup, actors, timing and which input candidates to use. `input/` defines

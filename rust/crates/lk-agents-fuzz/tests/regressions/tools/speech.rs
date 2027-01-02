@@ -550,3 +550,71 @@ mod tool_answered_after_its_speech_failed {
         assert!(!failed.iter().any(|c| c == "tool_output_follows_outcome"), "{failed:?}");
     }
 }
+
+mod cut_reply_releases_its_waiting_tool {
+    //! A tool of a reply cut by its own run asks for the foreground: the call goes on.
+    use lk_agents_fuzz::drive::{Run, Setup, StorageSetup, simulate};
+    use lk_agents_fuzz::input::{AgentText, Input, Millis, Ref, ToolAnswer, ToolArgs, UserText};
+    use lk_agents_fuzz::record::{Fault, Site};
+
+    /// Arms the one hazard this case draws: the reply's first tool crashes.
+    const FIRST_TOOL_CRASHES: u64 = 1121;
+
+    // the cut reply counts as busy while its tool waits for idle, so the handoff never lands
+    #[test]
+    #[ignore = "reproduces: a cut reply and its tool wait for each other, and the agent is silent to the close"]
+    fn the_person_is_answered_after_a_cut_reply_hands_the_call_over() {
+        let wait = |ms| Input::Advance { ms: Millis(ms) };
+        let lookup = || Input::LlmToolCall {
+            chat: Ref::new(0),
+            name: "lookup".into(),
+            args: ToolArgs("{}".into()),
+        };
+        let setup = Setup {
+            stt: true,
+            tools: vec!["lookup".into()],
+            stress: Some(FIRST_TOOL_CRASHES),
+            storage: Some(StorageSetup::default()),
+            ..Setup::default()
+        };
+        let inputs = [
+            Input::GenerateReply { user_input: None, instructions: None, allow: None },
+            wait(20),
+            lookup(),
+            lookup(),
+            wait(100),
+            Input::ToolAnswered {
+                tool: Ref::new(1),
+                answer: ToolAnswer::AfterIdle,
+                text: AgentText(String::new()),
+            },
+            wait(100),
+            Input::Handoff {
+                agent: "billing".into(),
+                instructions: AgentText("Help with billing.".into()),
+                tools: Vec::new(),
+                turn: None,
+            },
+            wait(100),
+            Input::SttStart { stt: Ref::new(0) },
+            Input::SttFinal {
+                utterance: Ref::new(0),
+                text: UserText("can you hear me".into()),
+                speaker: None,
+            },
+            Input::SttEnd { utterance: Ref::new(0) },
+            wait(10_000),
+        ];
+        let run = simulate(async {
+            let mut run = Run::start(&setup, 0, Default::default()).await;
+            for input in &inputs {
+                run.apply(input).await;
+            }
+            run
+        });
+        let faults: Vec<_> = run.record.faults().iter().map(|(_, s, f)| (*s, *f)).collect();
+        assert_eq!(faults, [(Site::ToolBody, Fault::Panic)], "the seed arms only the crash");
+        let requests = run.record.inference_view().requests().len();
+        assert_eq!(requests, 2, "the model was never asked to answer the person");
+    }
+}
