@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import os
 import re
@@ -201,7 +202,13 @@ class KasamilaAPI:
                 data = result["data"]
                 assert isinstance(data, dict)
                 return data
-        except (aiohttp.ClientError, ValueError, TimeoutError, OSError):
+        except (
+            aiohttp.ClientError,
+            ValueError,
+            TimeoutError,
+            asyncio.TimeoutError,
+            OSError,
+        ):
             raise KasamilaException("Kasamila Runtime request failed") from None
 
     async def list_releases(self) -> dict[str, Any]:

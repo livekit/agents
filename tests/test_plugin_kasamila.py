@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -184,3 +185,14 @@ def test_api_requires_server_key(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_api_rejects_untrusted_origin() -> None:
     with pytest.raises(kasamila.KasamilaException, match="Untrusted"):
         kasamila.KasamilaAPI(api_base="https://evil.example")
+
+
+@pytest.mark.parametrize("error", [asyncio.TimeoutError(), TimeoutError()])
+async def test_request_converts_timeouts_to_kasamila_exception(error: Exception) -> None:
+    class TimeoutSession:
+        def request(self, *args: Any, **kwargs: Any) -> Any:
+            raise error
+
+    service = kasamila.KasamilaAPI(api_key="server-only", session=TimeoutSession())  # type: ignore[arg-type]
+    with pytest.raises(kasamila.KasamilaException, match="Kasamila Runtime request failed"):
+        await service.list_releases()
