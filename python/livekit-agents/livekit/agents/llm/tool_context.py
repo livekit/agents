@@ -4,6 +4,7 @@ import asyncio
 import functools
 import inspect
 import itertools
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -584,17 +585,22 @@ class _FilteredToolset(AsyncToolset):
         super().__init__(id=inner.id, tool_handling=handling)
         self._inner = inner
         self._predicate = predicate
-        self._views: dict[int, tuple[Toolset, _FilteredToolset]] = {}
+        # a view holds its toolset, so the id stays unique while the entry exists
+        self._views: weakref.WeakValueDictionary[int, _FilteredToolset] = (
+            weakref.WeakValueDictionary()
+        )
+
+    def _view(self, toolset: Toolset) -> _FilteredToolset:
+        if (view := self._views.get(id(toolset))) is None:
+            view = self._views[id(toolset)] = _FilteredToolset(toolset, self._predicate)
+        return view
 
     @property
     def tools(self) -> Sequence[Tool | Toolset]:
         kept: list[Tool | Toolset] = []
         for tool in self._inner.tools:
             if isinstance(tool, Toolset):
-                cached = self._views.get(id(tool))
-                if cached is None or cached[0] is not tool:
-                    cached = self._views[id(tool)] = (tool, _FilteredToolset(tool, self._predicate))
-                kept.append(cached[1])
+                kept.append(self._view(tool))
             elif self._predicate(tool):
                 kept.append(tool)
         return kept
@@ -604,12 +610,7 @@ class _FilteredToolset(AsyncToolset):
 
     def for_run(self, ctx: RunContext[Any]) -> Toolset:
         inner = self._inner.for_run(ctx)
-        if inner is self._inner:
-            return self
-        cached = self._views.get(id(inner))
-        if cached is None or cached[0] is not inner:
-            cached = self._views[id(inner)] = (inner, _FilteredToolset(inner, self._predicate))
-        return cached[1]
+        return self if inner is self._inner else self._view(inner)
 
 
 def tools_for_run(tools: Sequence[Tool | Toolset], ctx: RunContext[Any]) -> list[Tool | Toolset]:

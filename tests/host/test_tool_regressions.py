@@ -24,6 +24,7 @@ from livekit.agents import (
     function_tool,
     llm,
 )
+from livekit.agents.beta import ToolSearchToolset
 from livekit.agents.llm import ChatContext, Tool, ToolContext
 from livekit.agents.llm.utils import (
     bind_function_arguments,
@@ -600,3 +601,61 @@ async def test_a_verbatim_question_reaches_the_person_as_written(on_call: bool) 
             if i.type == "message" and i.role == "assistant"
         ]
         assert said == [QUESTION]
+
+
+@function_tool
+async def refund_order() -> str:
+    """Refund an order."""
+    return "refunded"
+
+
+def _offered(model: FakeLLM) -> list[list[str]]:
+    return [[tool.id for tool in tools] for tools in model.tools]
+
+
+# Catches: one call's search changing the tools offered in another call.
+async def test_a_tool_search_loads_tools_for_its_own_call_only() -> None:
+    desk = Agent(instructions="Help.", tools=[ToolSearchToolset(id="s", tools=[refund_order])])
+    searching, other = FakeLLM([tool_call("tool_search", query="refund"), "ok"]), FakeLLM(["hi"])
+    async with VoiceSession(llm=searching) as a, VoiceSession(llm=other) as b:
+        await a.start(desk)
+        await a.generate_reply(user_input="refund me")
+        await b.start(desk)
+        await b.generate_reply(user_input="hi")
+    assert _offered(other) == [["tool_search"]]
+
+
+# Catches: the same leak between overlapping text runs.
+async def test_a_tool_search_loads_tools_for_its_own_run_only() -> None:
+    model = FakeLLM([tool_call("tool_search", query="refund"), tool_call("refund"), "hi", "done"])
+
+    @function_tool
+    async def refund() -> str:
+        """Refund an order."""
+        await desk.run("hi")  # another run, while this one has the tool loaded
+        return "refunded"
+
+    search = ToolSearchToolset(id="s", tools=[refund])
+    desk = Agent(instructions="Help.", llm=model, tools=[search])
+    await desk.run("refund me")
+    loaded = ["tool_search", "refund"]
+    assert _offered(model) == [["tool_search"], loaded, ["tool_search"], loaded]
+
+
+# Catches: each listing getting its own `tool_search`, which clash by name and abort the run.
+async def test_a_tool_search_listed_twice_is_offered_once() -> None:
+    model = FakeLLM([tool_call("tool_search", query="refund"), "ok"])
+    search = ToolSearchToolset(id="s", tools=[refund_order])
+    tools = [search, search, search.filtered(lambda tool: True)]
+    await Agent(instructions="Help.", llm=model, tools=tools).run("refund me")
+    assert _offered(model) == [["tool_search"], ["tool_search", "refund_order"]]
+
+
+# Catches: a search that finds nothing unloading the tools an earlier one found.
+async def test_a_tool_search_without_matches_keeps_the_loaded_tools() -> None:
+    found, nothing = (tool_call("tool_search", query=query) for query in ("refund", "weather"))
+    model = FakeLLM([found, nothing, "ok"])
+    search = ToolSearchToolset(id="s", tools=[refund_order])
+    await Agent(instructions="Help.", llm=model, tools=[search]).run("refund me")
+    loaded = ["tool_search", "refund_order"]
+    assert _offered(model) == [["tool_search"], loaded, loaded]
