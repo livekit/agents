@@ -418,6 +418,14 @@ fn a_provider_method_takes_the_operations_per_call_arguments_and_the_stream_keep
         "return await self._tts._core_native_listen(\n            language=self._language,\n            offset=self._offset,\n            conn_options=self._conn_options,\n        )\n"
     ));
     assert!(text.contains("from typing import TYPE_CHECKING, Any, cast\n"));
+
+    let omitted =
+        emit(&source.replace("default(conn_options = \"..types.DEFAULT\"), ", "")).unwrap();
+    assert!(
+        omitted.contains("conn_options=conn_options if conn_options is not None else NOT_GIVEN")
+    );
+    assert!(omitted.contains("self._given_conn_options: int | None = conn_options"));
+    assert!(omitted.contains("conn_options=self._given_conn_options"));
 }
 
 // Catches: the provider method taking the operation's name for a renamed parameter, a

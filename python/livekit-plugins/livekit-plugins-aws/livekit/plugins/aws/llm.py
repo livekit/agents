@@ -26,7 +26,6 @@ from botocore.exceptions import BotoCoreError, ClientError
 from livekit.agents import APIConnectionError, APIError, APIStatusError, TokenUsage, llm
 from livekit.agents.llm import ChatContext, FunctionToolCall, ToolChoice
 from livekit.agents.types import (
-    DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
     APIConnectOptions,
     NotGivenOr,
@@ -114,6 +113,7 @@ class LLM(llm.LLM):
         cache_tools: bool = False,
         supports_sampling_params: NotGivenOr[bool] = NOT_GIVEN,
         session: AioSession | None = None,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
         """
         Create a new instance of AWS Bedrock LLM.
@@ -147,7 +147,7 @@ class LLM(llm.LLM):
                 dropped instead of triggering a ValidationException. Defaults to NOT_GIVEN (auto-detect).
             session (AioSession, optional): Optional aiobotocore session to use.
         """  # noqa: E501
-        super().__init__()
+        super().__init__(conn_options=conn_options)
 
         self._sampling_params_warned = False
         self._forced_tool_choice_warned = False
@@ -195,7 +195,7 @@ class LLM(llm.LLM):
         chat_ctx: ChatContext,
         tools: list[llm.Tool] | None = None,
         parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
-        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
         temperature: NotGivenOr[float] = NOT_GIVEN,
         extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
@@ -300,7 +300,7 @@ class LLMStream(llm.LLMStream):
         *,
         chat_ctx: ChatContext,
         session: AioSession,
-        conn_options: APIConnectOptions,
+        conn_options: NotGivenOr[APIConnectOptions],
         tools: list[llm.Tool],
         extra_kwargs: dict[str, Any],
         cache_system: bool,

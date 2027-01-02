@@ -572,7 +572,6 @@ impl Driver {
             llm: agent.llm.clone(),
             host: agent.host.clone(),
             clock: self.clock.clone(),
-            conn_options: self.request.conn_options,
             entry,
         };
         let reporter = Reporter { id: invocation_id.clone(), tx: self.events_tx.clone() };

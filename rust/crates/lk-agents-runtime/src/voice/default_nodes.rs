@@ -163,7 +163,9 @@ impl lk_agents_abi::voice::nodes::DefaultNodes for DefaultNodes {
         calls: Option<Arc<dyn ProviderCalls>>,
         cx: telemetry::Cx,
     ) -> Result<NodeOutput<LlmChunk>, ApiConnectOptionsError> {
-        let conn_options = policy(conn_options, None)?;
+        if let Some(options) = conn_options {
+            options.validate()?;
+        }
         let req = ChatRequest {
             chat_ctx: ChatContext { items: chat_ctx },
             chat_ctx_host: Some(chat_ctx_host),
@@ -176,7 +178,7 @@ impl lk_agents_abi::voice::nodes::DefaultNodes for DefaultNodes {
         let calls = node_calls(calls);
         let cx = request_cx(env, calls.as_deref(), &cx);
         // One attempt per call: the node retries the request, as a reply's leg does.
-        let llm = crate::voice::session::llm_leg(llm, Some(conn_options));
+        let llm = crate::voice::session::llm_leg(llm, conn_options);
         let owner = owner(env, calls.as_deref());
         // Dropping or closing the output closes `tx`, which ends the request.
         Ok(NodeOutput::spawn(

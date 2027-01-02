@@ -15,8 +15,8 @@ use lk_agents_abi::evals::{
 };
 use lk_agents_abi::usage::TokenUsage;
 use lk_agents_abi::{
-    ChatContext, ChatMessage, ChatRequest, Clock, DEFAULT_API_CONNECT_OPTIONS,
-    HOST_TEARDOWN_TIMEOUT, Llm, LlmChunk, Role, StreamOutput, ToolChoice,
+    ChatContext, ChatMessage, ChatRequest, Clock, HOST_TEARDOWN_TIMEOUT, Llm, LlmChunk, Role,
+    StreamOutput, ToolChoice,
 };
 
 use crate::telemetry;
@@ -170,7 +170,7 @@ impl Judges {
             tools: vec![prompts::check_intent_tool()],
             tools_host: None,
             tools_host_extra: Vec::new(),
-            conn_options: DEFAULT_API_CONNECT_OPTIONS,
+            conn_options: None,
             parallel_tool_calls: None,
             tool_choice: Some(ToolChoice::Required),
             extra: Some(prompts::request_extra(&llm.model())),

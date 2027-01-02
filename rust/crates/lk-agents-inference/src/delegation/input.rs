@@ -20,7 +20,7 @@ pub async fn classify(
     background: &Background,
     cx: &telemetry::Cx,
     input: InputRoutingRequest,
-    options: ApiConnectOptions,
+    options: Option<ApiConnectOptions>,
 ) -> (Result<InputRoute, ProviderError>, Usage) {
     let request = ChatRequest {
         chat_ctx: ChatContext::new(vec![

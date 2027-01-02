@@ -7,7 +7,7 @@ from .._bindings import APIConnectionError, APIStatusError, APITimeoutError
 from .._generated import facades_inference_llm as _facades, public_inference_llm as _public
 from .._generated.public_inference_llm import *  # noqa: F403
 from ..llm.tool_context import Tool
-from ..types import APIConnectOptions
+from ..types import APIConnectOptions, NotGivenOr
 
 if TYPE_CHECKING:
     import openai
@@ -84,7 +84,7 @@ class LLMStream(llm.LLMStream):
         client: openai.AsyncClient,
         chat_ctx: llm.ChatContext,
         tools: list[Tool],
-        conn_options: APIConnectOptions,
+        conn_options: NotGivenOr[APIConnectOptions],
         extra_kwargs: dict[str, Any],
     ) -> None:
         super().__init__(llm_v, chat_ctx=chat_ctx, tools=tools, conn_options=conn_options)

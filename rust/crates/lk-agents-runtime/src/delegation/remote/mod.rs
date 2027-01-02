@@ -454,13 +454,14 @@ impl Delegation {
             .await
             .map_err(input_error)?;
         let (verdict, usage) = match owner.routing_model() {
-            Some(model) if !routing.candidates.is_empty() => {
+            Some((model, conn_options)) if !routing.candidates.is_empty() => {
                 let (verdict, usage) = lk_agents_inference::delegation::call::classify(
                     model,
                     &self.background,
                     &self.request.cx,
                     routing.clone(),
-                    self.request.conn_options,
+                    // Not the request's, which are the endpoint's.
+                    conn_options,
                 )
                 .await;
                 (Some(verdict), usage)

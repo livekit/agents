@@ -1477,7 +1477,7 @@ impl InferenceLlm {
     /// URL and key pair resolved from the given values, the environment and the server's
     /// settings; with `endpoint`, an OpenAI-compatible provider called with its own key and no
     /// LiveKit header.
-    #[pyo3(signature = (model, *, provider = None, base_url = None, api_key = None, api_secret = None, inference_class = None, extra_kwargs = None, endpoint = None))]
+    #[pyo3(signature = (model, *, provider = None, base_url = None, api_key = None, api_secret = None, inference_class = None, extra_kwargs = None, endpoint = None, conn_options = None))]
     fn __init__(
         slf: &Bound<'_, Self>,
         py: Python<'_>,
@@ -1489,6 +1489,7 @@ impl InferenceLlm {
         inference_class: ::std::option::Option<::std::string::String>,
         extra_kwargs: Option<Bound<'_, PyAny>>,
         endpoint: Option<Bound<'_, PyAny>>,
+        conn_options: Option<Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let once =
@@ -1515,6 +1516,9 @@ impl InferenceLlm {
                 )
             })
             .transpose()?;
+        let conn_options = conn_options
+            .map(|v| crate::generated::records::connect::api_connect_options_from_py(v.as_any()))
+            .transpose()?;
         let out = crate::py_calls::detached(py, || {
             <InferenceLlmImpl as ::lk_agents_abi::llm::inference::InferenceLlm>::new(
                 &env,
@@ -1528,6 +1532,7 @@ impl InferenceLlm {
                 inference_class,
                 extra_kwargs,
                 endpoint,
+                conn_options,
             )
         })
         .map_err(|e: ::lk_agents_abi::errors::Invalid| {
@@ -1572,6 +1577,19 @@ impl InferenceLlm {
             )
         });
         ::pyo3::PyResult::Ok(out)
+    }
+
+    /// The policy this client was given, which a session or run that supplies none keeps.
+    #[pyo3(name = "_core_conn_options")]
+    fn conn_options<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        crate::py_calls::check_pid()?;
+        let engine = self.engine()?;
+        let out = crate::py_calls::detached(py, || {
+            <InferenceLlmImpl as ::lk_agents_abi::llm::inference::InferenceLlm>::conn_options(
+                engine,
+            )
+        });
+        crate::generated::records::connect::api_connect_options_to_py(py, out)
     }
 
     /// Read by the next ``chat()``. ``extra_kwargs`` replaces the persistent kwargs, and
@@ -5678,6 +5696,7 @@ pub struct LlmProxy {
     instance_id: ::std::option::Option<usize>,
     label: ::std::string::String,
     retries_itself: bool,
+    conn_options: ::std::option::Option<::lk_agents_abi::ApiConnectOptions>,
     /// Appended to every awaited call once bound.
     conn: ::std::option::Option<::lk_agents_abi::ApiConnectOptions>,
 }
@@ -5744,6 +5763,15 @@ impl LlmProxy {
             let v = crate::py_calls::read(obj, "_core_retries_itself")?;
             v.extract::<bool>()?
         };
+        let conn_options = {
+            let v = crate::py_calls::read(obj, "_core_conn_options")?;
+            if v.is_none() {
+                Ok(None)
+            } else {
+                (crate::generated::records::connect::api_connect_options_from_py(v.as_any()))
+                    .map(Some)
+            }?
+        };
         Ok(LlmProxy {
             host,
             context,
@@ -5751,6 +5779,7 @@ impl LlmProxy {
             instance_id,
             label,
             retries_itself,
+            conn_options,
             conn: None,
         })
     }
@@ -5875,8 +5904,13 @@ impl ::lk_agents_abi::Llm for LlmProxy {
     ) -> ::std::option::Option<::std::sync::Arc<dyn ::lk_agents_abi::Llm>> {
         Some(::std::sync::Arc::new(Self {
             conn: Some(::std::clone::Clone::clone(conn)),
+            conn_options: Some(::std::clone::Clone::clone(conn)),
             ..::std::clone::Clone::clone(self)
         }))
+    }
+
+    fn conn_options(&self) -> ::std::option::Option<::lk_agents_abi::ApiConnectOptions> {
+        ::std::clone::Clone::clone(&self.conn_options)
     }
 
     fn failed(&self, error: ::lk_agents_abi::errors::ProviderError, recoverable: bool) {

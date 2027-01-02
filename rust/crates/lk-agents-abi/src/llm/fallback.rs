@@ -142,7 +142,7 @@ pub trait FallbackLlmAdapter {
         native_retries,
         method = "chat",
         base_args(chat_ctx, tools, conn_options),
-        default(tools = "builtins.None", conn_options = "..types.DEFAULT_API_CONNECT_OPTIONS"),
+        default(tools = "builtins.None"),
         annotation(
             chat_ctx = "livekit.agents.llm.ChatContext",
             tools = "list[livekit.agents.llm.Tool] | None",

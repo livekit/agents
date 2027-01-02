@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, cast
 
 from .. import _bindings, _core
-from ..types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN
+from ..types import NOT_GIVEN
 from ..utils import is_given
 from .llm import LLM as BaseLLM, LLMStream
 
@@ -39,6 +39,7 @@ class LLM(_core.InferenceLlm, BaseLLM):
         inference_class: NotGivenOr[InferenceClass] = NOT_GIVEN,
         extra_kwargs: NotGivenOr[ChatCompletionOptions | dict[str, Any]] = NOT_GIVEN,
         endpoint: NotGivenOr[ProviderEndpoint] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
         """A LiveKit Inference LLM.
 
@@ -51,6 +52,8 @@ class LLM(_core.InferenceLlm, BaseLLM):
             inference_class: The scheduling class of its requests.
             extra_kwargs: Request options sent with every completion.
             endpoint: A provider plugin's own endpoint in place of the gateway.
+            conn_options: The timeouts and retries of its requests, unless the session or the call
+                sets its own.
         """
         _core.InferenceLlm.__init__(
             self,
@@ -62,6 +65,7 @@ class LLM(_core.InferenceLlm, BaseLLM):
             inference_class=inference_class if is_given(inference_class) else None,
             extra_kwargs=dict(extra_kwargs) if is_given(extra_kwargs) else None,
             endpoint=endpoint if is_given(endpoint) else None,
+            conn_options=conn_options if is_given(conn_options) else None,
         )
         BaseLLM.__init__(self)
 
@@ -87,7 +91,7 @@ class LLM(_core.InferenceLlm, BaseLLM):
         *,
         chat_ctx: ChatContext,
         tools: list[Tool] | None = None,
-        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
         tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
         response_format: NotGivenOr[Any] = NOT_GIVEN,
@@ -98,7 +102,7 @@ class LLM(_core.InferenceLlm, BaseLLM):
             llm=cast("llm.LLM", self),
             chat_ctx=chat_ctx,
             tools=tools,
-            conn_options=conn_options,
+            conn_options=conn_options if is_given(conn_options) else self._core_conn_options(),
             parallel_tool_calls=parallel_tool_calls if is_given(parallel_tool_calls) else None,
             tool_choice=tool_choice if is_given(tool_choice) else None,
             response_format=response_format if is_given(response_format) else None,

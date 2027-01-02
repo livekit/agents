@@ -46,7 +46,9 @@ BASES: dict[str, tuple[Path, frozenset[str]]] = {
     ),
     "LLM": (
         AGENTS / "_generated" / "llm.py",
-        frozenset({"_core_instance_id", "_core_label", "_core_retries_itself"}),
+        frozenset(
+            {"_core_instance_id", "_core_label", "_core_retries_itself", "_core_conn_options"}
+        ),
     ),
     "RealtimeModel": (
         AGENTS / "_generated" / "realtime.py",

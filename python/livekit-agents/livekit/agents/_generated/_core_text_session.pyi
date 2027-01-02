@@ -13,7 +13,6 @@ from livekit.agents.a2a import _Delegation
 from .._core import _core_RunResources, _core_RunStream
 from .agent_run import SayOutcome
 from .chat_items import ChatItem
-from .connect import APIConnectOptions
 from .delegation import DelegationOptions
 from .text_session import (
     LocalAgentTool,
@@ -82,7 +81,6 @@ class _core_LocalInteraction:
         arguments: object,
         history: Sequence[ChatItem],
         live: bool,
-        conn_options: APIConnectOptions,
     ) -> ToolOutcome:
         """Run the child on `arguments` from the parent's `history`, under the caller's span: its
         tools' progress reaches `host.progress`; on a call (`live`) the request is announced

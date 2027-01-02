@@ -30,7 +30,6 @@ from livekit.agents import llm, utils
 from livekit.agents.llm import ToolChoice
 from livekit.agents.llm.chat_context import ChatContext
 from livekit.agents.types import (
-    DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
     APIConnectOptions,
     NotGivenOr,
@@ -67,8 +66,9 @@ class LLMAdapter(llm.LLM[Never], Generic[ContextT]):
         context: ContextT | None = None,
         subgraphs: bool = False,
         stream_mode: StreamMode | list[StreamMode] = "messages",
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
-        super().__init__()
+        super().__init__(conn_options=conn_options)
         modes = {stream_mode} if isinstance(stream_mode, str) else set(stream_mode)
         unsupported = modes - _SUPPORTED_MODES
         if unsupported:
@@ -95,7 +95,7 @@ class LLMAdapter(llm.LLM[Never], Generic[ContextT]):
         *,
         chat_ctx: ChatContext,
         tools: list[llm.Tool] | None = None,
-        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         # these are unused, since tool execution takes place in langgraph
         parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
         tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
@@ -121,7 +121,7 @@ class LangGraphStream(llm.LLMStream, Generic[ContextT]):
         *,
         chat_ctx: ChatContext,
         tools: list[llm.Tool],
-        conn_options: APIConnectOptions,
+        conn_options: NotGivenOr[APIConnectOptions],
         graph: _StreamingGraph[ContextT],
         config: RunnableConfig | None = None,
         context: ContextT | None = None,

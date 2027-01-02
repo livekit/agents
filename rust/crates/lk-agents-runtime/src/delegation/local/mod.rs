@@ -18,8 +18,7 @@ use lk_agents_abi::resources::{LlmRef, ResourceId};
 use lk_agents_abi::text_session::{LocalAgentTool, LocalInteraction as Port, TextSessionAgent};
 use lk_agents_abi::usage::Usage;
 use lk_agents_abi::{
-    ApiConnectOptions, ChatItem, ChatMessage, Clock, FunctionCall, HOST_TEARDOWN_TIMEOUT, Role,
-    Spawner, WallAnchor,
+    ChatItem, ChatMessage, Clock, FunctionCall, HOST_TEARDOWN_TIMEOUT, Role, Spawner, WallAnchor,
 };
 use lk_agents_core::delegation::local::{self as agent_tool, Step};
 use lk_agents_core::tool_outcome::Mode;
@@ -86,7 +85,6 @@ impl Port for LocalInteraction {
         arguments: Value,
         history: Vec<ChatItem>,
         live: bool,
-        conn_options: ApiConnectOptions,
         context: CallContext,
         cx: telemetry::Cx,
     ) -> Result<ToolOutcome, Invalid> {
@@ -107,7 +105,6 @@ impl Port for LocalInteraction {
             host,
             context,
             cx,
-            conn_options,
             stop,
         };
         // A process task: a dropped `run` leaves it to the host, which stops it in the same turn
@@ -205,7 +202,6 @@ struct Delegate {
     host: Arc<dyn DelegationHost>,
     context: CallContext,
     cx: telemetry::Cx,
-    conn_options: ApiConnectOptions,
     stop: CancellationToken,
 }
 
@@ -316,7 +312,6 @@ impl Delegate {
             tools_host: self.child.tools_host.clone(),
             host: self.child.host.clone(),
             clock: self.clock.clone(),
-            conn_options: self.conn_options,
             entry,
         };
         let operation = telemetry::GenAiOperation::InvokeAgent;

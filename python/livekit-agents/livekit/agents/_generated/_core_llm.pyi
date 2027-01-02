@@ -279,6 +279,7 @@ class InferenceLlm:
         inference_class: str | None = None,
         extra_kwargs: dict[str, object] | None = None,
         endpoint: ProviderEndpoint | None = None,
+        conn_options: APIConnectOptions | None = None,
     ) -> None:
         """A client of `model`. Starts nothing. On the LiveKit Inference gateway by default, its
         URL and key pair resolved from the given values, the environment and the server's
@@ -293,6 +294,8 @@ class InferenceLlm:
     @property
     def _core_inference_class(self) -> str | None:
         """The scheduling class of its requests."""
+    def _core_conn_options(self) -> APIConnectOptions:
+        """The policy this client was given, which a session or run that supplies none keeps."""
     def _core_update_options(
         self,
         *,

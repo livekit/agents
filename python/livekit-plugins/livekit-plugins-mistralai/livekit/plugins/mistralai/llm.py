@@ -18,13 +18,13 @@ from livekit.agents import (
     TokenUsage,
     llm,
 )
+from livekit.agents.http.httpx import apply_timeouts, request_options
 from livekit.agents.llm import (
     ChatChunk,
     ChatContext,
     ToolChoice,
 )
 from livekit.agents.types import (
-    DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
     APIConnectOptions,
     NotGivenOr,
@@ -112,6 +112,7 @@ class LLM(llm.LLM):
         random_seed: NotGivenOr[int] = NOT_GIVEN,
         tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
         max_completion_tokens: NotGivenOr[int] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
         """Create a new instance of MistralAI LLM.
 
@@ -139,7 +140,7 @@ class LLM(llm.LLM):
             max_completion_tokens: The max. number of tokens the LLM can
                 output.
         """
-        super().__init__()
+        super().__init__(conn_options=conn_options)
         self._opts = _LLMOptions(
             model=model if is_given(model) else DEFAULT_MODEL,
             api_mode=ApiMode(api_mode) if is_given(api_mode) else ApiMode.CONVERSATIONS,
@@ -157,12 +158,20 @@ class LLM(llm.LLM):
         mistral_api_key = api_key if is_given(api_key) else os.environ.get("MISTRAL_API_KEY")
         if not client and not mistral_api_key:
             raise ValueError("Mistral AI API key is required. Set MISTRAL_API_KEY or pass api_key")
-        self._owns_client = client is None
-        self._client = client or Mistral(api_key=mistral_api_key)
+        self._http_client = None
+        if client is None:
+            self._http_client = httpx.AsyncClient(
+                follow_redirects=True, event_hooks={"request": [apply_timeouts]}
+            )
+            client = Mistral(api_key=mistral_api_key, async_client=self._http_client)
+        self._client = client
 
     async def aclose(self) -> None:
-        if self._owns_client:
-            await close_client(self._client)
+        if self._http_client is not None:
+            try:
+                await close_client(self._client)
+            finally:
+                await self._http_client.aclose()
 
     async def _prewarm_impl(self) -> None:
         await self._client.models.list_async()
@@ -212,7 +221,7 @@ class LLM(llm.LLM):
         *,
         chat_ctx: ChatContext,
         tools: list[llm.Tool] | None = None,
-        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
         tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
         extra_kwargs: NotGivenOr[Mapping[str, JsonValue]] = NOT_GIVEN,
@@ -269,7 +278,7 @@ class LLMStream(llm.LLMStream):
         client: Mistral,
         chat_ctx: ChatContext,
         tools: list[llm.Tool],
-        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         extra_kwargs: dict[str, Any],
         tool_choice: ToolChoice | None = None,
         parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
@@ -277,6 +286,7 @@ class LLMStream(llm.LLMStream):
         super().__init__(llm_v, chat_ctx=chat_ctx, tools=tools, conn_options=conn_options)
         self._model = model
         self._api_mode = api_mode
+        self._uses_sdk_timeout = llm_v._http_client is None
         self._client = client
         self._extra_kwargs = extra_kwargs
         self._tool_choice = tool_choice
@@ -286,12 +296,18 @@ class LLMStream(llm.LLMStream):
         self._provider_tool_args: dict[str, str] = {}
 
     async def _run(self) -> None:
-        if self._api_mode == ApiMode.CHAT_COMPLETIONS:
-            await self._run_chat_completions()
-        else:
-            await self._run_conversations()
+        # An injected client keeps its transport. Its SDK accepts only a single timeout.
+        timeout_ms = request_timeout_ms(self._conn_options) if self._uses_sdk_timeout else None
+        token = request_options.set(self._conn_options)
+        try:
+            if self._api_mode == ApiMode.CHAT_COMPLETIONS:
+                await self._run_chat_completions(timeout_ms)
+            else:
+                await self._run_conversations(timeout_ms)
+        finally:
+            request_options.reset(token)
 
-    async def _run_conversations(self) -> None:
+    async def _run_conversations(self, timeout_ms: int | None) -> None:
         self._emitted_tool_calls = set()
         self._provider_tool_args = {}
         try:
@@ -309,7 +325,7 @@ class LLMStream(llm.LLMStream):
                 inputs=entries,
                 model=self._model,
                 instructions=extra_data.instructions,
-                timeout_ms=request_timeout_ms(self._conn_options),
+                timeout_ms=timeout_ms,
                 retries=None,
                 **start_kwargs,
                 **self._extra_kwargs,
@@ -339,7 +355,7 @@ class LLMStream(llm.LLMStream):
         except Exception as e:
             raise APIConnectionError() from e
 
-    async def _run_chat_completions(self) -> None:
+    async def _run_chat_completions(self, timeout_ms: int | None) -> None:
         if any(isinstance(t, MistralTool) for t in self._tool_ctx.provider_tools):
             raise ValueError(
                 "Provider tools (WebSearch, DocumentLibrary, CodeInterpreter, "
@@ -386,7 +402,7 @@ class LLMStream(llm.LLMStream):
             async_response = await self._client.chat.stream_async(
                 model=self._model,
                 messages=chat_messages,
-                timeout_ms=request_timeout_ms(self._conn_options),
+                timeout_ms=timeout_ms,
                 retries=None,
                 **call_kwargs,
             )

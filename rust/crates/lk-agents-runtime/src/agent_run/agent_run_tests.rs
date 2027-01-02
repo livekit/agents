@@ -423,7 +423,6 @@ fn setup(
         llm,
         host: host.clone(),
         clock: Arc::new(RealClock::new()),
-        conn_options: Default::default(),
         entry,
     };
     let spawner: Arc<dyn Spawner> = Arc::new(lk_agents_net::task::TokioSpawner::current());
@@ -734,7 +733,6 @@ async fn the_runner_refuses_an_invalid_definition_and_streams_a_run_to_its_resul
             )),
             history: vec![],
             delegated: false,
-            conn_options: Default::default(),
             host_context: HostRef::new(0, &registry),
             parent: None,
         })

@@ -19,7 +19,6 @@ if TYPE_CHECKING:
 
     from .agent_run import AgentDefinition, RunFinished, RunInputRequirement, StreamEvent
     from .chat_items import ChatItem
-    from .connect import APIConnectOptions
     from .session_snapshot import FrameId, _SessionSnapshot
 
 ChatHistory: TypeAlias = Literal["fresh", "fork"]
@@ -58,7 +57,6 @@ class TextSessionRequest:
     task_id: str | None = None
     message: ChatItem
     delegated: bool
-    conn_options: APIConnectOptions
 
 
 @dataclass(kw_only=True, slots=True)

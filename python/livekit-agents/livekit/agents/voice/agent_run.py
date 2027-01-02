@@ -85,7 +85,6 @@ from ..llm.utils import (
     validated_arguments,
 )
 from ..log import logger
-from ..types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
 from . import _BindingContextVar, _VoiceBinding
 from .events import Context_T, RunContext
 from .io import SpeechHandle
@@ -151,7 +150,6 @@ class _TextRun(Generic[Context_T]):
         history: list[ChatItem],
         context: Context_T,
         hooks: RunHooks | None,
-        conn_options: APIConnectOptions,
     ) -> None:
         self.id = utils.shortuuid("run_")
         self.agent = agent
@@ -159,7 +157,6 @@ class _TextRun(Generic[Context_T]):
         self.hooks = hooks
         self.thread = hooks.thread if hooks is not None else None
         self._store: ContextStore | None = None
-        self.llm_conn_options = conn_options
         self.agent_tools = tools_for_run(agent.tools, RunContext(function_call=None, run=self))
         self.tools = ToolContext(self.agent_tools)
         self.runner: (
@@ -245,7 +242,6 @@ async def start_run(
     message_history: ChatContext | Sequence[ChatItem] | None,
     context: Context_T | None,
     retries: int | AgentRetries | None,
-    conn_options: APIConnectOptions,
 ) -> _TextRun[Context_T]:
     hooks = door_hooks()
     if isinstance(message, str):
@@ -258,7 +254,6 @@ async def start_run(
         history=[*history, message],
         context=context,  # type: ignore[arg-type]
         hooks=hooks,
-        conn_options=conn_options,
     )
     resources = run_resources(agent, hooks, [run])
     try:
@@ -277,7 +272,6 @@ async def start_run(
                 message=message,
                 history=history,
                 delegated=hooks.delegated if hooks is not None else False,
-                conn_options=conn_options,
                 host_context=(asyncio.get_running_loop(), captured),
                 tools_host=run.tools.flatten(),
                 parent=telemetry._current(),
@@ -702,12 +696,10 @@ async def run_agent_tool(
         thread = parent.thread
         store = parent.hooks.store if parent.hooks is not None else None
         store = store or parent._store
-        conn_options = parent.llm_conn_options
     else:
         session = ctx._call()
         history, thread, store = list(session.history.items), session.thread, session._store
-        conn_options = DEFAULT_API_CONNECT_OPTIONS
-    run = _TextRun(agent, history=[], context=ctx.context, hooks=None, conn_options=conn_options)
+    run = _TextRun(agent, history=[], context=ctx.context, hooks=None)
     run.depth = (parent.depth if parent is not None else 0) + 1
     resources = run_resources(agent, None, [run])
     try:
@@ -735,7 +727,7 @@ async def run_agent_tool(
         run.runner = interaction
         try:
             outcome = await interaction.run(
-                _Delegation(ctx), arguments, history, session is not None, conn_options
+                _Delegation(ctx), arguments, history, session is not None
             )
         except asyncio.CancelledError:
             interaction.cancelled()

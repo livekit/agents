@@ -25,7 +25,6 @@ from livekit.agents.inference.llm import ChatCompletionOptions, ProviderEndpoint
 from livekit.agents.llm import ChatContext, ToolChoice
 from livekit.agents.llm.chat_context import ImageContent
 from livekit.agents.types import (
-    DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
     APIConnectOptions,
     NotGivenOr,
@@ -176,6 +175,7 @@ class LLM(llm.LLM):
         presence_penalty: NotGivenOr[float] = NOT_GIVEN,
         extra_headers: NotGivenOr[dict[str, str]] = NOT_GIVEN,
         extra_body: NotGivenOr[dict[str, object]] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
         """
         Create a new instance of Sarvam LLM.
@@ -228,8 +228,9 @@ class LLM(llm.LLM):
                 effective_reasoning_effort = reasoning_effort
             # silently drop for unsupported models
 
-        super().__init__()
+        super().__init__(conn_options=conn_options)
         self._client = OpenAILLM(
+            conn_options=conn_options,
             model=validated_model,
             api_key=sarvam_api_key,
             base_url=resolved_base_url,
@@ -306,7 +307,7 @@ class LLM(llm.LLM):
         *,
         chat_ctx: ChatContext,
         tools: list[llm.Tool] | None = None,
-        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
         tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
         response_format: NotGivenOr[Any] = NOT_GIVEN,

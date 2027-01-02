@@ -57,6 +57,10 @@ impl Llm for ModelText {
         Some(Arc::new(ModelText { inner, syntax: self.syntax }))
     }
 
+    fn conn_options(&self) -> Option<ApiConnectOptions> {
+        self.inner.conn_options()
+    }
+
     fn failed(&self, error: ProviderError, recoverable: bool) {
         self.inner.failed(error, recoverable);
     }

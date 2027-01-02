@@ -771,6 +771,10 @@ impl Llm for Node<dyn Llm> {
         true
     }
 
+    fn conn_options(&self) -> Option<lk_agents_abi::ApiConnectOptions> {
+        self.below.conn_options()
+    }
+
     fn request_span(&self) -> telemetry::RequestSpan {
         telemetry::RequestSpan::Node
     }

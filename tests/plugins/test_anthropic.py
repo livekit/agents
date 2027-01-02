@@ -60,20 +60,22 @@ async def test_retry_opens_a_fresh_request_without_mutating_the_injected_client(
         max_retries=5,
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     ) as client:
-        model = LLM(api_key="test-key", client=client)
+        model = LLM(
+            api_key="test-key",
+            client=client,
+            conn_options=APIConnectOptions(read_timeout=90, max_retry=1, retry_interval=0),
+        )
         context = llm.ChatContext.empty()
         context.add_message(role="user", content="hi")
         try:
-            async with model.chat(
-                chat_ctx=context,
-                conn_options=APIConnectOptions(max_retry=1, retry_interval=0),
-            ) as stream:
+            async with model.chat(chat_ctx=context) as stream:
                 response = await stream.collect()
         finally:
             await model.aclose()
 
         assert response.text == "hello"
         assert len(requests) == 2
+        assert [r.extensions["timeout"]["read"] for r in requests] == [90, 90]
         assert client.max_retries == 5
 
 

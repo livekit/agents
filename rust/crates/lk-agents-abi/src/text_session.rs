@@ -111,7 +111,7 @@ use crate::agent::run::StreamEvent;
 use crate::agent::{AgentCallbacks, AgentDefinition};
 use crate::errors::Invalid;
 use crate::utils::stream::StreamOutput;
-use crate::{ApiConnectOptions, HostRef, Llm};
+use crate::{HostRef, Llm};
 use std::sync::Arc;
 
 /// Native transport ownership captured before a managed turn starts. Request receipts and
@@ -259,7 +259,6 @@ pub struct TextSessionRequest {
     pub task_id: Option<String>,
     pub message: ChatItem,
     pub delegated: bool,
-    pub conn_options: ApiConnectOptions,
 }
 
 /// A settled turn, with the value the host validated when the output is one. The host reads it
@@ -421,7 +420,6 @@ pub trait LocalInteraction: Send + Sync + Sized + 'static {
         arguments: Value,
         history: Vec<ChatItem>,
         live: bool,
-        conn_options: ApiConnectOptions,
         #[host(context)] context: crate::invoke::CallContext,
         cx: crate::telemetry::Cx,
     ) -> Result<crate::llm::tool_executor::ToolOutcome, Invalid>;

@@ -192,6 +192,7 @@ pub struct AmdSystem {
     timers: TimerSet<AmdTimer>,
     prompt: String,
     llm: Arc<dyn Llm>,
+    llm_conn_options: Option<lk_agents_abi::ApiConnectOptions>,
     tools_host: Option<HostRef>,
     /// The detector's `amd` span: each classification is an `llm_request` under it.
     cx: telemetry::Cx,
@@ -272,6 +273,7 @@ impl AmdSystem {
             timers: TimerSet::new(),
             prompt: setup.prompt,
             llm: setup.llm,
+            llm_conn_options: setup.llm_conn_options,
             tools_host: setup.tools_host,
             cx,
             inflight: None,
@@ -468,12 +470,13 @@ impl AmdSystem {
     fn request_classification(&mut self, req: ClassifyRequest) {
         let n = req.id;
         self.peer.journal(Step::Input(InputStep::LegRequested { leg: Leg::Amd, req: n }));
-        let request = classification_request(
+        let mut request = classification_request(
             &self.prompt,
             self.tools_host.clone(),
             self.peer.time.wall(),
             &req,
         );
+        request.conn_options = self.llm_conn_options;
         let cancelled = tokio_util::sync::CancellationToken::new();
         self.inflight = Some((n, cancelled.clone().drop_guard()));
         let llm = Arc::clone(&self.llm);

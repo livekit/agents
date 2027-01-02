@@ -485,7 +485,6 @@ async fn owner(
             task_id: None,
             message: ChatItem::Message(env.message(&format!("message_{id}"))),
             delegated: false,
-            conn_options: Default::default(),
         })
         .unwrap();
     (runner, updates, binding, view)

@@ -156,7 +156,7 @@ impl VoiceRuntime {
                                     &shared.background(),
                                     &shared.trace,
                                     request.clone(),
-                                    shared.conn.llm.unwrap_or_default(),
+                                    shared.conn.llm,
                                 )
                                 .await;
                             usage = consumed;

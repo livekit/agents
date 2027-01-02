@@ -5,12 +5,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import ssl
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+import httpx2 as httpx
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from google.auth.exceptions import MutualTLSChannelError
+from google.auth.transport import mtls
 from google.genai import types
 from google.oauth2.credentials import Credentials
 
@@ -298,47 +302,38 @@ async def test_fragmented_sse_is_reassembled_and_bad_json_is_a_framework_error(
     assert len(gemini.requests) == 1, "a partial answer is never repeated"
 
 
-@pytest.mark.parametrize(
-    "stalled",
-    [
-        False,
-        pytest.param(
-            True,
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason="https://github.com/livekit/agents/issues/5972 reproduces: read_timeout does not stop a stalled Gemini stream",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize(("stalled", "override"), [(False, False), (True, False), (True, True)])
 async def test_read_timeout_bounds_silence_not_the_whole_stream(
-    gemini: GeminiPeer, stalled: bool
+    gemini: GeminiPeer, stalled: bool, override: bool
 ) -> None:
     """Steady chunks outlive the silence budget; a stalled stream times out. Custom headers stay.
 
     https://github.com/livekit/agents/issues/5972 https://github.com/livekit/agents/issues/7987
     """
+    read_timeout = 0.3
     if stalled:
-        gemini.payloads, gemini.delays = [answer("0"), answer("1")], [0, 0.2]
+        gemini.payloads, gemini.delays = [answer("0"), answer("1")], [0, 2 * read_timeout]
     else:
-        gemini.payloads, gemini.delays = [answer(str(i)) for i in range(5)], [0.03] * 5
+        gemini.payloads = [answer(str(i)) for i in range(5)]
+        gemini.delays = [read_timeout / 4] * 5
     provider = LLM(
         api_key="test",
         http_options=types.HttpOptions(base_url=gemini.url, headers={"X-Regression": "kept"}),
+        conn_options=APIConnectOptions(max_retry=0, connect_timeout=1, read_timeout=read_timeout),
     )
-    options = APIConnectOptions(max_retry=0, connect_timeout=1, read_timeout=0.1)
 
-    async with provider, provider.chat(chat_ctx=llm.ChatContext.empty(), conn_options=options) as s:
-        if stalled:
-            timed_out = False
-            try:
-                await s.collect()
-            except APITimeoutError:
-                timed_out = True
-            assert timed_out, "read_timeout must stop a stalled Gemini response"
+    async with provider:
+        ctx = llm.ChatContext.empty()
+        if override:
+            assert (await provider.chat(chat_ctx=ctx, conn_options=OPTIONS).collect()).text == "01"
+        elif stalled:
+            async with provider.chat(chat_ctx=ctx) as stream:
+                first = await anext(stream)
+                assert first.delta and first.delta.content == "0"
+                with pytest.raises(APITimeoutError):
+                    await anext(stream)
         else:
-            assert (await s.collect()).text == "01234"
+            assert (await provider.chat(chat_ctx=ctx).collect()).text == "01234"
 
     headers = gemini.requests[0].headers
     assert headers["X-Regression"] == "kept"
@@ -432,6 +427,110 @@ async def test_vertex_authenticates_with_workload_credentials(
 
     token = "explicit-token" if explicit else "ambient-token"
     assert gemini.requests[0].headers["Authorization"] == f"Bearer {token}"
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "cert_loaded", "host"),
+    [
+        ("auto", True, "us-central1-aiplatform.mtls.googleapis.com"),
+        ("never", True, "us-central1-aiplatform.googleapis.com"),
+        ("invalid", True, "us-central1-aiplatform.mtls.googleapis.com"),
+        ("auto", False, "us-central1-aiplatform.googleapis.com"),
+    ],
+)
+async def test_vertex_uses_the_client_certificate_and_selected_endpoint(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str, cert_loaded: bool, host: str
+) -> None:
+    cert_context = ssl.create_default_context()
+
+    def load_certificate() -> ssl.SSLContext:
+        if not cert_loaded:
+            raise MutualTLSChannelError("invalid client certificate")
+        return cert_context
+
+    monkeypatch.setenv("GOOGLE_API_USE_MTLS_ENDPOINT", endpoint)
+    monkeypatch.setattr(mtls, "get_default_ssl_context", load_certificate)
+    expected_verify = cert_context if cert_loaded else True
+    transports: list[httpx.AsyncHTTPTransport] = []
+    init = httpx.AsyncHTTPTransport.__init__
+
+    def capture(self: httpx.AsyncHTTPTransport, **kwargs: Any) -> None:
+        if kwargs.get("verify") is expected_verify:
+            transports.append(self)
+        init(self, **kwargs)
+
+    seen: list[tuple[bool, str, str, float]] = []
+
+    async def respond(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        seen.append(
+            (
+                self in transports,
+                request.url.host,
+                request.headers["host"],
+                request.extensions["timeout"]["read"],
+            )
+        )
+        return httpx.Response(
+            200,
+            text=f"data: {json.dumps(answer())}\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "__init__", capture)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    async with LLM(
+        vertexai=True,
+        project="test-project",
+        location="us-central1",
+        credentials=Credentials(token="test"),
+        conn_options=APIConnectOptions(max_retry=0, read_timeout=90),
+    ) as model:
+        assert (await model.chat(chat_ctx=user_says("hi")).collect()).text == "Hello"
+    assert seen == [(True, host, host, 90)]
+
+
+@pytest.mark.parametrize("status", [307, 308])
+async def test_gemini_redirect_keeps_the_post_and_timeouts(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    seen: list[httpx.Request] = []
+
+    async def respond(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        await request.aread()
+        seen.append(request)
+        if len(seen) == 1:
+            return httpx.Response(status, headers={"location": "/canonical"})
+        return httpx.Response(
+            200,
+            text=f"data: {json.dumps(answer())}\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    async with LLM(
+        api_key="test", conn_options=APIConnectOptions(max_retry=0, read_timeout=90)
+    ) as model:
+        assert (await model.chat(chat_ctx=user_says("hi")).collect()).text == "Hello"
+    original, redirected = seen
+    assert redirected.url.path == "/canonical"
+    assert redirected.method == "POST"
+    assert redirected.content == original.content
+    assert redirected.extensions["timeout"]["read"] == 90
+
+
+async def test_gemini_blocks_a_redirect_to_another_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[httpx.Request] = []
+
+    async def respond(self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(307, headers={"location": "https://other.invalid/chat"})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    async with LLM(api_key="test") as model:
+        with pytest.raises(APIError) as exc:
+            await model.chat(chat_ctx=user_says("hi")).collect()
+    assert not exc.value.retryable
+    assert len(seen) == 1
 
 
 # ---- request shape

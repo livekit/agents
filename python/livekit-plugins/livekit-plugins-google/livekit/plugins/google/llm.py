@@ -21,13 +21,26 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import cast
 
+import httpx2 as httpx
+
 import google.auth.credentials
+from google.auth.exceptions import MutualTLSChannelError
+from google.auth.transport import mtls
 from google.genai import Client, types
+from google.genai._api_client import to_mtls_url
 from google.genai.errors import APIError as GenAIError, ClientError, ServerError
-from livekit.agents import APIConnectionError, APIError, APIStatusError, TokenUsage, llm, utils
+from livekit.agents import (
+    APIConnectionError,
+    APIError,
+    APIStatusError,
+    APITimeoutError,
+    TokenUsage,
+    llm,
+    utils,
+)
+from livekit.agents.http.httpx import apply_timeouts, request_options
 from livekit.agents.llm import ToolChoice, utils as llm_utils
 from livekit.agents.types import (
-    DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
     APIConnectOptions,
     NotGiven,
@@ -39,6 +52,41 @@ from .log import logger
 from .models import ChatModels
 from .utils import ResponseSchema, auth, create_tools_config, genai_http_options, to_response_format
 from .version import __version__
+
+
+def _http_client(*, vertexai: bool) -> httpx.AsyncClient:
+    # GenAI skips certificate setup and automatic endpoint selection for an injected client.
+    try:
+        context = mtls.get_default_ssl_context() if vertexai else None
+    except Exception as exc:
+        logger.warning("Failed to load optional Vertex AI client certificate: %s", exc)
+        context = None
+
+    use_mtls = context is not None
+    if use_mtls:
+        try:
+            use_mtls = mtls.should_use_mtls_endpoint(client_cert_available=True)
+        except MutualTLSChannelError as exc:
+            logger.warning("Invalid Vertex AI endpoint setting, using mTLS: %s", exc)
+
+    async def prepare(request: httpx.Request) -> None:
+        # HTTPX copies extensions and the Gemini API key to redirected requests.
+        if "gemini_origin" not in request.extensions:
+            if use_mtls:
+                request.url = httpx.URL(to_mtls_url(str(request.url)))
+                request.headers["Host"] = request.url.netloc.decode("ascii")
+            request.extensions["gemini_origin"] = request.url.origin
+        elif request.url.origin != request.extensions["gemini_origin"]:
+            raise APIError("Gemini redirect changed origin", kind="invalid_request")
+        await apply_timeouts(request)
+
+    return httpx.AsyncClient(
+        verify=context or True,
+        follow_redirects=True,
+        event_hooks={"request": [prepare]},
+        # Keep the prewarmed connection available across pauses between voice turns.
+        limits=httpx.Limits(max_connections=50, max_keepalive_connections=50, keepalive_expiry=120),
+    )
 
 
 def _is_gemini_3_model(model: str) -> bool:
@@ -157,6 +205,7 @@ class LLM(llm.LLM):
         cached_content: NotGivenOr[str] = NOT_GIVEN,
         media_resolution: NotGivenOr[types.MediaResolution] = NOT_GIVEN,
         credentials: google.auth.credentials.Credentials | None = None,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
         """
         Create a new instance of Google GenAI LLM.
@@ -191,7 +240,7 @@ class LLM(llm.LLM):
             cached_content (str, optional): Resource name of an explicit context cache to attach to every request from this LLM instance, e.g. ``"cachedContents/abc123"`` for the Gemini API or ``"projects/<project>/locations/<location>/cachedContents/abc123"`` for VertexAI. The cache must already exist — create it via ``client.caches.create(...)`` and pass the returned ``name``. Gemini rejects ``generateContent`` requests that combine ``cached_content`` with ``system_instruction``, ``tools``, or ``tool_config``, so when this option is set the plugin bakes those fields out of every outgoing request; the cache resource itself must contain whichever of them the model needs (typically the system prompt and the tool schemas). Useful for long-lived static prefixes where implicit caching is unreliable. See https://ai.google.dev/gemini-api/docs/caching for details and minimum prefix-token requirements. Defaults to None.
             media_resolution (types.MediaResolution, optional): The media resolution for the request. Defaults to None.
         """  # noqa: E501
-        super().__init__()
+        super().__init__(conn_options=conn_options)
         gcp_project = project if is_given(project) else os.environ.get("GOOGLE_CLOUD_PROJECT")
         gcp_location: str | None = (
             location
@@ -265,7 +314,9 @@ class LLM(llm.LLM):
             cached_content=cached_content,
             media_resolution=media_resolution,
         )
+        self._http_client = _http_client(vertexai=use_vertexai)
         self._client = Client(
+            http_options=types.HttpOptions(httpx_async_client=self._http_client),
             api_key=gemini_api_key,
             vertexai=use_vertexai,
             project=gcp_project,
@@ -292,7 +343,7 @@ class LLM(llm.LLM):
         *,
         chat_ctx: llm.ChatContext,
         tools: list[llm.Tool] | None = None,
-        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
         tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
         response_format: NotGivenOr[ResponseSchema | type[llm_utils.ResponseFormatT]] = NOT_GIVEN,
@@ -442,6 +493,8 @@ class LLM(llm.LLM):
             await self._client.aio.aclose()
         except Exception:
             logger.warning("failed to close the genai client", exc_info=True)
+        finally:
+            await self._http_client.aclose()
 
 
 class LLMStream(llm.LLMStream):
@@ -452,7 +505,7 @@ class LLMStream(llm.LLMStream):
         client: Client,
         model: str | ChatModels,
         chat_ctx: llm.ChatContext,
-        conn_options: APIConnectOptions,
+        conn_options: NotGivenOr[APIConnectOptions],
         tools: list[llm.Tool],
         extra_kwargs: dict[str, object],
         http_options: types.HttpOptions | None,
@@ -471,6 +524,7 @@ class LLMStream(llm.LLMStream):
         request_id = utils.shortuuid()
         http_options = genai_http_options(self._conn_options, self._http_options)
 
+        token = request_options.set(self._conn_options)
         try:
             # Pass thought_signatures for Gemini 2.5+ multi-turn function calling
             thought_sigs = (
@@ -573,6 +627,8 @@ class LLMStream(llm.LLMStream):
                     body=f"finish reason: {finish_reason}",
                 )
 
+        except httpx.TimeoutException as e:
+            raise APITimeoutError() from e
         except ClientError as e:
             raise APIStatusError(
                 "gemini llm: client error",
@@ -598,6 +654,8 @@ class LLMStream(llm.LLMStream):
             raise
         except Exception as e:
             raise APIConnectionError("gemini llm: error generating content", detail=str(e)) from e
+        finally:
+            request_options.reset(token)
 
     def _parse_part(self, id: str, part: types.Part) -> llm.ChatChunk | None:
         if part.function_call:

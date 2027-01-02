@@ -6,6 +6,7 @@ from openai.types.shared_params import ResponsesModel
 from livekit.agents.llm import ToolChoice
 from livekit.agents.types import (
     NOT_GIVEN,
+    APIConnectOptions,
     NotGivenOr,
 )
 from livekit.plugins import openai
@@ -33,6 +34,7 @@ class LLM(openai.responses.LLM):
         timeout: httpx.Timeout | None = None,
         reasoning: NotGivenOr[Reasoning] = NOT_GIVEN,
         max_output_tokens: NotGivenOr[int] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
         """
         This automatically infers the following arguments from their corresponding environment variables if they are not provided:
@@ -61,6 +63,7 @@ class LLM(openai.responses.LLM):
         )  # type: ignore
 
         super().__init__(
+            conn_options=conn_options,
             model=model,
             client=azure_client,
             use_websocket=False,

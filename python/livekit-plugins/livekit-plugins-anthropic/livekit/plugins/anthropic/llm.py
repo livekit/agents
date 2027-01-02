@@ -110,6 +110,7 @@ class LLM(llm.LLM):
         caching: NotGivenOr[Literal["ephemeral"]] = NOT_GIVEN,
         timeout: NotGivenOr[httpx.Timeout] = NOT_GIVEN,
         max_retries: NotGivenOr[int] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         _strict_tool_schema: bool = True,
     ) -> None:
         """
@@ -125,19 +126,15 @@ class LLM(llm.LLM):
         client (anthropic.AsyncClient | None): The Anthropic client to use. Defaults to None.
         max_retries (int, optional): Vendor client retries. Defaults to 0 because the framework
             owns retries via ``conn_options``.
-        timeout (httpx2.Timeout | None): HTTP timeout configuration for the underlying httpx2 client.
-            Defaults to ``httpx2.Timeout(5.0, read=30.0)``, which keeps a tight connect timeout
-            while allowing up to 30 s between streamed chunks — long enough for Claude's
-            adaptive-thinking phases without masking genuine network stalls.
-            Pass a custom ``httpx2.Timeout`` to override (e.g. ``httpx2.Timeout(5.0, read=60.0)``
-            for very large contexts or extended thinking budgets).
+        timeout (httpx2.Timeout, optional): Base timeout of the underlying HTTP client.
+        conn_options: Timeouts and retries for chat requests unless overridden by the call or session.
         temperature (float, optional): The temperature for the Anthropic API. Defaults to None.
         parallel_tool_calls (bool, optional): Whether to parallelize tool calls. Defaults to None.
         tool_choice (ToolChoice, optional): The tool choice for the Anthropic API. Defaults to "auto".
         caching (Literal["ephemeral"], optional): If set to "ephemeral", caching will be enabled for the system prompt, tools, and chat history.
         """  # noqa: E501
 
-        super().__init__()
+        super().__init__(conn_options=conn_options)
 
         self._opts = _LLMOptions(
             model=model,
@@ -191,11 +188,13 @@ class LLM(llm.LLM):
         *,
         chat_ctx: ChatContext,
         tools: list[Tool] | None = None,
-        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
         tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
         extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
     ) -> LLMStream:
+        if not is_given(conn_options):
+            conn_options = self._core_conn_options() or DEFAULT_API_CONNECT_OPTIONS
         client = self._client.with_options(
             max_retries=0,
             timeout=httpx.Timeout(

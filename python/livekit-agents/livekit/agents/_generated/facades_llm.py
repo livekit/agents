@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, cast
 
 from .. import _bindings, _core
 from ..log import logger
-from ..types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN
+from ..types import NOT_GIVEN
 from ..utils import is_given
 from . import llm_availability
 from .llm import LLM, LLMStream, TEvent
@@ -103,7 +103,7 @@ class FallbackAdapter(_core.FallbackLlm, LLM[Literal["llm_availability_changed"]
         parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
         tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
         extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
-        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> LLMStream:
         return FallbackLLMStream(
             llm=cast("llm.FallbackAdapter", self),
@@ -112,7 +112,7 @@ class FallbackAdapter(_core.FallbackLlm, LLM[Literal["llm_availability_changed"]
             parallel_tool_calls=parallel_tool_calls if is_given(parallel_tool_calls) else None,
             tool_choice=tool_choice if is_given(tool_choice) else None,
             extra_kwargs=extra_kwargs if is_given(extra_kwargs) else None,
-            conn_options=conn_options,
+            conn_options=conn_options if is_given(conn_options) else None,
         )
 
 
@@ -131,12 +131,18 @@ class FallbackLLMStream(LLMStream):
         parallel_tool_calls: bool | None,
         tool_choice: ToolChoice | None,
         extra_kwargs: dict[str, Any] | None,
-        conn_options: APIConnectOptions,
+        conn_options: APIConnectOptions | None,
     ) -> None:
-        super().__init__(llm=llm, chat_ctx=chat_ctx, tools=tools, conn_options=conn_options)
+        super().__init__(
+            llm=llm,
+            chat_ctx=chat_ctx,
+            tools=tools,
+            conn_options=conn_options if conn_options is not None else NOT_GIVEN,
+        )
         self._parallel_tool_calls: bool | None = parallel_tool_calls
         self._tool_choice: ToolChoice | None = tool_choice
         self._extra_kwargs: dict[str, Any] | None = extra_kwargs
+        self._given_conn_options: APIConnectOptions | None = conn_options
 
     async def _core_open(self) -> _core.FallbackLlmChunks:
         return await self._llm._core_native_chat(
@@ -145,7 +151,7 @@ class FallbackLLMStream(LLMStream):
             parallel_tool_calls=self._parallel_tool_calls,
             tool_choice=self._tool_choice,
             extra_kwargs=self._extra_kwargs,
-            conn_options=self._conn_options,
+            conn_options=self._given_conn_options,
         )
 
     _run = LLMStream._core_run_native

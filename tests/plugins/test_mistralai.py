@@ -191,6 +191,42 @@ async def test_failure_after_output_is_not_retried() -> None:
     assert len(received) == 1
 
 
+@pytest.mark.parametrize("mode", [ApiMode.CHAT_COMPLETIONS, ApiMode.CONVERSATIONS])
+async def test_model_and_call_timeouts_reach_mistral_http_requests(
+    mode: ApiMode, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[dict[str, float | None]] = []
+
+    async def reject(self: httpx1.AsyncHTTPTransport, request: httpx1.Request) -> httpx1.Response:
+        seen.append(request.extensions["timeout"])
+        return httpx1.Response(400, json={"message": "bad request"})
+
+    monkeypatch.setattr(httpx1.AsyncHTTPTransport, "handle_async_request", reject)
+    options = APIConnectOptions(read_timeout=90, write_timeout=None)
+    async with LLM(api_key="test", api_mode=mode, conn_options=options) as model:
+        ctx = ChatContext.empty()
+        ctx.add_message(role="user", content="Hi")
+        with pytest.raises(APIStatusError):
+            await model.chat(chat_ctx=ctx).collect()
+        with pytest.raises(APIStatusError):
+            await model.chat(
+                chat_ctx=ctx, conn_options=APIConnectOptions(connect_timeout=2)
+            ).collect()
+
+    assert seen == [
+        {"pool": 10, "connect": 10, "write": None, "read": 90},
+        {"pool": 10, "connect": 2, "write": 10, "read": 10},
+    ]
+
+
+async def test_injected_mistral_client_rejects_unsupported_limits_before_io() -> None:
+    async with _mistral_server([]) as (client, received):
+        async with LLM(client=client, conn_options=APIConnectOptions(read_timeout=90)) as model:
+            with pytest.raises(APIError, match="timeouts must be equal"):
+                await model.chat(chat_ctx=ChatContext.empty()).collect()
+        assert not received
+
+
 async def test_tool_call_accumulation() -> None:
     """Streamed tool-call argument fragments become one complete call.
 

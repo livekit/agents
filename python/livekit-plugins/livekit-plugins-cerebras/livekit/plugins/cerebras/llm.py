@@ -18,7 +18,7 @@ import os
 
 from livekit.agents.inference.llm import ReasoningEffort
 from livekit.agents.llm import ToolChoice
-from livekit.agents.types import NOT_GIVEN, NotGivenOr
+from livekit.agents.types import NOT_GIVEN, APIConnectOptions, NotGivenOr
 from livekit.agents.utils import is_given
 from livekit.plugins.openai import LLM as OpenAILLM
 
@@ -43,6 +43,7 @@ class LLM(OpenAILLM):
         max_completion_tokens: NotGivenOr[int] = NOT_GIVEN,
         gzip_compression: bool = True,
         msgpack_encoding: bool = True,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ):
         """
         Create a new instance of Cerebras LLM.
@@ -57,6 +58,7 @@ class LLM(OpenAILLM):
         binary format instead of JSON. See https://inference-docs.cerebras.ai/payload-optimization
         """
         super().__init__(
+            conn_options=conn_options,
             model=model,
             api_key=_get_api_key(api_key),
             base_url=base_url,
