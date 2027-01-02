@@ -45,12 +45,16 @@ impl InferenceModels for Models {
         has_tools: bool,
         reasoning_effort: Option<String>,
         reasoning: Option<String>,
+        extra_body_model: Option<String>,
+        extra_body_reasoning_effort: Option<String>,
     ) -> Vec<String> {
-        crate::llm::models::unsupported_params(
+        crate::llm::models::unsupported_params_with_extra_body(
             &model,
             has_tools,
             reasoning_effort.as_deref(),
             reasoning.as_deref(),
+            extra_body_model.as_deref(),
+            extra_body_reasoning_effort.as_deref(),
         )
         .into_iter()
         .map(str::to_owned)

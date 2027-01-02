@@ -205,7 +205,7 @@ async def test_default_model_and_reasoning(websocket: bool) -> None:
         finally:
             await model.aclose()
 
-    assert peer.requests[0]["model"] == "gpt-6-luna"
+    assert peer.requests[0]["model"] == "gpt-5.4"
     assert peer.requests[0]["reasoning"] == {"effort": "none"}
 
 

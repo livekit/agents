@@ -90,10 +90,12 @@ def llm_unsupported_params(
     has_tools: bool = False,
     reasoning_effort: str | None = None,
     reasoning: str | None = None,
+    extra_body_model: str | None = None,
+    extra_body_reasoning_effort: str | None = None,
 ) -> list[str]:
     """The parameters the given model refuses. `has_tools` is `bool(tools)`; `reasoning_effort`
-    is the request's `reasoning_effort` and `reasoning` the effort of its Responses
-    `reasoning`.
+    is the request's `reasoning_effort`, `reasoning` the effort of its Responses `reasoning`,
+    and `extra_body_*` are any `"model"` / `"reasoning_effort"` overrides in `extra_body`.
     """
 
 def eot_select(

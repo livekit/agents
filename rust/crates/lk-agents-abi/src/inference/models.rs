@@ -371,7 +371,7 @@ const _: () = ();
 
 /// Default for OpenAI Chat Completions and Responses when the caller omits the model.
 #[crate::host(constant(path = "livekit.agents.inference.llm"))]
-pub const OPENAI_DEFAULT_MODEL: &str = "gpt-6-luna";
+pub const OPENAI_DEFAULT_MODEL: &str = "gpt-5.4";
 
 #[crate::host(record(
     module = "inference_llm",
