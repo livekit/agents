@@ -72,7 +72,7 @@ class Agent:
     ) -> None:
         tools = tools or []
         if type(self) is Agent:
-            self._id = "default_agent"
+            self._id = id or "default_agent"
         else:
             self._id = id or misc.camel_to_snake_case(type(self).__name__)
 
